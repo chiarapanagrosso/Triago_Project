@@ -122,7 +122,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         {"mobile_base", "base_", 0.0, false, false, 0.0}, 
         {"torso", "torso_", 0.0, false, false, 0.0}, 
 
-        // {"head_arm", "arm_head_", 0.075, false, false, 0.0}
+        {"head_arm", "arm_head_", 0.075, false, false, 0.0}
     };
 
  
@@ -1186,7 +1186,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // Critical state warnings
     if (h_curr < 0) {
         RCLCPP_ERROR(this->get_logger(), 
-            "CRITICAL: Current State (idx 0) is critical! h_curr = %.4f. Robot might be already trapped or in deep collision.", h_curr);
+            "CRITICAL: Current State (idx 0) is critical! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", h_curr, closest_geom1_.c_str(),closest_geom2_.c_str());
     } else if (h_curr <= 0.02 && min_index == 0) {
         RCLCPP_WARN(this->get_logger(), 
             "Warning: Current State (idx 0) is the local minimizer with h_curr = %.4f.", *h_min_sample);
@@ -1434,18 +1434,17 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         "\n--- WLS SOLVER & CBF REPORT [%s] ---\n"
         "  Current Dist (h_curr) : %.4f m\n"
         "  Virtual Dist (h_vir)  : %.4f m\n"
-        "  Result db             : %.4f\n"
-        "  Average Bias (mu_geom): %.4f m\n"
-        "  Worst Viol. (B_geom)  : %.4f m\n"
-        "  Stoch. Buffer (B_stoc): %.4f m\n"
+        "  Closest Pair          : [%s] <--> [%s]\n"
+        // "  Average Bias (mu_geom): %.4f m\n"
+        // "  Worst Viol. (B_geom)  : %.4f m\n"
+        // "  Stoch. Buffer (B_stoc): %.4f m\n"
         "  Gradient Norm         : %.4f\n"
         "  Condition Number      : %.1f\n"
         "  Effective Samples Size    : %.1f / %d\n"
         "  ESS (Relative)            : %.1f \n "
         "  Elapsed Time          : %.2f ms\n"
         "-----------------------------------------",
-        mode_name.c_str(), h_curr, h_virtual, db_result, 
-        mu_geom, std::max(0.0, -worst_case_violation), B_stoc, 
+        mode_name.c_str(), h_curr, h_virtual, closest_geom1_.c_str(),closest_geom2_.c_str(), 
         gradient_h.norm(), cond_number, effective_sample_size, N_,
         ess_rel, elapsed_ms
     );

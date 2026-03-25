@@ -14,7 +14,11 @@ def generate_launch_description():
             PathJoinSubstitution([
                 FindPackageShare('triago_gazebo'), 'launch', 'triago_gazebo.launch.py'
             ])
-        ])
+        ]),
+        launch_arguments=[
+            ('end_effector_left', 'pal-pro-gripper'),
+            ('end_effector_right', 'pal-pro-gripper'),
+        ]
     )
 
     # 2. Load TSID Controllers (Can happen anytime, it just loads them into memory)
