@@ -1,0 +1,19 @@
+TEST 1:
+FREE SPACE (CBF OFF, POSTURE OFF) (10S)
+    - START: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.8] -p right:=[0.5,-0.5,0.8]
+    - END: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.3] -p right:=[0.5,-0.5,0.3]
+
+TEST 2:
+FREE SPACE (CBF OFF, POSTURE ON) (10S)
+    - START: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.8] -p right:=[0.5,-0.5,0.8]
+    - END: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.3] -p right:=[0.5,-0.5,0.3]
+
+TEST 3:
+OPEN HANDS -> CLOSE HANDS (20S)
+    - START: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.8] -p right:=[0.5,-0.5,0.8]
+    - END: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.6,0.0,0.6] -p right:=[0.6,-0.0,0.6]
+
+TEST 3:
+OPEN HANDS -> CLOSE HANDS (10S)
+    - START: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.8] -p right:=[0.5,-0.5,0.8]
+    - END: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.6,0.0,0.6] -p right:=[0.6,-0.0,0.6]

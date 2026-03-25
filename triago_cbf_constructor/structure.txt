@@ -1,0 +1,85 @@
+PACKAGE: TIAGO ONLINE CBF CONSTRUCTOR
+
+1. CORE SYSTEM REQUIREMENTS
+===========================
+- Solver: SCS/Mosek (Conic optimization via Drake)
+- Modeling: Drake C++ (Sum-of-Squares/S-Procedure)
+- Geometry: FCL (Flexible Collision Library) for GJK distance queries
+- Kinematics: Pinocchio (URDF parsing & Forward Kinematics)
+
+2. CLASS ARCHITECTURE: CBFConstructor
+=====================================
+The class is designed to run as a high-priority service
+to compute the safety ellipsoid parameters (Hb, db) for the QP controller.
+
+[PUBLIC MEMBERS]
+- Eigen::MatrixXd Hb_result  : Resulting symmetric matrix for b(x)
+- double db_result           : Resulting scalar shift for b(x)
+- bool is_solver_converged   : Status flag for safety verification
+
+[CONSTRUCTOR]
+- Input: Robot URDF path, sampling time (dt), number of samples (N)
+- Task: Initialize Pinocchio models and FCL geometry world 
+
+3. LOGICAL WORKFLOW (MEMBER FUNCTIONS)
+======================================
+
+STEP 1: Reachable Space C (Joint Space Ball)
+-------------------------------------------
+- Function: computeReachableSet(q_k)
+- Logic: Define a ball C centered at current joint pos q_k.
+- Math: Radius (delta_x) = max_velocity * dt.
+- Outcome: Defines the validity region for the SOS constraint.
+
+STEP 2: Smart Sampling Strategy
+-------------------------------
+- Function: generateSamples(q_k, q_goal)
+- Logic: 
+    * 70% Uniform sampling inside ball C (Exploration).
+    * 30% Directed sampling around diraction (q_goal - q_k) (Exploitation).
+- Outcome: A set of N configurations {q_1, ..., q_N}.
+
+STEP 3: Distance Computation h(x)
+---------------------------------
+- Function: computeSDF(samples)
+- Library: FCL (Flexible Collision Library)
+- Logic: 
+    * For each sample q_i:
+        - Update Pinocchio FK to get link placements.
+        - Run FCL distance query against environment obstacles.
+- Outcome: A vector of distances {h_1, ..., h_N}.
+
+STEP 4: SCSOS Problem Formulation
+---------------------------------
+- Function: setupOptimization()
+- Library: Drake (MathematicalProgram)
+- Decision Variables: 
+    * Matrix Hb (must be Negative Definite)
+    * Scalar db (Positive)
+- Constraints:
+    * 1) Scenario: b(q_i) <= h(q_i) for all i=1...N.
+    * 2) SOS: -b(x) + s1*c(x) is SOS (Set inclusion B in C).
+- Objective: Maximize db (Volume Maximization).
+
+STEP 5: Solver Execution
+------------------------
+- Function: solve()
+- Solver: SCS (Splitting Conic Solver)
+- Task: Compute optimal Hb and db.
+- Fallback: If fail, return a small conservative identity matrix.
+
+4. INTEGRATION NOTES (TO CHECK)
+====================
+- Threading: Run this at 25Hz - 40Hz.
+- Communication: Publish (Hb, db) via tiago_cbf_msgs/CBFParams.msg.
+- Controller: The SCB-QP (TSID) will use these values for the 100Hz filter.
+
+-------------------------------------------------------------------------------
+IMPORTANT PATHS:
+meshes location: 
+    - torso : opt/pal/alum/share/triago_description/meshes/
+    - arms : opt/pal/alum/share/pal_sea_arm_description/meshes/
+    - mobile base: opt/pal/alum/share/omni_base_description/meshes/
+    - end effector: opt/pal/alum/share/pal_pro_gripper/meshes/
+mounting urdf location:
+    /opt/pal/alum/share/triago_description/robots/triago.urdf.xacro
