@@ -1,0 +1,151 @@
+import time
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import Float64MultiArray
+from .strategies.base_strategy import InputStrategy
+from .strategies.joypad_strategy import JoypadStrategy
+from .strategies.rviz_strategy import RVizStrategy
+from .strategies.keyboard_strategy import KeyboardStrategy
+
+class TargetManager(Node):
+    def __init__(self):
+        super().__init__('target_manager_node')
+        
+        # Publishers for QP controller
+        self.pub_right = self.create_publisher(Float64MultiArray, '/qp/target_state/right', 10)
+        self.pub_left = self.create_publisher(Float64MultiArray, '/qp/target_state/left', 10)
+
+        # Subscriber for EE Pose
+        self.sub_current_poses = self.create_subscription(Float64MultiArray,'/qp_debug/ee_real', self.init_pose_callback, 10)
+
+        # Current State
+        self.p_curr_right = None
+        self.v_curr_right = None
+        self.p_curr_left = None
+        self.v_curr_left = None
+        self.is_initialized = False
+
+        # JoyPad Teleop Mode  
+        self.mode_right = 'TELEOP' 
+        self.p_start_right = np.zeros(3)
+        self.p_goal_right = np.zeros(3)
+        self.traj_start_time_right = 0.0
+        
+        self.mode_left = 'TELEOP'
+        self.p_start_left = np.zeros(3)
+        self.p_goal_left = np.zeros(3)
+        self.traj_start_time_left = 0.0
+
+        self.traj_duration = 2.0  
+        self.dt = 0.01 # 100Hz
+
+        self.strategies = []
+        self.timer = self.create_timer(self.dt, self.control_loop)
+
+    def init_pose_callback(self, msg):
+        """
+        Initializes the targets to the exact current position of the end-effectors.
+        This prevents the QP controller from generating huge initial errors.
+        """
+        if not self.is_initialized:
+
+            # Deep copy to prevent memory aliasing (chasing bug)
+            self.p_curr_right = np.array([msg.data[0], msg.data[1],  msg.data[2]])
+            self.v_curr_right = np.zeros(3)
+            self.p_curr_left  = np.array([msg.data[6], msg.data[7],  msg.data[8]])
+            self.v_curr_left  = np.zeros(3)
+
+            self.is_initialized = True
+            self.get_logger().info("Successfully initialized targets to current robot poses!")
+
+    def add_strategy(self, strategy: InputStrategy):
+        strategy.init_strategy(self)
+        self.strategies.append(strategy)
+
+    def set_teleop_velocity(self, arm: str, vx: float, vy: float, vz: float):
+        if arm == 'right':
+            self.mode_right = 'TELEOP'
+            self.v_curr_right = np.array([vx, vy, vz])
+        if arm == 'left':
+            self.mode_left = 'TELEOP'
+            self.v_curr_left = np.array([vx, vy, vz])
+
+    def set_goal_pose(self, arm: str, x: float, y: float, z: float):
+        now = time.time()
+        if arm == 'right':
+            self.mode_right = 'MIN_JERK'
+            self.p_start_right = np.copy(self.p_curr_right)
+            self.p_goal_right = np.array([x, y, z])
+            self.traj_start_time_right = now
+        if arm == 'left':
+            self.mode_left = 'MIN_JERK'
+            self.p_start_left = np.copy(self.p_curr_left)
+            self.p_goal_left = np.array([x, y, z])
+            self.traj_start_time_left = now
+
+    def compute_min_jerk(self, p0, pf, t, T):
+        if t <= 0: return p0, np.zeros(3)
+        if t >= T: return pf, np.zeros(3)
+        tau = t / T
+        tau2, tau3, tau4, tau5 = tau**2, tau**3, tau**4, tau**5
+        pos = p0 + (pf - p0) * (10*tau3 - 15*tau4 + 6*tau5)
+        vel = (pf - p0) / T * (30*tau2 - 60*tau3 + 30*tau4)
+        return pos, vel
+
+    def control_loop(self):
+        if not self.is_initialized:
+            return
+        now = time.time()
+
+        # Right Arm Logic
+        if self.mode_right == 'TELEOP':
+            self.p_curr_right += self.v_curr_right * self.dt
+        elif self.mode_right == 'MIN_JERK':
+            t = now - self.traj_start_time_right
+            p, v = self.compute_min_jerk(self.p_start_right, self.p_goal_right, t, self.traj_duration)
+            self.p_curr_right = p
+            self.v_curr_right = v
+
+        msg_right = Float64MultiArray()
+        msg_right.data = self.p_curr_right.tolist() + self.v_curr_right.tolist()
+        self.pub_right.publish(msg_right)
+
+        # Left Arm Logic
+        if self.mode_left == 'TELEOP':
+            self.p_curr_left += self.v_curr_left * self.dt
+        elif self.mode_left == 'MIN_JERK':
+            t = now - self.traj_start_time_left
+            p, v = self.compute_min_jerk(self.p_start_left, self.p_goal_left, t, self.traj_duration)
+            self.p_curr_left = p
+            self.v_curr_left = v
+
+        msg_left = Float64MultiArray()
+        msg_left.data = self.p_curr_left.tolist() + self.v_curr_left.tolist()
+        self.pub_left.publish(msg_left)
+
+def main(args=None):
+        rclpy.init(args=args)
+        manager = TargetManager()
+
+        manager.declare_parameter('strategy', 'rviz')
+        selected_strategy = manager.get_parameter('strategy').get_parameter_value().string_value.lower()
+        
+        if selected_strategy == 'joypad':
+            manager.add_strategy(JoypadStrategy())
+        elif selected_strategy == 'keyboard':
+            manager.add_strategy(KeyboardStrategy())
+        elif selected_strategy == 'rviz':
+            manager.add_strategy(RVizStrategy())
+        else:
+            manager.get_logger().error(f"Strategy '{selected_strategy}' not recognized. Using Keyboards as default.")
+            manager.add_strategy(RVizStrategy())
+
+        manager.get_logger().info(f"Teleoperarion Started with Strategy: {selected_strategy.upper()}")
+        
+        rclpy.spin(manager)
+        manager.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()

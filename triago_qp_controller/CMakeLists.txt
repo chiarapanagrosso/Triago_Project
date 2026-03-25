@@ -1,0 +1,77 @@
+cmake_minimum_required(VERSION 3.8)
+project(triago_qp_controller)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+# find dependencies
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(Eigen3 REQUIRED)
+find_package(pinocchio REQUIRED)
+find_package(triago_cbf_msgs REQUIRED)
+find_package(casadi REQUIRED)
+find_package(urdf)
+
+
+
+add_library(qp_controller 
+            src/qp_controller.cpp)
+
+target_include_directories(qp_controller PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  ${EIGEN3_INCLUDE_DIR}
+  $<INSTALL_INTERFACE:include>)
+
+
+ament_target_dependencies(qp_controller
+  rclcpp
+  triago_cbf_msgs
+  sensor_msgs
+  std_msgs
+  geometry_msgs
+  urdf
+)
+
+target_link_libraries(qp_controller
+  rclcpp::rclcpp
+  Eigen3::Eigen
+  pinocchio::pinocchio
+  casadi
+)
+
+add_executable(test_interactive src/test_interactive.cpp)
+
+ament_target_dependencies(test_interactive 
+  rclcpp
+  geometry_msgs
+  std_msgs
+)
+
+target_link_libraries(test_interactive qp_controller)
+
+install(TARGETS test_interactive
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(DIRECTORY launch rviz
+  DESTINATION share/${PROJECT_NAME}
+)
+
+if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+  # the following line skips the linter which checks for copyrights
+  # comment the line when a copyright and license is added to all source files
+  set(ament_cmake_copyright_FOUND TRUE)
+  # the following line skips cpplint (only works in a git repo)
+  # comment the line when this package is in a git repo and when
+  # a copyright and license is added to all source files
+  set(ament_cmake_cpplint_FOUND TRUE)
+  ament_lint_auto_find_test_dependencies()
+endif()
+
+ament_package()

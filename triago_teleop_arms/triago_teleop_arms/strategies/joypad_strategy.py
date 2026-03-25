@@ -1,0 +1,55 @@
+from sensor_msgs.msg import Joy
+from .base_strategy import InputStrategy
+
+class JoypadStrategy(InputStrategy):
+    def init_strategy(self, manager):
+        self.manager = manager
+        self.sub = self.manager.create_subscription(Joy, '/joy', self.joy_cb, 10)
+        
+        # Driving parameters
+        self.max_vel = 0.2  # m/s
+        self.deadzone = 0.05 # Ignore stick values below 5% (anti-drift)
+        
+        self.manager.get_logger().info(
+            "\n[JOYPAD STRATEGY ACTIVE]\n"
+            "  HOLD [LB] -> Control LEFT Arm\n"
+            "  HOLD [RB] -> Control RIGHT Arm\n"
+            "  AXES: [Left Stick] X/Y-axis | [Right Stick] Z-axis \n"
+        )
+
+    def apply_curve(self, raw_value):
+        """Applies deadzone and a cubic curve for high precision on small movements"""
+        if abs(raw_value) < self.deadzone:
+            return 0.0
+        return (raw_value ** 3) * self.max_vel
+
+    def joy_cb(self, msg: Joy):
+        # Safety check: ensure the controller has enough axes/buttons
+        if len(msg.axes) < 8 or len(msg.buttons) < 6:
+            return
+
+        # Axis Mapping 
+        vx = self.apply_curve(msg.axes[1]) # Left Stick: Front/Back -> X-axis
+        vy = self.apply_curve(msg.axes[0]) # Left Stick: Left/Right -> Y-axis
+        vz = self.apply_curve(msg.axes[4]) # Right Stick: Up/Down -> Z-axis
+
+        # ==========================================
+        # INDEPENDENT LOGIC FOR LEFT ARM
+        # ==========================================
+        if msg.buttons[4] == 1: # LB (Left Bumper) button pressed
+            self.manager.set_teleop_velocity('left', vx, vy, vz)
+        else:
+            # Instant release: acts as a natural watchdog
+            if self.manager.mode_left == 'TELEOP':
+                self.manager.set_teleop_velocity('left', 0.0, 0.0, 0.0)
+
+
+        # ==========================================
+        # INDEPENDENT LOGIC FOR RIGHT ARM
+        # ==========================================
+        if msg.buttons[5] == 1: # RB (Right Bumper) button pressed
+            self.manager.set_teleop_velocity('right', vx, vy, vz)
+        else:
+            # Instant release: acts as a natural watchdog
+            if self.manager.mode_right == 'TELEOP':
+                self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0)
