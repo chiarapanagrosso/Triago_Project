@@ -12,6 +12,7 @@ find_package(rosidl_default_generators REQUIRED) #Needed?
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CBFParams.msg"
+  "msg/CBFVision.msg"
   DEPENDENCIES std_msgs 
 )
 ament_package()
