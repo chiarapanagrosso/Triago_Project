@@ -112,8 +112,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     q_neutral_.resize(left_arm_indices_v_.size() + right_arm_indices_v_.size());
     for(int i=0; i<q_neutral_.size(); ++i) {
              q_neutral_(i) = (q_min_lims_[i] + q_max_lims_[i]) / 2.0;
-         } // Configurazione centrale tra limiti } Eigen::VectorXd u_ref = (q_neutral - q_local).normalized() * 0.1; // Velocità di postura preferita verso configurazione centrale, scalata a 0.1 rad/s
-
+         }
     
     // 2. Init ROS Communication
     joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
@@ -122,14 +121,12 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     cbf_sub_ = this->create_subscription<triago_cbf_msgs::msg::CBFParams>(
         "/triago/cbf_results", 10, std::bind(&QPControllerNode::cbfCallback, this, std::placeholders::_1));
 
-    // target_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
-    //     "/target_pose", 10, std::bind(&QPControllerNode::targetCallback, this, std::placeholders::_1));
 
-    target_sub_right_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
-        "/target_pose/right", 10, std::bind(&QPControllerNode::targetRightCallback, this, std::placeholders::_1));
+    target_sub_right_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
+        "/qp/target_state/right", 10, std::bind(&QPControllerNode::targetRightCallback, this, std::placeholders::_1));
 
-    target_sub_left_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
-        "/target_pose/left", 10, std::bind(&QPControllerNode::targetLeftCallback, this, std::placeholders::_1));
+    target_sub_left_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
+        "/qp/target_state/left", 10, std::bind(&QPControllerNode::targetLeftCallback, this, std::placeholders::_1));
 
     cmd_pub_left = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_left_joint_space_controller_vel/joint_velocity_cmd", 10);
     cmd_pub_right = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_right_joint_space_controller_vel/joint_velocity_cmd", 10);
@@ -181,27 +178,25 @@ void QPControllerNode::initCasadiSolver() {
     double gamma_param = (rho / weight_slack) + 1.0;
 
 
-    // --- 1. Funzione Obiettivo (Cost) ---
-    // Min: 0.5 * u^T * u + 0.5 * w_s * delta^2 + 0.5 * w_p * (u - u_ref)^T * (u - u_ref)
-    // Vogliamo minimizzare l'input (minimum effort) e penalizzare pesantemente la violazione CLF
+    // --- 1. Cost Function ---
 
-    double weight_posture = 0.1; //To be tuned old (0.1)
-    double weight_vel = 1.0;
-    double weight_smooth =0.1; 
+    double weight_posture = 0.1; 
+    double weight_vel = 10.0;
+    double weight_smooth = 0.1; 
     
     MX obj = 0.5 * weight_vel * mtimes(u.T(), u) 
            + 0.5 * weight_smooth * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd)) // Term smoothness 
            + 0.5 * weight_posture * mtimes((u - u_posture_ref).T(), (u - u_posture_ref)) 
            + 0.5 * weight_slack * mtimes(delta.T(), delta);
 
-    // --- 2. Vincoli (Constraints) ---
+    // --- 2. Constraints ---
     std::vector<MX> g; // Vettore dei vincoli
     std::vector<double> lbg_values, ubg_values; // Lower e Upper bounds numerici
 
     // A. CBF Constraint: H * u <= d  =>  -inf <= H*u <= d
-    g.push_back(mtimes(H_cbf_sym, u) - d_cbf_sym); // Corretto: H*u - d <= 0
+    g.push_back(mtimes(H_cbf_sym, u) - d_cbf_sym); 
     lbg_values.push_back(-inf); 
-    ubg_values.push_back(0.0); // Nota: d_cbf verrà sottratto nel loop o passato come parametro bound, qui usiamo g <= d_cbf
+    ubg_values.push_back(0.0); 
 
     // B. CLF Constraint: V_dot <= -lambda * V + delta
     // V = 0.5 * e^T * e
@@ -211,7 +206,6 @@ void QPControllerNode::initCasadiSolver() {
     MX LgV = mtimes(e_clf_sym.T(), J_clf_sym);
     MX LfV = mtimes(e_clf_sym.T(), -v_des_sym);
     MX a1 = LfV + lambda_clf * V_val;
-    // MX clf_constraint = LgV - delta + lambda_clf * V_val;
     MX gamma_f_a1 = if_else(a1 >= 0.0, gamma_param * a1, a1);
     MX clf_constraint = gamma_f_a1 + mtimes(LgV, u) + mtimes(LgV, delta);
     
@@ -219,11 +213,9 @@ void QPControllerNode::initCasadiSolver() {
     lbg_values.push_back(-inf);
     ubg_values.push_back(0.0);
 
-    // C. Box Constraints su u: q_min <= q_current + u*dt <= q_max  =>  (q_min - q_current)/dt <= u <= (q_max - q_current)/dt
-    // Questi saranno aggiornati ad ogni iterazione del loop di controllo in base alla posizione corrente e ai limiti di giunto
+    // C. Box Constraints on u: q_min <= q_current + u*dt <= q_max  =>  (q_min - q_current)/dt <= u <= (q_max - q_current)/dt (Built at each iteration)
 
-    // --- 3. Creazione Solver QP ---
-    // Usiamo il plugin 'osqp' o 'qpoases' tramite l'interfaccia 'conic' o 'qpsol' di CasADi
+    // --- 3. Solver QP ---
     MXDict qp = {{"x", x_opt}, {"f", obj}, {"g", vertcat(g)}, 
                  {"p", vertcat(std::vector<MX>{
                        reshape(H_cbf_sym, n_dof_, 1), 
@@ -238,7 +230,6 @@ void QPControllerNode::initCasadiSolver() {
        
     Dict opts;
  
-    // Se usi OSQP:
     opts["print_time"] = false;
     opts["osqp"] = Dict{{"verbose", false}};
     
@@ -249,30 +240,6 @@ void QPControllerNode::initCasadiSolver() {
 
 }
 
-
-void QPControllerNode::computeMinimumJerk(const Eigen::Vector3d& start, const Eigen::Vector3d& goal, 
-                        double t,
-                        Eigen::Vector3d& p_out, Eigen::Vector3d& v_out) {
-    if (t <= 0.0) {
-        p_out = start;
-        v_out.setZero();
-    } else if (t >= traj_duration_) {
-        p_out = goal;
-        v_out.setZero();
-    } else {
-        double tau = t / traj_duration_;
-        double tau2 = tau * tau;
-        double tau3 = tau2 * tau;
-        double tau4 = tau3 * tau;
-        double tau5 = tau4 * tau;
-
-        // p(t) = p0 + (pf - p0) * (10*t^3 - 15*t^4 + 6*t^5)
-        p_out = start + (goal - start) * (10 * tau3 - 15 * tau4 + 6 * tau5);
-
-        // v(t) = (pf - p0)/T * (30*t^2 - 60*t^3 + 30*t^4)
-        v_out = (goal - start) / traj_duration_ * (30 * tau2 - 60 * tau3 + 30 * tau4);
-    }
-}
 
 void QPControllerNode::controlLoop() {
 
@@ -305,72 +272,39 @@ void QPControllerNode::controlLoop() {
     
     auto start_time = std::chrono::steady_clock::now();
 
-    // 1. Aggiorna Cinematica (Pinocchio)
-    // pinocchio::forwardKinematics(model_, data_, q_local);
+    // 1. Update Kinematics (Pinocchio)
     pinocchio::forwardKinematics(model_, data_, q_local,v_local);
     pinocchio::updateFramePlacements(model_, data_);
     pinocchio::computeJointJacobians(model_, data_, q_local);
 
-    // 2. Calcola dati per CLF (Errore e Jacobiano)
-    // Supponiamo che il target sia per l'end-effector (frame index X)
+    // 2. Calculate Error and Jacobian for CLF 
     pinocchio::FrameIndex ee_left_id = model_.getFrameId("arm_left_tool_link");
     pinocchio::FrameIndex ee_right_id = model_.getFrameId("arm_right_tool_link");
     Eigen::VectorXd pos_curr(6);
+    Eigen::VectorXd target_pos(6);
+    Eigen::VectorXd v_des(6);
     {
         std::lock_guard<std::mutex> lock(state_mutex_); 
         pos_left_curr_ = data_.oMf[ee_left_id].translation();
         pos_right_curr_ = data_.oMf[ee_right_id].translation();
-        pos_curr << pos_left_curr_, pos_right_curr_; // 6D posizione combinata (left + right)
+        pos_curr << pos_left_curr_, pos_right_curr_; //(left + right)
 
         if (!target_left_received_ && !target_right_received_) {
             target_pose_left_ = pos_left_curr_; 
             target_pose_right_ = pos_right_curr_; 
-            p_goal_left_ = pos_left_curr_;
-            p_goal_right_ = pos_right_curr_;
-            p_start_left_ = pos_left_curr_;
-            p_start_right_ = pos_right_curr_;
+            v_des_left_ = Eigen::Vector3d::Zero();
+            v_des_right_ = Eigen::Vector3d::Zero();
             target_right_received_= true; 
             target_left_received_ = true;
-        }
-
-    }
-
-    Eigen::Vector3d v_des_left = Eigen::Vector3d::Zero();
-    Eigen::Vector3d v_des_right = Eigen::Vector3d::Zero();
-    rclcpp::Time now = this->now();
-
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
+        } 
         
-        // Destro
-        if (is_tracking_right_) {
-            double t = (now - traj_start_time_right_).seconds();
-            computeMinimumJerk(p_start_right_, p_goal_right_, t,  target_pose_right_, v_des_right);
-            if (t >= traj_duration_) {
-                is_tracking_right_ = false;
-                target_pose_right_ = p_goal_right_;
-            }
-        }
-        // Sinistro
-        if (is_tracking_left_) {
-            double t = (now - traj_start_time_left_).seconds();
-            computeMinimumJerk(p_start_left_, p_goal_left_, t,  target_pose_left_, v_des_left);
-            if (t >= traj_duration_) {
-                is_tracking_left_ = false;
-                target_pose_left_ = p_goal_left_;
-            }
-        }
+        target_pos << target_pose_left_, target_pose_right_;
+        v_des << v_des_left_, v_des_right_;
+        
+
     }
 
-    Eigen::VectorXd target_pos(6);
-    target_pos << target_pose_left_, target_pose_right_;
-    Eigen::VectorXd v_des(6);
-    v_des << v_des_left, v_des_right;
     Eigen::VectorXd current_error = pos_curr - target_pos; // e = p_des - p_curr
-   
-    Eigen::VectorXd p_goal(6);
-    p_goal << p_goal_left_, p_goal_right_;
-    Eigen::VectorXd total_error = p_goal - pos_curr; 
 
     //Pinocchio gives us the full Jacobian (6xallDOF), we need to reduce it to 6xn_dof for our controller that only controls the arms
     Eigen::MatrixXd J_left_full(6, model_.nv);
@@ -412,9 +346,25 @@ void QPControllerNode::controlLoop() {
         q_arms_curr(i) = q_local[joint_q_indices_[i]];
     }
 
-    // double K_posture = 2.0; 
+
+
     Eigen::VectorXd u_ref_null = NullSpaceProjector * (q_neutral_ - q_arms_curr); // Velocità di postura preferita verso configurazione centrale, scalata da guadagno
-    Eigen::VectorXd test_product = J_tot * u_ref_null;
+    // if (current_error.norm() < 0.005 && v_des.norm() < 0.001) {
+    //     u_ref_null.setZero();
+    // }
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_); 
+        if(target_pose_left_ == pos_left_curr_ && target_pose_right_ == pos_right_curr_) {
+            u_ref_null.setZero(); 
+        } else if (target_pose_left_ == pos_left_curr_ ){
+            u_ref_null.head(7).setZero(); 
+        } else if (target_pose_right_ == pos_right_curr_) {
+            u_ref_null.tail(7).setZero(); 
+
+        }
+    }
+
+
     
     // --- DYNAMIC Box Constraints ---
     std::vector<double> current_lbx;
@@ -478,13 +428,10 @@ void QPControllerNode::controlLoop() {
     std::vector<double> p_values;
     
     // A. CBF Params (Flattened)
-    // Hb_cbf_ viene dal topic callback
     for(int i=0; i<Hb_cbf_.size(); ++i) p_values.push_back(Hb_cbf_(i));
     p_values.push_back(db_cbf_); // db
 
     // B. CLF Params (Flattened Jacobian + Error + Lambda)
-    // CasADi si aspetta Column-Major per default se usiamo vettori piatti, attenzione!
-    // Facciamo loop manuale per sicurezza o map Eigen
     for(int c=0; c<n_dof_; ++c) 
         for(int r=0; r<6; ++r) 
              p_values.push_back(J_tot(r, c));
@@ -495,7 +442,7 @@ void QPControllerNode::controlLoop() {
     for (int i=0; i<v_des.size(); ++i)
         p_values.push_back(v_des(i)); 
 
-    p_values.push_back(1.0); // Lambda = 5.0
+    p_values.push_back(3.0); // Lambda = 1.0
 
     for (int i=0; i<n_dof_; ++i) { 
         p_values.push_back(u_ref_null(i)); 
@@ -506,13 +453,12 @@ void QPControllerNode::controlLoop() {
     }
  
 
-    // 4. Risolvi
+    // 4. Solve
     try {
         args_["lbx"] = current_lbx;
         args_["ubx"] = current_ubx;
         args_["p"] = p_values;
         
-        // Risolvi
         res_ = solver_(args_);
         casadi::Dict stats = solver_.stats();
         std::string return_status = stats["return_status"];
@@ -555,16 +501,16 @@ void QPControllerNode::controlLoop() {
         static int stable_ticks = 0;
         
         double u_norm = u_cmd.norm();
-        double total_error_norm = total_error.norm();
+        double current_error_norm = current_error.norm();
         double v_current_norm = v_local.norm();
-         Eigen::VectorXd current_slack(n_dof_);
+        Eigen::VectorXd current_slack(n_dof_);
         for (int i=0; i<n_dof_; ++i) {
             current_slack(i) = sol[n_dof_+ i];
         }
         double current_slack_norm = current_slack.norm(); // Extract slack variables norm
         
         // Condition A: Have we reached the target?
-        bool is_at_target = (total_error_norm < ERROR_TOLERANCE);
+        bool is_at_target = (current_error_norm < ERROR_TOLERANCE);
         
         // Condition B: Is the robot stopped? (either finished or blocked)
         bool is_stuck_or_done = (v_current_norm < VEL_TOLERANCE);
@@ -621,11 +567,11 @@ void QPControllerNode::controlLoop() {
             "  Real Joint Vel Norm: %.4f rad/s\n"  
             "  Solve Time:          %.4f ms\n",
             current_status.c_str(),
-            p_goal(0), p_goal(1), p_goal(2),
+            target_pos(0), target_pos(1), target_pos(2),
             pos_curr(0), pos_curr(1), pos_curr(2),
-            p_goal(3), p_goal(4), p_goal(5),
+            target_pos(3), target_pos(4), target_pos(5),
             pos_curr(3), pos_curr(4), pos_curr(5),
-            total_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
+            current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
 
         static int loop_count = 0;
         if (loop_count++ % 10 == 0) {
@@ -643,17 +589,17 @@ void QPControllerNode::controlLoop() {
             ref_msg.data[1] = target_pos(4);
             ref_msg.data[2] = target_pos(5);
             // Right Vel 
-            ref_msg.data[3] = v_des_right(0); 
-            ref_msg.data[4] = v_des_right(1); 
-            ref_msg.data[5] = v_des_right(2);
+            ref_msg.data[3] = v_des(3); 
+            ref_msg.data[4] = v_des(4); 
+            ref_msg.data[5] = v_des(5);
             // Left Pos
             ref_msg.data[6] = target_pos(0);
             ref_msg.data[7] = target_pos(1);
             ref_msg.data[8] = target_pos(2);
             // Left Vel (0)
-            ref_msg.data[9]  =  v_des_left(0);
-            ref_msg.data[10] =  v_des_left(1); 
-            ref_msg.data[11] =  v_des_left(2);
+            ref_msg.data[9]  =  v_des(0);
+            ref_msg.data[10] =  v_des(1); 
+            ref_msg.data[11] =  v_des(2);
             ref_state_pub_->publish(ref_msg);
 
             // C. REAL STATE (Plotter expects: [PosR, VelR, PosL, VelL] - 12 floats)
@@ -744,7 +690,6 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
             n_dof_ = msg -> n_dof;
             alpha_cbf_ = msg->alpha;
         }
-        // q_k_cbf_ = Eigen::Map<const Eigen::VectorXd>(msg->q_k.data(), msg->q_k.size());
         Hb_cbf_ = Eigen::Map<const Eigen::MatrixXd>(msg->hb_msg.data(), 1, n_dof_);
         db_cbf_ = msg->db_msg;
 
@@ -766,25 +711,18 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
 }
 
 
-void QPControllerNode::targetRightCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+void QPControllerNode::targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    p_start_right_ = pos_right_curr_;
-    p_goal_right_ <<  msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
-    RCLCPP_INFO(this->get_logger(), "New Right Target: [%.2f, %.2f, %.2f]", 
-    msg->pose.position.x, msg->pose.position.y, msg->pose.position.z);
-    is_tracking_right_ = true;
-    traj_start_time_right_ = this->now();
+    target_pose_right_ << msg->data[0], msg->data[1], msg->data[2];
+    v_des_right_ <<  msg->data[3], msg->data[4], msg->data[5];
+    target_right_received_ = true;
 }
 
 
-void QPControllerNode::targetLeftCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    p_start_left_ = pos_left_curr_;
-    p_goal_left_ <<  msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
-    RCLCPP_INFO(this->get_logger(), "New Left Target: [%.2f, %.2f, %.2f]", 
-        msg->pose.position.x, msg->pose.position.y, msg->pose.position.z);
-    is_tracking_left_ = true;
-    traj_start_time_left_ = this->now();
+void QPControllerNode::targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+    target_pose_left_ << msg->data[0], msg->data[1], msg->data[2];
+    v_des_left_ <<  msg->data[3], msg->data[4], msg->data[5];
+    target_left_received_ = true;
 }
 
 

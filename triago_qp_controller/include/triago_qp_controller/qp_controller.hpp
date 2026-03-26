@@ -5,7 +5,9 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <triago_cbf_msgs/msg/cbf_params.hpp>
+#include <triago_cbf_msgs/msg/cbf_vision.hpp>
 #include <std_msgs/msg/string.hpp>
+
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
@@ -26,6 +28,7 @@ namespace triago_qp_controller {
     // --- Callbacks ---
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     void cbfCallback(const triago_cbf_msgs::msg::CBFParams::SharedPtr msg);
+    void visionCBFCallback(const triago_cbf_msgs::msg::CBFVision::SharedPtr msg);
     void targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
@@ -43,12 +46,14 @@ namespace triago_qp_controller {
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
     rclcpp::Subscription<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_sub_;
+    rclcpp::Subscription<triago_cbf_msgs::msg::CBFVision>::SharedPtr vision_cbf_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_right_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
 
     // Publishers for Commands
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left; 
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right; 
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_head; 
 
     // Publishers for Live Plotter
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr slack_pub_;
@@ -76,6 +81,14 @@ namespace triago_qp_controller {
     double db_cbf_;
     double alpha_cbf_;
     bool cbf_received_ = false;
+    bool vision_received_ = false;
+
+    // Dati CBF Vision
+    Eigen::MatrixXd A_cam_left_;
+    double b_cam_left_;
+    Eigen::MatrixXd A_cam_right_;
+    double b_cam_right_;
+    std::string vision_frame_id_;
 
     // --- Dati Target (CLF) ---
     // Eigen::VectorXd target_pos_;
@@ -111,7 +124,7 @@ namespace triago_qp_controller {
     // Dimensioni
     int n_dof_;
     int n_controls_; // n_dof + 1 (velocità + slack delta)
-
+    std::vector<int> head_arm_indices_v_;
     std::vector<int> left_arm_indices_v_;
     std::vector<int> right_arm_indices_v_;
     std::vector<int> joint_q_indices_;

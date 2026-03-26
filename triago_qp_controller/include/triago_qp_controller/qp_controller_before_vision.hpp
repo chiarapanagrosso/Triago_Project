@@ -26,8 +26,8 @@ namespace triago_qp_controller {
     // --- Callbacks ---
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     void cbfCallback(const triago_cbf_msgs::msg::CBFParams::SharedPtr msg);
-    void targetRightCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
-    void targetLeftCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
+    void targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
+    void targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
 
     // --- Control Loop ---
@@ -43,8 +43,8 @@ namespace triago_qp_controller {
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
     rclcpp::Subscription<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_sub_;
-    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr target_sub_right_;
-    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr target_sub_left_;
+    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_right_;
+    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
 
     // Publishers for Commands
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left; 
@@ -81,22 +81,24 @@ namespace triago_qp_controller {
     // Eigen::VectorXd target_pos_;
     Eigen::Vector3d target_pose_right_;
     Eigen::Vector3d target_pose_left_;
+    Eigen::Vector3d v_des_right_;
+    Eigen::Vector3d v_des_left_;
 
     bool target_right_received_ = false;
     bool target_left_received_ = false;
 
     // --- Trajectory Tracking State ---
     Eigen::Vector3d pos_left_curr_, pos_right_curr_;
-    Eigen::Vector3d p_start_right_, p_goal_right_;
-    Eigen::Vector3d p_start_left_, p_goal_left_;
+    // Eigen::Vector3d p_start_right_, p_goal_right_;
+    // Eigen::Vector3d p_start_left_, p_goal_left_;
     
-    rclcpp::Time traj_start_time_right_;
-    rclcpp::Time traj_start_time_left_;
+    // rclcpp::Time traj_start_time_right_;
+    // rclcpp::Time traj_start_time_left_;
     
-    bool is_tracking_right_ = false;
-    bool is_tracking_left_ = false;
+    // bool is_tracking_right_ = false;
+    // bool is_tracking_left_ = false;
 
-    double traj_duration_ = 10.0; // Durata di default della traiettoria in secondi
+    // double traj_duration_ = 10.0; // Durata di default della traiettoria in secondi
 
 
 
