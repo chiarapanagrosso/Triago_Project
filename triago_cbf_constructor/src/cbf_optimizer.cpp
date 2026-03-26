@@ -122,7 +122,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         {"mobile_base", "base_", 0.0, false, false, 0.0}, 
         {"torso", "torso_", 0.0, false, false, 0.0}, 
 
-        {"head_arm", "arm_head_", 0.075, false, false, 0.0}
+        {"head_arm", "arm_head_", 0.075, true, false, 0.0}
     };
 
  
@@ -173,7 +173,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
                         arms_q_indices_.push_back(model_.joints[joint_id].idx_q());
                         arms_v_indices_.push_back(model_.joints[joint_id].idx_v());
                         controlled_links_names.push_back(link_name);
-                        LOG_DEBUG(std::cout << "[CBFConstructor] Adding Joint " << model_.names[model_.joints[joint_id].idx_q()] << " to DoFs" << std::endl;)
+                        LOG_DEBUG(std::cout << "[CBFConstructor] Adding Joint " << model_.names[joint_id] << " to DoFs" << std::endl;)
                     }
 
                     
@@ -183,8 +183,35 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         }
     }
 
-    std::sort(arms_q_indices_.begin(), arms_q_indices_.end());
-    arms_q_indices_.erase(std::unique(arms_q_indices_.begin(), arms_q_indices_.end()), arms_q_indices_.end());
+    // Keep q/v indices aligned: sort and unique as paired entries by q index
+    std::vector<std::pair<int, int>> arm_dof_pairs;
+    arm_dof_pairs.reserve(arms_q_indices_.size());
+    for (size_t i = 0; i < arms_q_indices_.size(); ++i) {
+        arm_dof_pairs.emplace_back(arms_q_indices_[i], arms_v_indices_[i]);
+    }
+
+    std::sort(arm_dof_pairs.begin(), arm_dof_pairs.end(),
+        [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+
+    arm_dof_pairs.erase(
+        std::unique(arm_dof_pairs.begin(), arm_dof_pairs.end(),
+            [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                return a.first == b.first;
+            }),
+        arm_dof_pairs.end());
+
+    arms_q_indices_.clear();
+    arms_v_indices_.clear();
+    arms_q_indices_.reserve(arm_dof_pairs.size());
+    arms_v_indices_.reserve(arm_dof_pairs.size());
+
+    for (const auto& p : arm_dof_pairs) {
+        arms_q_indices_.push_back(p.first);
+        arms_v_indices_.push_back(p.second);
+    }
 
 
     LOG_DEBUG(std::cout << "[CBFConstructor] Registered " << arms_q_indices_.size() << " arm DoFs for sampling." << std::endl;)
