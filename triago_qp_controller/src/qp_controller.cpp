@@ -166,7 +166,7 @@ void QPControllerNode::initCasadiSolver() {
     MX u = MX::sym("u", n_dof_);
     MX delta = MX::sym("delta", n_dof_);
     MX delta_vis = MX::sym("delta_vision", 2);
-    MX x_opt = vertcat(u, delta);
+    MX x_opt = vertcat(u, delta, delta_vis);
 
     // Parametri (Valori che cambiano ad ogni iterazione)
     MX H_cbf_sym = MX::sym("H_cbf", 1, n_dof_); // Assumiamo 1 vincolo CBF per ora
@@ -378,7 +378,7 @@ void QPControllerNode::controlLoop() {
     
     for (size_t i = 0; i < right_arm_indices_v_.size(); ++i) {
         int idx_v = right_arm_indices_v_[i];
-                        // Top-Right Block: Effect of Right Arm on Left Hand (Should be 0)
+            // Top-Right Block: Effect of Right Arm on Left Hand (Should be 0)
             J_tot.block(0, i + right_col_offset, 3, 1) = J_left_full.block(0, idx_v, 3, 1);
             // Bottom-Right Block: Effect of Right Arm on Right Hand
             J_tot.block(3, i + right_col_offset, 3, 1) = J_right_full.block(0, idx_v, 3, 1);
@@ -427,8 +427,8 @@ void QPControllerNode::controlLoop() {
     std::vector<double> current_lbx;
     std::vector<double> current_ubx;
     
-    current_lbx.reserve(2*n_dof_);
-    current_ubx.reserve(2*n_dof_);
+    current_lbx.reserve(2*n_dof_ + 2);
+    current_ubx.reserve(2*n_dof_ + 2);
     double dt = 0.01; 
 
     const double safety_margin = 0.1; 
@@ -480,6 +480,12 @@ void QPControllerNode::controlLoop() {
         current_lbx.push_back(-inf); 
         current_ubx.push_back(inf); 
     }
+
+    // Vision slack variables (delta_vision has size 2 and is part of x_opt)
+    current_lbx.push_back(0);
+    current_ubx.push_back(inf);
+    current_lbx.push_back(0);
+    current_ubx.push_back(inf);
 
     // 3. Prepara Input per CasADi (Parameter Vector 'p')
     std::vector<double> p_values;
@@ -551,10 +557,12 @@ void QPControllerNode::controlLoop() {
         
         for(int i=0; i < head_arm_indices_v_.size(); ++i) {
             cmd_msg_head.data.push_back(u_cmd(i));
+            //cmd_msg_head.data.push_back(0.0);
         }
 
         for(int i=0; i < left_arm_indices_v_.size(); ++i) {
             cmd_msg_left.data.push_back(u_cmd(i + left_col_offset));
+            //cmd_msg_left.data.push_back(0.0);
         }       
         for(int i=0; i < right_arm_indices_v_.size(); ++i) {
             cmd_msg_right.data.push_back(u_cmd(i + right_col_offset));
