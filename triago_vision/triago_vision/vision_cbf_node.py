@@ -25,7 +25,7 @@ class VisionCBFNode(Node):
         self.v_c = 0.0
         self.a = 0.0
         self.b = 0.0
-        self.p = 6.0         # Superellipse power (higher = sharper corners)
+        self.p = 8.0         # Superellipse power (higher = sharper corners)
         self.alpha_cbf = 1.5  # How hard the CBF pushes back
         
         # 3. Grayscale Tracking Parameters
@@ -239,7 +239,7 @@ class VisionCBFNode(Node):
             # 1. Group fingers into "Hands" based on pixel distance
             # If two fingers are less than 100 pixels apart, they belong to the same hand.
             # (Tune this 100.0 value based on how big your gripper looks in the image)
-            finger_gap_threshold = 50.0  
+            finger_gap_threshold = 60.0  
             
             hands_list = []
             current_hand = [valid_blobs[0]]
