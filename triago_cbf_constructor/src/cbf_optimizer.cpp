@@ -441,47 +441,66 @@ void CBFConstructor::buildAutoCapsules() {
             
             // 1. Find the palm link to attach the bounding box
             std::string palm_link = "";
+            bool is_allegro_hand = false;
             for(const auto& chain : all_chains) {
                 for(const auto& link : chain) {
                     if(link.find("palm_link") != std::string::npos) {
                         palm_link = link;
+                        is_allegro_hand = true;
                         break;
                     }
                 }
                 if(!palm_link.empty()) break;
             }
             
-            // Fallback to the first link if palm_link isn't found
+            // Fallback to the first link if palm_link isn't found (not using allegro hando)
             if (palm_link.empty()) palm_link = all_chains[0][0]; 
+
+            double width_x, thick_y, length_z;
+            if (is_allegro_hand) {
+                // Allegro (current values)
+                width_x  = 0.13;
+                thick_y  = 0.27;
+                length_z = 0.28;
+            } else {
+                // pal-pro-gripper 
+                width_x  = 0.10; 
+                thick_y  = 0.13;  
+                length_z = 0.17;  
+            }
+
 
             if (model_.existBodyName(palm_link)) {
                 pinocchio::FrameIndex body_id = model_.getBodyId(palm_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
 
-                // 2. Define Allegro Hand Bounding Box Dimensions (in meters)
-                // Tune these values if the box is too big/small
-                double width_x = 0.13;  // thickness original 0.11 * scale factor (1.2)
-                double thick_y = 0.27;  // width original 0.22 * scale factor (1.2)
-                double length_z = 0.28; // length original 0.23 * scale factor (1.2)
                 
-                auto box_shape = std::make_shared<hpp::fcl::Box>(width_x, thick_y, length_z);
+            auto box_shape = std::make_shared<hpp::fcl::Box>(width_x, thick_y, length_z);
 
-                // 3. Offset the box so it starts at the palm and extends over the fingers
-                // Assuming the Z-axis of the palm_link points forward along the fingers.
-                pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
-                if(palm_link.find("left") != std::string::npos)
-                    T_offset.translation() << 0.01, -0.057, 0.03; 
-                else if(palm_link.find("right") != std::string::npos)
+            // Offset the box so it starts at the palm and extends over the fingers
+            // Assuming the Z-axis of the palm_link points forward along the fingers.
+            pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
+            if (is_allegro_hand) {
+                if (palm_link.find("left") != std::string::npos)
+                    T_offset.translation() << 0.01, -0.057, 0.03;
+                else if (palm_link.find("right") != std::string::npos)
                     T_offset.translation() << 0.01, 0.057, 0.03;
+            } else {
+                // pal-pro-gripper offset (more centered, slightly forward)
+                if (palm_link.find("left") != std::string::npos)
+                    T_offset.translation() << 0.00, -0.0, 0.1;
+                else if (palm_link.find("right") != std::string::npos)
+                    T_offset.translation() << 0.00, 0.00, 0.1;
+            }
 
-                // 4. Place relative to the joint
+                //  Place relative to the joint
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
                 pinocchio::SE3 T_world_link = data_.oMf[body_id];
                 pinocchio::SE3 T_world_box = T_world_link * T_offset;
                 pinocchio::SE3 T_joint_box = T_world_joint.actInv(T_world_box);
 
                 pinocchio::GeometryObject geom(cfg.name_id + "_bbox", joint_id, T_joint_box, box_shape);
-                geom.meshColor << 1.0, 0.5, 0.0, 0.6; // Orange semi-transparent box
+                geom.meshColor << 1.0, 0.5, 0.0, 0.6; 
                 geom_model_.addGeometryObject(geom);
 
                 RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Simplified Bounding Box on %s.", 
@@ -719,6 +738,11 @@ void CBFConstructor::defineCollisionPairs() {
         return 0; // Not a numbered link or not relevant
     };
 
+    auto isTorsoFixed = [](const std::string& name) -> bool {
+        return (name.find("torso") != std::string::npos) &&
+               (name.find("fixed") != std::string::npos || name.find("column") != std::string::npos);
+    };
+
     const auto collisionPairs = geom_model_.collisionPairs;
        
     for(const auto& pair : collisionPairs) {
@@ -756,6 +780,13 @@ void CBFConstructor::defineCollisionPairs() {
             continue; 
         }
 
+         //C. Head chain cannot collide with the mobile base
+        if ((group1 == "head" && group2 == "base") ||
+            (group2 == "head" && group1 == "base")) {
+            continue;
+        }
+
+
         // --- FILTER 3: PHYSICAL IMPOSSIBILITIES ---
         int arm_link_num_1 = getArmLinkIndex(obj1.name);
         int arm_link_num_2 = getArmLinkIndex(obj2.name);         
@@ -774,6 +805,15 @@ void CBFConstructor::defineCollisionPairs() {
          // Rule C: Arm links 1 and 2 CANNOT physically collide
         if ((arm_link_num_1 == 1 || arm_link_num_1 == 2) && 
             (arm_link_num_2 == 1 || arm_link_num_2 == 2)) {
+            continue;
+        }
+
+       
+        // Rule D: Head chain cannot collide with fixed torso link/column
+        bool obj1_is_torso_fixed = isTorsoFixed(obj1.name);
+        bool obj2_is_torso_fixed = isTorsoFixed(obj2.name);
+        if ((group1 == "head" && obj2_is_torso_fixed) ||
+            (group2 == "head" && obj1_is_torso_fixed)) {
             continue;
         }
 

@@ -719,6 +719,11 @@ void CBFConstructor::defineCollisionPairs() {
         return 0; // Not a numbered link or not relevant
     };
 
+    auto isTorsoFixed = [](const std::string& name) -> bool {
+        return (name.find("torso") != std::string::npos) &&
+               (name.find("fixed") != std::string::npos || name.find("column") != std::string::npos);
+    };
+
     const auto collisionPairs = geom_model_.collisionPairs;
        
     for(const auto& pair : collisionPairs) {
@@ -750,6 +755,12 @@ void CBFConstructor::defineCollisionPairs() {
         {
             continue; 
         }
+        
+        // C. Head chain cannot collide with the mobile base
+        if ((group1 == "head" && group2 == "base") ||
+            (group2 == "head" && group1 == "base")) {
+            continue;
+        }
 
         // B. Ignore self-collisions of the SAME Group
         if (group1 == group2) {
@@ -774,6 +785,14 @@ void CBFConstructor::defineCollisionPairs() {
          // Rule C: Arm links 1 and 2 CANNOT physically collide
         if ((arm_link_num_1 == 1 || arm_link_num_1 == 2) && 
             (arm_link_num_2 == 1 || arm_link_num_2 == 2)) {
+            continue;
+        }
+
+        // Rule D: Head chain cannot collide with fixed torso link/column
+        bool obj1_is_torso_fixed = isTorsoFixed(obj1.name);
+        bool obj2_is_torso_fixed = isTorsoFixed(obj2.name);
+        if ((group1 == "head" && obj2_is_torso_fixed) ||
+            (group2 == "head" && obj1_is_torso_fixed)) {
             continue;
         }
 

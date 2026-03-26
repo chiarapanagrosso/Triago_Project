@@ -49,6 +49,15 @@ def generate_launch_description():
         output='screen'
     )
 
+    switch_head_arm = ExecuteProcess(
+        cmd=[
+            'ros2', 'control', 'switch_controllers',
+            '--activate', 'arm_head_joint_space_controller_vel',
+            '--deactivate', 'arm_head_controller'
+        ],
+        output='screen'
+    )
+
     rviz_config_path = PathJoinSubstitution([
         FindPackageShare('triago_qp_controller'), 
         'rviz',                                  
@@ -73,6 +82,7 @@ def generate_launch_description():
                     LogInfo(msg="[QP Controller] tuck_arm finished! Safely switching controllers..."),
                     switch_right_arm,
                     switch_left_arm,
+                    switch_head_arm,
                     rviz_visual
                 ]
                 if 'tuck_arm.py' in event.action.cmd[0] or 'tuck_arm' in event.action.name
