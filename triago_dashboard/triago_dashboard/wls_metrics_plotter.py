@@ -3,28 +3,28 @@ import os
 from datetime import datetime
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Float64MultiArray
-from geometry_msgs.msg import PoseStamped
 import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
 
 class WlsMetricsPlotter(Node):
     def __init__(self):
-        super().__init__('wls_metrics_plotter')
+        super().__init__('wls_metrics_plotter',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10) 
         
         # Data Subscribers
         self.subscription = self.create_subscription(Float64MultiArray, '/triago/wls_metrics', self.metrics_callback, qos_profile)
         
-        # Trigger Subscribers
-        self.create_subscription(PoseStamped, '/target_pose/right', self.trigger_callback, 10)
-        self.create_subscription(PoseStamped, '/target_pose/left', self.trigger_callback, 10)
+        # Trigger Subscribers (Starts recording when the arms get a target)
+        self.create_subscription(Float64MultiArray, '/qp/target_state/left', self.trigger_callback, 10)
+        self.create_subscription(Float64MultiArray, '/qp/target_state/right', self.trigger_callback, 10)
         
         # 1. Experiment Configuration
-        self.trajectory_duration = 20.0 # [s] Expected minimum jerk duration
-        self.settling_duration = 20.0   # [s] Extra time for residual dynamics analysis
+        self.trajectory_duration = 25.0 # [s] Expected minimum jerk duration
+        self.settling_duration = 0.0   # [s] Extra time for residual dynamics analysis
         self.total_duration = self.trajectory_duration + self.settling_duration
         
         # State Machine Variables
@@ -42,9 +42,9 @@ class WlsMetricsPlotter(Node):
         return (self.get_clock().now().nanoseconds / 1e9) - self.start_time
     
     def metrics_callback(self, msg):
-        # Layout Atteso dal C++ (9 elementi): 
-        # [H_True, WRMSE, R2_w, Worst_Violation, ESS_Kish, ESS_Rel, Cond_Number, Trace_Var_Ctrl, H_Expected]
-        if len(msg.data) == 9:
+        # Layout Atteso dal C++ (11 elementi): 
+        # [H_True, WRMSE, R2_w, Worst_Violation, ESS_Kish, ESS_Rel, Cond_Number, Trace_Var_Ctrl, H_Expected, H_Dot_WLS, H_Dot_True]
+        if len(msg.data) == 11:
             current_entry = [self.get_time()] + list(msg.data)
             self.data_buffer.append(current_entry)
 
@@ -73,7 +73,7 @@ class WlsMetricsPlotter(Node):
             return
 
         # Creazione del DataFrame con le colonne aggiornate
-        columns = ['Time', 'H_True', 'WRMSE', 'R2_w', 'Worst_Violation', 'ESS', 'ESS_Rel', 'Condition_Number', 'Trace_Var_Ctrl', 'H_Expected']
+        columns = ['Time', 'H_True', 'WRMSE', 'R2_w', 'Worst_Violation', 'ESS', 'ESS_Rel', 'Condition_Number', 'Trace_Var_Ctrl', 'H_Expected', 'H_Dot_WLS', 'H_Dot_True']
         df = pd.DataFrame(self.data_buffer, columns=columns)
         
         # Configurazione directory di salvataggio
@@ -148,18 +148,42 @@ class WlsMetricsPlotter(Node):
         axs4.grid(True, alpha=0.3)
         
 
+        # # =====================================================================
+        # # Geometric Validation (True vs Linearized)
+        # # =====================================================================
+        # fig2, axs2 = plt.subplots(figsize=(8, 8))
+        # fig2.suptitle('WLS CBF Geometric Validation ', fontsize=16, fontweight='bold')
+        # axs2.plot(df['Time'], df['H_Expected'], color='blue',  linewidth=2, label='Linearized (WLS)')
+        # axs2.plot(df['Time'], df['H_True'], color='red', linestyle='--', linewidth=2, label='True (SDF)')
+        # axs2.set_title('SDF value True vs Linearized')
+        # axs2.set_xlabel('Time (s)')
+        # axs2.set_ylabel('Signed Distance Function (m)')
+        # axs2.legend()
+        # axs2.grid(True, alpha=0.3) 
+
         # =====================================================================
-        # Geometric Validation (True vs Linearized)
+        # 2. Geometric Validation (True vs Linearized - Kinematics & Dynamics)
         # =====================================================================
-        fig2, axs2 = plt.subplots(figsize=(8, 8))
-        fig2.suptitle('WLS CBF Geometric Validation ', fontsize=16, fontweight='bold')
-        axs2.plot(df['Time'], df['H_Expected'], color='blue',  linewidth=2, label='Linearized (WLS)')
-        axs2.plot(df['Time'], df['H_True'], color='red', linestyle='--', linewidth=2, label='True (SDF)')
-        axs2.set_title('SDF value True vs Linearized')
-        axs2.set_xlabel('Time (s)')
-        axs2.set_ylabel('Signed Distance Function (m)')
-        axs2.legend()
-        axs2.grid(True, alpha=0.3) 
+        fig2, axs_geom = plt.subplots(2, 1, figsize=(12, 10))
+        fig2.suptitle('WLS CBF Geometric Validation: Spatial and Dynamic', fontsize=16, fontweight='bold')
+        
+        # Spatial Subplot (H)
+        axs_geom[0].plot(df['Time'], df['H_Expected'], color='blue',  linewidth=2, label='Linearized Extrapolation (WLS)')
+        axs_geom[0].plot(df['Time'], df['H_True'], color='red', linestyle='--', linewidth=2, label='True Measurement (SDF)')
+        axs_geom[0].set_title('Spatial Metric: Distance (h) Evolution')
+        axs_geom[0].set_ylabel('Signed Distance (m)')
+        axs_geom[0].legend()
+        axs_geom[0].grid(True, alpha=0.3) 
+        
+        # Dynamic Subplot (H_Dot)
+        axs_geom[1].plot(df['Time'], df['H_Dot_WLS'], color='darkblue', linewidth=2, label='Linearized h_dot (WLS Gradient)')
+        axs_geom[1].plot(df['Time'], df['H_Dot_True'], color='darkred', linestyle='--', linewidth=2, label='True h_dot (Finite Differences)')
+        axs_geom[1].axhline(y=0, color='black', linestyle='-', linewidth=1, alpha=0.5)
+        axs_geom[1].set_title('Dynamic Metric: Approach Velocity (h_dot)')
+        axs_geom[1].set_xlabel('Time (s)')
+        axs_geom[1].set_ylabel('Velocity (m/s)')
+        axs_geom[1].legend()
+        axs_geom[1].grid(True, alpha=0.3)
 
 
         # =====================================================================

@@ -40,7 +40,7 @@
 namespace triago_cbf {
 
 CBFConstructor::CBFConstructor(double dt, int num_samples)
-                : Node("cbf_constructor_node"), solver_converged_(false), dt_(dt), N_(num_samples), gen_(std::random_device{}()){
+                : Node("cbf_constructor_node",rclcpp::NodeOptions().append_parameter_override("use_sim_time", true)), solver_converged_(false), dt_(dt), N_(num_samples), gen_(std::random_device{}()){
     // 1. Subscribe to /robot_description topic and retrieve URDF. Subscribe to /joint_states
     RCLCPP_INFO(this->get_logger(), "Initializing ROS 2 node. Waiting for URDF...");
     
@@ -49,14 +49,17 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         rclcpp::QoS(rclcpp::KeepLast(1)).transient_local(),
         std::bind(&CBFConstructor::robotDescriptionCallback, this, std::placeholders::_1));
 
-    auto start_time = std::chrono::steady_clock::now();
+    // auto start_time = std::chrono::steady_clock::now();
+    rclcpp::Time start_time = this->now();
     rclcpp::Rate rate(10); // Check 10Hz
     
     while (!urdf_received_ && rclcpp::ok()) {
         rclcpp::spin_some(this->get_node_base_interface());
         
         // Controllo Timeout
-        auto elapsed = std::chrono::steady_clock::now() - start_time;
+        //auto elapsed = std::chrono::steady_clock::now() - start_time;
+        rclcpp::Time current_time = this->now();
+        auto elapsed = current_time - start_time;
         if (elapsed > std::chrono::seconds(5)) {
             RCLCPP_ERROR(this->get_logger(), "TIMEOUT: /robot_description not received within 5 seconds.");
             break; 
@@ -122,7 +125,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         {"mobile_base", "base_", 0.0, false, false, 0.0}, 
         {"torso", "torso_", 0.0, false, false, 0.0}, 
 
-        {"head_arm", "arm_head_", 0.075, true, false, 0.0}
+       {"head_arm", "arm_head_", 0.075, true, false, 0.0}
     };
 
  
@@ -1090,8 +1093,6 @@ std::vector<double> CBFConstructor::computeSDF(const std::vector<Eigen::VectorXd
     std::vector<double> h_values;
     h_values.reserve(samples.size());
 
-    // FCL Note: To make this fast (<40ms), this loop should be parallelized 
-    // using #pragma omp parallel for in the future optimization phase.
     
     for (size_t i = 0; i < samples.size(); ++i) {
 
@@ -1207,9 +1208,14 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // ============================================================================
     // 1. TIMING & STATE RETRIEVAL
     // ============================================================================
-    static auto last_loop_time = std::chrono::steady_clock::now();
-    auto current_loop_time = std::chrono::steady_clock::now();
-    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    // static auto last_loop_time = std::chrono::steady_clock::now();
+    // auto current_loop_time = std::chrono::steady_clock::now();
+    // double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+
+    static rclcpp::Time last_loop_time = this->now();
+    rclcpp::Time current_loop_time = this->now();
+    double dt_loop = (current_loop_time - last_loop_time).seconds();
+
     last_loop_time = current_loop_time;
 
     if (dt_loop > 0.0 && freq_cbf_pub_) {
@@ -1226,7 +1232,8 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         v_local = current_v_;
     }
 
-    auto start_time = std::chrono::steady_clock::now();
+    //auto start_time = std::chrono::steady_clock::now();
+    rclcpp::Time start_time = this->now();
 
     // ============================================================================
     // 2. SAMPLE GENERATION & ORACLE EVALUATION (SDF)
@@ -1240,13 +1247,13 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     auto h_min_sample = std::min_element(h_values.begin(), h_values.end());
     const double h_curr = h_values[0]; // Exact distance at current state
 
-    // Expected h_wls calculation based on previous linearization
-    if (!is_first_iter_ && prev_q_.size() == current_q_arms_.size() && prev_gradient_.size() == current_q_arms_.size()) {
-        Eigen::VectorXd delta_q = current_q_arms_ - prev_q_;
-        expected_h_ = prev_h_ + prev_gradient_.dot(delta_q);
-    } else {
-        expected_h_ = h_curr;
-    }
+    // // Expected h_wls calculation based on previous linearization
+    // if (!is_first_iter_ && prev_q_.size() == current_q_arms_.size() && prev_gradient_.size() == current_q_arms_.size()) {
+    //     Eigen::VectorXd delta_q = current_q_arms_ - prev_q_;
+    //     expected_h_ = prev_h_ + prev_gradient_.dot(delta_q);
+    // } else {
+    //     expected_h_ = h_curr;
+    // }
 
     int min_index = std::distance(h_values.begin(), h_min_sample);
 
@@ -1315,9 +1322,11 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         solver_converged_ = true;
     }
 
-    auto end_time = std::chrono::steady_clock::now();
-    double elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
-    
+    // auto end_time = std::chrono::steady_clock::now();
+    // double elapsed_sec = std::chrono::duration<double>(end_time - start_time).count();
+    rclcpp::Time end_time = this->now();
+    auto elapsed_ms = end_time - start_time;
+
     // Extract current velocity for arm DoFs
     Eigen::VectorXd v_local_arm(n_dof);
     for (int j = 0; j < n_dof; j++) {
@@ -1415,8 +1424,8 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     if (!std::isfinite(B_stoc) || B_stoc > 0.15) B_stoc = 0.15; // Cap at 15cm
 
     // B. Dynamic Margin (Approach velocity based)
-    double h_dot = gradient_h.dot(v_local_arm);
-    double approach_velocity = std::max(0.0, -h_dot);
+    double h_dot_wls = gradient_h.dot(v_local_arm);
+    double approach_velocity = std::max(0.0, -h_dot_wls);
     double k_brake = 0.8; // Lookahead time (seconds)
     double dynamic_margin = safety_margin + (k_brake * approach_velocity);
 
@@ -1477,11 +1486,24 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     if (vis_counter++ % 10 == 0) {
         publishCollisionMarkers(q_local);
         publishDistanceMarker(p1_curr_, p2_curr_, h_curr);
+
+        double h_dot_true = 0.0;
+        if (!is_first_iter_ && dt_loop > 0.0) {
+            h_dot_true = (h_curr - prev_h_) / dt_loop;
+        }
+        
+        if (!is_first_iter_ && prev_q_.size() == current_q_arms_.size() && prev_gradient_.size() == current_q_arms_.size()) {
+            Eigen::VectorXd delta_q = current_q_arms_ - prev_q_;
+            expected_h_ = prev_h_ + prev_gradient_.dot(delta_q);
+        } else {
+            expected_h_ = h_curr;
+        }
+
         
 
         std_msgs::msg::Float64MultiArray wls_msg;
         wls_msg.data = {h_curr, wrmse, r_squared_w, worst_case_violation, 
-                        effective_sample_size, ess_rel, cond_number, trace_var_ctrl, expected_h_};
+                        effective_sample_size, ess_rel, cond_number, trace_var_ctrl, expected_h_, h_dot_wls, h_dot_true};
         wls_metrics_pub_->publish(wls_msg);
     }
 
@@ -1522,9 +1544,14 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
 CBFConstructor::CBFResult CBFConstructor::solve() {
 
 
-    static auto last_loop_time = std::chrono::steady_clock::now();
-    auto current_loop_time = std::chrono::steady_clock::now();
-    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    // static auto last_loop_time = std::chrono::steady_clock::now();
+    // auto current_loop_time = std::chrono::steady_clock::now();
+    // double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+
+    static rclcpp::Time last_loop_time = this->now();
+    rclcpp::Time current_loop_time = this->now();
+    double dt_loop = (current_loop_time - last_loop_time).seconds();
+
     last_loop_time = current_loop_time;
 
     if (dt_loop > 0.0)
@@ -1542,7 +1569,8 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     }
 
     // Start Clock for Timing
-    auto start_time = std::chrono::steady_clock::now();
+    //auto start_time = std::chrono::steady_clock::now();
+    rclcpp::Time start_time = this->now();
 
     // 1. Update Pinocchio (Cinematica + Jacobiani + Distanze)
     pinocchio::forwardKinematics(model_, data_, current_q_);
@@ -1704,8 +1732,11 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     db_result = alpha * (h_ks - safety_margin);
 
     // Start Clock for Timing
-    auto end_time = std::chrono::steady_clock::now();
-    double elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+    // auto end_time = std::chrono::steady_clock::now();
+    // double elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+
+    rclcpp::Time end_time = this->now();
+    auto elapsed_ms = end_time - start_time;
 
     CBFResult result;
     result.Hb = Hb_result;

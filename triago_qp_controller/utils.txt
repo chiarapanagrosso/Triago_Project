@@ -8,10 +8,12 @@ COMANDO PER ATTIVARE/DISABILITARE CONTROLLORI:
 ros2 control switch_controllers --activate  [CONTROLLER NAME] --deactivate [CONTROLLER_NAME]
 
 //ACTIVATE VEL CONTROLLER
+ros2 control switch_controllers --activate arm_head_joint_space_controller_vel  --deactivate arm_head_controller
 ros2 control switch_controllers --activate arm_right_joint_space_controller_vel  --deactivate arm_right_controller
 ros2 control switch_controllers --activate arm_left_joint_space_controller_vel  --deactivate arm_left_controller
 
 //ACTIVATE POS CONTROLLER
+ros2 control switch_controllers --deactivate arm_head_joint_space_controller_vel  --activate arm_head_controller
 ros2 control switch_controllers --deactivate arm_right_joint_space_controller_vel  --activate arm_right_controller
 ros2 control switch_controllers --deactivate arm_left_joint_space_controller_vel  --activate arm_left_controller
 

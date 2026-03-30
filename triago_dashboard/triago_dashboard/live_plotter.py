@@ -3,6 +3,7 @@ from sensor_msgs.msg import JointState
 from triago_cbf_msgs.msg import CBFParams
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
@@ -17,7 +18,7 @@ import numpy as np
 class TriagoDashboard(Node):
     # Constructor: Sets up 4-quadrant monitoring for 14 DoF total
     def __init__(self):
-        super().__init__('triago_dashboard')
+        super().__init__('triago_dashboard',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
         
         # 1. Configuration: Define the exact joint names for both arms
         self.history_len = 500  # Buffer size
@@ -168,11 +169,11 @@ class TriagoDashboard(Node):
         # Assume data[0] = CBF multiplier, data[1] = Max Joint multiplier norm 
         self.lagrange_time.append(self.get_time())
         self.lagrange_cbf.append(msg.data[0])
-        if len(msg.data) >= 15:
+        if len(msg.data) >= 22: #1 CBF + 7 Head + 7 Left + 7 Right
             for i, j in enumerate(self.left_joints):
-                self.lagrange_left[j].append(msg.data[1 + i])
+                self.lagrange_left[j].append(msg.data[8 + i])
             for i, j in enumerate(self.right_joints):
-                self.lagrange_right[j].append(msg.data[8 + i])
+                self.lagrange_right[j].append(msg.data[15 + i])
 
     
     def listener_callback(self, msg):

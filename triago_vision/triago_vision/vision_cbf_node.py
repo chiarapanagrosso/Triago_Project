@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 import numpy as np
 import cv2
 from cv_bridge import CvBridge
@@ -11,7 +12,7 @@ from triago_cbf_msgs.msg import CBFVision
 
 class VisionCBFNode(Node):
     def __init__(self):
-        super().__init__('vision_cbf_node')
+        super().__init__('vision_cbf_node', parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
         self.bridge = CvBridge()
         
         # 1. Camera Intrinsics
@@ -25,17 +26,19 @@ class VisionCBFNode(Node):
         self.v_c = 0.0
         self.a = 0.0
         self.b = 0.0
-        self.p = 8.0         # Superellipse power (higher = sharper corners)
-        self.alpha_cbf = 1.5  # How hard the CBF pushes back
+        self.p = 4.0        # Superellipse power (higher = sharper corners)
+        self.alpha_cbf = 0.5  # How hard the CBF pushes back
+        self.safety_margin = 0.2  # Margin in pixels to keep from the image edges
         
         # 3. Grayscale Tracking Parameters
         # Tune these to isolate the specific intensity of the simulated grippers
         self.gray_min = 80   # Lower intensity bound
         self.gray_max = 160   # Upper intensity bound
-        self.min_area = 200  # Minimum pixel area to ignore noise (500)
+        self.min_area = 100  # Minimum pixel area to ignore noise (500)
         
         # 4. Publisher
         self.constraint_pub = self.create_publisher(CBFVision, '/triago/cbf_vision_constraint', 10)
+        self.cv_image_pub = self.create_publisher(Image, '/triago/vision_cbf_image', 10)
 
         # Camera subscriptions should match sensor-data QoS (Best Effort)
         self.camera_qos = QoSProfile(
@@ -44,7 +47,7 @@ class VisionCBFNode(Node):
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
         )
         
-        # 5. Synchronized Subscribers
+        # # 5. Synchronized Subscribers
         self.sub_info = self.create_subscription(
             CameraInfo,
             '/gripper_head_camera_rgbd/color/camera_info',
@@ -63,8 +66,7 @@ class VisionCBFNode(Node):
             '/gripper_head_camera_rgbd/depth/image_raw',
             qos_profile=self.camera_qos,
         )
-        
-        self.ts = message_filters.ApproximateTimeSynchronizer([self.sub_rgb, self.sub_depth], queue_size=5, slop=0.1)
+        self.ts = message_filters.ApproximateTimeSynchronizer([self.sub_rgb, self.sub_depth], queue_size=30, slop=0.2)
         self.ts.registerCallback(self.vision_callback)
         
         self.get_logger().info("Vision CBF Node Initialized. Waiting for camera data...")
@@ -75,94 +77,150 @@ class VisionCBFNode(Node):
             self.cx = msg.k[2]
             self.fy = msg.k[4]
             self.cy = msg.k[5]
-            # Match the exact resolution of the image plane
-            margin = 10.0  # 20 pixel safety margin from the physical edge
-            self.u_min, self.u_max = margin, float(msg.width) - margin
-            self.v_min, self.v_max = margin, float(msg.height) - margin
+
+            # 1. Define margins in raw pixels
+            margin = 30.0  
+            u_min, u_max = margin, float(msg.width) - margin
+            v_min, v_max = margin, float(msg.height) - margin
             
-            self.u_c = (self.u_max + self.u_min) / 2.0
-            self.v_c = (self.v_max + self.v_min) / 2.0
-            self.a = (self.u_max - self.u_min) / 2.0
-            self.b = (self.v_max - self.v_min) / 2.0
+            self.u_c = (u_max + u_min) / 2.0
+            self.v_c = (v_max + v_min) / 2.0
+            self.a = (u_max - u_min) / 2.0
+            self.b = (v_max - v_min) / 2.0
+            
+            # 2. Convert FOV boundaries into Normalized Coordinates (X, Y)
+            self.X_min = (u_min - self.cx) / self.fx
+            self.X_max = (u_max - self.cx) / self.fx
+            self.Y_min = (v_min - self.cy) / self.fy
+            self.Y_max = (v_max - self.cy) / self.fy
+
+            # 3. Define the Superellipse in Normalized Space
+            self.X_c = (self.X_max + self.X_min) / 2.0
+            self.Y_c = (self.Y_max + self.Y_min) / 2.0
+            self.a_X = (self.X_max - self.X_min) / 2.0
+            self.b_Y = (self.Y_max - self.Y_min) / 2.0
 
             self.camera_initialized = True
             self.get_logger().info(f"Camera Info received: fx={self.fx}, fy={self.fy}")
 
-    def compute_interaction_matrix(self, u, v, Z):
-        """ Computes the 2x6 Image Jacobian L_s """
+    def compute_interaction_matrix(self, X, Y, Z):
+        """ Computes the 2x6 Image Jacobian in pure normalized coordinates """
         L_s = np.zeros((2, 6))
-        L_s[0, 0] = -self.fx / Z
-        L_s[0, 2] = u / Z
-        L_s[0, 3] = (u * v) / self.fx
-        L_s[0, 4] = -(self.fx**2 + u**2) / self.fx
-        L_s[0, 5] = v
         
-        L_s[1, 1] = -self.fy / Z
-        L_s[1, 2] = v / Z
-        L_s[1, 3] = (self.fy**2 + v**2) / self.fy
-        L_s[1, 4] = -(u * v) / self.fy
-        L_s[1, 5] = -u
+        # Row 1 (X dynamics)
+        L_s[0, 0] = -1.0 / Z
+        L_s[0, 1] = 0.0
+        L_s[0, 2] = X / Z
+        L_s[0, 3] = X * Y
+        L_s[0, 4] = -(1.0 + X**2)
+        L_s[0, 5] = Y
+        
+        # Row 2 (Y dynamics)
+        L_s[1, 0] = 0.0
+        L_s[1, 1] = -1.0 / Z
+        L_s[1, 2] = Y / Z
+        L_s[1, 3] = 1.0 + Y**2
+        L_s[1, 4] = -(X * Y)
+        L_s[1, 5] = -X
+        
         return L_s
 
     def compute_superellipse_cbf(self, u, v, Z):
-        """ Calculates the CBF Constraint A matrix and b scalar """
-        # 1. Evaluate the boundary function h(s)
-        u_norm = (u - self.u_c) / self.a
-        v_norm = (v - self.v_c) / self.b
-        h_val = 1.0 - (u_norm**self.p) - (v_norm**self.p)
+        """ Calculates the CBF Constraint in normalized metric space """
         
-        # 2. Compute Gradient dh/ds
-        dh_du = -(self.p / self.a) * (u_norm**(self.p - 1))
-        dh_dv = -(self.p / self.b) * (v_norm**(self.p - 1))
-        dh_ds = np.array([[dh_du, dh_dv]])  # 1x2 matrix
+        # 1. Convert raw pixels to Normalized Coordinates
+        X = (u - self.cx) / self.fx
+        Y = (v - self.cy) / self.fy
+
+        # 2. Evaluate the boundary function h(s) in Normalized Space
+        X_norm = (X - self.X_c) / self.a_X
+        Y_norm = (Y - self.Y_c) / self.b_Y
+        h_val = 1.0 - (X_norm**self.p) - (Y_norm**self.p)
         
-        # 3. Compute Interaction Matrix
-        L_s = self.compute_interaction_matrix(u - self.cx, v - self.cy, Z) # Note: L_s expects centered coordinates
+        # 3. Compute Gradient dh/ds in Normalized Space
+        dh_dX = -(self.p / self.a_X) * (X_norm**(self.p - 1))
+        dh_dY = -(self.p / self.b_Y) * (Y_norm**(self.p - 1))
+        dh_ds = np.array([[dh_dX, dh_dY]])  # 1x2 matrix
         
-        # 4. Chain Rule: A_cbf = (dh/ds) * L_s
+        # 4. Pure Theoretical Interaction Matrix
+        L_s = self.compute_interaction_matrix(X, Y, Z)
+        
+        # 5. Chain Rule: A_cbf = (dh/ds) * L_s
         A_cbf = np.dot(dh_ds, L_s).flatten()  # 1x6 array
         
-        # 5. Calculate bound: b_cbf = -alpha * h
-        b_cbf = -self.alpha_cbf * h_val
+        # 6. Calculate bound: b_cbf = -alpha * h
+        b_cbf = -self.alpha_cbf * (h_val - self.safety_margin)
         
-        return A_cbf.tolist(), float(b_cbf)
+        return A_cbf.tolist(), float(b_cbf), h_val
+    
+    # def depth_callback(self, depth_msg):
+    #     # Update the latest depth image
+    #     self.latest_depth_image = self.bridge.imgmsg_to_cv2(depth_msg, "16UC1")
 
     def vision_callback(self, rgb_msg, depth_msg):
+    #def rgb_callback(self, rgb_msg):
         if not self.camera_initialized:
             return
             
         cv_image = self.bridge.imgmsg_to_cv2(rgb_msg, "bgr8")
         depth_image = self.bridge.imgmsg_to_cv2(depth_msg, "16UC1")
+        #depth_image = self.latest_depth_image
         
         # --- GRAYSCALE BLOB DETECTION ---
         # 1. Convert BGR to Grayscale
         gray_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2GRAY)
 
-        # # --- GRAYSCALE HISTOGRAM ---
-        # # 1. Calculate the histogram (256 bins for values 0-255)
-        # hist = cv2.calcHist([gray_image], [0], None, [256], [0, 256])
+        # --- GRAYSCALE HISTOGRAM ---
         
-        # # 2. Create a blank black image to draw the plot
-        # hist_w, hist_h = 512, 400
-        # bin_w = int(round(hist_w / 256))
-        # hist_image = np.zeros((hist_h, hist_w, 3), dtype=np.uint8)
+        # 1. Convert BGR to Grayscale
+        gray_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2GRAY)
+
+        # --- GRAYSCALE HISTOGRAM ---
+        # 1. Calculate the histogram (256 bins for values 0-255)
+        hist = cv2.calcHist([gray_image], [0], None, [256], [0, 256])
         
-        # # 3. Normalize the histogram to fit the height of our display window
-        # cv2.normalize(hist, hist, alpha=0, beta=hist_h, norm_type=cv2.NORM_MINMAX)
+        # 2. Create a blank black image to draw the plot, adding a bottom margin for the scale
+        hist_w, hist_h = 512, 400
+        bottom_margin = 40
+        plot_h = hist_h - bottom_margin
+        bin_w = hist_w / 256.0
+        hist_image = np.zeros((hist_h, hist_w, 3), dtype=np.uint8)
         
-        # # 4. Draw the histogram lines
-        # for i in range(1, 256):
-        #     cv2.line(hist_image, 
-        #              (bin_w * (i - 1), hist_h - int(hist[i - 1][0])),
-        #              (bin_w * i, hist_h - int(hist[i][0])),
-        #              (0, 255, 0), thickness=2)
-                     
-        # # Add some text to help read the X-axis
-        # cv2.putText(hist_image, "0 (Black)", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
-        # cv2.putText(hist_image, "255 (White)", (350, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+        # 3. Normalize the histogram to fit the drawing area (leaving the bottom margin empty)
+        cv2.normalize(hist, hist, alpha=0, beta=plot_h, norm_type=cv2.NORM_MINMAX)
         
-        # cv2.imshow("Grayscale Histogram", hist_image)
+        # 4. Draw the histogram lines
+        for i in range(1, 256):
+            cv2.line(hist_image, 
+                     (int((i - 1) * bin_w), plot_h - int(hist[i - 1][0])),
+                     (int(i * bin_w), plot_h - int(hist[i][0])),
+                     (0, 255, 0), thickness=2)
+
+        # 5. Draw the horizontal X-axis line at the bottom of the plot area
+        cv2.line(hist_image, (0, plot_h), (hist_w, plot_h), (255, 255, 255), thickness=2)
         
+        # 6. Add tick marks and scale text (0 to 255)
+        scale_steps = [0, 25, 50, 75, 100, 125, 150, 175, 200, 225, 255]
+        for val in scale_steps:
+            x_pos = int(val * bin_w)
+            
+            # Shift the text slightly left to center it on the tick mark
+            # Shift the '255' label further left so it doesn't get cut off by the window edge
+            text_x = x_pos - 10 if val != 255 else x_pos - 30
+            
+            # Draw the tick mark
+            cv2.line(hist_image, (x_pos, plot_h), (x_pos, plot_h + 10), (255, 255, 255), thickness=2)
+            
+            # Draw the text label
+            cv2.putText(hist_image, str(val), (text_x, plot_h + 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            
+        # Add some text to help read the X-axis
+        cv2.putText(hist_image, "0 (Black)", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+        cv2.putText(hist_image, "255 (White)", (350, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+        
+        cv2.imshow("Grayscale Histogram", hist_image)
+
         # 2. Threshold the image to find the specific "shade of gray"
         mask = cv2.inRange(gray_image, self.gray_min, self.gray_max)
         
@@ -193,44 +251,6 @@ class VisionCBFNode(Node):
         msg.camera_frame = "gripper_head_camera_rgbd_link"
         msg.a_cbf_left = [0.0]*6; msg.b_cbf_left = 0.0
         msg.a_cbf_right = [0.0]*6; msg.b_cbf_right = 0.0
-        
-        # # If we found at least 2 blobs, assign left and right
-        # if len(valid_blobs) >= 4:  # We expect at least 4 fingers (2 per hand) to reliably identify both hands
-        #     # Blob 0 is the leftmost (Left Hand), Blob -1 is the rightmost (Right Hand)
-        #     # Blob 0 and 1 belong to the Left Hand. Average them to find the grasping point.
-        #     u_L = int((valid_blobs[0][0] + valid_blobs[1][0]) / 2.0)
-        #     v_L = int((valid_blobs[0][1] + valid_blobs[1][1]) / 2.0)
-        #     cnts_L = [valid_blobs[0][2], valid_blobs[1][2]]
-
-        #     # Blob 2 and 3 belong to the Right Hand. Average them.
-        #     u_R = int((valid_blobs[-2][0] + valid_blobs[-1][0]) / 2.0)
-        #     v_R = int((valid_blobs[-2][1] + valid_blobs[-1][1]) / 2.0)
-        #     cnts_R = [valid_blobs[-2][2], valid_blobs[-1][2]]
-        #     hands = {'left': (u_L, v_L, cnts_L), 'right': (u_R, v_R, cnts_R)}
-            
-        #     for side, (u, v, cnts) in hands.items():
-        #         # Extract Depth (Converting mm to meters)
-        #         Z = depth_image[v, u] / 1000.0
-        #         if Z <= 0.01:
-        #             Z = 0.5  # Safe fallback
-                
-        #         # Compute CBF
-        #         A_cbf, b_cbf = self.compute_superellipse_cbf(u, v, Z)
-                
-        #         if side == 'left':
-        #             msg.a_cbf_left = A_cbf
-        #             msg.b_cbf_left = b_cbf
-        #             color = (255, 0, 0) # Blue for Left
-        #         else:
-        #             msg.a_cbf_right = A_cbf
-        #             msg.b_cbf_right = b_cbf
-        #             color = (0, 0, 255) # Red for Right
-                
-        #         # Visualization drawing
-        #         cv2.drawContours(cv_image, cnts, -1, color, 2)
-        #         cv2.circle(cv_image, (u, v), 6, (0, 255, 255), -1)
-        #         cv2.putText(cv_image, f"{side.upper()} Z:{Z:.2f}m", (u - 20, v - 20), 
-        #                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
         # ---------------------------------------------------------
         # ROBUST GROUPING & AVERAGING LOGIC (Handles 1 to 4+ blobs)
@@ -239,7 +259,7 @@ class VisionCBFNode(Node):
             # 1. Group fingers into "Hands" based on pixel distance
             # If two fingers are less than 100 pixels apart, they belong to the same hand.
             # (Tune this 100.0 value based on how big your gripper looks in the image)
-            finger_gap_threshold = 60.0  
+            finger_gap_threshold = 65.0  
             
             hands_list = []
             current_hand = [valid_blobs[0]]
@@ -268,6 +288,21 @@ class VisionCBFNode(Node):
                 v_avg = int(np.mean([b[1] for b in hand_group]))
                 cnts = [b[2] for b in hand_group] # Grab all contours in this group
                 
+                valid_depths = []
+                for b in hand_group:
+                    blob_u, blob_v = b[0], b[1]
+                    z_val = depth_image[blob_v, blob_u] / 1000.0
+                    
+                    # Only include valid, non-zero depth readings in the average
+                    if z_val > 0.01:
+                        valid_depths.append(z_val)
+                
+                # Calculate the true average depth of the fingers
+                if len(valid_depths) > 0:
+                    Z_avg = float(np.mean(valid_depths))
+                else:
+                    Z_avg = 0.01 # Ultimate fallback if ALL fingers are invisible to the depth sensor
+              
                 # Assign side
                 if len(hands_list) == 2:
                     side = 'left' if i == 0 else 'right'
@@ -275,25 +310,31 @@ class VisionCBFNode(Node):
                     # If ONLY 1 hand is visible in the whole image, guess based on screen half
                     side = 'left' if u_avg < self.u_c else 'right'
                     
-                hands_dict[side] = (u_avg, v_avg, cnts)
+                # hands_dict[side] = (u_avg, v_avg, cnts)
+                hands_dict[side] = (u_avg, v_avg, Z_avg, cnts)
+
+            
             
             # 4. Execute the CBF Math for whatever hands we found
-            for side, (u, v, cnts) in hands_dict.items():
-                # Extract Depth at the geometric grasping point
-                Z = depth_image[v, u] / 1000.0
-                if Z <= 0.01:
-                    Z = 0.5  # Safe fallback
-                
-                # Compute CBF using the robust grasping point
-                A_cbf, b_cbf = self.compute_superellipse_cbf(u, v, Z)
+            # for side, (u, v, cnts) in hands_dict.items():
+            for side, (u, v, Z, cnts) in hands_dict.items():
+                # # # Extract Depth at the geometric grasping point
+                # Z = depth_image[v, u] / 1000.0
+                # if Z <= 0.01:
+                #      Z = 0.01  # Safe fallback
+
+                #Compute CBF using the robust grasping point
+                A_cbf, b_cbf, h_val = self.compute_superellipse_cbf(u, v, Z)
                 
                 if side == 'left':
                     msg.a_cbf_left = A_cbf
                     msg.b_cbf_left = b_cbf
+                    msg.cbf_value_left = h_val
                     color = (255, 0, 0) # Blue for Left 
                 else:
                     msg.a_cbf_right = A_cbf
                     msg.b_cbf_right = b_cbf
+                    msg.cbf_value_right = h_val
                     color = (0, 0, 255) # Red for Right
                 
                 # Visualization drawing
@@ -313,16 +354,18 @@ class VisionCBFNode(Node):
             x = self.u_c + self.a * (abs(cos_t)**(2.0 / self.p)) * np.sign(cos_t)
             y = self.v_c + self.b * (abs(sin_t)**(2.0 / self.p)) * np.sign(sin_t)
             points.append([int(x), int(y)])
+        
+
             
         pts = np.array(points, np.int32).reshape((-1, 1, 2))
         cv2.polylines(cv_image, [pts], isClosed=True, color=(0, 255, 0), thickness=2)
-        
-        cv2.imshow("Vision Tracking", cv_image)
-        cv2.imshow("HSV Mask", mask)  # Helpful for tuning your colors!
-        cv2.waitKey(1)
 
-        # Publish the CBF
-        self.constraint_pub.publish(msg)
+        self.cv_image_pub.publish(self.bridge.cv2_to_imgmsg(cv_image, "bgr8"))
+            
+        
+        # cv2.imshow("Vision Tracking", cv_image)
+        # cv2.imshow("HSV Mask", mask)  # Helpful for tuning your colors!
+        # cv2.waitKey(1)
     
 
 def main(args=None):
