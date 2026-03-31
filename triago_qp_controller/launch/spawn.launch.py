@@ -72,6 +72,13 @@ def generate_launch_description():
         arguments=['-d', rviz_config_path]
     )
 
+    image_visualizer_node = Node(
+        package='triago_qp_controller',
+        executable='visualizer_node.py',
+        name='vision_visualizer_node',
+        output='screen'
+    )
+
     # 4. The Magic: Register an Event Handler
     # This listens for any process exiting. If the exited process contains 'tuck_arm' 
     # in its command line execution, it triggers our sequence.
@@ -83,7 +90,8 @@ def generate_launch_description():
                     switch_right_arm,
                     switch_left_arm,
                     switch_head_arm,
-                    rviz_visual
+                    rviz_visual,
+                    image_visualizer_node
                 ]
                 if 'tuck_arm.py' in event.action.cmd[0] or 'tuck_arm' in event.action.name
                 else []
