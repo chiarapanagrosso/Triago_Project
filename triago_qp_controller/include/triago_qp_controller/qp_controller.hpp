@@ -3,6 +3,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <triago_cbf_msgs/msg/cbf_params.hpp>
 #include <triago_cbf_msgs/msg/cbf_vision.hpp>
@@ -28,10 +29,11 @@ namespace triago_qp_controller {
     // --- Callbacks ---
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     void cbfCallback(const triago_cbf_msgs::msg::CBFParams::SharedPtr msg);
-    void visionCBFCallback(const triago_cbf_msgs::msg::CBFVision::SharedPtr msg);
+    // void visionCBFCallback(const triago_cbf_msgs::msg::CBFVision::SharedPtr msg);
     void targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
+    void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
 
     // --- Control Loop ---
     void controlLoop();
@@ -46,10 +48,9 @@ namespace triago_qp_controller {
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
     rclcpp::Subscription<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_sub_;
-    rclcpp::Subscription<triago_cbf_msgs::msg::CBFVision>::SharedPtr vision_cbf_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_right_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
-
+    rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
     // Publishers for Commands
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left; 
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right; 
@@ -82,14 +83,13 @@ namespace triago_qp_controller {
     double db_cbf_;
     double alpha_cbf_;
     bool cbf_received_ = false;
-    bool vision_received_ = false;
+    bool camera_info_received_ = false;
 
     // Dati CBF Vision
-    Eigen::MatrixXd A_cam_left_;
-    double b_cam_left_;
-    Eigen::MatrixXd A_cam_right_;
-    double b_cam_right_;
-    std::string vision_frame_id_;
+    double a_semiax_, b_semiax_;
+    double X_c_, Y_c_;
+    int p_ = 4;
+    double alpha_vis_ = 0.5; // To be tuned
 
     // --- Dati Target (CLF) ---
     // Eigen::VectorXd target_pos_;
@@ -103,18 +103,6 @@ namespace triago_qp_controller {
 
     // --- Trajectory Tracking State ---
     Eigen::Vector3d pos_left_curr_, pos_right_curr_;
-    // Eigen::Vector3d p_start_right_, p_goal_right_;
-    // Eigen::Vector3d p_start_left_, p_goal_left_;
-    
-    // rclcpp::Time traj_start_time_right_;
-    // rclcpp::Time traj_start_time_left_;
-    
-    // bool is_tracking_right_ = false;
-    // bool is_tracking_left_ = false;
-
-    // double traj_duration_ = 10.0; // Durata di default della traiettoria in secondi
-
-
 
     // --- CasADi Objects ---
     casadi::Function solver_; // L'oggetto solver compilato

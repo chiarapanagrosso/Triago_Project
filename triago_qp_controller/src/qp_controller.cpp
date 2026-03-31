@@ -10,7 +10,7 @@ using namespace casadi;
 
 namespace triago_qp_controller {
 
-QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOptions().append_parameter_override("use_sim_time", true)) {
+QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
 
     // 1. Builds Pinocchio Model (URDF path hardcoded per esempio, usa parameter server in prod)
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
@@ -18,17 +18,14 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOpt
         rclcpp::QoS(rclcpp::KeepLast(1)).transient_local(),
         std::bind(&QPControllerNode::robotDescriptionCallback, this, std::placeholders::_1));
    
-    // auto start_time = std::chrono::steady_clock::now();
-    rclcpp::Time start_time = this->now();
+    auto start_time = std::chrono::steady_clock::now();
     rclcpp::Rate rate(10); // Check 100Hz
     
     while (!urdf_received_ && rclcpp::ok()) {
         rclcpp::spin_some(this->get_node_base_interface());
         
         // Controllo Timeout
-        //auto elapsed = std::chrono::steady_clock::now() - start_time;
-        rclcpp::Time current_time = this->now();
-        auto elapsed = current_time - start_time;
+        auto elapsed = std::chrono::steady_clock::now() - start_time;
         if (elapsed > std::chrono::seconds(10)) {
             RCLCPP_ERROR(this->get_logger(), "TIMEOUT: /robot_description not received within 5 seconds.");
             break; 
@@ -39,6 +36,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOpt
 
     pinocchio::urdf::buildModelFromXML(urdf_string_, model_);
 
+
     // --- INJECT CUSTOM OPTICAL FRAME ---
     std::string camera_link_name = "gripper_head_camera_rgbd_link"; 
     
@@ -48,9 +46,9 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOpt
 
         // 1. Define the rotation from ROS frame to Optical frame
         Eigen::Matrix3d R_opt;
-        R_opt <<  0, -1,  0,
-                  0,  0, -1,
-                  1,  0,  0;
+        R_opt <<  0,  0,  1,  // Optical X is -Y_ros, Optical Y is -Z_ros, Optical Z is X_ros
+                 -1,  0,  0,
+                  0, -1,  0;
         
         // Zero translation, just the rotation
         pinocchio::SE3 placement_opt_wrt_cam(R_opt, Eigen::Vector3d::Zero());
@@ -71,8 +69,9 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOpt
     } else {
         RCLCPP_ERROR(this->get_logger(), "Could not find %s to attach optical frame!", camera_link_name.c_str());
     }
-    // -----------------------------------
 
+    // -----------------------------------
+    
     data_ = pinocchio::Data(model_);
     q_current_ = pinocchio::neutral(model_); // Init to neutral configuration
     v_current_ = Eigen::VectorXd::Zero(model_.nv);
@@ -126,6 +125,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOpt
         }
     }
 
+
     std::vector<std::string> left_names = {"arm_left_1_joint", "arm_left_2_joint", "arm_left_3_joint", "arm_left_4_joint", "arm_left_5_joint", "arm_left_6_joint", "arm_left_7_joint"}; 
     for(const auto& name : left_names) {
         if(model_.existJointName(name)) {
@@ -173,9 +173,12 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOpt
     
     cbf_sub_ = this->create_subscription<triago_cbf_msgs::msg::CBFParams>(
         "/triago/cbf_results", 10, std::bind(&QPControllerNode::cbfCallback, this, std::placeholders::_1));
-    
-    vision_cbf_sub_ = this->create_subscription<triago_cbf_msgs::msg::CBFVision>(
-        "/triago/cbf_vision_constraint", 10, std::bind(&QPControllerNode::visionCBFCallback, this, std::placeholders::_1));
+
+    // vision_cbf_sub_ = this->create_subscription<triago_cbf_msgs::msg::CBFVision>(
+    //     "/triago/cbf_vision_constraint", 10, std::bind(&QPControllerNode::visionCBFCallback, this, std::placeholders::_1));
+
+    camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+        "/gripper_head_camera_rgbd/color/camera_info", rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
 
     target_sub_right_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
         "/qp/target_state/right", 10, std::bind(&QPControllerNode::targetRightCallback, this, std::placeholders::_1));
@@ -185,10 +188,10 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node",rclcpp::NodeOpt
 
     cmd_pub_left = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_left_joint_space_controller_vel/joint_velocity_cmd", 10);
     cmd_pub_right = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_right_joint_space_controller_vel/joint_velocity_cmd", 10);
-    cmd_pub_head = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_head_joint_space_controller_vel/joint_velocity_cmd", 10);
+    cmd_pub_head = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_head_joint_space_controller_vel/joint_velocity_cmd", 10); 
+
 
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/slack", 10);
-    slack_vision_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_vision", 10);
     ref_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/trajectory/reference_state", 10);
     real_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/ee_real", 10);
     lagrange_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_multipliers", 10);
@@ -204,9 +207,8 @@ void QPControllerNode::initCasadiSolver() {
     // Variabili di Ottimizzazione: [u (velocity), delta (slack)]
     MX u = MX::sym("u", n_dof_);
     MX delta = MX::sym("delta", n_dof_);
-    // MX delta_vis = MX::sym("delta_vision", 2);
-    // MX x_opt = vertcat(u, delta, delta_vis);
     MX x_opt = vertcat(u, delta);
+
     // Parametri (Valori che cambiano ad ogni iterazione)
     MX H_cbf_sym = MX::sym("H_cbf", 1, n_dof_); // Assumiamo 1 vincolo CBF per ora
     MX d_cbf_sym = MX::sym("d_cbf", 1);
@@ -251,16 +253,14 @@ void QPControllerNode::initCasadiSolver() {
     casadi::DM W_vel = casadi::DM(weight_vel_vec);
 
     double weight_posture = 0.1; 
-    //double weight_vel = 10;
+    double weight_vel = 1.0;
     double weight_smooth = 0.1; 
-    double weight_slack_vis = 1000; //to be tuned
     
-    MX obj = //0.5 * weight_vel * mtimes(u.T(), u) 
-            0.5 * mtimes(u.T(), W_vel * u) // Term posture
+    MX obj = 0.5 * weight_vel * mtimes(u.T(), u) 
+        //    + 0.5 * mtimes(u.T(), W_vel * u) 
            + 0.5 * weight_smooth * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd)) // Term smoothness 
            + 0.5 * weight_posture * mtimes((u - u_posture_ref).T(), (u - u_posture_ref)) 
            + 0.5 * weight_slack * mtimes(delta.T(), delta);
-           // + 0.5 * weight_slack_vis * mtimes(delta_vis.T(), delta_vis)
 
     // --- 2. Constraints ---
     std::vector<MX> g; // Vettore dei vincoli
@@ -297,8 +297,6 @@ void QPControllerNode::initCasadiSolver() {
 
     // D. Box Constraints on u: q_min <= q_current + u*dt <= q_max  =>  (q_min - q_current)/dt <= u <= (q_max - q_current)/dt (Built at each iteration)
 
-
-
     // --- 3. Solver QP ---
     MXDict qp = {{"x", x_opt}, {"f", obj}, {"g", vertcat(g)}, 
                  {"p", vertcat(std::vector<MX>{
@@ -313,8 +311,7 @@ void QPControllerNode::initCasadiSolver() {
                        reshape(A_vis_left_sym, n_dof_, 1),
                        b_vis_left_sym,
                        reshape(A_vis_right_sym, n_dof_, 1),
-                       b_vis_right_sym
-                       })}
+                       b_vis_right_sym })}
                 };
        
     Dict opts;
@@ -332,6 +329,7 @@ void QPControllerNode::initCasadiSolver() {
 
 void QPControllerNode::controlLoop() {
 
+
     // static auto last_loop_time = std::chrono::steady_clock::now();
     //auto current_loop_time = std::chrono::steady_clock::now();
     // double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
@@ -346,7 +344,7 @@ void QPControllerNode::controlLoop() {
         freq_qp_pub_->publish(freq_msg);
     }
 
-    if (!state_received_ || !cbf_received_  || !urdf_received_) return;
+    if (!state_received_ || !cbf_received_  || !urdf_received_ ) return;
     Eigen::VectorXd q_local;
     Eigen::VectorXd v_local;
 
@@ -372,7 +370,6 @@ void QPControllerNode::controlLoop() {
     // 2. Calculate Error and Jacobian for CLF 
     pinocchio::FrameIndex ee_left_id = model_.getFrameId("arm_left_tool_link");
     pinocchio::FrameIndex ee_right_id = model_.getFrameId("arm_right_tool_link");
-    pinocchio::FrameIndex ee_head_id = model_.getFrameId(vision_frame_id_);
     Eigen::VectorXd pos_curr(6);
     Eigen::VectorXd target_pos(6);
     Eigen::VectorXd v_des(6);
@@ -390,8 +387,7 @@ void QPControllerNode::controlLoop() {
         //     target_right_received_= true; 
         //     target_left_received_ = true;
         // } 
-
-        // Safely hold current position if a target hasn't been received yet
+        
         if (!target_left_received_) {
             target_pose_left_ = pos_left_curr_; 
             v_des_left_ = Eigen::Vector3d::Zero();
@@ -403,7 +399,6 @@ void QPControllerNode::controlLoop() {
             v_des_right_ = Eigen::Vector3d::Zero();
             target_right_received_= true;
         }
-        
         
         target_pos << target_pose_left_, target_pose_right_;
         v_des << v_des_left_, v_des_right_;
@@ -426,6 +421,7 @@ void QPControllerNode::controlLoop() {
     J_tot.setZero();
     int left_col_offset = head_arm_indices_v_.size();
     int right_col_offset = head_arm_indices_v_.size() + left_arm_indices_v_.size();
+
 
     for (size_t i = 0; i < left_arm_indices_v_.size(); ++i) {
         int idx_v = left_arm_indices_v_[i];
@@ -454,12 +450,55 @@ void QPControllerNode::controlLoop() {
     double b_vis_left_active = 0.0;
     double b_vis_right_active = 0.0;
     
-    if(vision_received_) {
+    if(camera_info_received_) {
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            "[VISION DEBUG] Camera info received. Processing vision constraints...");
             
-        // Grab the IDs of your freshly injected optical frame and the hands
+        // ABSOLUTE POSES OF HANDS AND CAMERA OPTICAL FRAME
         pinocchio::FrameIndex ee_opt_id = model_.getFrameId("camera_optical_frame");
         pinocchio::FrameIndex ee_left_id = model_.getFrameId("arm_left_tool_link");
         pinocchio::FrameIndex ee_right_id = model_.getFrameId("arm_right_tool_link");
+
+        //  Compute Relative Transformations (HANDS w.r.t OPTICAL FRAME)
+        pinocchio::SE3 T_opt_to_left = data_.oMf[ee_opt_id].actInv(data_.oMf[ee_left_id]);
+        pinocchio::SE3 T_opt_to_right = data_.oMf[ee_opt_id].actInv(data_.oMf[ee_right_id]);
+
+        // Extract the translation part (vector from camera to each hand in the optical frame)
+        Eigen::Vector3d o_co_opt_left = T_opt_to_left.translation();
+        Eigen::Vector3d o_co_opt_right = T_opt_to_right.translation();
+
+        // TRANSLATE 3D COORDINATES TO 2D IMAGE PLANE 
+        double Z_left = o_co_opt_left.z();
+        double X_left = o_co_opt_left.x() / Z_left;
+        double Y_left = o_co_opt_left.y() / Z_left;
+
+        double Z_right = o_co_opt_right.z();
+        double X_right = o_co_opt_right.x() / Z_right;
+        double Y_right = o_co_opt_right.y() / Z_right;
+
+        // Compute h_left and h_right (signed distances from the visibility boundary, positive if visible, negative if not)
+        double h_val_left = 1.0 - std::pow((X_left - X_c_)/a_semiax_, p_) - std::pow((Y_left - Y_c_)/b_semiax_, p_);
+        double h_val_right = 1.0 - std::pow((X_right - X_c_)/a_semiax_, p_) - std::pow((Y_right - Y_c_)/b_semiax_, p_);
+
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            "[VISION DEBUG] h_val_left=%.4f, h_val_right=%.4f | X_left=%.4f, Y_left=%.4f | X_right=%.4f, Y_right=%.4f",
+            h_val_left, h_val_right, X_left, Y_left, X_right, Y_right);
+
+        Eigen::Matrix<double, 1, 2> dh_ds_left;
+        dh_ds_left << -(p_ / a_semiax_) * std::pow(std::abs(X_left - X_c_), p_ - 1) * ((X_left - X_c_) > 0 ? 1 : -1),
+             -(p_ / b_semiax_) * std::pow(std::abs(Y_left - Y_c_), p_ - 1) * ((Y_left - Y_c_) > 0 ? 1 : -1);
+        Eigen::Matrix<double, 1, 2> dh_ds_right;
+        dh_ds_right << -(p_ / a_semiax_) * std::pow(std::abs(X_right - X_c_), p_ - 1) * ((X_right - X_c_) > 0 ? 1 : -1),
+             -(p_ / b_semiax_) * std::pow(std::abs(Y_right - Y_c_), p_ - 1) * ((Y_right - Y_c_) > 0 ? 1 : -1);
+
+        Eigen::Matrix<double, 2, 6> L_s_left;
+        L_s_left << -1.0/Z_left, 0.0,    X_left/Z_left,  X_left*Y_left,        -(1.0+X_left*X_left),  Y_left,
+            0.0,  -1.0/Z_left,  Y_left/Z_left,  1.0+Y_left*Y_left,    -X_left*Y_left,       -X_left;
+
+        Eigen::Matrix<double, 2, 6> L_s_right;
+        L_s_right << -1.0/Z_right, 0.0,    X_right/Z_right,  X_right*Y_right,        -(1.0+X_right*X_right),  Y_right,
+            0.0,  -1.0/Z_right,  Y_right/Z_right,  1.0+Y_right*Y_right,    -X_right*Y_right,       -X_right;
+
        // 1. Get Jacobians NATIVELY and ZERO THEM OUT first to prevent RAM garbage!
         Eigen::MatrixXd J_head_optical_local = Eigen::MatrixXd::Zero(6, model_.nv);
         pinocchio::getFrameJacobian(model_, data_, ee_opt_id, pinocchio::LOCAL, J_head_optical_local);
@@ -491,13 +530,6 @@ void QPControllerNode::controlLoop() {
         Eigen::MatrixXd R_block_base_to_opt = Eigen::MatrixXd::Zero(6, 6);
         R_block_base_to_opt.block<3,3>(0,0) = R_base_to_opt;
         R_block_base_to_opt.block<3,3>(3,3) = R_base_to_opt;
-        
-        // 5. Compute Relative Transformations (Optical Frame to Hand)
-        pinocchio::SE3 T_opt_to_left = data_.oMf[ee_opt_id].actInv(data_.oMf[ee_left_id]);
-        pinocchio::SE3 T_opt_to_right = data_.oMf[ee_opt_id].actInv(data_.oMf[ee_right_id]);
-
-        Eigen::Vector3d o_co_opt_left = T_opt_to_left.translation();
-        Eigen::Vector3d o_co_opt_right = T_opt_to_right.translation();
 
         auto skew = [](const Eigen::Vector3d& v) -> Eigen::Matrix3d {
             Eigen::Matrix3d S;
@@ -532,34 +564,37 @@ void QPControllerNode::controlLoop() {
         A_vis_right_joint = Eigen::MatrixXd::Zero(1, n_dof_);
         double left_hand_disturbance = 0.0;
         double right_hand_disturbance = 0.0;
-
-        if (A_cam_left_.rows() == 1 && A_cam_left_.cols() == 6 &&
-            A_cam_right_.rows() == 1 && A_cam_right_.cols() == 6) {
             
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            
-            // A matrix: ONLY the Head acts as a decision variable
-            for (size_t i = 0; i < head_arm_indices_v_.size(); ++i) {
-                // We strictly use the camera Jacobian. Adding the arm Jacobian here is redundant.
-                A_vis_left_joint(0, i)  = (A_cam_left_ * J_head_optical_local_red.col(i)).value();
-                A_vis_right_joint(0, i) = (A_cam_right_ * J_head_optical_local_red.col(i)).value();
-            }
-
-            // b vector: Arm motion acts as a known disturbance
-            // We strictly use the arm Jacobian. Adding the head Jacobian here is redundant.
-            left_hand_disturbance = (A_cam_left_ * Gamma_left * R_block_base_to_opt * J_left_red * v_arms_red).value();
-            right_hand_disturbance = (A_cam_right_ * Gamma_right * R_block_base_to_opt * J_right_red * v_arms_red).value();
+        // A matrix: ONLY the Head acts as a decision variable
+        for (size_t i = 0; i < head_arm_indices_v_.size(); ++i) {
+            // We strictly use the camera Jacobian. Adding the arm Jacobian here is redundant.
+            A_vis_left_joint(0, i)  = (dh_ds_left * L_s_left * J_head_optical_local_red.col(i)).value();
+            A_vis_right_joint(0, i) = (dh_ds_right * L_s_right * J_head_optical_local_red.col(i)).value();
         }
 
-        b_vis_left_active = b_cam_left_ - left_hand_disturbance;
-        b_vis_right_active = b_cam_right_ - right_hand_disturbance;
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            "[VISION DEBUG] A_vis_left row: [%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f] (first 7 elements)",
+            A_vis_left_joint(0, 0), A_vis_left_joint(0, 1), A_vis_left_joint(0, 2), A_vis_left_joint(0, 3),
+            A_vis_left_joint(0, 4), A_vis_left_joint(0, 5), (n_dof_ > 6 ? A_vis_left_joint(0, 6) : 0.0));
 
+        // b vector: Arm motion acts as a known disturbance
+        // We strictly use the arm Jacobian. Adding the head Jacobian here is redundant.
+        left_hand_disturbance = (dh_ds_left * L_s_left  * Gamma_left * R_block_base_to_opt * J_left_red * v_arms_red).value();
+        right_hand_disturbance = (dh_ds_right * L_s_right  * Gamma_right * R_block_base_to_opt * J_right_red * v_arms_red).value();
+    
+        const double safety_margin_vision = 0.2; // Minimum acceptable value for h to consider the hand "visible enough"
+        b_vis_left_active =  -alpha_vis_ *(h_val_left - safety_margin_vision ) - left_hand_disturbance;
+        b_vis_right_active =  -alpha_vis_ *(h_val_right - safety_margin_vision ) - right_hand_disturbance;
+        
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            "[VISION DEBUG] b_vis_left=%.4f, b_vis_right=%.4f | disturbance_left=%.4f, disturbance_right=%.4f",
+            b_vis_left_active, b_vis_right_active, left_hand_disturbance, right_hand_disturbance);
     } else {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, 
+            "[VISION DEBUG] Camera info NOT received. Vision constraints inactive!");
         A_vis_left_joint = Eigen::MatrixXd::Zero(1, n_dof_);
         A_vis_right_joint = Eigen::MatrixXd::Zero(1, n_dof_);
     }
-
-
 
     // --- MANIPULABILITY REFERENCE COMPUTATION ---
     Eigen::VectorXd q_arms_curr(n_dof_);
@@ -580,14 +615,13 @@ void QPControllerNode::controlLoop() {
         }
     }
 
-
     
     // --- DYNAMIC Box Constraints ---
     std::vector<double> current_lbx;
     std::vector<double> current_ubx;
     
-    current_lbx.reserve(2*n_dof_ + 2);
-    current_ubx.reserve(2*n_dof_ + 2);
+    current_lbx.reserve(2*n_dof_);
+    current_ubx.reserve(2*n_dof_);
     double dt = 0.01; 
 
     const double safety_margin = 0.1; 
@@ -639,12 +673,6 @@ void QPControllerNode::controlLoop() {
         current_lbx.push_back(-inf); 
         current_ubx.push_back(inf); 
     }
-
-    // Vision slack variables (delta_vision has size 2 and is part of x_opt)
-    // current_lbx.push_back(0);
-    // current_ubx.push_back(inf);
-    // current_lbx.push_back(0);
-    // current_ubx.push_back(inf);
 
     // 3. Prepara Input per CasADi (Parameter Vector 'p')
     std::vector<double> p_values;
@@ -709,22 +737,33 @@ void QPControllerNode::controlLoop() {
         Eigen::VectorXd u_cmd(n_dof_);
         for(int i=0; i<n_dof_; ++i) u_cmd(i) = sol[i];
         
+        // Debug: Print head velocities
+        double head_vel_norm = 0.0;
+        for(int i=0; i < (int)head_arm_indices_v_.size(); ++i) {
+            head_vel_norm += u_cmd(i) * u_cmd(i);
+        }
+        head_vel_norm = std::sqrt(head_vel_norm);
+        
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            "[VISION DEBUG] Head velocity command: [%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f] | Norm=%.6f",
+            u_cmd(0), u_cmd(1), u_cmd(2), u_cmd(3), u_cmd(4), u_cmd(5), (n_dof_ > 6 ? u_cmd(6) : 0.0), head_vel_norm);
+        
         // 6. Pubblica Comando        
         std_msgs::msg::Float64MultiArray cmd_msg_left;
         std_msgs::msg::Float64MultiArray cmd_msg_right;
         std_msgs::msg::Float64MultiArray cmd_msg_head;
         
-        for(int i=0; i < head_arm_indices_v_.size(); ++i) {
+        for(int i=0; i < (int)head_arm_indices_v_.size(); ++i) {
             cmd_msg_head.data.push_back(u_cmd(i));
         }
-
-        for(int i=0; i < left_arm_indices_v_.size(); ++i) {
+        
+        for(int i=0; i < (int)left_arm_indices_v_.size(); ++i) {
             cmd_msg_left.data.push_back(u_cmd(i + left_col_offset));
-            //cmd_msg_left.data.push_back(0.0);
-        }       
-        for(int i=0; i < right_arm_indices_v_.size(); ++i) {
+        }
+
+        for(int i=0; i < (int)right_arm_indices_v_.size(); ++i) {
             cmd_msg_right.data.push_back(u_cmd(i + right_col_offset));
-        }     
+        }       
 
         // =========================================================
         // CONVERGENCE / STABILIZATION LOGIC & DASHBOARD
@@ -741,12 +780,9 @@ void QPControllerNode::controlLoop() {
         double current_error_norm = current_error.norm();
         double v_current_norm = v_local.norm();
         Eigen::VectorXd current_slack(n_dof_);
-        Eigen::VectorXd current_slack_vision(2); // For vision slack variables
         for (int i=0; i<n_dof_; ++i) {
             current_slack(i) = sol[n_dof_+ i];
         }
-        // current_slack_vision(0) = sol[2*n_dof_];
-        // current_slack_vision(1) = sol[2*n_dof_ + 1];
         double current_slack_norm = current_slack.norm(); // Extract slack variables norm
         
         // Condition A: Have we reached the target?
@@ -783,36 +819,34 @@ void QPControllerNode::controlLoop() {
 
         // =========================================================
 
-
         cmd_pub_head->publish(cmd_msg_head);
         cmd_pub_left->publish(cmd_msg_left);
         cmd_pub_right->publish(cmd_msg_right);
 
         u_prev_cmd_ = u_cmd; 
 
-        // auto end_time = std::chrono::steady_clock::now();
-        rclcpp::Time end_time = this->now();
+        auto end_time = this->now();
         double elapsed_ms = (end_time - start_time).seconds() * 1000.0;
 
             // --- DEBUG LOG START ---
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-            "\n               QP CONTROLLER DASHBOARD                  \n"
-            "  Current Status: %s\n"
-            "  Target Left:    [%.3f, %.3f, %.3f]\n"
-            "  Pos Left:       [%.3f, %.3f, %.3f]\n"
-            "  Target Right:   [%.3f, %.3f, %.3f]\n"
-            "  Pos Right:      [%.3f, %.3f, %.3f]\n"
-            "  Error Norm:          %.4f\n"
-            "  Slack Norm:          %.4f\n"
-            "  Command Norm:        %.4f rad/s\n"
-            "  Real Joint Vel Norm: %.4f rad/s\n"  
-            "  Solve Time:          %.4f ms\n",
-            current_status.c_str(),
-            target_pos(0), target_pos(1), target_pos(2),
-            pos_curr(0), pos_curr(1), pos_curr(2),
-            target_pos(3), target_pos(4), target_pos(5),
-            pos_curr(3), pos_curr(4), pos_curr(5),
-            current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
+        // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        //     "\n               QP CONTROLLER DASHBOARD                  \n"
+        //     "  Current Status: %s\n"
+        //     "  Target Left:    [%.3f, %.3f, %.3f]\n"
+        //     "  Pos Left:       [%.3f, %.3f, %.3f]\n"
+        //     "  Target Right:   [%.3f, %.3f, %.3f]\n"
+        //     "  Pos Right:      [%.3f, %.3f, %.3f]\n"
+        //     "  Error Norm:          %.4f\n"
+        //     "  Slack Norm:          %.4f\n"
+        //     "  Command Norm:        %.4f rad/s\n"
+        //     "  Real Joint Vel Norm: %.4f rad/s\n"  
+        //     "  Solve Time:          %.4f ms\n",
+        //     current_status.c_str(),
+        //     target_pos(0), target_pos(1), target_pos(2),
+        //     pos_curr(0), pos_curr(1), pos_curr(2),
+        //     target_pos(3), target_pos(4), target_pos(5),
+        //     pos_curr(3), pos_curr(4), pos_curr(5),
+        //     current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
 
         static int loop_count = 0;
         if (loop_count++ % 10 == 0) {
@@ -820,12 +854,6 @@ void QPControllerNode::controlLoop() {
             std_msgs::msg::Float64 slack_msg;
             slack_msg.data = current_slack_norm; 
             slack_pub_->publish(slack_msg);
-
-            // std_msgs::msg::Float64MultiArray slack_vision_msg;
-            // for(int i=0; i<current_slack_vision.size(); ++i) {
-            //     slack_vision_msg.data.push_back(current_slack_vision(i));
-            // }
-            // slack_vision_pub_->publish(slack_vision_msg);
 
             // B. REFERENCE STATE (Plotter expects: [PosR, VelR, PosL, VelL] - 12 floats)
             // Current Target is static position (Vel=0)
@@ -878,28 +906,25 @@ void QPControllerNode::controlLoop() {
             // D. Lagrange Multipliers (Dual Variables)
             std::vector<double> lam_g = std::vector<double>(res_["lam_g"]);
             std::vector<double> lam_x = std::vector<double>(res_["lam_x"]);
-            std_msgs::msg::Float64MultiArray lagrange_msg;
-            std_msgs::msg::Float64MultiArray slack_vision_msg;
+            std_msgs::msg::Float64MultiArray lagrange_msg, lagrange_vision_msg;
 
             if (lam_g.size()>1) {
-                lagrange_msg.data.push_back(std::abs(lam_g[0]));
-                slack_vision_msg.data.push_back(std::abs(lam_g[2]));
-                slack_vision_msg.data.push_back(std::abs(lam_g[3]));
+                lagrange_msg.data.push_back(std::abs(lam_g[0])); //CBF
+                lagrange_msg.data.push_back(std::abs(lam_g[2]));
+                lagrange_msg.data.push_back(std::abs(lam_g[3]));
             }
 
             for(int i = 0; i < n_dof_; ++i) {
                 lagrange_msg.data.push_back(std::abs(lam_x[i]));
             }
             lagrange_pub_->publish(lagrange_msg);
-            slack_vision_pub_->publish(slack_vision_msg);
         }
 
     } catch (std::exception& e) {
         RCLCPP_ERROR(this->get_logger(), "CasADi Error: %s", e.what());
     }
-}
 
-
+} 
 void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -961,17 +986,53 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
  
 }
 
-void QPControllerNode::visionCBFCallback(const triago_cbf_msgs::msg::CBFVision::SharedPtr msg) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+// void QPControllerNode::visionCBFCallback(const triago_cbf_msgs::msg::CBFVision::SharedPtr msg) {
+//     std::lock_guard<std::mutex> lock(state_mutex_);
 
-    A_cam_left_ = Eigen::Map<const Eigen::Matrix<double, 1, 6>>(msg->a_cbf_left.data());
-    b_cam_left_ = msg->b_cbf_left;
+//     A_cam_left_ = Eigen::Map<const Eigen::Matrix<double, 1, 6>>(msg->a_cbf_left.data());
+//     b_cam_left_ = msg->b_cbf_left;
     
-    A_cam_right_ = Eigen::Map<const Eigen::Matrix<double, 1, 6>>(msg->a_cbf_right.data());
-    b_cam_right_ = msg->b_cbf_right;
-    vision_frame_id_ = msg->camera_frame;
+//     A_cam_right_ = Eigen::Map<const Eigen::Matrix<double, 1, 6>>(msg->a_cbf_right.data());
+//     b_cam_right_ = msg->b_cbf_right;
+//     vision_frame_id_ = msg->camera_frame;
     
-    vision_received_ = true;
+//     vision_received_ = true;
+// }
+
+void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    double camera_width, camera_height, camera_fx, camera_fy, camera_cx, camera_cy;
+    double X_min, X_max, Y_min, Y_max;
+    if (msg->k[0] == 0.0 || msg->k[4] == 0.0) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            "Received invalid CameraInfo (fx or fy is 0.0). Waiting for valid calibration...");
+        return;
+    }
+
+    if (!camera_info_received_) {
+            camera_width = msg->width;
+            camera_height = msg->height;
+            camera_fx = msg->k[0];
+            camera_cx = msg->k[2];
+            camera_fy = msg->k[4];
+            camera_cy = msg->k[5];
+       
+
+    int marginal = 30;
+    X_min = (marginal - camera_cx) / camera_fx;
+    X_max = (camera_width - marginal - camera_cx) / camera_fx;
+    Y_min = (marginal - camera_cy) / camera_fy;
+    Y_max = (camera_height - marginal - camera_cy) / camera_fy;    
+    
+    X_c_ = (X_min + X_max) / 2.0;
+    Y_c_ = (Y_min + Y_max) / 2.0;
+    a_semiax_ = (X_max - X_min) / 2.0;
+    b_semiax_ = (Y_max - Y_min) / 2.0;
+    
+    camera_info_received_ = true;
+    RCLCPP_INFO(this->get_logger(), "Camera Info received. Intrinsic: fx=%.2f, fy=%.2f, cx=%.2f, cy=%.2f", camera_fx, camera_fy, camera_cx, camera_cy);
+    }
+    return;
 }
 
 
@@ -984,6 +1045,7 @@ void QPControllerNode::targetRightCallback(const std_msgs::msg::Float64MultiArra
 
 
 void QPControllerNode::targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     target_pose_left_ << msg->data[0], msg->data[1], msg->data[2];
     v_des_left_ <<  msg->data[3], msg->data[4], msg->data[5];
     target_left_received_ = true;
