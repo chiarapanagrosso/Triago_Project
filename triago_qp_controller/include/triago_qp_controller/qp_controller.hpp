@@ -29,7 +29,6 @@ namespace triago_qp_controller {
     // --- Callbacks ---
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     void cbfCallback(const triago_cbf_msgs::msg::CBFParams::SharedPtr msg);
-    // void visionCBFCallback(const triago_cbf_msgs::msg::CBFVision::SharedPtr msg);
     void targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
@@ -44,6 +43,8 @@ namespace triago_qp_controller {
     // --- Trajectory Generation ---
     void computeMinimumJerk(const Eigen::Vector3d& start, const Eigen::Vector3d& goal, double t, Eigen::Vector3d& p_out, Eigen::Vector3d& v_out);
 
+    // --- CBF Vision Constraint ---
+    void computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id, const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red, Eigen::MatrixXd& A_vis_out, double& b_vis_out);
     // --- ROS Data ---
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
@@ -91,6 +92,12 @@ namespace triago_qp_controller {
     int p_ = 4;
     double alpha_vis_ = 0.5; // To be tuned
 
+    Eigen::MatrixXd A_vis_left_joint;
+    Eigen::MatrixXd A_vis_right_joint; 
+    double b_vis_left_active = 0.0;
+    double b_vis_right_active = 0.0;
+
+
     // --- Dati Target (CLF) ---
     // Eigen::VectorXd target_pos_;
     Eigen::Vector3d target_pose_right_;
@@ -110,9 +117,18 @@ namespace triago_qp_controller {
     std::map<std::string, casadi::DM> args_, res_;
     bool solver_initialized_ = false;
 
+    // --- Cached IDs & Offsets ---
+    pinocchio::FrameIndex ee_opt_id_, ee_left_id_, ee_right_id_;
+    int left_col_offset_, right_col_offset_;
+
+    // --- Pre-allocated Matrices ---
+    Eigen::MatrixXd J_left_full_, J_right_full_, J_tot_;
+    Eigen::MatrixXd J_head_optical_local_, J_head_optical_local_red_;
+    Eigen::MatrixXd J_left_red_, J_right_red_;
+    Eigen::MatrixXd R_block_base_to_opt_;
+
     // Dimensioni
     int n_dof_;
-    int n_controls_; // n_dof + 1 (velocità + slack delta)
     std::vector<int> head_arm_indices_v_;
     std::vector<int> left_arm_indices_v_;
     std::vector<int> right_arm_indices_v_;
