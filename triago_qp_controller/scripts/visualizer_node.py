@@ -30,8 +30,8 @@ class VisionVisualizerNode(Node):
         
         # The frames we care about
         self.camera_link = "gripper_head_camera_rgbd_link" 
-        self.left_ee_link = "arm_left_tool_link"
-        self.right_ee_link = "arm_right_tool_link"
+        self.left_ee_link = "gripper_left_grasping_link"
+        self.right_ee_link = "gripper_right_grasping_link"
 
         # 4. ROS Comms
         self.cv_image_pub = self.create_publisher(Image, '/triago/vision_debug_image', 10)

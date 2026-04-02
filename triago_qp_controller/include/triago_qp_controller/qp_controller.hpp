@@ -96,6 +96,8 @@ namespace triago_qp_controller {
     Eigen::MatrixXd A_vis_right_joint; 
     double b_vis_left_active = 0.0;
     double b_vis_right_active = 0.0;
+    double h_val_left_ = 0.0;
+    double h_val_right_ = 0.0;
 
 
     // --- Dati Target (CLF) ---
