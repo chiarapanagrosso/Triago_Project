@@ -11,6 +11,12 @@ class RVizStrategy(InputStrategy):
         self.server = InteractiveMarkerServer(self.manager, 'target_markers')
         
         self.markers_spawned = False
+
+        # We assume the grippers start in the 'open' position.
+        self.gripper_states = {
+            'left': 'open',
+            'right': 'open'
+        }
         
         # Create a temporary timer to wait for the manager to get the real initial poses.
         # It checks every 0.1 seconds.
@@ -68,7 +74,10 @@ class RVizStrategy(InputStrategy):
 
         sphere_control = InteractiveMarkerControl()
         sphere_control.always_visible = True
+        sphere_control.name = "gripper_toggle_button"
         sphere_control.markers.append(sphere_marker)
+        # Setting interaction mode to BUTTON generates BUTTON_CLICK events
+        sphere_control.interaction_mode = InteractiveMarkerControl.BUTTON
         int_marker.controls.append(sphere_control)
 
         # --- B. INTERACTIVE PART (Dragging Axes) ---
@@ -98,12 +107,12 @@ class RVizStrategy(InputStrategy):
 
     def process_feedback(self, feedback: InteractiveMarkerFeedback):
         """This function triggers automatically every time the marker is interacted with in RViz."""
-        
+        """Triggers for spatial movements and button clicks."""
+
+        # Determine which arm was moved based on the marker name
+        arm = 'right' if 'right' in feedback.marker_name else 'left'
         # We only want to send the command when the user releases the mouse button
         if feedback.event_type == InteractiveMarkerFeedback.MOUSE_UP:
-            
-            # Determine which arm was moved based on the marker name
-            arm = 'right' if 'right' in feedback.marker_name else 'left'
             
             # Send the target pose to the TargetManager
             self.manager.set_goal_pose(
@@ -112,3 +121,16 @@ class RVizStrategy(InputStrategy):
                 feedback.pose.position.y, 
                 feedback.pose.position.z
             )
+        elif feedback.event_type == InteractiveMarkerFeedback.BUTTON_CLICK:
+            
+            # Read current state
+            current_state = self.gripper_states[arm]
+            
+            # Flip the state
+            new_state = 'close' if current_state == 'open' else 'open'
+            
+            # Save the new state
+            self.gripper_states[arm] = new_state
+            
+            # Execute the movement
+            self.manager.move_gripper(arm, new_state)
