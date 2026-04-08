@@ -23,8 +23,6 @@
   
   <build_depend>eigen</build_depend>
   <build_depend>fcl</build_depend>
-  <build_depend>drake</build_depend>
-
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
 

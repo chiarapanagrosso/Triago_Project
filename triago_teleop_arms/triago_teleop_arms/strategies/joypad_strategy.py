@@ -38,6 +38,10 @@ class JoypadStrategy(InputStrategy):
         # ==========================================
         if msg.buttons[4] == 1: # LB (Left Bumper) button pressed
             self.manager.set_teleop_velocity('left', vx, vy, vz)
+            if msg.buttons[0] == 1: # Button [A] to Open Left Gripper
+                self.manager.move_gripper('left', 'open')
+            elif msg.buttons[2] == 1: # Button [X] to Close Left Gripper
+                self.manager.move_gripper('left', 'close')
         else:
             # Instant release: acts as a natural watchdog
             if self.manager.mode_left == 'TELEOP':
@@ -49,7 +53,13 @@ class JoypadStrategy(InputStrategy):
         # ==========================================
         if msg.buttons[5] == 1: # RB (Right Bumper) button pressed
             self.manager.set_teleop_velocity('right', vx, vy, vz)
+            if msg.buttons[0] == 1: # Button [A] to Open Right Gripper
+                self.manager.move_gripper('right', 'open')
+            elif msg.buttons[2] == 1: # Button [X] to Close Right Gripper
+                self.manager.move_gripper('right', 'close')
         else:
             # Instant release: acts as a natural watchdog
             if self.manager.mode_right == 'TELEOP':
                 self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0)
+
+            

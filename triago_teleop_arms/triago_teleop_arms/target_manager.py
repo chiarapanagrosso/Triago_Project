@@ -3,6 +3,8 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from builtin_interfaces.msg import Duration
 from .strategies.base_strategy import InputStrategy
 from .strategies.joypad_strategy import JoypadStrategy
 from .strategies.rviz_strategy import RVizStrategy
@@ -15,7 +17,11 @@ class TargetManager(Node):
         # Publishers for QP controller
         self.pub_right = self.create_publisher(Float64MultiArray, '/qp/target_state/right', 10)
         self.pub_left = self.create_publisher(Float64MultiArray, '/qp/target_state/left', 10)
-
+        # Publisher for Gripper Contrrollers
+        self.pub_gripper_left = self.create_publisher(
+            JointTrajectory, '/gripper_left_controller/joint_trajectory', 10)
+        self.pub_gripper_right = self.create_publisher(
+            JointTrajectory, '/gripper_right_controller/joint_trajectory', 10)
         # Subscriber for EE Pose
         self.sub_current_poses = self.create_subscription(Float64MultiArray,'/qp_debug/ee_real', self.init_pose_callback, 10)
 
@@ -25,6 +31,11 @@ class TargetManager(Node):
         self.p_curr_left = None
         self.v_curr_left = None
         self.is_initialized = False
+
+        # Gripper limits (Standard for Tiago parallel gripper: 0.0 is closed, 0.045 is open)
+        # [!] You might need to tune the 'open' value based on your specific gripper model
+        self.gripper_open_pos = 0.08 
+        self.gripper_closed_pos = 0.0
 
         # JoyPad Teleop Mode  
         self.mode_right = 'TELEOP' 
@@ -123,6 +134,41 @@ class TargetManager(Node):
         msg_left = Float64MultiArray()
         msg_left.data = self.p_curr_left.tolist() + self.v_curr_left.tolist()
         self.pub_left.publish(msg_left)
+
+    def move_gripper(self, side: str, action: str):
+        """
+        Sends a JointTrajectory message to open or close the specified gripper.
+        """
+        msg = JointTrajectory()
+        # msg.header.stamp = self.get_clock().now().to_msg()
+        
+        # [!] Replace these strings with the exact names from 'ros2 param get'
+        if side == 'left':
+            msg.joint_names = ['gripper_left_finger_joint']
+        else:
+            msg.joint_names = ['gripper_right_finger_joint']
+
+        point = JointTrajectoryPoint()
+        
+        # Determine the target position
+        target_pos = self.gripper_open_pos if action == 'open' else self.gripper_closed_pos
+        
+        # Apply the position to both fingers
+        point.positions = [float(target_pos)]
+        
+        # Time to reach the target (e.g., 0.5 seconds for a smooth movement)
+        point.time_from_start = Duration(sec=1, nanosec=000000000) 
+        
+        msg.points = [point]
+
+        # Publish to the correct controller
+        if side == 'left':
+            self.pub_gripper_left.publish(msg)
+        else:
+            self.pub_gripper_right.publish(msg)
+            
+        self.get_logger().info(f"{side.capitalize()} gripper command sent: {action}")
+
 
 def main(args=None):
         rclpy.init(args=args)
