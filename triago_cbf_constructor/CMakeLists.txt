@@ -63,7 +63,6 @@ target_link_libraries(triago_cbf_constructor
   fcl
   ${TINYXML2_LIBRARIES}
   OpenMP::OpenMP_CXX
-  drake::drake
 )
 
 add_executable(test1_cbf 

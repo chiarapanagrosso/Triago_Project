@@ -103,6 +103,23 @@ class KeyboardStrategy(InputStrategy):
                 vx, vy, vz = self.right_bindings[key]
                 self.manager.set_teleop_velocity('right', vx * self.max_vel, vy * self.max_vel, vz * self.max_vel)
                 self.last_key_right = self.manager.get_clock().now() # Reset watchdog
+            
+            # ========================================================
+            # GRIPPER CONTROLS (Discrete actions)
+            # ========================================================
+            
+            # Left Gripper: 'r' to Open, 'f' to Close
+            if key == 'r':
+                self.manager.move_gripper('left', 'open')
+            elif key == 'f':
+                self.manager.move_gripper('left', 'close')
+                
+            # Right Gripper: 'p' to Open, 'm' to Close
+            elif key == 'p':
+                self.manager.move_gripper('right', 'open')
+            elif key == 'm':
+                self.manager.move_gripper('right', 'close')
+
 
     def watchdog_timer(self):
         #Stop arms if no key is detected for more than 0.2 seconds
