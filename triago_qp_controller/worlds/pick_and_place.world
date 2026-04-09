@@ -1,0 +1,36 @@
+<?xml version="1.0" ?>
+<sdf version="1.6">
+  <world name="triago_pick_and_place">
+    
+    <include>
+      <uri>model://sun</uri>
+    </include>
+    <include>
+      <uri>model://ground_plane</uri>
+    </include>
+
+    <include>
+      <uri>model://table</uri>
+      <name>picking_table</name>
+      <pose>1.0 0.0 0.0 0 0 1.5708</pose>
+    </include>
+
+    <include>
+      <uri>model://beer</uri>
+      <name>target_bottle</name>
+      <pose>0.7 0.0 0.65 0 0 0</pose>
+    </include>
+
+    <physics type="ode">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1</real_time_factor>
+      <real_time_update_rate>1000</real_time_update_rate>
+      <ode>
+        <solver>
+          <type>quick</type>
+          <iters>50</iters> </solver>
+      </ode>
+    </physics>
+
+  </world>
+</sdf>
