@@ -1,5 +1,7 @@
+import os
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, ExecuteProcess, LogInfo, RegisterEventHandler
+from launch.actions import IncludeLaunchDescription, ExecuteProcess, LogInfo, RegisterEventHandler, SetEnvironmentVariable
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -7,6 +9,14 @@ from launch.substitutions import PathJoinSubstitution
 from launch.event_handlers import OnProcessExit
 
 def generate_launch_description():
+    pkg_share = get_package_share_directory('triago_qp_controller')
+    custom_models_path = os.path.join(pkg_share, 'models')
+    custom_worlds_path = os.path.join(pkg_share, 'worlds')
+
+    set_gazebo_model_path = SetEnvironmentVariable(
+        name='GAZEBO_MODEL_PATH', 
+        value=custom_models_path
+    )
 
     # 1. Start Gazebo Sim (This includes the PAL tuck_arm node)
     gazebo_sim = IncludeLaunchDescription(
@@ -18,6 +28,7 @@ def generate_launch_description():
         launch_arguments=[
             ('end_effector_left', 'pal-pro-gripper'),
             ('end_effector_right', 'pal-pro-gripper'),
+            ('world_name', custom_worlds_path + '/pick_and_place'),
         ]
     )
 
@@ -100,6 +111,7 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        set_gazebo_model_path,
         gazebo_sim,
         load_tsid_controllers,
         handle_tuck_arm_exit
