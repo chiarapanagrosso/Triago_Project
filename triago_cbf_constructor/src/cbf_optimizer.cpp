@@ -231,8 +231,8 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     cbf_result_pub_ = this->create_publisher<triago_cbf_msgs::msg::CBFParams>("/triago/cbf_results", 10);
 
     // Initialize Result 
-    Hb_result = -Eigen::MatrixXd::Identity(this->getConfigSpaceDim(), this->getConfigSpaceDim()); 
-    db_result = 0.0;
+    // Hb_result = -Eigen::MatrixXd::Identity(this->getConfigSpaceDim(), this->getConfigSpaceDim()); 
+    // db_result = 0.0;
 
     // 9. Visualization Publishers
     capsule_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/triago/debug/capsules", 10);
@@ -244,7 +244,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     freq_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64>("/triago/freq_cbf", 10);
     std::cout << "[CBFConstructor] Initialized." << "Samples: " << N_  << ", dt: " << dt_ << "s" << std::endl;
 
-    timer_ = this->create_wall_timer(std::chrono::milliseconds(static_cast<int>(dt_*1000)), std::bind(&CBFConstructor::solveWLS, this));
+    timer_ = this->create_wall_timer(std::chrono::milliseconds(static_cast<int>(dt_*1000)), std::bind(&CBFConstructor::solveHyperplane, this));
 }
 
 
@@ -1325,7 +1325,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // auto end_time = std::chrono::steady_clock::now();
     // double elapsed_sec = std::chrono::duration<double>(end_time - start_time).count();
     rclcpp::Time end_time = this->now();
-    auto elapsed_ms = end_time - start_time;
+    auto elapsed_ms = (end_time - start_time).seconds() * 1000.0;
 
     // Extract current velocity for arm DoFs
     Eigen::VectorXd v_local_arm(n_dof);
@@ -1458,7 +1458,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
 
     // Assign final QP bounds: Hb * u <= db
     Hb_result = -gradient_h;
-    db_result = alpha * h_virtual; 
+    db_result = Eigen::VectorXd::Constant(1, alpha * h_virtual);
 
     CBFResult result;
     result.Hb = Hb_result;
@@ -1471,9 +1471,11 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     triago_cbf_msgs::msg::CBFParams msg;
     msg.header.stamp = this->now();
     msg.n_dof = n_dof;
+    msg.num_constraints = db_result.size();
     msg.hb_msg.resize(Hb_result.size());
     Eigen::VectorXd::Map(msg.hb_msg.data(), msg.hb_msg.size()) = Hb_result;
-    msg.db_msg = db_result;
+    msg.db_msg.resize(db_result.size());
+    Eigen::Map<Eigen::VectorXd>(msg.db_msg.data(), db_result.size()) = db_result;
     msg.solver_converged = solver_converged_;
 
     cbf_result_pub_->publish(msg);
@@ -1537,6 +1539,206 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         gradient_h.norm(), cond_number, effective_sample_size, N_,
         ess_rel, elapsed_ms
     );
+
+    return result;
+}
+
+CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
+    
+    // --- 1. TIMING & STATE RETRIEVAL ---
+    static rclcpp::Time last_loop_time = this->now();
+    rclcpp::Time current_loop_time = this->now();
+    double dt_loop = (current_loop_time - last_loop_time).seconds();
+    last_loop_time = current_loop_time;
+
+    if (dt_loop > 0.0 && freq_cbf_pub_) {
+        std_msgs::msg::Float64 freq_msg;
+        freq_msg.data = 1.0 / dt_loop;
+        freq_cbf_pub_->publish(freq_msg);
+    }
+
+    Eigen::VectorXd q_local_;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        q_local_ = current_q_;
+    }
+
+    rclcpp::Time start_time = this->now();
+
+    // --- 2. UPDATE KINEMATICS & DISTANCES ---
+    pinocchio::forwardKinematics(model_, data_, q_local_);
+    pinocchio::updateFramePlacements(model_, data_);
+    pinocchio::computeJointJacobians(model_, data_, q_local_); 
+    pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local_);
+    pinocchio::computeDistances(geom_model_, geom_data_);
+
+    auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
+        const auto& geom_obj = geom_model_.geometryObjects[geom_id];
+        pinocchio::JointIndex joint_id = geom_obj.parentJoint;
+        
+        Eigen::MatrixXd J_joint(6, model_.nv); 
+        J_joint.setZero();
+        pinocchio::getJointJacobian(model_, data_, joint_id, pinocchio::LOCAL_WORLD_ALIGNED, J_joint);
+
+        Eigen::Vector3d p_joint = data_.oMi[joint_id].translation();
+        Eigen::Vector3d lever = p_world - p_joint;
+        
+        Eigen::Matrix3d skew_lever;
+        skew_lever << 0, -lever.z(), lever.y(),
+                      lever.z(), 0, -lever.x(),
+                      -lever.y(), lever.x(), 0;
+        
+        // J_point_lin = J_lin - skew(lever) * J_ang
+        return J_joint.topRows(3) - skew_lever * J_joint.bottomRows(3);
+    };
+
+    // --- 3. FILTER ACTIVE PAIRS ---
+    double detection_horizon = 0.15; 
+    
+    struct ActivePair {
+        size_t id;
+        double dist;
+        Eigen::Vector3d p1, p2, normal;
+    };
+
+    std::vector<ActivePair> active_pairs;
+    double h_curr_min = 1e9; 
+    int pair_indx_min_ = -1;
+
+    for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
+        const auto& res = geom_data_.distanceResults[k];
+        
+        if(res.min_distance < h_curr_min){
+            h_curr_min = res.min_distance;
+            pair_indx_min_ = k;
+        } 
+
+        if (res.min_distance < detection_horizon) {
+            ActivePair ap;
+            ap.id = k;
+            ap.dist = res.min_distance;
+            ap.p1 = res.nearest_points[0];
+            ap.p2 = res.nearest_points[1];
+            
+            // Hyperplane normal (n) = (p2 - p1) / ||p2 - p1||
+            Eigen::Vector3d n = (ap.p2 - ap.p1);
+            if(n.norm() > 1e-9) {
+                n.normalize();
+            }
+            else {
+                n << 0, 0, 1; 
+            } 
+            ap.normal = n;
+
+            active_pairs.push_back(ap);
+        }
+    }
+
+    if (h_curr_min < 0) {
+        RCLCPP_ERROR(this->get_logger(), "CRITICAL: Robot is in deep collision! h_curr = %.4f", h_curr_min);
+    }
+
+    int n_dof = getConfigSpaceDim();
+    int num_constraints = 0;
+    CBFResult result;
+
+    // --- 4. BUILD MATRICES FOR QP SOLVER ---
+    std::vector<Eigen::VectorXd> valid_H;
+    std::vector<double> valid_d;
+    
+    double alpha = 0.5;
+    double safety_margin = 0.04;
+
+    for (size_t i = 0; i < active_pairs.size(); ++i) {
+        const auto& pair = active_pairs[i];
+
+        Eigen::MatrixXd J1 = computePointJacobian(geom_model_.collisionPairs[pair.id].first, pair.p1);
+        Eigen::MatrixXd J2 = computePointJacobian(geom_model_.collisionPairs[pair.id].second, pair.p2);
+        
+        Eigen::VectorXd grad_d_full = (J2 - J1).transpose() * pair.normal; 
+
+        Eigen::VectorXd H_cbf(n_dof);
+        H_cbf.setZero();
+        for (int j = 0; j < n_dof; ++j) {
+            int v_idx = arms_v_indices_[j];
+            if(v_idx < grad_d_full.size()) {
+                H_cbf(j) = grad_d_full(v_idx);
+            }
+        }
+
+        // FILTRO CRITICO: Se le braccia controllate non possono muovere 
+        // questi punti (gradiente nullo), ignoriamo il vincolo per evitare crash.
+        if (H_cbf.norm() < 1e-4) {
+            continue; 
+        }
+
+        valid_H.push_back(H_cbf);
+        valid_d.push_back(alpha * (pair.dist - safety_margin));
+    }
+
+    num_constraints = valid_H.size();
+
+    // Se non ci sono ostacoli validi, passiamo un vincolo fittizio per OSQP
+    if (num_constraints == 0) {
+        Hb_result = Eigen::MatrixXd::Zero(1, n_dof);
+        db_result = Eigen::VectorXd::Constant(1, 10.0);
+        num_constraints = 1; 
+    } else {
+        Hb_result = Eigen::MatrixXd::Zero(num_constraints, n_dof);
+        db_result = Eigen::VectorXd::Zero(num_constraints);
+        for (int i = 0; i < num_constraints; ++i) {
+            Hb_result.row(i) = -valid_H[i].transpose();
+            db_result(i) = valid_d[i];
+        }
+    }
+        
+    result.Hb = Hb_result;
+    result.db = db_result;
+    result.solver_converged = true;
+        
+
+    rclcpp::Time end_time = this->now();
+    auto elapsed_ms = (end_time - start_time).seconds() * 1000.0;
+
+    // --- 5. PUBLISH & LOG ---
+    triago_cbf_msgs::msg::CBFParams msg;
+    msg.header.stamp = this->now();
+    msg.n_dof = n_dof;
+    msg.num_constraints = num_constraints;
+    // Serializzazione Matrice -> Vettore (Row-Major) per il messaggio ROS
+    // 1. Creiamo una copia temporanea forzando il formato Row-Major
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> Hb_row_major = Hb_result;
+
+    // 2. Ora serializziamo la matrice Row-Major nel vettore del messaggio ROS
+    msg.hb_msg.resize(Hb_row_major.size());
+    Eigen::Map<Eigen::VectorXd>(msg.hb_msg.data(), Hb_row_major.size()) = 
+        Eigen::Map<const Eigen::VectorXd>(Hb_row_major.data(), Hb_row_major.size());
+
+    msg.db_msg.resize(db_result.size());
+    Eigen::Map<Eigen::VectorXd>(msg.db_msg.data(), db_result.size()) = db_result;
+    msg.solver_converged = true;
+
+    cbf_result_pub_->publish(msg);
+    
+    std_msgs::msg::Float64 cbf_msg;
+    cbf_msg.data = h_curr_min; 
+    cbf_value_pub_->publish(cbf_msg);
+
+    static int vis_counter = 0;
+    if (vis_counter++ % 10 == 0) {
+        publishCollisionMarkers(q_local_);
+        if (!active_pairs.empty()) {
+            publishDistanceMarker(p1_curr_, p2_curr_, h_curr_min);
+        }
+    }
+
+    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        "\n--- HYPERPLANE SOLVER REPORT ---\n"
+        "  Active Constraints : %zu\n"
+        "  Min Distance     : %.4f m\n"
+        "  Elapsed Time     : %.4f ms\n"
+        "-------------------------",
+        active_pairs.size(), h_curr_min, elapsed_ms);
 
     return result;
 }
@@ -1663,8 +1865,9 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     // Se non c'è nulla nelle vicinanze, vincolo rilassato
     if (active_pairs.empty()) {
         CBFResult res; res.solver_converged = true;
-        res.Hb = Eigen::VectorXd::Zero(getConfigSpaceDim());
-        res.db = 10.0; return res; // Valore alto sicuro
+        res.Hb = Eigen::MatrixXd::Zero(1, getConfigSpaceDim());
+        res.db = Eigen::VectorXd::Constant(1, 10.0);
+        return res; // Valore alto sicuro
     } else {
         p1_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[0];
         p2_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[1];
@@ -1729,14 +1932,14 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
 
     // Vincolo: H_cbf * u >= -alpha * (h_ks - margin)
     Hb_result = -H_cbf; // Invertiamo per formato <=
-    db_result = alpha * (h_ks - safety_margin);
+    db_result = Eigen::VectorXd::Constant(1, alpha * (h_ks - safety_margin));
 
     // Start Clock for Timing
     // auto end_time = std::chrono::steady_clock::now();
     // double elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
 
     rclcpp::Time end_time = this->now();
-    auto elapsed_ms = end_time - start_time;
+    auto elapsed_ms = (end_time - start_time).seconds() * 1000.0;
 
     CBFResult result;
     result.Hb = Hb_result;
@@ -1749,7 +1952,8 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     msg.n_dof = n_dof;
     msg.hb_msg.resize(Hb_result.size());
     Eigen::VectorXd::Map(msg.hb_msg.data(), msg.hb_msg.size()) = Hb_result;
-    msg.db_msg = db_result;
+    msg.db_msg.resize(db_result.size());
+    Eigen::Map<Eigen::VectorXd>(msg.db_msg.data(), db_result.size()) = db_result;
     msg.solver_converged = solver_converged_;
 
     cbf_result_pub_->publish(msg);
@@ -1780,7 +1984,7 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
             "  Result Hb        : %s\n"
             "  Elapsed Time     : %.4f ms\n"
             "-------------------------",
-            h_curr, closest_geom1_.c_str(),closest_geom2_.c_str(), grad_norm, db_result, ss.str().c_str(), elapsed_ms);
+            h_curr, closest_geom1_.c_str(),closest_geom2_.c_str(), grad_norm, db_result(0), ss.str().c_str(), elapsed_ms);
 
 
     return result;

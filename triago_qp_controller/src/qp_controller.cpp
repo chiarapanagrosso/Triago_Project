@@ -216,8 +216,8 @@ void QPControllerNode::initCasadiSolver() {
     MX x_opt = vertcat(u, delta);
 
     // Parameters (Values that change at each iteration)
-    MX H_cbf_sym = MX::sym("H_cbf", 1, n_dof_); // Assume 1 CBF constraint for now
-    MX d_cbf_sym = MX::sym("d_cbf", 1);
+    MX H_cbf_sym = MX::sym("H_cbf", MAX_CBF_CONSTRAINTS, n_dof_); // Assume 1 CBF constraint for now
+    MX d_cbf_sym = MX::sym("d_cbf", MAX_CBF_CONSTRAINTS);
     MX J_clf_sym = MX::sym("J_clf", 6, n_dof_); // Translational Jacobian (3xN)
     MX e_clf_sym = MX::sym("e_clf", 6);         // Position error (Pos_curr - Pos_des)
     MX v_des_sym = MX::sym("v_des", 6);  
@@ -278,8 +278,10 @@ void QPControllerNode::initCasadiSolver() {
      
     // A. CBF Constraint: H * u <= d  =>  -inf <= H*u <= d
     g.push_back(mtimes(H_cbf_sym, u) - d_cbf_sym); 
-    lbg_values.push_back(-inf); 
-    ubg_values.push_back(0.0); 
+    for(int i = 0; i < MAX_CBF_CONSTRAINTS; ++i) {
+        lbg_values.push_back(-inf); 
+        ubg_values.push_back(0.0); 
+    } 
 
     // B. CLF Constraint: V_dot <= -lambda * V + delta
     // V = 0.5 * e^T * e
@@ -327,7 +329,7 @@ void QPControllerNode::initCasadiSolver() {
     // --- 3. QP Solver ---
     MXDict qp = {{"x", x_opt}, {"f", obj}, {"g", vertcat(g)}, 
                  {"p", vertcat(std::vector<MX>{
-                       reshape(H_cbf_sym, n_dof_, 1), 
+                       reshape(H_cbf_sym, MAX_CBF_CONSTRAINTS*n_dof_, 1), 
                        d_cbf_sym, 
                        reshape(J_clf_sym, 6*n_dof_, 1), 
                        e_clf_sym, 
@@ -477,9 +479,9 @@ void QPControllerNode::controlLoop() {
     if(camera_info_received_) {
 
 
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-            "[VISION DEBUG] Camera info received. Processing vision constraints. h_left=%.6f, h_right=%.6f",
-            h_val_left_, h_val_right_);
+        // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        //     "[VISION DEBUG] Camera info received. Processing vision constraints. h_left=%.6f, h_right=%.6f",
+        //     h_val_left_, h_val_right_);
 
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
@@ -538,8 +540,30 @@ void QPControllerNode::controlLoop() {
     std::vector<double> p_values;
     
     // A. CBF Params (Flattened)
-    for(int i=0; i<Hb_cbf_.size(); ++i) p_values.push_back(Hb_cbf_(i));
-    p_values.push_back(db_cbf_); // db
+    Eigen::MatrixXd H_padded = Eigen::MatrixXd::Zero(MAX_CBF_CONSTRAINTS, n_dof_);
+    Eigen::VectorXd d_padded = Eigen::VectorXd::Constant(MAX_CBF_CONSTRAINTS, 10); // 1e6 = Vincolo ignorato
+
+    int current_cbf_rows = std::min((int)Hb_cbf_.rows(), MAX_CBF_CONSTRAINTS);
+    if (current_cbf_rows > 0) {
+        H_padded.topRows(current_cbf_rows) = Hb_cbf_.topRows(current_cbf_rows);
+        d_padded.head(current_cbf_rows) = db_cbf_.head(current_cbf_rows);
+    }
+
+    // CasADi si aspetta le matrici appiattite in COLUMN-MAJOR
+    // Quindi iteriamo prima per colonna e poi per riga
+    for (int c = 0; c < n_dof_; ++c) {
+        for (int r = 0; r < MAX_CBF_CONSTRAINTS; ++r) {
+            p_values.push_back(H_padded(r, c));
+        }
+    }
+
+    // Poi il vettore dei termini noti
+    for (int r = 0; r < MAX_CBF_CONSTRAINTS; ++r) {
+        p_values.push_back(d_padded(r));
+    }
+
+
+
 
     // B. CLF Params (Flattened Jacobian + Error + Lambda)
     for(int c=0; c<n_dof_; ++c) 
@@ -617,9 +641,9 @@ void QPControllerNode::controlLoop() {
         }
         head_vel_norm = std::sqrt(head_vel_norm);
         
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-            "[VISION DEBUG] Head velocity command: [%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f] | Norm=%.6f",
-            u_cmd(0), u_cmd(1), u_cmd(2), u_cmd(3), u_cmd(4), u_cmd(5), (n_dof_ > 6 ? u_cmd(6) : 0.0), head_vel_norm);
+        // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        //     "[VISION DEBUG] Head velocity command: [%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f] | Norm=%.6f",
+        //     u_cmd(0), u_cmd(1), u_cmd(2), u_cmd(3), u_cmd(4), u_cmd(5), (n_dof_ > 6 ? u_cmd(6) : 0.0), head_vel_norm);
         
         // 6. Publish Command        
         std_msgs::msg::Float64MultiArray cmd_msg_left;
@@ -702,24 +726,24 @@ void QPControllerNode::controlLoop() {
         double elapsed_ms = (end_time - start_time).seconds() * 1000.0;
 
             // --- Debug Log Start ---
-        // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-        //     "\n               QP CONTROLLER DASHBOARD                  \n"
-        //     "  Current Status: %s\n"
-        //     "  Target Left:    [%.3f, %.3f, %.3f]\n"
-        //     "  Pos Left:       [%.3f, %.3f, %.3f]\n"
-        //     "  Target Right:   [%.3f, %.3f, %.3f]\n"
-        //     "  Pos Right:      [%.3f, %.3f, %.3f]\n"
-        //     "  Error Norm:          %.4f\n"
-        //     "  Slack Norm:          %.4f\n"
-        //     "  Command Norm:        %.4f rad/s\n"
-        //     "  Real Joint Vel Norm: %.4f rad/s\n"  
-        //     "  Solve Time:          %.4f ms\n",
-        //     current_status.c_str(),
-        //     target_pos(0), target_pos(1), target_pos(2),
-        //     pos_curr(0), pos_curr(1), pos_curr(2),
-        //     target_pos(3), target_pos(4), target_pos(5),
-        //     pos_curr(3), pos_curr(4), pos_curr(5),
-        //     current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            "\n               QP CONTROLLER DASHBOARD                  \n"
+            "  Current Status: %s\n"
+            "  Target Left:    [%.3f, %.3f, %.3f]\n"
+            "  Pos Left:       [%.3f, %.3f, %.3f]\n"
+            "  Target Right:   [%.3f, %.3f, %.3f]\n"
+            "  Pos Right:      [%.3f, %.3f, %.3f]\n"
+            "  Error Norm:          %.4f\n"
+            "  Slack Norm:          %.4f\n"
+            "  Command Norm:        %.4f rad/s\n"
+            "  Real Joint Vel Norm: %.4f rad/s\n"  
+            "  Solve Time:          %.4f ms\n",
+            current_status.c_str(),
+            target_pos(0), target_pos(1), target_pos(2),
+            pos_curr(0), pos_curr(1), pos_curr(2),
+            target_pos(3), target_pos(4), target_pos(5),
+            pos_curr(3), pos_curr(4), pos_curr(5),
+            current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
 
         static int loop_count = 0;
         if (loop_count++ % 10 == 0) {
@@ -895,8 +919,19 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
             n_dof_ = msg -> n_dof;
             alpha_cbf_ = msg->alpha;
         }
-        Hb_cbf_ = Eigen::Map<const Eigen::MatrixXd>(msg->hb_msg.data(), 1, n_dof_);
-        db_cbf_ = msg->db_msg;
+
+        num_constraints_cbf_ = msg->num_constraints;
+
+        if (num_constraints_cbf_ == 0) {
+            Hb_cbf_ = Eigen::MatrixXd::Zero(1, n_dof_);
+            db_cbf_ = Eigen::VectorXd::Constant(1, 10.0);
+        } else {
+            // Ricostruzione corretta dalla memoria Row-Major
+            Hb_cbf_ = Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(
+                msg->hb_msg.data(), num_constraints_cbf_, n_dof_);
+            
+            db_cbf_ = Eigen::Map<const Eigen::VectorXd>(msg->db_msg.data(), num_constraints_cbf_);
+        }
 
         cbf_received_ = true;
     }

@@ -9,7 +9,9 @@ int main(int argc, char** argv) {
     // Initialize ROS 2 context
     rclcpp::init(argc, argv);
     
-    auto cbf_solver = std::make_shared<triago_cbf::CBFConstructor>(0.015, 800);
+    // auto cbf_solver = std::make_shared<triago_cbf::CBFConstructor>(0.015, 800);
+
+    auto cbf_solver = std::make_shared<triago_cbf::CBFConstructor>(0.005, 350);
 
     RCLCPP_INFO(cbf_solver->get_logger(), "Starting Running Solve Step...");
 

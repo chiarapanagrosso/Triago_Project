@@ -81,10 +81,12 @@ namespace triago_qp_controller {
 
     // --- Dati CBF ---
     Eigen::MatrixXd Hb_cbf_;
-    double db_cbf_;
+    Eigen::VectorXd db_cbf_;
     double alpha_cbf_;
     bool cbf_received_ = false;
     bool camera_info_received_ = false;
+    int num_constraints_cbf_;
+    const int MAX_CBF_CONSTRAINTS = 20;
 
     // Dati CBF Vision
     double a_semiax_, b_semiax_;

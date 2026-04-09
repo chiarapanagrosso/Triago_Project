@@ -47,7 +47,7 @@ class CBFConstructor : public rclcpp::Node {
 public:
     struct CBFResult {
         Eigen::MatrixXd Hb;
-        double db;
+        Eigen::VectorXd db;
         bool solver_converged;
     };
 
@@ -66,6 +66,7 @@ public:
      */
     CBFResult solve();
     CBFResult solveWLS(); 
+    CBFResult solveHyperplane();
 
     int getConfigSpaceDim(){return arms_q_indices_.end()-arms_q_indices_.begin();}
 
@@ -171,7 +172,7 @@ private:
 
     // --- CBF Results ---
     Eigen::MatrixXd Hb_result;
-    double db_result;
+    Eigen::VectorXd db_result;
     bool solver_converged_;
 
     // --- Parameters ---
