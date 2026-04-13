@@ -178,6 +178,8 @@ private:
     // --- Parameters ---
     double dt_;
     int N_;
+    double alpha_ = 0.5; //alpha_ = 0.5
+    double safety_margin_ = 0.015;
     
     // --- Random Number Generator ---
     std::mt19937 gen_;

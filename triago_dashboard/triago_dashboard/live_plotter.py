@@ -60,7 +60,8 @@ class TriagoDashboard(Node):
 
 
         # 8. Buffer FOR Lagrange Multipliers 
-        self.lagrange_time = deque(maxlen=self.history_len)
+        self.lagrange_cbf_time = deque(maxlen=self.history_len)
+        self.lagrange_joints_time = deque(maxlen=self.history_len)
         self.lagrange_cbf = deque(maxlen=self.history_len)
         self.lagrange_left = {name: deque(maxlen=self.history_len) for name in self.left_joints}
         self.lagrange_right = {name: deque(maxlen=self.history_len) for name in self.right_joints}
@@ -92,7 +93,8 @@ class TriagoDashboard(Node):
 
         # 1. Slack  and Lagrangian Subscribers
         self.create_subscription(Float64, '/qp_debug/slack', self.slack_callback, qos_profile)
-        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_multipliers', self.lagrange_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_cbf_multipliers', self.lagrange_cbf_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
         # 2. Reference from Trajectory Generator Subscriber
         self.create_subscription(Float64MultiArray, '/trajectory/reference_state', self.cb_ref, qos_profile)
 
@@ -165,15 +167,17 @@ class TriagoDashboard(Node):
         self.slack_time.append(t)
         self.slack_buffer.append(msg.data)
     
-    def lagrange_callback(self, msg):
-        # Assume data[0] = CBF multiplier, data[1] = Max Joint multiplier norm 
-        self.lagrange_time.append(self.get_time())
-        self.lagrange_cbf.append(msg.data[0])
-        if len(msg.data) >= 22: #1 CBF + 7 Head + 7 Left + 7 Right
+    def lagrange_joints_callback(self, msg):
+        self.lagrange_joints_time.append(self.get_time())
+        if len(msg.data) >= 21: #7 Head + 7 Left + 7 Right
             for i, j in enumerate(self.left_joints):
-                self.lagrange_left[j].append(msg.data[8 + i])
+                self.lagrange_left[j].append(msg.data[7 + i])
             for i, j in enumerate(self.right_joints):
-                self.lagrange_right[j].append(msg.data[15 + i])
+                self.lagrange_right[j].append(msg.data[14 + i])
+    
+    def lagrange_cbf_callback(self, msg):
+        self.lagrange_cbf_time.append(self.get_time())
+        self.lagrange_cbf.append(msg.data[0])
 
     
     def listener_callback(self, msg):
@@ -236,18 +240,6 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, ax_freq, f
     if node.time_buffer:
         t = list(node.time_buffer)
         window = 10.0        
-        # def update_subset(joint_list, buffer_dict, suffix):
-        #     for j in joint_list:
-        #         y = list(buffer_dict[j])
-        #         min_len = min(len(t), len(y))
-        #         if min_len > 0:
-        #             lines_map[j + suffix].set_data(t[:min_len], y[:min_len])
-        #             artists.append(lines_map[j + suffix])
-
-        # update_subset(node.left_joints, node.q_buffers, '_pos')
-        # update_subset(node.left_joints, node.dq_buffers, '_vel')
-        # update_subset(node.right_joints, node.q_buffers, '_pos')
-        # update_subset(node.right_joints, node.dq_buffers, '_vel')
 
         for j in node.all_joints:
             # Posizione
@@ -313,32 +305,51 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, ax_freq, f
             ax_safe[1].relim()
             ax_safe[1].autoscale_view(scalex=False, scaley=True)
 
-    if node.lagrange_time:
-        t_l = list(node.lagrange_time)
-        m_cbf = min(len(t_l), len(node.lagrange_cbf))
-        if m_cbf > 0:
-            lines_map['lag_cbf'].set_data(t_l[:m_cbf], list(node.lagrange_cbf)[:m_cbf])
-            artists.append(lines_map['lag_cbf'])
+    if node.lagrange_cbf_time:
+        t = list(node.lagrange_cbf_time); d = list(node.lagrange_cbf); m = min(len(t), len(d))
+        lines_map['lag_cbf'].set_data(t[:m], d[:m])
+        artists.append(lines_map['lag_cbf'])
+        ax_safe[2].set_xlim(t[-1] - window, t[-1] + 0.1)
+        ax_safe[2].relim(); ax_safe[2].autoscale_view(scalex=False, scaley=True)
 
-        for j in node.left_joints:
-            y_l = list(node.lagrange_left[j])
-            m = min(len(t_l), len(y_l))
-            if m > 0:
-                lines_map[j + '_lag'].set_data(t_l[:m], y_l[:m])
-                artists.append(lines_map[j + '_lag'])
+    if node.lagrange_joints_time:
+        t = list(node.lagrange_joints_time)
+        for arm_joints, arm_buf, ax_idx in [(node.left_joints, node.lagrange_left, 3), (node.right_joints, node.lagrange_right, 4)]:
+            for j in arm_joints:
+                data = list(arm_buf[j])
+                m = min(len(t), len(data))
+                if m > 0:
+                    lines_map[j + '_lag'].set_data(t[:m], data[:m])
+                    artists.append(lines_map[j + '_lag'])
+            ax_safe[ax_idx].set_xlim(t[-1] - window, t[-1] + 0.1)
+            ax_safe[ax_idx].relim(); ax_safe[ax_idx].autoscale_view(scalex=False, scaley=True)
+
+    # if node.lagrange_time:
+    #     t_l = list(node.lagrange_time)
+    #     m_cbf = min(len(t_l), len(node.lagrange_cbf))
+    #     if m_cbf > 0:
+    #         lines_map['lag_cbf'].set_data(t_l[:m_cbf], list(node.lagrange_cbf)[:m_cbf])
+    #         artists.append(lines_map['lag_cbf'])
+
+    #     for j in node.left_joints:
+    #         y_l = list(node.lagrange_left[j])
+    #         m = min(len(t_l), len(y_l))
+    #         if m > 0:
+    #             lines_map[j + '_lag'].set_data(t_l[:m], y_l[:m])
+    #             artists.append(lines_map[j + '_lag'])
                 
-        for j in node.right_joints:
-            y_r = list(node.lagrange_right[j])
-            m = min(len(t_l), len(y_r))
-            if m > 0:
-                lines_map[j + '_lag'].set_data(t_l[:m], y_r[:m])
-                artists.append(lines_map[j + '_lag'])
+    #     for j in node.right_joints:
+    #         y_r = list(node.lagrange_right[j])
+    #         m = min(len(t_l), len(y_r))
+    #         if m > 0:
+    #             lines_map[j + '_lag'].set_data(t_l[:m], y_r[:m])
+    #             artists.append(lines_map[j + '_lag'])
 
-        for ax in [ax_safe[2], ax_safe[3],ax_safe[4]]:
-            if len(t_l) > 0:
-                ax.set_xlim(max(t_l) - 10.0, max(t_l) + 0.1)
-                ax.relim()
-                ax.autoscale_view(scalex=False, scaley=True)
+    #     for ax in [ax_safe[2], ax_safe[3],ax_safe[4]]:
+    #         if len(t_l) > 0:
+    #             ax.set_xlim(max(t_l) - 10.0, max(t_l) + 0.1)
+    #             ax.relim()
+    #             ax.autoscale_view(scalex=False, scaley=True)
         
 
     # --- PART 3: ERRORS ---

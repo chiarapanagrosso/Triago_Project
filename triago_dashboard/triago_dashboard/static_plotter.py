@@ -20,8 +20,8 @@ class TriagoExperimentLogger(Node):
         super().__init__('triago_experiment_logger')
         
         # 1. Experiment Configuration
-        self.trajectory_duration = 10.0 # [s] Expected minimum jerk duration
-        self.settling_duration = 10.0   # [s] Extra time for residual dynamics analysis
+        self.trajectory_duration = 15.0 # [s] Expected minimum jerk duration
+        self.settling_duration = 5.0   # [s] Extra time for residual dynamics analysis
         self.total_duration = self.trajectory_duration + self.settling_duration
         
         self.left_joints = [f'arm_left_{i}_joint' for i in range(1, 8)]
@@ -46,7 +46,8 @@ class TriagoExperimentLogger(Node):
 
         # 6. Data Subscribers
         self.create_subscription(Float64, '/qp_debug/slack', self.slack_callback, qos_profile)
-        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_multipliers', self.lagrange_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_cbf_multipliers', self.lagrange_cbf_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/trajectory/reference_state', self.cb_ref, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/ee_real', self.cb_real, qos_profile)
         self.create_subscription(Float64, '/triago/cbf_val', self.cbf_callback, qos_profile)
@@ -67,7 +68,8 @@ class TriagoExperimentLogger(Node):
             'u_cmd': {j: [] for j in self.all_joints},
             'time_slack': [], 'slack': [],
             'time_cbf': [], 'cbf': [],
-            'time_lag': [], 'lag_cbf': [], 
+            'time_lag_cbf': [], 'lag_cbf': [], 
+            'time_lag_joints': [], 
             'lag_l': {j: [] for j in self.left_joints}, 
             'lag_r': {j: [] for j in self.right_joints},
             'time_traj': [], 
@@ -131,18 +133,20 @@ class TriagoExperimentLogger(Node):
     def cbf_callback(self, msg):
         if self.is_recording: self.data['time_cbf'].append(self.get_time()); self.data['cbf'].append(msg.data)
 
-    def lagrange_callback(self, msg):
+    def lagrange_cbf_callback(self, msg):
         if not self.is_recording: return
-        self.data['time_lag'].append(self.get_time())
-        
-        if len(msg.data) >= 15:
-            self.data['lag_cbf'].append(msg.data[0])
-            for i, j in enumerate(self.left_joints): self.data['lag_l'][j].append(msg.data[1+i])
-            for i, j in enumerate(self.right_joints): self.data['lag_r'][j].append(msg.data[8+i])
-        else:
-            self.data['lag_cbf'].append(np.nan)
-            for i, j in enumerate(self.left_joints): self.data['lag_l'][j].append(msg.data[0+i])
-            for i, j in enumerate(self.right_joints): self.data['lag_r'][j].append(msg.data[7+i])
+        self.data['time_lag_cbf'].append(self.get_time())
+        self.data['lag_cbf'].append(msg.data[0])
+
+    def lagrange_joints_callback(self, msg):
+        if not self.is_recording: return
+        self.data['time_lag_joints'].append(self.get_time())
+        if len(msg.data) >= 21: #7 Head + 7 Left + 7 Right
+            for i, j in enumerate(self.left_joints): 
+                self.data['lag_l'][j].append(msg.data[7+i])
+            for i, j in enumerate(self.right_joints): 
+                self.data['lag_r'][j].append(msg.data[14+i])
+
 
     def freq_qp_callback(self, msg):
         if self.is_recording: self.data['time_freq_qp'].append(self.get_time()); self.data['freq_qp'].append(msg.data)
@@ -232,7 +236,7 @@ class TriagoExperimentLogger(Node):
         axs2[1].axhline(y=0, color='r', linestyle=':')
         axs2[1].set_ylabel('CBF Bounds'); axs2[1].legend(loc='upper right')
         
-        axs2[2].plot(self.data['time_lag'], self.data['lag_cbf'], 'm-', label=r'$\lambda_{CBF}$')
+        axs2[2].plot(self.data['time_lag_cbf'], self.data['lag_cbf'], 'm-', label=r'$\lambda_{CBF}$')
         axs2[2].axhline(y=0, color='r', linestyle=':')  
         axs2[2].set_title('Lagrangian Constraints', fontsize=9, pad=3)
         axs2[2].set_ylabel(r'$\lambda_{CBF}$'); axs2[2].legend(loc='upper right') 
@@ -242,8 +246,8 @@ class TriagoExperimentLogger(Node):
         axs2[4].set_title('Right Arm Box Constraints', fontsize=9, pad=3)
         axs2[4].set_xlabel('Time [s]')
         
-        for i, j in enumerate(self.left_joints): axs2[3].plot(self.data['time_lag'], self.data['lag_l'][j], color=colors[i])
-        for i, j in enumerate(self.right_joints): axs2[4].plot(self.data['time_lag'], self.data['lag_r'][j], color=colors[i])
+        for i, j in enumerate(self.left_joints): axs2[3].plot(self.data['time_lag_joints'], self.data['lag_l'][j], color=colors[i])
+        for i, j in enumerate(self.right_joints): axs2[4].plot(self.data['time_lag_joints'], self.data['lag_r'][j], color=colors[i])
         
         axs2[3].legend(joint_lines, [f'Joint {i+1}' for i in range(7)], loc='center left', bbox_to_anchor=(1, -0.2), fontsize='x-small')
 

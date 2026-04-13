@@ -114,11 +114,11 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
 
     // 4. Setup Robot buffer and wait for TF tree to stabilize
   robot_parts_ = {
-        {"right_arm", "arm_right_", 0.075, true, false, 0.0},
+        {"right_arm", "arm_right_", 0.072, true, false, 0.0},
         {"right_wrist", "wrist_right_", 0.0, false, true, 2.0},
         {"right_gripper", "gripper_right_", 0.0, false, false,0.0},
  
-        {"left_arm", "arm_left_",0.075, true, false, 0.0},
+        {"left_arm", "arm_left_",0.072, true, false, 0.0},
         {"left_wrist", "wrist_left_", 0.0, false,true, 2.0},
         {"left_gripper", "gripper_left_", 0.0, false, false,0.0},
 
@@ -244,7 +244,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     freq_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64>("/triago/freq_cbf", 10);
     std::cout << "[CBFConstructor] Initialized." << "Samples: " << N_  << ", dt: " << dt_ << "s" << std::endl;
 
-    timer_ = this->create_wall_timer(std::chrono::milliseconds(static_cast<int>(dt_*1000)), std::bind(&CBFConstructor::solveHyperplane, this));
+    timer_ = this->create_wall_timer(std::chrono::milliseconds(static_cast<int>(dt_*1000)), std::bind(&CBFConstructor::solveWLS, this));
 }
 
 
@@ -564,7 +564,7 @@ void CBFConstructor::buildAutoCapsules() {
                 pinocchio::FrameIndex body_id = model_.getBodyId(fixed_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
 
-                auto box_shape = std::make_shared<hpp::fcl::Box>(0.27, 0.29, 0.55); //original (0.22, 0.24, 0.45) * scale factor (1.2)
+                auto box_shape = std::make_shared<hpp::fcl::Box>(0.25, 0.27, 0.57); //original (0.22, 0.24, 0.45) * scale factor (1.2)
 
                 pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
                 T_offset.translation() << 0.0, 0.0, 0.28; 
@@ -582,9 +582,11 @@ void CBFConstructor::buildAutoCapsules() {
                 pinocchio::FrameIndex body_id = model_.getBodyId(lift_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
 
-                auto box_shape = std::make_shared<hpp::fcl::Box>(0.39, 0.39, 0.51); //original (0.32, 0.32, 0.42) * scale factor (1.2)
+                // auto box_shape = std::make_shared<hpp::fcl::Box>(0.39, 0.39, 0.51);
+                auto box_shape = std::make_shared<hpp::fcl::Box>(0.39, 0.305, 0.47);
                 pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
-                T_offset.translation() << -0.06, 0.0, 0.42; 
+                // T_offset.translation() << -0.06, 0.0, 0.42; 
+                T_offset.translation() << -0.06, 0.0, 0.38; 
                 
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
                 pinocchio::SE3 T_joint_box = T_world_joint.actInv(data_.oMf[body_id] * T_offset);
@@ -1259,8 +1261,8 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
 
     // Critical state warnings
     if (h_curr < 0) {
-        RCLCPP_ERROR(this->get_logger(), 
-            "CRITICAL: Current State (idx 0) is critical! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", h_curr, closest_geom1_.c_str(),closest_geom2_.c_str());
+        RCLCPP_ERROR(this->get_logger(),
+                     "CRITICAL: Current State (idx 0) is critical! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", h_curr, closest_geom1_.c_str(), closest_geom2_.c_str());
     } else if (h_curr <= 0.02 && min_index == 0) {
         RCLCPP_WARN(this->get_logger(), 
             "Warning: Current State (idx 0) is the local minimizer with h_curr = %.4f.", *h_min_sample);
@@ -1311,15 +1313,26 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // 4. WLS SOLVER & SVD (Optimized: Computed only ONCE)
     // ============================================================================
     Eigen::BDCSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
-    Eigen::VectorXd gradient_h = svd.solve(b);
+    Eigen::VectorXd gradient_h_raw = svd.solve(b);
     const auto& singular_values = svd.singularValues();
-
+    
     if (!gradient_h.allFinite()) {
         RCLCPP_WARN(this->get_logger(), "WLS Gradient contains NaNs! Resetting to zero.");
         gradient_h.setZero();
         solver_converged_ = false;
     } else {
         solver_converged_ = true;
+    }
+
+    for (int i = 0; i < gradient_h.size(); ++i) {
+        if (std::abs(gradient_h(i)) < 0.001) { 
+            gradient_h(i) = 0.0;
+        }
+    }
+
+    double grad_norm = gradient_h.norm();
+    if (grad_norm > 1e-4) {
+        gradient_h = (gradient_h / grad_norm) * 1.0; 
     }
 
     // auto end_time = std::chrono::steady_clock::now();
@@ -1415,25 +1428,24 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // ============================================================================
     // 6. CBF FORMULATION & DUAL-BUFFER CALCULATION
     // ============================================================================
-    double alpha = 0.5; // CBF Class K Gain
-    double safety_margin = 0.02; // Static base margin (2 cm)
+    // double alpha = 0.5; // CBF Class K Gain
+    // double safety_margin = 0.02; // Static base margin (2 cm)
     
     // A. Stochastic Buffer (B_stoc)
     double Z_score = 2.74; // ~99.7% confidence (one-sided)
-    double B_stoc = (Z_score * v_local_arm.norm() / alpha) * std::sqrt(trace_var_ctrl);
+    double B_stoc = (Z_score * v_local_arm.norm() / alpha_) * std::sqrt(trace_var_ctrl);
     if (!std::isfinite(B_stoc) || B_stoc > 0.15) B_stoc = 0.15; // Cap at 15cm
 
     // B. Dynamic Margin (Approach velocity based)
     double h_dot_wls = gradient_h.dot(v_local_arm);
     double approach_velocity = std::max(0.0, -h_dot_wls);
     double k_brake = 0.8; // Lookahead time (seconds)
-    double dynamic_margin = safety_margin + (k_brake * approach_velocity);
+    double dynamic_margin = safety_margin_ + (k_brake * approach_velocity);
 
     // --- EXPERIMENTAL CBF MODES ---
-    // 1 = Static Margin
-    // 2 = Dynamic Margin
-    // 3 = CC-CBF (Average Bias)
-    // 4 = CC-CBF (Worst-Case Bias - Strict Safety)
+    // 1 = Dynamic Margin
+    // 2 = CC-CBF (Average Bias)
+    // 3 = CC-CBF (Worst-Case Bias - Strict Safety)
     int cbf_formulation_mode = 1; // SET THIS TO TEST DIFFERENT MODES
 
     double h_virtual = 0.0;
@@ -1458,7 +1470,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
 
     // Assign final QP bounds: Hb * u <= db
     Hb_result = -gradient_h;
-    db_result = Eigen::VectorXd::Constant(1, alpha * h_virtual);
+    db_result = Eigen::VectorXd::Constant(1, alpha_ * h_virtual);
 
     CBFResult result;
     result.Hb = Hb_result;
@@ -1518,8 +1530,9 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // Logging formatting
     std::stringstream ss;
     ss << "[";
-    for(int k=0; k < std::min((int)Hb_result.size(), 3); k++) ss << Hb_result(k) << " ";
+    ss << std::fixed << std::setprecision(6) << gradient_h.transpose();
     ss << "...]";
+    
 
     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
         "\n--- WLS SOLVER & CBF REPORT [%s] ---\n"
@@ -1529,13 +1542,14 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         // "  Average Bias (mu_geom): %.4f m\n"
         // "  Worst Viol. (B_geom)  : %.4f m\n"
         // "  Stoch. Buffer (B_stoc): %.4f m\n"
+        "  Head of Hb (Gradient)  : %s\n"
         "  Gradient Norm         : %.4f\n"
         "  Condition Number      : %.1f\n"
         "  Effective Samples Size    : %.1f / %d\n"
         "  ESS (Relative)            : %.1f \n "
         "  Elapsed Time          : %.2f ms\n"
         "-----------------------------------------",
-        mode_name.c_str(), h_curr, h_virtual, closest_geom1_.c_str(),closest_geom2_.c_str(), 
+        mode_name.c_str(), h_curr, h_virtual, closest_geom1_.c_str(),closest_geom2_.c_str(), ss.str().c_str(),
         gradient_h.norm(), cond_number, effective_sample_size, N_,
         ess_rel, elapsed_ms
     );
@@ -1557,19 +1571,26 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         freq_cbf_pub_->publish(freq_msg);
     }
 
-    Eigen::VectorXd q_local_;
+    Eigen::VectorXd q_local, v_local;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        q_local_ = current_q_;
+        q_local = current_q_;
+        v_local = current_v_;
+    }
+
+    int n_dof = getConfigSpaceDim();
+    Eigen::VectorXd v_arm_local(n_dof);
+    for (int j = 0; j < n_dof; j++) {
+        v_arm_local[j] = v_local[arms_v_indices_[j]]; 
     }
 
     rclcpp::Time start_time = this->now();
 
     // --- 2. UPDATE KINEMATICS & DISTANCES ---
-    pinocchio::forwardKinematics(model_, data_, q_local_);
+    pinocchio::forwardKinematics(model_, data_, q_local);
     pinocchio::updateFramePlacements(model_, data_);
-    pinocchio::computeJointJacobians(model_, data_, q_local_); 
-    pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local_);
+    pinocchio::computeJointJacobians(model_, data_, q_local); 
+    pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local);
     pinocchio::computeDistances(geom_model_, geom_data_);
 
     auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
@@ -1593,7 +1614,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     };
 
     // --- 3. FILTER ACTIVE PAIRS ---
-    double detection_horizon = 0.15; 
+    double detection_horizon = 0.10; 
     
     struct ActivePair {
         size_t id;
@@ -1634,11 +1655,18 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         }
     }
 
-    if (h_curr_min < 0) {
-        RCLCPP_ERROR(this->get_logger(), "CRITICAL: Robot is in deep collision! h_curr = %.4f", h_curr_min);
+    if(pair_indx_min_ != -1) {
+        p1_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[0];
+        p2_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[1];
+        auto pair = geom_model_.collisionPairs[pair_indx_min_];
+        closest_geom1_ = geom_model_.geometryObjects[pair.first].name;
+        closest_geom2_ = geom_model_.geometryObjects[pair.second].name;
     }
 
-    int n_dof = getConfigSpaceDim();
+    if (h_curr_min < safety_margin_) {
+        RCLCPP_ERROR(this->get_logger(), "CRITICAL: Robot is in deep collision! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", 
+            h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str());
+    }
     int num_constraints = 0;
     CBFResult result;
 
@@ -1646,8 +1674,8 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     std::vector<Eigen::VectorXd> valid_H;
     std::vector<double> valid_d;
     
-    double alpha = 0.5;
-    double safety_margin = 0.04;
+    // double alpha = 0.5;
+    // double safety_margin = 0.02;
 
     for (size_t i = 0; i < active_pairs.size(); ++i) {
         const auto& pair = active_pairs[i];
@@ -1672,8 +1700,29 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
             continue; 
         }
 
+        // =========================================================
+        // NUOVO: CALCOLO DEL MARGINE DINAMICO (Predictive Margin)
+        // =========================================================
+        // 1. Quanto velocemente stiamo andando contro questo specifico ostacolo?
+        double h_dot_i = H_cbf.dot(v_arm_local); 
+        
+        // 2. Se h_dot_i è negativo, stiamo convergendo verso l'ostacolo.
+        double approach_velocity = std::max(0.0, -h_dot_i); 
+        
+        // 3. Orizzonte predittivo (Lookahead time in secondi). 
+        // 0.2 significa "Vedi dove sarà il robot tra 200 millisecondi".
+        double k_brake = 0.8; 
+        
+        // 4. Margine totale = Margine Base (1.5cm) + Spazio di Frenata
+        double dynamic_margin_i = safety_margin_ + (k_brake * approach_velocity);
+        // =========================================================
+
         valid_H.push_back(H_cbf);
-        valid_d.push_back(alpha * (pair.dist - safety_margin));
+        // Usiamo il dynamic_margin_i invece del safety_margin_ fisso
+        valid_d.push_back(alpha_ * (pair.dist - dynamic_margin_i));
+
+        valid_H.push_back(H_cbf);
+        valid_d.push_back(alpha_ * (pair.dist - safety_margin_));
     }
 
     num_constraints = valid_H.size();
@@ -1726,19 +1775,18 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
 
     static int vis_counter = 0;
     if (vis_counter++ % 10 == 0) {
-        publishCollisionMarkers(q_local_);
-        if (!active_pairs.empty()) {
-            publishDistanceMarker(p1_curr_, p2_curr_, h_curr_min);
-        }
+        publishCollisionMarkers(q_local);
+        publishDistanceMarker(p1_curr_, p2_curr_, h_curr_min);
     }
 
     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
         "\n--- HYPERPLANE SOLVER REPORT ---\n"
         "  Active Constraints : %zu\n"
-        "  Min Distance     : %.4f m\n"
+        "  Current Distance : %.4f m\n"
+        "  Closest Pair     : [%s] <--> [%s]\n"
         "  Elapsed Time     : %.4f ms\n"
         "-------------------------",
-        active_pairs.size(), h_curr_min, elapsed_ms);
+        active_pairs.size(), h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str(), elapsed_ms);
 
     return result;
 }
@@ -1927,12 +1975,12 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     }
 
     // 5. Costruzione Vincolo QP Finale
-    double alpha = 0.5;
-    double safety_margin = 0.04;
+    // double alpha = 0.5;
+    // double safety_margin = 0.02;
 
     // Vincolo: H_cbf * u >= -alpha * (h_ks - margin)
     Hb_result = -H_cbf; // Invertiamo per formato <=
-    db_result = Eigen::VectorXd::Constant(1, alpha * (h_ks - safety_margin));
+    db_result = Eigen::VectorXd::Constant(1, alpha_ * (h_ks - safety_margin_));
 
     // Start Clock for Timing
     // auto end_time = std::chrono::steady_clock::now();

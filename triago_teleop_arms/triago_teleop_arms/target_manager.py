@@ -166,9 +166,6 @@ class TargetManager(Node):
             self.pub_gripper_left.publish(msg)
         else:
             self.pub_gripper_right.publish(msg)
-            
-        self.get_logger().info(f"{side.capitalize()} gripper command sent: {action}")
-
 
 def main(args=None):
         rclpy.init(args=args)

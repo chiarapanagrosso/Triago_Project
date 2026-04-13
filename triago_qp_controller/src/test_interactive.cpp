@@ -127,7 +127,7 @@ private:
     std::vector<double> p_start_right_, p_start_left_;
     std::vector<double> p_goal_right_, p_goal_left_;
     rclcpp::Time start_time_;
-    double traj_duration_ = 5.0; // Trajectory duration (in seconds)
+    double traj_duration_ = 10.0; // Trajectory duration (in seconds)
 
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_right_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_left_;
