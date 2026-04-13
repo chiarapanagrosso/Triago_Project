@@ -8,7 +8,6 @@ from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Float64MultiArray
 from sensor_msgs.msg import JointState
-from triago_cbf_msgs.msg import CBFVision  # <-- Added import for Vision CBF
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
@@ -38,8 +37,9 @@ class HeadExperimentLogger(Node):
 
         # 4. Head-Specific Data Subscribers
         # self.create_subscription(Float64MultiArray, '/qp_debug/slack_vision', self.slack_callback, qos_profile)
-        self.create_subscription(CBFVision, '/triago/cbf_vision_constraint', self.vision_cbf_callback, qos_profile) # <-- New Subscriber
-        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_multipliers', self.lagrange_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/qp/cbf_vision_constraint', self.vision_cbf_callback, qos_profile) # <-- New Subscriber
+        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_vision_multipliers', self.lagrange_vision_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/arm_head_joint_space_controller_vel/joint_velocity_cmd', self.cmd_head_callback, qos_profile)
         self.create_subscription(JointState, '/joint_states', self.listener_callback, qos_profile)
 
@@ -53,7 +53,8 @@ class HeadExperimentLogger(Node):
             'u_cmd': {j: [] for j in self.head_joints},
             'time_slack': [], 'slack': {'left': [], 'right': []},
             'time_vis_cbf': [], 'vis_cbf': {'left': [], 'right': []}, # <-- New Buffers
-            'time_lag': [], 'lag_head': {j: [] for j in self.head_joints}
+            'time_lag_vision': [], 'lag_vision': {'left': [], 'right': []},
+            'time_lag_joints': [], 'lag_head': {j: [] for j in self.head_joints}
         }
 
     def get_time(self):
@@ -81,18 +82,22 @@ class HeadExperimentLogger(Node):
         # <-- New callback to track the bounds
         if self.is_recording:
             self.data['time_vis_cbf'].append(self.get_time())
-            self.data['vis_cbf']['left'].append(msg.cbf_value_left)  # <-- Using the CBF value directly for better interpretability
-            self.data['vis_cbf']['right'].append(msg.cbf_value_right)
+            self.data['vis_cbf']['left'].append(msg.data[0])  # <-- Using the CBF value directly for better interpretability
+            self.data['vis_cbf']['right'].append(msg.data[1])
 
-    def lagrange_callback(self, msg): 
-        ''' Foormat of lagrange multipliers message: [lam_cbf, lam_cbf_vision lam_head_j1, lam_head_j2, ..., lam_head_j7] '''
+    def lagrange_joints_callback(self, msg): 
         if not self.is_recording: return
-        self.data['time_lag'].append(self.get_time())
+        self.data['time_lag_joints'].append(self.get_time())
         if len(msg.data) > 7:
-            self.data['lag_vision']['left'].append(msg.data[1])
-            self.data['lag_vision']['right'].append(msg.data[2])
             for i, j in enumerate(self.head_joints): 
-                self.data['lag_head'][j].append(msg.data[2+i])
+                self.data['lag_head'][j].append(msg.data[i])
+
+    def lagrange_vision_callback(self, msg): 
+        if not self.is_recording: return
+        self.data['time_lag_vision'].append(self.get_time())
+        if len(msg.data) > 1:
+            self.data['lag_vision']['left'].append(msg.data[0])
+            self.data['lag_vision']['right'].append(msg.data[1])
 
     def cmd_head_callback(self, msg):
         if not self.is_recording: return
@@ -145,7 +150,7 @@ class HeadExperimentLogger(Node):
         # Top: Vision Lagrangian Multipliers
         for i, label in enumerate(labels):
             if self.data['lag_vision'][label]:
-                axs2[0].plot(self.data['time_lag'], self.data['lag_vision'][label], color=colors[i*4], lw=2, label=label)
+                axs2[0].plot(self.data['time_lag_vision'], self.data['lag_vision'][label], color=colors[i*4], lw=2, label=label)
         axs2[0].set_ylabel('Lagrangian Value ($\lambda$)')
         axs2[0].set_title('Lagrangian Vision Constraint (If > 0, solver is at the boundary of the FOV)')
         axs2[0].legend(loc='center left', bbox_to_anchor=(1, 0.5))
@@ -166,7 +171,7 @@ class HeadExperimentLogger(Node):
         
         for i, j in enumerate(self.head_joints): 
             if self.data['lag_head'][j]:
-                axs2[2].plot(self.data['time_lag'], self.data['lag_head'][j], color=colors[i], label=f'J{i+1}')
+                axs2[2].plot(self.data['time_lag_joints'], self.data['lag_head'][j], color=colors[i], label=f'J{i+1}')
         
         axs2[2].legend(loc='center left', bbox_to_anchor=(1, 0.5))
         for ax in axs2: ax.grid(True)

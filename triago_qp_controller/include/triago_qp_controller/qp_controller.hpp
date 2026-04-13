@@ -62,9 +62,11 @@ namespace triago_qp_controller {
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vision_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr ref_state_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr real_state_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_cbf_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_joints_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_vision_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr freq_qp_pub_;
-
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr vision_cbf_pub_;
 
     rclcpp::TimerBase::SharedPtr timer_;
 
@@ -86,7 +88,7 @@ namespace triago_qp_controller {
     bool cbf_received_ = false;
     bool camera_info_received_ = false;
     int num_constraints_cbf_;
-    const int MAX_CBF_CONSTRAINTS = 20;
+    const int MAX_CBF_CONSTRAINTS = 50;
 
     // Dati CBF Vision
     double a_semiax_, b_semiax_;

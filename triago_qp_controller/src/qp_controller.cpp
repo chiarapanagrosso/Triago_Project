@@ -200,9 +200,12 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/slack", 10);
     ref_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/trajectory/reference_state", 10);
     real_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/ee_real", 10);
-    lagrange_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_multipliers", 10);
+    // lagrange_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_multipliers", 10);
+    lagrange_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_cbf_multipliers", 10);
+    lagrange_joints_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_joints_multipliers", 10);
+    lagrange_vision_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_vision_multipliers", 10);
     freq_qp_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/freq_qp", 10);
-
+    vision_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/cbf_vision_constraint", 10);
     // Loop at 100Hz
     timer_ = this->create_wall_timer(std::chrono::milliseconds(10), std::bind(&QPControllerNode::controlLoop, this));
 }
@@ -235,7 +238,7 @@ void QPControllerNode::initCasadiSolver() {
 
     // 1. Define the maximum conflict angle we want to tolerate before yielding to CBF
     // 90 degrees (M_PI/2) is the least aggressive, closer to 180 is more aggressive
-    double theta_max_rad = 110 * (M_PI / 180.0); //or 120
+    double theta_max_rad = 100 * (M_PI / 180.0); //or 110
 
     // 2. Calculate rho based on the amplification factor [cite: 315]
     double sin_theta = std::sin(theta_max_rad);
@@ -349,8 +352,12 @@ void QPControllerNode::initCasadiSolver() {
     Dict opts;
  
     opts["print_time"] = false;
-    opts["osqp"] = Dict{{"verbose", false}};
-    
+    opts["error_on_fail"] = false;
+    // opts["osqp"] = Dict{{"verbose", false}};
+    opts["osqp"] = Dict{
+        {"verbose", false},         
+    };
+
     solver_ = qpsol("solver", "osqp", qp, opts);
 
     args_["lbg"] = lbg_values;
@@ -393,7 +400,7 @@ void QPControllerNode::controlLoop() {
         freq_qp_pub_->publish(freq_msg);
     }
 
-    if (!state_received_ || !cbf_received_  || !urdf_received_ ) return;
+    if (!solver_initialized_ ||!state_received_ || !cbf_received_  || !urdf_received_ ) return;
     Eigen::VectorXd q_local;
     Eigen::VectorXd v_local;
 
@@ -476,12 +483,8 @@ void QPControllerNode::controlLoop() {
     Eigen::MatrixXd NullSpaceProjector = Eigen::MatrixXd::Identity(n_dof_, n_dof_) - J_pinv * J_tot_;
 
     
-    if(camera_info_received_) {
-
-
-        // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-        //     "[VISION DEBUG] Camera info received. Processing vision constraints. h_left=%.6f, h_right=%.6f",
-        //     h_val_left_, h_val_right_);
+   // if(camera_info_received_) {
+        if(0) {
 
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
@@ -523,18 +526,33 @@ void QPControllerNode::controlLoop() {
     }
 
     Eigen::VectorXd u_ref_null = NullSpaceProjector * (q_neutral_ - q_arms_curr);
-    u_ref_null.head(head_arm_indices_v_.size()).setZero(); // Preferred posture velocity towards central configuration, scaled by gain
+    // u_ref_null.head(head_arm_indices_v_.size()).setZero(); // Preferred posture velocity towards central configuration, scaled by gain
+    // {
+    //     std::lock_guard<std::mutex> lock(state_mutex_); 
+    //     if(target_pose_left_ == pos_left_curr_ && target_pose_right_ == pos_right_curr_) {
+    //         u_ref_null = q_arms_curr; // If both hands are at their targets, just try to maintain current posture
+    //     } else if (target_pose_left_ == pos_left_curr_ ){
+    //         u_ref_null.segment(head_arm_indices_v_.size(), left_arm_indices_v_.size()) = q_arms_curr.segment(head_arm_indices_v_.size(), left_arm_indices_v_.size()); // If only left hand is at target, maintain current posture for left arm, but allow right arm to move freely
+    //     } else if (target_pose_right_ == pos_right_curr_) {
+    //         u_ref_null.tail(right_arm_indices_v_.size()) = q_arms_curr.tail(right_arm_indices_v_.size()); // If only right hand is at target, maintain current posture for right arm, but allow left arm to move freely
+    //     }
+    // }
     {
         std::lock_guard<std::mutex> lock(state_mutex_); 
-        if(target_pose_left_ == pos_left_curr_ && target_pose_right_ == pos_right_curr_) {
+        
+        double err_left = (target_pose_left_ - pos_left_curr_).norm();
+        double err_right = (target_pose_right_ - pos_right_curr_).norm();
+        
+        const double POSTURE_TOLERANCE = 0.005; 
+
+        if (err_left < POSTURE_TOLERANCE && err_right < POSTURE_TOLERANCE) {
             u_ref_null.setZero(); 
-        } else if (target_pose_left_ == pos_left_curr_ ){
+        } else if (err_left < POSTURE_TOLERANCE) {
             u_ref_null.segment(head_arm_indices_v_.size(), left_arm_indices_v_.size()).setZero();
-        } else if (target_pose_right_ == pos_right_curr_) {
+        } else if (err_right < POSTURE_TOLERANCE) {
             u_ref_null.tail(right_arm_indices_v_.size()).setZero();
         }
     }
-
     
     // Prepare Input for CasADi (Parameter Vector 'p')
     std::vector<double> p_values;
@@ -576,7 +594,7 @@ void QPControllerNode::controlLoop() {
     for (int i=0; i<v_des.size(); ++i)
         p_values.push_back(v_des(i)); 
 
-    p_values.push_back(3.0); // Lambda = 1.0
+    p_values.push_back(3.0); // Lambda = 3.0,5.0
 
     // C. Posture Reference
 
@@ -620,11 +638,20 @@ void QPControllerNode::controlLoop() {
         casadi::Dict stats = solver_.stats();
         std::string return_status = stats["return_status"];
 
-        if (return_status != "solved") {
+        if (return_status != "solved" && return_status != "solved inaccurate") {
             RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-                "QP Solver failed! Status: %s", return_status.c_str());
+                "QP Solver failed! Status: %s. EMERGENCY STOP!", return_status.c_str());
+            
+            // FRENATA DI EMERGENZA
+            std_msgs::msg::Float64MultiArray stop_msg_head, stop_msg_left, stop_msg_right;
+            stop_msg_head.data.assign(head_arm_indices_v_.size(), 0.0);
+            stop_msg_left.data.assign(left_arm_indices_v_.size(), 0.0);
+            stop_msg_right.data.assign(right_arm_indices_v_.size(), 0.0);
+            cmd_pub_head->publish(stop_msg_head);
+            cmd_pub_left->publish(stop_msg_left);
+            cmd_pub_right->publish(stop_msg_right);
             return;
-        } 
+        }
         
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
         "QP Solver solved successfully! Status: %s", return_status.c_str());
@@ -803,18 +830,29 @@ void QPControllerNode::controlLoop() {
             // D. Lagrange Multipliers (Dual Variables)
             std::vector<double> lam_g = std::vector<double>(res_["lam_g"]);
             std::vector<double> lam_x = std::vector<double>(res_["lam_x"]);
-            std_msgs::msg::Float64MultiArray lagrange_msg, lagrange_vision_msg;
+            std_msgs::msg::Float64MultiArray lagrange_cbf_msg, lagrange_joints_msg, lagrange_vision_msg;
 
             if (lam_g.size()>1) {
-                lagrange_msg.data.push_back(std::abs(lam_g[0])); // CBF
-                lagrange_msg.data.push_back(std::abs(lam_g[2]));
-                lagrange_msg.data.push_back(std::abs(lam_g[3]));
+                for(int i = 0; i < MAX_CBF_CONSTRAINTS; ++i) {
+                    lagrange_cbf_msg.data.push_back(std::abs(lam_g[i])); // CBF constraints (first rows)
+                }
+                //skip one Lagrangian (CLF)
+                lagrange_vision_msg.data.push_back(std::abs(lam_g[MAX_CBF_CONSTRAINTS + 1])); // Vision Left
+                lagrange_vision_msg.data.push_back(std::abs(lam_g[MAX_CBF_CONSTRAINTS + 2])); // Vision Right
             }
+            lagrange_cbf_pub_->publish(lagrange_cbf_msg);
+            lagrange_vision_pub_->publish(lagrange_vision_msg);
 
             for(int i = 0; i < n_dof_; ++i) {
-                lagrange_msg.data.push_back(std::abs(lam_x[i]));
+                lagrange_joints_msg.data.push_back(std::abs(lam_x[i]));
             }
-            lagrange_pub_->publish(lagrange_msg);
+            lagrange_joints_pub_->publish(lagrange_joints_msg);
+
+            // Vision Cbf Value
+            std_msgs::msg::Float64MultiArray vision_cbf_msg;
+            vision_cbf_msg.data.push_back(h_val_left_);
+            vision_cbf_msg.data.push_back(h_val_right_);
+            vision_cbf_pub_->publish(vision_cbf_msg);
         }
 
     } catch (std::exception& e) {
@@ -950,18 +988,6 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
  
 }
 
-// void QPControllerNode::visionCBFCallback(const triago_cbf_msgs::msg::CBFVision::SharedPtr msg) {
-//     std::lock_guard<std::mutex> lock(state_mutex_);
-
-//     A_cam_left_ = Eigen::Map<const Eigen::Matrix<double, 1, 6>>(msg->a_cbf_left.data());
-//     b_cam_left_ = msg->b_cbf_left;
-    
-//     A_cam_right_ = Eigen::Map<const Eigen::Matrix<double, 1, 6>>(msg->a_cbf_right.data());
-//     b_cam_right_ = msg->b_cbf_right;
-//     vision_frame_id_ = msg->camera_frame;
-    
-//     vision_received_ = true;
-// }
 
 void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
