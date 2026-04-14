@@ -10,7 +10,7 @@ using namespace casadi;
 
 namespace triago_qp_controller {
 
-QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
+QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOptions().append_parameter_override("use_sim_time", true)) {
 
     // 1. Builds Pinocchio Model (URDF path hardcoded for example, use parameter server in production)
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
@@ -200,6 +200,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
 
 
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/slack", 10);
+    slack_vis_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_vision", 10);
     ref_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/trajectory/reference_state", 10);
     real_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/ee_real", 10);
     // lagrange_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_multipliers", 10);
@@ -218,7 +219,8 @@ void QPControllerNode::initCasadiSolver() {
     // Optimization variables: [u (velocity), delta (slack)]
     MX u = MX::sym("u", n_dof_);
     MX delta = MX::sym("delta", n_dof_);
-    MX x_opt = vertcat(u, delta);
+    MX delta_vis = MX::sym("delta_vis", 2); 
+    MX x_opt = vertcat(u, delta, delta_vis); // Full optimization variable vector (for CasADi)
 
     // Parameters (Values that change at each iteration)
     MX H_cbf_sym = MX::sym("H_cbf", MAX_CBF_CONSTRAINTS, n_dof_); // Assume 1 CBF constraint for now
@@ -270,11 +272,14 @@ void QPControllerNode::initCasadiSolver() {
     double weight_posture = 0.1; 
     double weight_vel = 1.0;
     double weight_smooth = 0.1; 
+    double weight_vis_slack = 10000.0;
     
     MX obj = 0.5 * weight_vel * mtimes(u.T(), u)  
            + 0.5 * weight_smooth * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd)) // Smoothness term 
            + 0.5 * weight_posture * mtimes((u - u_posture_ref).T(), (u - u_posture_ref)) 
-           + 0.5 * weight_slack * mtimes(delta.T(), delta);
+           + 0.5 * weight_slack * mtimes(delta.T(), delta)
+           + 0.5 * weight_vis_slack * mtimes(delta_vis.T(), delta_vis); // Slack penalty for vision constraints
+           
 
     // --- 2. Constraints ---
     std::vector<MX> g; // Constraint vector
@@ -304,11 +309,11 @@ void QPControllerNode::initCasadiSolver() {
     ubg_values.push_back(0.0);
 
     //C. Vision CBF Constraints: A_vis * u >= b_vis - slack  =>  -A_vis * u + slack >= -b_vis  =>  -inf <= -A_vis * u + slack + b_vis <= 0
-    g.push_back(-mtimes(A_vis_left_sym, u) + b_vis_left_sym);
+    g.push_back(-mtimes(A_vis_left_sym, u) + b_vis_left_sym - delta_vis(0));
     lbg_values.push_back(-inf);
     ubg_values.push_back(0.0);
 
-    g.push_back(-mtimes(A_vis_right_sym, u) + b_vis_right_sym);
+    g.push_back(-mtimes(A_vis_right_sym, u) + b_vis_right_sym - delta_vis(1));
     lbg_values.push_back(-inf);
     ubg_values.push_back(0.0);
 
@@ -329,6 +334,11 @@ void QPControllerNode::initCasadiSolver() {
     for (int i = 0; i < n_dof_; ++i) {
         lbx_values.push_back(-inf); 
         ubx_values.push_back(inf); 
+    }
+
+    for (int i = 0; i <delta_vis.numel(); ++i) {
+        lbx_values.push_back(0.0); // Slack variables should be non-negative
+        ubx_values.push_back(inf);
     }
 
     // --- 3. QP Solver ---
@@ -485,8 +495,8 @@ void QPControllerNode::controlLoop() {
     Eigen::MatrixXd NullSpaceProjector = Eigen::MatrixXd::Identity(n_dof_, n_dof_) - J_pinv * J_tot_;
 
     
-//    if(camera_info_received_) {
-    if(0){   
+    if(camera_info_received_) {
+   // if(0){   
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
         // 1. Get Head Jacobian
@@ -705,9 +715,13 @@ void QPControllerNode::controlLoop() {
         double current_error_norm = current_error.norm();
         double v_current_norm = v_local.norm();
         Eigen::VectorXd current_slack(n_dof_);
+        Eigen::VectorXd current_delta_vis(2);
         for (int i=0; i<n_dof_; ++i) {
             current_slack(i) = sol[n_dof_+ i];
         }
+        current_delta_vis(0) = sol[2*n_dof_];
+        current_delta_vis(1) = sol[2*n_dof_ + 1]; 
+
         double current_slack_norm = current_slack.norm(); // Extract slack variables norm
         
         // Condition A: Have we reached the target?
@@ -777,8 +791,13 @@ void QPControllerNode::controlLoop() {
         if (loop_count++ % 10 == 0) {
             // A. SLACK variable
             std_msgs::msg::Float64 slack_msg;
+            std_msgs::msg::Float64MultiArray slack_vis_msg;
             slack_msg.data = current_slack_norm; 
             slack_pub_->publish(slack_msg);
+            for(int i=0; i<current_delta_vis.size(); ++i) {
+                slack_vis_msg.data.push_back(current_delta_vis(i));
+            }
+            slack_vis_pub_->publish(slack_vis_msg);
 
             // B. Reference State (Plotter expects: [PosR, VelR, PosL, VelL] - 12 floats)
             // Current Target is static position (Vel=0)
@@ -893,6 +912,7 @@ void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::Sh
        
 
 }
+
 void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id, const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red, Eigen::MatrixXd& A_vis_out, double& b_vis_out) 
 {
     // Relative Transformation
