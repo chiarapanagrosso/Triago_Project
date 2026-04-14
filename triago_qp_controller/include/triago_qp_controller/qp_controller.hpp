@@ -59,7 +59,7 @@ namespace triago_qp_controller {
 
     // Publishers for Live Plotter
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr slack_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vision_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vis_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr ref_state_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr real_state_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_cbf_pub_;
