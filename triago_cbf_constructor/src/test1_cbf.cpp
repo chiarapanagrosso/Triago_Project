@@ -11,7 +11,7 @@ int main(int argc, char** argv) {
     
     // auto cbf_solver = std::make_shared<triago_cbf::CBFConstructor>(0.015, 800);
 
-    auto cbf_solver = std::make_shared<triago_cbf::CBFConstructor>(0.01, 800);
+    auto cbf_solver = std::make_shared<triago_cbf::CBFConstructor>(0.005, 800);
 
     RCLCPP_INFO(cbf_solver->get_logger(), "Starting Running Solve Step...");
 

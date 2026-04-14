@@ -109,7 +109,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         }
         return {safe_min, safe_max};
     };
-
+    
     std::vector<std::string> head_names = {"arm_head_1_joint", "arm_head_2_joint", "arm_head_3_joint", "arm_head_4_joint", "arm_head_5_joint", "arm_head_6_joint", "arm_head_7_joint"};
     for(const auto& name : head_names) {
         if(model_.existJointName(name)) {
@@ -161,8 +161,10 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         }
     }
 
+    n_dof_ = static_cast<int>(head_arm_indices_v_.size() + left_arm_indices_v_.size() + right_arm_indices_v_.size());
+
     // Central Configuration for Posture Reference (can be tuned or made a parameter)
-    q_neutral_.resize(head_arm_indices_v_.size() + left_arm_indices_v_.size() + right_arm_indices_v_.size());
+    q_neutral_.resize(n_dof_);
     for(int i=0; i<q_neutral_.size(); ++i) {
              q_neutral_(i) = (q_min_lims_[i] + q_max_lims_[i]) / 2.0;
          }
@@ -483,9 +485,8 @@ void QPControllerNode::controlLoop() {
     Eigen::MatrixXd NullSpaceProjector = Eigen::MatrixXd::Identity(n_dof_, n_dof_) - J_pinv * J_tot_;
 
     
-   // if(camera_info_received_) {
-        if(0) {
-
+//    if(camera_info_received_) {
+    if(0){   
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
         // 1. Get Head Jacobian
@@ -526,7 +527,7 @@ void QPControllerNode::controlLoop() {
     }
 
     Eigen::VectorXd u_ref_null = NullSpaceProjector * (q_neutral_ - q_arms_curr);
-    // u_ref_null.head(head_arm_indices_v_.size()).setZero(); // Preferred posture velocity towards central configuration, scaled by gain
+    u_ref_null.head(head_arm_indices_v_.size()).setZero(); // Preferred posture velocity towards central configuration, scaled by gain
     // {
     //     std::lock_guard<std::mutex> lock(state_mutex_); 
     //     if(target_pose_left_ == pos_left_curr_ && target_pose_right_ == pos_right_curr_) {
@@ -954,7 +955,6 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (!cbf_received_) {
-            n_dof_ = msg -> n_dof;
             alpha_cbf_ = msg->alpha;
         }
 
@@ -963,11 +963,19 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
         if (num_constraints_cbf_ == 0) {
             Hb_cbf_ = Eigen::MatrixXd::Zero(1, n_dof_);
             db_cbf_ = Eigen::VectorXd::Constant(1, 10.0);
-        } else {
-            // Ricostruzione corretta dalla memoria Row-Major
-            Hb_cbf_ = Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(
-                msg->hb_msg.data(), num_constraints_cbf_, n_dof_);
-            
+            return;
+        } 
+        
+        Eigen::MatrixXd Hb_incoming = Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(
+                msg->hb_msg.data(), num_constraints_cbf_, msg->n_dof);
+        
+        if(msg->n_dof == n_dof_){
+            Hb_cbf_ =  Hb_incoming;
+            db_cbf_ = Eigen::Map<const Eigen::VectorXd>(msg->db_msg.data(), num_constraints_cbf_);
+        } else if (msg->n_dof != n_dof_) {  
+            Hb_cbf_.resize(num_constraints_cbf_, n_dof_);
+            Hb_cbf_.block(0, 0, num_constraints_cbf_, head_arm_indices_v_.size()).setZero();
+            Hb_cbf_.block(0, head_arm_indices_v_.size(), num_constraints_cbf_, msg->n_dof) = Hb_incoming;
             db_cbf_ = Eigen::Map<const Eigen::VectorXd>(msg->db_msg.data(), num_constraints_cbf_);
         }
 

@@ -4,6 +4,7 @@ import os
 from datetime import datetime
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Float64MultiArray, Float64
 from sensor_msgs.msg import JointState
@@ -17,11 +18,11 @@ import numpy as np
 
 class TriagoExperimentLogger(Node):
     def __init__(self):
-        super().__init__('triago_experiment_logger')
+        super().__init__('triago_experiment_logger',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
         
         # 1. Experiment Configuration
-        self.trajectory_duration = 15.0 # [s] Expected minimum jerk duration
-        self.settling_duration = 5.0   # [s] Extra time for residual dynamics analysis
+        self.trajectory_duration = 10.0 # [s] Expected minimum jerk duration
+        self.settling_duration = 0.0   # [s] Extra time for residual dynamics analysis
         self.total_duration = self.trajectory_duration + self.settling_duration
         
         self.left_joints = [f'arm_left_{i}_joint' for i in range(1, 8)]

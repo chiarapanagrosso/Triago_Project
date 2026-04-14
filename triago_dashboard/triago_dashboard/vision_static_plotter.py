@@ -17,7 +17,7 @@ class HeadExperimentLogger(Node):
         super().__init__('head_experiment_logger',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
         
         # 1. Experiment Configuration
-        self.total_duration = 20.0  # [s] Total recording time
+        self.total_duration = 10.0  # [s] Total recording time
         
         # Focus strictly on the Head
         self.head_joints = [f'arm_head_{i}_joint' for i in range(1, 8)]
@@ -177,7 +177,7 @@ class HeadExperimentLogger(Node):
         for ax in axs2: ax.grid(True)
 
         # SAVE TO DISK
-        save_dir = os.path.expanduser('~/ros2_ws/src/triago_dashboard/plot_results_vision')
+        save_dir = os.path.expanduser('~//exchange/ros2_ws/src/triago_dashboard/plot_results_vision')
         os.makedirs(save_dir, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         exp_dir = os.path.join(save_dir, f"head_debug_{timestamp}")
