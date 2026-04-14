@@ -244,7 +244,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     freq_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64>("/triago/freq_cbf", 10);
     std::cout << "[CBFConstructor] Initialized." << "Samples: " << N_  << ", dt: " << dt_ << "s" << std::endl;
 
-    timer_ = this->create_wall_timer(std::chrono::milliseconds(static_cast<int>(dt_*1000)), std::bind(&CBFConstructor::solveWLS, this));
+    timer_ = this->create_wall_timer(std::chrono::milliseconds(static_cast<int>(dt_*1000)), std::bind(&CBFConstructor::solveHyperplane, this));
 }
 
 
@@ -1313,7 +1313,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // 4. WLS SOLVER & SVD (Optimized: Computed only ONCE)
     // ============================================================================
     Eigen::BDCSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
-    Eigen::VectorXd gradient_h_raw = svd.solve(b);
+    Eigen::VectorXd gradient_h = svd.solve(b);
     const auto& singular_values = svd.singularValues();
     
     if (!gradient_h.allFinite()) {
@@ -1335,8 +1335,6 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         gradient_h = (gradient_h / grad_norm) * 1.0; 
     }
 
-    // auto end_time = std::chrono::steady_clock::now();
-    // double elapsed_sec = std::chrono::duration<double>(end_time - start_time).count();
     rclcpp::Time end_time = this->now();
     auto elapsed_ms = (end_time - start_time).seconds() * 1000.0;
 
@@ -1664,7 +1662,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     }
 
     if (h_curr_min < safety_margin_) {
-        RCLCPP_ERROR(this->get_logger(), "CRITICAL: Robot is in deep collision! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", 
+        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,  "CRITICAL: Robot is in deep collision! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", 
             h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str());
     }
     int num_constraints = 0;
@@ -1711,7 +1709,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         
         // 3. Orizzonte predittivo (Lookahead time in secondi). 
         // 0.2 significa "Vedi dove sarà il robot tra 200 millisecondi".
-        double k_brake = 0.8; 
+        double k_brake = 0.5; //0.8
         
         // 4. Margine totale = Margine Base (1.5cm) + Spazio di Frenata
         double dynamic_margin_i = safety_margin_ + (k_brake * approach_velocity);
@@ -1720,7 +1718,6 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         valid_H.push_back(H_cbf);
         // Usiamo il dynamic_margin_i invece del safety_margin_ fisso
         valid_d.push_back(alpha_ * (pair.dist - dynamic_margin_i));
-
         valid_H.push_back(H_cbf);
         valid_d.push_back(alpha_ * (pair.dist - safety_margin_));
     }
@@ -1743,6 +1740,9 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         
     result.Hb = Hb_result;
     result.db = db_result;
+
+    double db_min = db_result.minCoeff();
+
     result.solver_converged = true;
         
 
@@ -1785,8 +1785,9 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         "  Current Distance : %.4f m\n"
         "  Closest Pair     : [%s] <--> [%s]\n"
         "  Elapsed Time     : %.4f ms\n"
+        "  Maximum Demand (d_val) : %.4f \n"
         "-------------------------",
-        active_pairs.size(), h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str(), elapsed_ms);
+        active_pairs.size(), h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str(), elapsed_ms, db_min);
 
     return result;
 }
@@ -1902,10 +1903,10 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
 
         // Se h è anche negativo o molto piccolo, è una situazione critica
     if (h_curr < 0) { // Soglia di avviso (2cm o collisione)
-        RCLCPP_ERROR(this->get_logger(), 
+        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
             "CRITICAL: Current State (idx 0) is critical! h_curr = %.4f. Robot might be already trapped or in deep collision.", h_curr); //what to do in this case? maybe return immediately with a warning flag and skip optimization?
     } else if (h_curr<= 0.02){
-        RCLCPP_WARN(this->get_logger(), 
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
             "Warning: Current State (idx 0) is the local minimizer with h_curr = %.4f.", 
             h_curr);
     }
