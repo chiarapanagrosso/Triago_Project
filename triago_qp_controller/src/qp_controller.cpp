@@ -10,7 +10,7 @@ using namespace casadi;
 
 namespace triago_qp_controller {
 
-QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOptions().append_parameter_override("use_sim_time", true)) {
+QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOptions().append_parameter_override("use_sim_time", true)) { //
 
     // 1. Builds Pinocchio Model (URDF path hardcoded for example, use parameter server in production)
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
@@ -225,9 +225,9 @@ void QPControllerNode::initCasadiSolver() {
     // Parameters (Values that change at each iteration)
     MX H_cbf_sym = MX::sym("H_cbf", MAX_CBF_CONSTRAINTS, n_dof_); // Assume 1 CBF constraint for now
     MX d_cbf_sym = MX::sym("d_cbf", MAX_CBF_CONSTRAINTS);
-    MX J_clf_sym = MX::sym("J_clf", 6, n_dof_); // Translational Jacobian (3xN)
-    MX e_clf_sym = MX::sym("e_clf", 6);         // Position error (Pos_curr - Pos_des)
-    MX v_des_sym = MX::sym("v_des", 6);  
+    MX J_clf_sym = MX::sym("J_clf", 12, n_dof_); // Translational Jacobian (3xN) + Rotational Jacobian (3xN) (for both hands)
+    MX e_clf_sym = MX::sym("e_clf", 12);         // Pose error 
+    MX v_des_sym = MX::sym("v_des", 12);       // Desired end-effector velocity (from CLF formulation)
     MX lambda_clf = MX::sym("lambda", 1);       // CLF gain
     MX u_posture_ref = MX::sym("u_posture", n_dof_); // Preferred posture velocity (e.g. towards central configuration)
     MX u_previous_cmd = MX::sym("u_previous", n_dof_); // Previous velocity command
@@ -381,7 +381,7 @@ void QPControllerNode::initCasadiSolver() {
     // Pre-allocate Eigen memory for Real-Time execution
     J_left_full_.resize(6, model_.nv);
     J_right_full_.resize(6, model_.nv);
-    J_tot_.resize(6, n_dof_);
+    J_tot_.resize(12, n_dof_);
     
     J_head_optical_local_.resize(6, model_.nv);
     J_head_optical_local_red_.resize(6, n_dof_);
@@ -438,34 +438,44 @@ void QPControllerNode::controlLoop() {
     // 2. Calculate Error and Jacobian for CLF 
     pinocchio::FrameIndex ee_left_id = model_.getFrameId("arm_left_tool_link");
     pinocchio::FrameIndex ee_right_id = model_.getFrameId("arm_right_tool_link");
-    Eigen::VectorXd pos_curr(6);
-    Eigen::VectorXd target_pos(6);
-    Eigen::VectorXd v_des(6);
+    Eigen::VectorXd pos_curr(12);  // 6 for left EE + 6 for right EE
+    Eigen::VectorXd target_pos(12);
+    Eigen::VectorXd v_des(12);
     {
         std::lock_guard<std::mutex> lock(state_mutex_); 
         pos_left_curr_ = data_.oMf[ee_left_id].translation();
         pos_right_curr_ = data_.oMf[ee_right_id].translation();
-        pos_curr << pos_left_curr_, pos_right_curr_; //(left + right)
+        R_left_curr_ = data_.oMf[ee_left_id].rotation();
+        R_right_curr_ = data_.oMf[ee_right_id].rotation();
+
+        // Extract RPY from current rotation matrices
+        Eigen::Vector3d rpy_left_curr = R_left_curr_.eulerAngles(0, 1, 2);  // Roll-Pitch-Yaw
+        Eigen::Vector3d rpy_right_curr = R_right_curr_.eulerAngles(0, 1, 2);
+        
+        // Current state: [p_left, rpy_left, p_right, rpy_right]
+        pos_curr << pos_left_curr_, rpy_left_curr, pos_right_curr_, rpy_right_curr;
         
         if (!target_left_received_) {
-            target_pose_left_ = pos_left_curr_; 
-            v_des_left_ = Eigen::Vector3d::Zero();
+            target_pos_left_ << pos_left_curr_, rpy_left_curr;
+            v_des_left_.resize(6);
+            v_des_left_.setZero();
             target_left_received_ = true;
         } 
         
         if (!target_right_received_) {
-            target_pose_right_ = pos_right_curr_; 
-            v_des_right_ = Eigen::Vector3d::Zero();
+            target_pos_right_ << pos_right_curr_, rpy_right_curr;
+            v_des_right_.resize(6);
+            v_des_right_.setZero();
             target_right_received_= true;
         }
         
-        target_pos << target_pose_left_, target_pose_right_;
+        target_pos << target_pos_left_, target_pos_right_;
         v_des << v_des_left_, v_des_right_;
         
 
     }
 
-    Eigen::VectorXd current_error = pos_curr - target_pos; // e = p_des - p_curr
+    Eigen::VectorXd current_error = target_pos - pos_curr; // e = p_des - p_curr (note: swapped order for standard control)
 
     J_left_full_.setZero();
     pinocchio::getFrameJacobian(model_, data_, ee_left_id, pinocchio::LOCAL_WORLD_ALIGNED, J_left_full_); // TODO: pinocchio expects a J that is 6xallDOF not only n_dof that is only arms
@@ -476,27 +486,30 @@ void QPControllerNode::controlLoop() {
     for (size_t i = 0; i < left_arm_indices_v_.size(); ++i) {
         int idx_v = left_arm_indices_v_[i];
             
-            // Top-Left Block: Effect of Left Arm on Left Hand
-            J_tot_.block(0, i + left_col_offset_, 3, 1) = J_left_full_.block(0, idx_v, 3, 1);
+            // // Top-Left Block: Effect of Left Arm on Left Hand
+            // J_tot_.block(0, i + left_col_offset_, 3, 1) = J_left_full_.block(0, idx_v, 3, 1);
             
-            // Bottom-Left Block: Effect of Left Arm on Right Hand (Should be 0, but good to fill)
-            J_tot_.block(3, i + left_col_offset_, 3, 1) = J_right_full_.block(0, idx_v, 3, 1);
+            // // Bottom-Left Block: Effect of Left Arm on Right Hand (Should be 0, but good to fill)
+            // J_tot_.block(3, i + left_col_offset_, 3, 1) = J_right_full_.block(0, idx_v, 3, 1);
+            J_tot_.block(0, i + left_col_offset_, 6, 1) = J_left_full_.col(idx_v);
+            J_tot_.block(6, i + left_col_offset_, 6, 1) = J_right_full_.col(idx_v);
     }
     
     for (size_t i = 0; i < right_arm_indices_v_.size(); ++i) {
         int idx_v = right_arm_indices_v_[i];
-            // Top-Right Block: Effect of Right Arm on Left Hand (Should be 0)
-            J_tot_.block(0, i + right_col_offset_, 3, 1) = J_left_full_.block(0, idx_v, 3, 1);
-            // Bottom-Right Block: Effect of Right Arm on Right Hand
-            J_tot_.block(3, i + right_col_offset_, 3, 1) = J_right_full_.block(0, idx_v, 3, 1);
+            // // Top-Right Block: Effect of Right Arm on Left Hand (Should be 0)
+            // J_tot_.block(0, i + right_col_offset_, 3, 1) = J_left_full_.block(0, idx_v, 3, 1);
+            // // Bottom-Right Block: Effect of Right Arm on Right Hand
+            // J_tot_.block(3, i + right_col_offset_, 3, 1) = J_right_full_.block(0, idx_v, 3, 1);
+            J_tot_.block(0, i + right_col_offset_, 6, 1) = J_left_full_.col(idx_v);
+            J_tot_.block(6, i + right_col_offset_, 6, 1) = J_right_full_.col(idx_v);
     }
 
     Eigen::MatrixXd J_pinv = J_tot_.completeOrthogonalDecomposition().pseudoInverse();
     Eigen::MatrixXd NullSpaceProjector = Eigen::MatrixXd::Identity(n_dof_, n_dof_) - J_pinv * J_tot_;
 
     
-    if(camera_info_received_) {
-   // if(0){   
+    if(camera_info_received_) { 
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
         // 1. Get Head Jacobian
@@ -540,19 +553,19 @@ void QPControllerNode::controlLoop() {
     u_ref_null.head(head_arm_indices_v_.size()).setZero(); // Preferred posture velocity towards central configuration, scaled by gain
     // {
     //     std::lock_guard<std::mutex> lock(state_mutex_); 
-    //     if(target_pose_left_ == pos_left_curr_ && target_pose_right_ == pos_right_curr_) {
+    //     if(target_pos_left_ == pos_left_curr_ && target_pos_right_ == pos_right_curr_) {
     //         u_ref_null = q_arms_curr; // If both hands are at their targets, just try to maintain current posture
-    //     } else if (target_pose_left_ == pos_left_curr_ ){
+    //     } else if (target_pos_left_ == pos_left_curr_ ){
     //         u_ref_null.segment(head_arm_indices_v_.size(), left_arm_indices_v_.size()) = q_arms_curr.segment(head_arm_indices_v_.size(), left_arm_indices_v_.size()); // If only left hand is at target, maintain current posture for left arm, but allow right arm to move freely
-    //     } else if (target_pose_right_ == pos_right_curr_) {
+    //     } else if (target_pos_right_ == pos_right_curr_) {
     //         u_ref_null.tail(right_arm_indices_v_.size()) = q_arms_curr.tail(right_arm_indices_v_.size()); // If only right hand is at target, maintain current posture for right arm, but allow left arm to move freely
     //     }
     // }
     {
         std::lock_guard<std::mutex> lock(state_mutex_); 
-        
-        double err_left = (target_pose_left_ - pos_left_curr_).norm();
-        double err_right = (target_pose_right_ - pos_right_curr_).norm();
+        // Calculate 6D error: position (3D) + orientation (3D RPY)
+        double err_left = (target_pos_left_ - pos_left_curr_).norm();
+        double err_right = (target_pos_right_ - pos_right_curr_).norm();
         
         const double POSTURE_TOLERANCE = 0.005; 
 
@@ -1056,17 +1069,31 @@ void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::Sh
 
 void QPControllerNode::targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    target_pose_right_ << msg->data[0], msg->data[1], msg->data[2];
-    v_des_right_ <<  msg->data[3], msg->data[4], msg->data[5];
-    target_right_received_ = true;
+    if (msg->data.size() >= 12) {
+        target_pos_right_ << msg->data[0], msg->data[1], msg->data[2], 
+        Eigen::AngleAxisd rollAngle(msg->data[3], Eigen::Vector3d::UnitX());
+        Eigen::AngleAxisd pitchAngle(msg->data[4], Eigen::Vector3d::UnitY());
+        Eigen::AngleAxisd yawAngle(msg->data[5], Eigen::Vector3d::UnitZ());
+        target_rot_right_ = (yawAngle * pitchAngle * rollAngle).toRotationMatrix();
+        v_des_right_ << msg->data[6], msg->data[7], msg->data[8]; 
+        w_des_right_ << msg->data[9], msg->data[10], msg->data[11];
+        target_right_received_ = true;
+    }
 }
 
 
 void QPControllerNode::targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    target_pose_left_ << msg->data[0], msg->data[1], msg->data[2];
-    v_des_left_ <<  msg->data[3], msg->data[4], msg->data[5];
-    target_left_received_ = true;
+    if (msg->data.size() >= 12) {
+        target_pos_left_ << msg->data[0], msg->data[1], msg->data[2], 
+        Eigen::AngleAxisd rollAngle(msg->data[3], Eigen::Vector3d::UnitX());
+        Eigen::AngleAxisd pitchAngle(msg->data[4], Eigen::Vector3d::UnitY());
+        Eigen::AngleAxisd yawAngle(msg->data[5], Eigen::Vector3d::UnitZ());
+        target_rot_left_ = (yawAngle * pitchAngle * rollAngle).toRotationMatrix();
+        v_des_left_ << msg->data[6], msg->data[7], msg->data[8]; 
+        w_des_left_ << msg->data[9], msg->data[10], msg->data[11];
+        target_left_received_ = true;
+    }
 }
 
 
