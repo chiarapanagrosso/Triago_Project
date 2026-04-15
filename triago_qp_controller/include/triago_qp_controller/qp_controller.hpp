@@ -106,16 +106,21 @@ namespace triago_qp_controller {
 
     // --- Dati Target (CLF) ---
     // Eigen::VectorXd target_pos_;
-    Eigen::Vector3d target_pose_right_;
-    Eigen::Vector3d target_pose_left_;
-    Eigen::Vector3d v_des_right_;
-    Eigen::Vector3d v_des_left_;
+    Eigen::Vector3d target_pos_right_;  // 3D: [x, y, z] 
+    Eigen::Vector3d target_pos_left_;   // 3D: [x, y, z] 
+    Eigen::Matrix3d target_rot_left_;  // SO(3) from [roll, pitch, yaw]
+    Eigen::Matrix3d target_rot_right_; // SO(3) from [roll, pitch, yaw]
+    Eigen::Vector3d v_des_right_;        // 6D twist: [v_x, v_y, v_z, w_x, w_y, w_z]
+    Eigen::Vector3d v_des_left_;         // 6D twist: [v_x, v_y, v_z, w_x, w_y, w_z]
+    Eigen::Vector3d w_des_left_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d w_des_right_ = Eigen::Vector3d::Zero();
 
     bool target_right_received_ = false;
     bool target_left_received_ = false;
 
     // --- Trajectory Tracking State ---
     Eigen::Vector3d pos_left_curr_, pos_right_curr_;
+    Eigen::Matrix3d R_left_curr_, R_right_curr_;
 
     // --- CasADi Objects ---
     casadi::Function solver_; // L'oggetto solver compilato
