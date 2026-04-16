@@ -13,23 +13,35 @@ class KeyboardStrategy(InputStrategy):
         
         # KEYBOARD BINDINGS FOR LEFT ARM (WASD + QE)
         self.left_bindings = {
-            'q': ( 1.0,  0.0,  0.0), # Front
-            'e': (-1.0,  0.0,  0.0), # Back
-            'a': ( 0.0,  1.0,  0.0), # Left
-            'd': ( 0.0, -1.0,  0.0), # Right
-            'w': ( 0.0,  0.0,  1.0), # Up
-            's': ( 0.0,  0.0, -1.0), # Down
+            'q': ( 1.0,  0.0,  0.0, 0.0, 0.0, 0.0), # Front
+            'e': (-1.0,  0.0,  0.0, 0.0, 0.0, 0.0), # Back
+            'a': ( 0.0,  1.0,  0.0, 0.0, 0.0, 0.0), # Left
+            'd': ( 0.0, -1.0,  0.0, 0.0, 0.0, 0.0), # Right
+            'w': ( 0.0,  0.0,  1.0, 0.0, 0.0, 0.0), # Up
+            's': ( 0.0,  0.0, -1.0, 0.0, 0.0, 0.0), # Down
+            'z': ( 0.0,  0.0,  0.0, 1.0, 0.0, 0.0), # Roll +
+            'c': ( 0.0,  0.0,  0.0,-1.0, 0.0, 0.0), # Roll -
+            'x': ( 0.0,  0.0,  0.0, 0.0, 1.0, 0.0), # Pitch +
+            'v': ( 0.0,  0.0,  0.0, 0.0,-1.0, 0.0), # Pitch -
+            't': ( 0.0,  0.0,  0.0, 0.0, 0.0, 1.0), # Yaw +
+            'g': ( 0.0,  0.0,  0.0, 0.0, 0.0,-1.0), # Yaw -
         }
         
 
         # KEYBOARD BINDINGS FOR RIGHT ARM (Arrows + OL)
         self.right_bindings = {
-            'o': ( 1.0,  0.0,  0.0), # Front
-            'l': (-1.0,  0.0,  0.0), # Back
-            '\x1b[D': ( 0.0,  1.0,  0.0), # Left
-            '\x1b[C': ( 0.0, -1.0,  0.0), # Right
-            '\x1b[A':      ( 0.0,  0.0,  1.0), # Up
-            '\x1b[B':      ( 0.0,  0.0, -1.0), # Down
+            'o': ( 1.0,  0.0,  0.0, 0.0, 0.0, 0.0), # Front
+            'l': (-1.0,  0.0,  0.0, 0.0, 0.0, 0.0), # Back
+            '\x1b[D': ( 0.0,  1.0,  0.0, 0.0, 0.0, 0.0), # Left
+            '\x1b[C': ( 0.0, -1.0,  0.0, 0.0, 0.0, 0.0), # Right
+            '\x1b[A': ( 0.0,  0.0,  1.0, 0.0, 0.0, 0.0), # Up
+            '\x1b[B': ( 0.0,  0.0, -1.0, 0.0, 0.0, 0.0), # Down
+            'u': ( 0.0,  0.0,  0.0, 1.0, 0.0, 0.0), # Roll +
+            'j': ( 0.0,  0.0,  0.0,-1.0, 0.0, 0.0), # Roll -
+            'i': ( 0.0,  0.0,  0.0, 0.0, 1.0, 0.0), # Pitch +
+            'k': ( 0.0,  0.0,  0.0, 0.0,-1.0, 0.0), # Pitch -
+            'y': ( 0.0,  0.0,  0.0, 0.0, 0.0, 1.0), # Yaw +
+            'h': ( 0.0,  0.0,  0.0, 0.0, 0.0,-1.0), # Yaw -
         }
 
         # Init Watchdog Timer to stop robot at button release
@@ -95,13 +107,13 @@ class KeyboardStrategy(InputStrategy):
                 key = key.lower()
             
             if key in self.left_bindings:
-                vx, vy, vz = self.left_bindings[key]
-                self.manager.set_teleop_velocity('left', vx * self.max_vel, vy * self.max_vel, vz * self.max_vel)
+                vx, vy, vz, wx, wy, wz = self.left_bindings[key]
+                self.manager.set_teleop_velocity('left', vx * self.max_vel, vy * self.max_vel, vz * self.max_vel, wx * self.max_vel, wy * self.max_vel, wz * self.max_vel)
                 self.last_key_left = self.manager.get_clock().now() # Reset watchdog
                 
             if key in self.right_bindings:
-                vx, vy, vz = self.right_bindings[key]
-                self.manager.set_teleop_velocity('right', vx * self.max_vel, vy * self.max_vel, vz * self.max_vel)
+                vx, vy, vz, wx, wy, wz = self.right_bindings[key]
+                self.manager.set_teleop_velocity('right', vx * self.max_vel, vy * self.max_vel, vz * self.max_vel, wx * self.max_vel, wy * self.max_vel, wz * self.max_vel)
                 self.last_key_right = self.manager.get_clock().now() # Reset watchdog
             
             # ========================================================

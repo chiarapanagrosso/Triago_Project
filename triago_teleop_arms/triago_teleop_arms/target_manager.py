@@ -25,11 +25,15 @@ class TargetManager(Node):
         # Subscriber for EE Pose
         self.sub_current_poses = self.create_subscription(Float64MultiArray,'/qp_debug/ee_real', self.init_pose_callback, 10)
 
-        # Current State
+        # Current State (Position: 3D, Orientation: 3D (RPY) -> Total 6D)
         self.p_curr_right = None
         self.v_curr_right = None
+        self.rpy_curr_right = None
+        self.w_curr_right = None
         self.p_curr_left = None
         self.v_curr_left = None
+        self.rpy_curr_left = None
+        self.w_curr_left = None
         self.is_initialized = False
 
         # Gripper limits (Standard for Tiago parallel gripper: 0.0 is closed, 0.045 is open)
@@ -41,11 +45,15 @@ class TargetManager(Node):
         self.mode_right = 'TELEOP' 
         self.p_start_right = np.zeros(3)
         self.p_goal_right = np.zeros(3)
+        self.rpy_start_right = np.zeros(3)
+        self.rpy_goal_right = np.zeros(3)
         self.traj_start_time_right = 0.0
         
         self.mode_left = 'TELEOP'
         self.p_start_left = np.zeros(3)
         self.p_goal_left = np.zeros(3)
+        self.rpy_start_left = np.zeros(3)
+        self.rpy_goal_left = np.zeros(3)
         self.traj_start_time_left = 0.0
 
         self.traj_duration = 2.0  
@@ -56,16 +64,21 @@ class TargetManager(Node):
 
     def init_pose_callback(self, msg):
         """
-        Initializes the targets to the exact current position of the end-effectors.
+        Initializes the targets to the exact current position and orientation of the end-effectors.
         This prevents the QP controller from generating huge initial errors.
         """
         if not self.is_initialized:
 
             # Deep copy to prevent memory aliasing (chasing bug)
-            self.p_curr_right = np.array([msg.data[0], msg.data[1],  msg.data[2]])
+            self.p_curr_right = np.array([msg.data[0], msg.data[1], msg.data[2]])
+            self.rpy_curr_right = np.array([msg.data[3], msg.data[4], msg.data[5]])
             self.v_curr_right = np.zeros(3)
-            self.p_curr_left  = np.array([msg.data[6], msg.data[7],  msg.data[8]])
-            self.v_curr_left  = np.zeros(3)
+            self.w_curr_right = np.zeros(3)
+            
+            self.p_curr_left = np.array([msg.data[12], msg.data[13], msg.data[14]])
+            self.rpy_curr_left = np.array([msg.data[15], msg.data[16], msg.data[17]])
+            self.v_curr_left = np.zeros(3)
+            self.w_curr_left = np.zeros(3)
 
             self.is_initialized = True
             self.get_logger().info("Successfully initialized targets to current robot poses!")
@@ -74,25 +87,37 @@ class TargetManager(Node):
         strategy.init_strategy(self)
         self.strategies.append(strategy)
 
-    def set_teleop_velocity(self, arm: str, vx: float, vy: float, vz: float):
+    def set_teleop_velocity(self, arm: str, vx: float, vy: float, vz: float, wx: float = 0.0, wy: float = 0.0, wz: float = 0.0):
         if arm == 'right':
             self.mode_right = 'TELEOP'
             self.v_curr_right = np.array([vx, vy, vz])
+            self.w_curr_right = np.array([wx, wy, wz])
         if arm == 'left':
             self.mode_left = 'TELEOP'
             self.v_curr_left = np.array([vx, vy, vz])
+            self.w_curr_left = np.array([wx, wy, wz])
 
-    def set_goal_pose(self, arm: str, x: float, y: float, z: float):
+    def set_goal_pose(self, arm: str, x: float, y: float, z: float, rpy_r: float = None, rpy_p: float = None, rpy_y: float = None):
         now = time.time()
         if arm == 'right':
             self.mode_right = 'MIN_JERK'
             self.p_start_right = np.copy(self.p_curr_right)
             self.p_goal_right = np.array([x, y, z])
+            self.rpy_start_right = np.copy(self.rpy_curr_right)
+            # if rpy isn't provided, keep the current one
+            self.rpy_goal_right = np.array([rpy_r if rpy_r is not None else self.rpy_curr_right[0],
+                                            rpy_p if rpy_p is not None else self.rpy_curr_right[1],
+                                            rpy_y if rpy_y is not None else self.rpy_curr_right[2]])
             self.traj_start_time_right = now
         if arm == 'left':
             self.mode_left = 'MIN_JERK'
             self.p_start_left = np.copy(self.p_curr_left)
             self.p_goal_left = np.array([x, y, z])
+            self.rpy_start_left = np.copy(self.rpy_curr_left)
+            # if rpy isn't provided, keep the current one
+            self.rpy_goal_left = np.array([rpy_r if rpy_r is not None else self.rpy_curr_left[0],
+                                           rpy_p if rpy_p is not None else self.rpy_curr_left[1],
+                                           rpy_y if rpy_y is not None else self.rpy_curr_left[2]])
             self.traj_start_time_left = now
 
     def compute_min_jerk(self, p0, pf, t, T):
@@ -104,6 +129,40 @@ class TargetManager(Node):
         vel = (pf - p0) / T * (30*tau2 - 60*tau3 + 30*tau4)
         return pos, vel
 
+    def integrate_angular_velocity(self, rpy, w, dt):
+        roll, pitch, yaw = rpy
+        wx, wy, wz = w
+        
+        sr = np.sin(roll)
+        cr = np.cos(roll)
+        tp = np.tan(pitch)
+        cp = np.cos(pitch)
+        
+        if abs(cp) < 1e-4:
+            cp = np.sign(cp) * 1e-4
+            
+        roll_dot  = wx + sr * tp * wy + cr * tp * wz
+        pitch_dot =      cr * wy      - sr * wz
+        yaw_dot   =      (sr / cp) * wy + (cr / cp) * wz
+        
+        return rpy + np.array([roll_dot, pitch_dot, yaw_dot]) * dt
+
+    def euler_to_quaternion(self, rpy):
+        roll, pitch, yaw = rpy
+        cr = np.cos(roll * 0.5)
+        sr = np.sin(roll * 0.5)
+        cp = np.cos(pitch * 0.5)
+        sp = np.sin(pitch * 0.5)
+        cy = np.cos(yaw * 0.5)
+        sy = np.sin(yaw * 0.5)
+
+        w = cr * cp * cy + sr * sp * sy
+        x = sr * cp * cy - cr * sp * sy
+        y = cr * sp * cy + sr * cp * sy
+        z = cr * cp * sy - sr * sp * cy
+
+        return np.array([x, y, z, w])
+
     def control_loop(self):
         if not self.is_initialized:
             return
@@ -112,27 +171,39 @@ class TargetManager(Node):
         # Right Arm Logic
         if self.mode_right == 'TELEOP':
             self.p_curr_right += self.v_curr_right * self.dt
+            self.rpy_curr_right = self.integrate_angular_velocity(self.rpy_curr_right, self.w_curr_right, self.dt)
         elif self.mode_right == 'MIN_JERK':
             t = now - self.traj_start_time_right
             p, v = self.compute_min_jerk(self.p_start_right, self.p_goal_right, t, self.traj_duration)
+            rpy, w = self.compute_min_jerk(self.rpy_start_right, self.rpy_goal_right, t, self.traj_duration)
             self.p_curr_right = p
             self.v_curr_right = v
+            self.rpy_curr_right = rpy
+            self.w_curr_right = w
 
         msg_right = Float64MultiArray()
-        msg_right.data = self.p_curr_right.tolist() + self.v_curr_right.tolist()
+        
+        q_des_r = self.euler_to_quaternion(self.rpy_curr_right)
+        msg_right.data = self.p_curr_right.tolist() + q_des_r.tolist() + self.v_curr_right.tolist() + self.w_curr_right.tolist()
         self.pub_right.publish(msg_right)
 
         # Left Arm Logic
         if self.mode_left == 'TELEOP':
             self.p_curr_left += self.v_curr_left * self.dt
+            self.rpy_curr_left = self.integrate_angular_velocity(self.rpy_curr_left, self.w_curr_left, self.dt)
         elif self.mode_left == 'MIN_JERK':
             t = now - self.traj_start_time_left
             p, v = self.compute_min_jerk(self.p_start_left, self.p_goal_left, t, self.traj_duration)
+            rpy, w = self.compute_min_jerk(self.rpy_start_left, self.rpy_goal_left, t, self.traj_duration)
             self.p_curr_left = p
             self.v_curr_left = v
+            self.rpy_curr_left = rpy
+            self.w_curr_left = w
 
         msg_left = Float64MultiArray()
-        msg_left.data = self.p_curr_left.tolist() + self.v_curr_left.tolist()
+        
+        q_des_l = self.euler_to_quaternion(self.rpy_curr_left)
+        msg_left.data = self.p_curr_left.tolist() + q_des_l.tolist() + self.v_curr_left.tolist() + self.w_curr_left.tolist()
         self.pub_left.publish(msg_left)
 
     def move_gripper(self, side: str, action: str):
