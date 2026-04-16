@@ -11,6 +11,7 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(pinocchio REQUIRED)
 find_package(triago_cbf_msgs REQUIRED)
@@ -50,6 +51,7 @@ ament_target_dependencies(test_interactive
   rclcpp
   geometry_msgs
   std_msgs
+  visualization_msgs
 )
 
 target_link_libraries(test_interactive qp_controller)

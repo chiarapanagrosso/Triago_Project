@@ -4,6 +4,7 @@
 #include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
+#include <pinocchio/spatial/explog.hpp>
 
 using namespace casadi;
 
@@ -107,6 +108,9 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
                     joint_name.c_str(), safe_max, hard_max);
             } else { RCLCPP_INFO(this->get_logger(), " -> %s: Soft Upper Limit %.3f IGNORED (Hard Limit %.3f is more restrictive)", joint_name.c_str(), soft_max, hard_max); }
         }
+        double safety_margin = 0.05; 
+        safe_min += safety_margin;
+        safe_max -= safety_margin;
         return {safe_min, safe_max};
     };
     
@@ -223,10 +227,10 @@ void QPControllerNode::initCasadiSolver() {
     MX x_opt = vertcat(u, delta, delta_vis); // Full optimization variable vector (for CasADi)
 
     // Parameters (Values that change at each iteration)
-    MX H_cbf_sym = MX::sym("H_cbf", MAX_CBF_CONSTRAINTS, n_dof_); // Assume 1 CBF constraint for now
+    MX H_cbf_sym = MX::sym("H_cbf", MAX_CBF_CONSTRAINTS, n_dof_); // CBF constraint matrix
     MX d_cbf_sym = MX::sym("d_cbf", MAX_CBF_CONSTRAINTS);
-    MX J_clf_sym = MX::sym("J_clf", 12, n_dof_); // Translational Jacobian (3xN) + Rotational Jacobian (3xN) (for both hands)
-    MX e_clf_sym = MX::sym("e_clf", 12);         // Pose error 
+    MX J_clf_sym = MX::sym("J_clf", 12, n_dof_); // Full Jacobian: 12 rows (pos_left, rot_left, pos_right, rot_right) x n_dof columns
+    MX e_clf_sym = MX::sym("e_clf", 12);         // Pose error (12D: 3 pos_left, 3 rot_left, 3 pos_right, 3 rot_right) 
     MX v_des_sym = MX::sym("v_des", 12);       // Desired end-effector velocity (from CLF formulation)
     MX lambda_clf = MX::sym("lambda", 1);       // CLF gain
     MX u_posture_ref = MX::sym("u_posture", n_dof_); // Preferred posture velocity (e.g. towards central configuration)
@@ -295,11 +299,19 @@ void QPControllerNode::initCasadiSolver() {
 
     // B. CLF Constraint: V_dot <= -lambda * V + delta
     // V = 0.5 * e^T * e
-    // V_dot = e^T * (J * u - v_des)
-    // Constraint: e^T * (J * u - v_des) - delta <= -lambda * V
-    MX V_val = 0.5 * mtimes(e_clf_sym.T(), e_clf_sym);
-    MX LgV = mtimes(e_clf_sym.T(), J_clf_sym);
-    MX LfV = mtimes(e_clf_sym.T(), -v_des_sym);
+    // V_dot = e^T * (J * u - twist_des)
+    // Constraint: e^T * (J * u - twist_des) - delta <= -lambda * V
+    std::vector<double> w_diag = {1.0, 1.0, 1.0, 0.1, 0.1, 0.1,  // Weight Orientation errors less than position errors
+                                  1.0, 1.0, 1.0, 0.1, 0.1, 0.1}; 
+    MX W_clf = casadi::MX::diag(w_diag);
+    MX V_val = 0.5 * mtimes(e_clf_sym.T(), mtimes(W_clf, e_clf_sym));
+    MX LgV = mtimes(e_clf_sym.T(), mtimes(W_clf, J_clf_sym));
+    MX LfV = mtimes(e_clf_sym.T(), mtimes(W_clf, -v_des_sym));
+
+    // MX V_val = 0.5 * mtimes(e_clf_sym.T(), e_clf_sym);
+    // MX LgV = mtimes(e_clf_sym.T(), J_clf_sym);
+    // MX LfV = mtimes(e_clf_sym.T(), -v_des_sym);
+
     MX a1 = LfV + lambda_clf * V_val;
     MX gamma_f_a1 = if_else(a1 >= 0.0, gamma_param * a1, a1);
     MX clf_constraint = gamma_f_a1 + mtimes(LgV, u) + mtimes(LgV, delta);
@@ -346,7 +358,7 @@ void QPControllerNode::initCasadiSolver() {
                  {"p", vertcat(std::vector<MX>{
                        reshape(H_cbf_sym, MAX_CBF_CONSTRAINTS*n_dof_, 1), 
                        d_cbf_sym, 
-                       reshape(J_clf_sym, 6*n_dof_, 1), 
+                       reshape(J_clf_sym, 12*n_dof_, 1),  // 12 error dimensions x n_dof columns = 12*n_dof elements
                        e_clf_sym, 
                        v_des_sym, 
                        lambda_clf, 
@@ -376,9 +388,7 @@ void QPControllerNode::initCasadiSolver() {
     args_["ubg"] = ubg_values;
 
     args_["lbx"] = lbx_values;
-    args_["ubx"] = ubx_values;
-
-    // Pre-allocate Eigen memory for Real-Time execution
+    args_["ubx"] = ubx_values;    // Pre-allocate Eigen memory for Real-Time execution
     J_left_full_.resize(6, model_.nv);
     J_right_full_.resize(6, model_.nv);
     J_tot_.resize(12, n_dof_);
@@ -436,73 +446,78 @@ void QPControllerNode::controlLoop() {
     pinocchio::computeJointJacobians(model_, data_, q_local);
 
     // 2. Calculate Error and Jacobian for CLF 
-    pinocchio::FrameIndex ee_left_id = model_.getFrameId("arm_left_tool_link");
-    pinocchio::FrameIndex ee_right_id = model_.getFrameId("arm_right_tool_link");
-    Eigen::VectorXd pos_curr(12);  // 6 for left EE + 6 for right EE
-    Eigen::VectorXd target_pos(12);
-    Eigen::VectorXd v_des(12);
+    Eigen::VectorXd pose_curr(12);      // Current pose: [p_left, rpy_left, p_right, rpy_right]
+    Eigen::VectorXd target_pose(12);    // Desired pose: [p_left, rpy_left, p_right, rpy_right]
+    Eigen::VectorXd error_vec(12);      // Error vector: [pos_err_left, rot_err_left, pos_err_right, rot_err_right]
+    Eigen::VectorXd twist_des(12);      // Desired twist: [v_left, w_left, v_right, w_right] (but we use only linear for CLF)
     {
         std::lock_guard<std::mutex> lock(state_mutex_); 
-        pos_left_curr_ = data_.oMf[ee_left_id].translation();
-        pos_right_curr_ = data_.oMf[ee_right_id].translation();
-        R_left_curr_ = data_.oMf[ee_left_id].rotation();
-        R_right_curr_ = data_.oMf[ee_right_id].rotation();
+        pos_left_curr_ = data_.oMf[ee_left_id_].translation();
+        pos_right_curr_ = data_.oMf[ee_right_id_].translation();
+        R_left_curr_ = data_.oMf[ee_left_id_].rotation();
+        R_right_curr_ = data_.oMf[ee_right_id_].rotation();
 
         // Extract RPY from current rotation matrices
-        Eigen::Vector3d rpy_left_curr = R_left_curr_.eulerAngles(0, 1, 2);  // Roll-Pitch-Yaw
-        Eigen::Vector3d rpy_right_curr = R_right_curr_.eulerAngles(0, 1, 2);
+        Eigen::Vector3d ypr_left = R_left_curr_.eulerAngles(2, 1, 0);
+        Eigen::Vector3d rpy_left_curr(ypr_left(2), ypr_left(1), ypr_left(0));
+        Eigen::Vector3d ypr_right = R_right_curr_.eulerAngles(2, 1, 0);
+        Eigen::Vector3d rpy_right_curr(ypr_right(2), ypr_right(1), ypr_right(0));
         
-        // Current state: [p_left, rpy_left, p_right, rpy_right]
-        pos_curr << pos_left_curr_, rpy_left_curr, pos_right_curr_, rpy_right_curr;
+        // Current pose: [p_left, rpy_left, p_right, rpy_right]
+        pose_curr << pos_left_curr_, rpy_left_curr, pos_right_curr_, rpy_right_curr;
         
         if (!target_left_received_) {
-            target_pos_left_ << pos_left_curr_, rpy_left_curr;
-            v_des_left_.resize(6);
+            target_pos_left_ = pos_left_curr_;
+            target_rot_left_ = rpy_left_curr;
+            R_des_left_ = R_left_curr_;
             v_des_left_.setZero();
+            w_des_left_.setZero();
             target_left_received_ = true;
         } 
         
         if (!target_right_received_) {
-            target_pos_right_ << pos_right_curr_, rpy_right_curr;
-            v_des_right_.resize(6);
+            target_pos_right_ = pos_right_curr_;
+            target_rot_right_ = rpy_right_curr;
+            R_des_right_ = R_right_curr_;
             v_des_right_.setZero();
+            w_des_right_.setZero();
             target_right_received_= true;
         }
         
-        target_pos << target_pos_left_, target_pos_right_;
-        v_des << v_des_left_, v_des_right_;
         
+        // Compute and cache errors (used both for CLF and tolerance checks)
+        pos_err_left_ = pos_left_curr_ - target_pos_left_;
+        pos_err_right_ = pos_right_curr_ - target_pos_right_;
+        rot_err_left_ = pinocchio::log3(R_left_curr_ * R_des_left_.transpose());
+        rot_err_right_ = pinocchio::log3(R_right_curr_ * R_des_right_.transpose());
+        // rot_err_left_ = computeOrientationError(R_des_left_, R_left_curr_);
+        // rot_err_right_ = computeOrientationError(R_des_right_, R_right_curr_);
+        
+        // Full 12D error: [pos_err_left, rot_err_left, pos_err_right, rot_err_right]
+        target_pose << target_pos_left_, target_rot_left_, target_pos_right_, target_rot_right_;
+        error_vec << pos_err_left_, rot_err_left_, pos_err_right_, rot_err_right_;
+        twist_des << v_des_left_, w_des_left_, v_des_right_, w_des_right_;
 
     }
 
-    Eigen::VectorXd current_error = target_pos - pos_curr; // e = p_des - p_curr (note: swapped order for standard control)
+    Eigen::VectorXd current_error = error_vec;
 
     J_left_full_.setZero();
-    pinocchio::getFrameJacobian(model_, data_, ee_left_id, pinocchio::LOCAL_WORLD_ALIGNED, J_left_full_); // TODO: pinocchio expects a J that is 6xallDOF not only n_dof that is only arms
+    pinocchio::getFrameJacobian(model_, data_, ee_left_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_left_full_); // TODO: pinocchio expects a J that is 6xallDOF not only n_dof that is only arms
     J_right_full_.setZero(); 
-    pinocchio::getFrameJacobian(model_, data_, ee_right_id, pinocchio::LOCAL_WORLD_ALIGNED, J_right_full_); // TODO: pinocchio expects a J that is 6xallDOF not only n_dof that is only arms
+    pinocchio::getFrameJacobian(model_, data_, ee_right_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_right_full_); // TODO: pinocchio expects a J that is 6xallDOF not only n_dof that is only arms
     J_tot_.setZero();
 
     for (size_t i = 0; i < left_arm_indices_v_.size(); ++i) {
         int idx_v = left_arm_indices_v_[i];
-            
-            // // Top-Left Block: Effect of Left Arm on Left Hand
-            // J_tot_.block(0, i + left_col_offset_, 3, 1) = J_left_full_.block(0, idx_v, 3, 1);
-            
-            // // Bottom-Left Block: Effect of Left Arm on Right Hand (Should be 0, but good to fill)
-            // J_tot_.block(3, i + left_col_offset_, 3, 1) = J_right_full_.block(0, idx_v, 3, 1);
             J_tot_.block(0, i + left_col_offset_, 6, 1) = J_left_full_.col(idx_v);
-            J_tot_.block(6, i + left_col_offset_, 6, 1) = J_right_full_.col(idx_v);
+           // J_tot_.block(6, i + left_col_offset_, 6, 1) = J_right_full_.col(idx_v);
     }
     
     for (size_t i = 0; i < right_arm_indices_v_.size(); ++i) {
         int idx_v = right_arm_indices_v_[i];
-            // // Top-Right Block: Effect of Right Arm on Left Hand (Should be 0)
-            // J_tot_.block(0, i + right_col_offset_, 3, 1) = J_left_full_.block(0, idx_v, 3, 1);
-            // // Bottom-Right Block: Effect of Right Arm on Right Hand
-            // J_tot_.block(3, i + right_col_offset_, 3, 1) = J_right_full_.block(0, idx_v, 3, 1);
-            J_tot_.block(0, i + right_col_offset_, 6, 1) = J_left_full_.col(idx_v);
-            J_tot_.block(6, i + right_col_offset_, 6, 1) = J_right_full_.col(idx_v);
+          // J_tot_.block(0, i + right_col_offset_, 6, 1) = J_left_full_.col(idx_v);
+           J_tot_.block(6, i + right_col_offset_, 6, 1) = J_right_full_.col(idx_v);
     }
 
     Eigen::MatrixXd J_pinv = J_tot_.completeOrthogonalDecomposition().pseudoInverse();
@@ -551,23 +566,18 @@ void QPControllerNode::controlLoop() {
 
     Eigen::VectorXd u_ref_null = NullSpaceProjector * (q_neutral_ - q_arms_curr);
     u_ref_null.head(head_arm_indices_v_.size()).setZero(); // Preferred posture velocity towards central configuration, scaled by gain
-    // {
-    //     std::lock_guard<std::mutex> lock(state_mutex_); 
-    //     if(target_pos_left_ == pos_left_curr_ && target_pos_right_ == pos_right_curr_) {
-    //         u_ref_null = q_arms_curr; // If both hands are at their targets, just try to maintain current posture
-    //     } else if (target_pos_left_ == pos_left_curr_ ){
-    //         u_ref_null.segment(head_arm_indices_v_.size(), left_arm_indices_v_.size()) = q_arms_curr.segment(head_arm_indices_v_.size(), left_arm_indices_v_.size()); // If only left hand is at target, maintain current posture for left arm, but allow right arm to move freely
-    //     } else if (target_pos_right_ == pos_right_curr_) {
-    //         u_ref_null.tail(right_arm_indices_v_.size()) = q_arms_curr.tail(right_arm_indices_v_.size()); // If only right hand is at target, maintain current posture for right arm, but allow left arm to move freely
-    //     }
-    // }
     {
         std::lock_guard<std::mutex> lock(state_mutex_); 
-        // Calculate 6D error: position (3D) + orientation (3D RPY)
-        double err_left = (target_pos_left_ - pos_left_curr_).norm();
-        double err_right = (target_pos_right_ - pos_right_curr_).norm();
+        // Reuse cached errors computed earlier in the loop
+        double err_pos_left = pos_err_left_.norm();
+        double err_pos_right = pos_err_right_.norm();
+        double err_rot_left = rot_err_left_.norm();
+        double err_rot_right = rot_err_right_.norm();
         
-        const double POSTURE_TOLERANCE = 0.005; 
+        double err_left = std::sqrt(err_pos_left * err_pos_left + err_rot_left * err_rot_left);
+        double err_right = std::sqrt(err_pos_right * err_pos_right + err_rot_right * err_rot_right);
+        
+        const double POSTURE_TOLERANCE = 0.05;
 
         if (err_left < POSTURE_TOLERANCE && err_right < POSTURE_TOLERANCE) {
             u_ref_null.setZero(); 
@@ -609,14 +619,14 @@ void QPControllerNode::controlLoop() {
 
     // B. CLF Params (Flattened Jacobian + Error + Lambda)
     for(int c=0; c<n_dof_; ++c) 
-        for(int r=0; r<6; ++r) 
+        for(int r=0; r<12; ++r) 
              p_values.push_back(J_tot_(r, c));
     
     for(int i=0; i<current_error.size(); ++i) 
         p_values.push_back(current_error(i));
 
-    for (int i=0; i<v_des.size(); ++i)
-        p_values.push_back(v_des(i)); 
+    for (int i=0; i<twist_des.size(); ++i)
+        p_values.push_back(twist_des(i)); 
 
     p_values.push_back(3.0); // Lambda = 3.0,5.0
 
@@ -783,21 +793,29 @@ void QPControllerNode::controlLoop() {
             // --- Debug Log Start ---
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
             "\n               QP CONTROLLER DASHBOARD                  \n"
-            "  Current Status: %s\n"
-            "  Target Left:    [%.3f, %.3f, %.3f]\n"
-            "  Pos Left:       [%.3f, %.3f, %.3f]\n"
-            "  Target Right:   [%.3f, %.3f, %.3f]\n"
-            "  Pos Right:      [%.3f, %.3f, %.3f]\n"
+            "  Current Status:      %s\n"
+            "  Target Left:         [%.3f, %.3f, %.3f]\n"
+            "  Pos Left:            [%.3f, %.3f, %.3f]\n"
+            "  Target RPY Left:     [%.3f, %.3f, %.3f]\n"
+            "  RPY Left:            [%.3f, %.3f, %.3f]\n"
+            "  Target Right:        [%.3f, %.3f, %.3f]\n"
+            "  Pos Right:           [%.3f, %.3f, %.3f]\n"
+            "  Target RPY Right:    [%.3f, %.3f, %.3f]\n"
+            "  RPY Right:           [%.3f, %.3f, %.3f]\n"
             "  Error Norm:          %.4f\n"
             "  Slack Norm:          %.4f\n"
             "  Command Norm:        %.4f rad/s\n"
             "  Real Joint Vel Norm: %.4f rad/s\n"  
             "  Solve Time:          %.4f ms\n",
             current_status.c_str(),
-            target_pos(0), target_pos(1), target_pos(2),
-            pos_curr(0), pos_curr(1), pos_curr(2),
-            target_pos(3), target_pos(4), target_pos(5),
-            pos_curr(3), pos_curr(4), pos_curr(5),
+            target_pose(0), target_pose(1), target_pose(2),
+            pose_curr(0), pose_curr(1), pose_curr(2),
+            target_pose(3), target_pose(4), target_pose(5),
+            pose_curr(3), pose_curr(4), pose_curr(5),
+            target_pose(6), target_pose(7), target_pose(8),
+            pose_curr(6), pose_curr(7), pose_curr(8),
+            target_pose(9), target_pose(10), target_pose(11),
+            pose_curr(9), pose_curr(10), pose_curr(11),
             current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
 
         static int loop_count = 0;
@@ -817,47 +835,57 @@ void QPControllerNode::controlLoop() {
             std_msgs::msg::Float64MultiArray ref_msg;
             ref_msg.data.resize(12);
             // Right Pos
-            ref_msg.data[0] = target_pos(3);
-            ref_msg.data[1] = target_pos(4);
-            ref_msg.data[2] = target_pos(5);
+            ref_msg.data[0] = target_pose(6);
+            ref_msg.data[1] = target_pose(7);
+            ref_msg.data[2] = target_pose(8);
             // Right Vel 
-            ref_msg.data[3] = v_des(3); 
-            ref_msg.data[4] = v_des(4); 
-            ref_msg.data[5] = v_des(5);
+            ref_msg.data[3] = twist_des(6); 
+            ref_msg.data[4] = twist_des(7); 
+            ref_msg.data[5] = twist_des(8);
             // Left Pos
-            ref_msg.data[6] = target_pos(0);
-            ref_msg.data[7] = target_pos(1);
-            ref_msg.data[8] = target_pos(2);
+            ref_msg.data[6] = target_pose(0);
+            ref_msg.data[7] = target_pose(1);
+            ref_msg.data[8] = target_pose(2);
             // Left Vel (0)
-            ref_msg.data[9]  =  v_des(0);
-            ref_msg.data[10] =  v_des(1); 
-            ref_msg.data[11] =  v_des(2);
+            ref_msg.data[9]  =  twist_des(0);
+            ref_msg.data[10] =  twist_des(1); 
+            ref_msg.data[11] =  twist_des(2);
             ref_state_pub_->publish(ref_msg);
 
             // C. Real State (Plotter expects: [PosR, VelR, PosL, VelL] - 12 floats)
             // Compute Real Velocity via Jacobian (v_cart = J * v_joint)
             // Note: J_left_full_ is 6xNV. v_local is NV.
-            Eigen::VectorXd vel_left_cart = J_left_full_ * v_local;
-            Eigen::VectorXd vel_right_cart = J_right_full_ * v_local;
+            Eigen::VectorXd twist_left_cart = J_left_full_ * v_local;
+            Eigen::VectorXd twist_right_cart = J_right_full_ * v_local;
 
             std_msgs::msg::Float64MultiArray real_msg;
-            real_msg.data.resize(12);
-            // Right Pos
-            real_msg.data[0] = pos_curr(3);
-            real_msg.data[1] = pos_curr(4);
-            real_msg.data[2] = pos_curr(5);
-            // Right Vel
-            real_msg.data[3] = vel_right_cart(0);
-            real_msg.data[4] = vel_right_cart(1);
-            real_msg.data[5] = vel_right_cart(2);
-            // Left Pos
-            real_msg.data[6] = pos_curr(0);
-            real_msg.data[7] = pos_curr(1);
-            real_msg.data[8] = pos_curr(2);
-            // Left Vel
-            real_msg.data[9] = vel_left_cart(0);
-            real_msg.data[10] = vel_left_cart(1);
-            real_msg.data[11] = vel_left_cart(2);
+            real_msg.data.resize(24);
+            // Right: Pos(3) + RPY(3) + Vel(3) = 9 elements (indices 0-8)
+            real_msg.data[0] = pose_curr(6);      // Right pos_x
+            real_msg.data[1] = pose_curr(7);      // Right pos_y
+            real_msg.data[2] = pose_curr(8);      // Right pos_z
+            real_msg.data[3] = pose_curr(9); // Right roll
+            real_msg.data[4] = pose_curr(10); // Right pitch
+            real_msg.data[5] = pose_curr(11); // Right yaw
+            real_msg.data[6] = twist_right_cart(0); // Right vel_x
+            real_msg.data[7] = twist_right_cart(1); // Right vel_y
+            real_msg.data[8] = twist_right_cart(2); // Right vel_z
+            real_msg.data[9] = twist_right_cart(3);  // Right vel_roll
+            real_msg.data[10] = twist_right_cart(4); // Right vel_pitch
+            real_msg.data[11] = twist_right_cart(5); // Right vel_yaw
+            // Left: Pos(3) + RPY(3) + Vel(3) = 9 elements (indices 9-17)
+            real_msg.data[12] = pose_curr(0);      // Left pos_x
+            real_msg.data[13] = pose_curr(1);     // Left pos_y
+            real_msg.data[14] = pose_curr(2);     // Left pos_z
+            real_msg.data[15] = pose_curr(3);  // Left roll
+            real_msg.data[16] = pose_curr(4);  // Left pitch
+            real_msg.data[17] = pose_curr(5);  // Left yaw
+            real_msg.data[18] = twist_left_cart(0);  // Left vel_x
+            real_msg.data[19] = twist_left_cart(1);  // Left vel_y
+            real_msg.data[20] = twist_left_cart(2);  // Left vel_z
+            real_msg.data[21] = twist_left_cart(3);  // Left vel_roll
+            real_msg.data[22] = twist_left_cart(4);  // Left vel_pitch
+            real_msg.data[23] = twist_left_cart(5);  // Left vel_yaw
             real_state_pub_->publish(real_msg);
 
             // D. Lagrange Multipliers (Dual Variables)
@@ -926,6 +954,38 @@ void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::Sh
 
 }
 
+// ============================================================================
+// Helper Functions - Part of QPControllerNode class
+// ============================================================================
+
+Eigen::Vector3d QPControllerNode::vee(const Eigen::Matrix3d& S) {
+    // Extract vector from skew-symmetric matrix (inverse of skew operation)
+    // For a skew-symmetric matrix S, vee(S) = [S(2,1); S(0,2); S(1,0)]
+    Eigen::Vector3d v;
+    v(0) = S(2, 1);
+    v(1) = S(0, 2);
+    v(2) = S(1, 0);
+    return v;
+}
+
+Eigen::Matrix3d QPControllerNode::skew(const Eigen::Vector3d& v) {
+    // Create skew-symmetric matrix from vector
+    // skew([v1, v2, v3]) = [[0, -v3, v2], [v3, 0, -v1], [-v2, v1, 0]]
+    Eigen::Matrix3d S;
+    S << 0, -v(2), v(1),
+         v(2), 0, -v(0),
+         -v(1), v(0), 0;
+    return S;
+}
+
+Eigen::Vector3d QPControllerNode::computeOrientationError(const Eigen::Matrix3d& R_des, const Eigen::Matrix3d& R_curr) {
+    // Compute orientation error from rotation matrices
+    // e_rot = 1/2 * vee(R_err - R_err^T) where R_err = R_des * R_curr^T
+    Eigen::Matrix3d R_err = R_des * R_curr.transpose();
+    Eigen::Matrix3d skew_err = R_err - R_err.transpose();
+    return 0.5 * vee(skew_err);
+}
+
 void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id, const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red, Eigen::MatrixXd& A_vis_out, double& b_vis_out) 
 {
     // Relative Transformation
@@ -952,12 +1012,6 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
     Eigen::Matrix<double, 2, 6> L_s;
     L_s << -1.0/Z, 0.0,    X/Z,  X*Y,        -(1.0+X*X),  Y,
             0.0,  -1.0/Z,  Y/Z,  1.0+Y*Y,    -X*Y,       -X;
-
-    auto skew = [](const Eigen::Vector3d& v) -> Eigen::Matrix3d {
-        Eigen::Matrix3d S;
-        S << 0, -v(2), v(1), v(2), 0, -v(0), -v(1), v(0), 0;
-        return S;
-    };
 
     Eigen::MatrixXd Gamma = Eigen::MatrixXd::Zero(6, 6);
     Gamma.block<3,3>(0,0) = -Eigen::Matrix3d::Identity();
@@ -1070,13 +1124,13 @@ void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::Sh
 void QPControllerNode::targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (msg->data.size() >= 12) {
-        target_pos_right_ << msg->data[0], msg->data[1], msg->data[2], 
-        Eigen::AngleAxisd rollAngle(msg->data[3], Eigen::Vector3d::UnitX());
-        Eigen::AngleAxisd pitchAngle(msg->data[4], Eigen::Vector3d::UnitY());
-        Eigen::AngleAxisd yawAngle(msg->data[5], Eigen::Vector3d::UnitZ());
-        target_rot_right_ = (yawAngle * pitchAngle * rollAngle).toRotationMatrix();
-        v_des_right_ << msg->data[6], msg->data[7], msg->data[8]; 
-        w_des_right_ << msg->data[9], msg->data[10], msg->data[11];
+        target_pos_right_ << msg->data[0], msg->data[1], msg->data[2];
+        Eigen::Quaterniond q(msg->data[6], msg->data[3], msg->data[4], msg->data[5]); 
+        R_des_right_ = q.toRotationMatrix();
+        Eigen::Vector3d ypr = R_des_right_.eulerAngles(2, 1, 0);
+        target_rot_right_ << ypr(2), ypr(1), ypr(0);
+        v_des_right_ << msg->data[7], msg->data[8], msg->data[9]; 
+        w_des_right_ << msg->data[10], msg->data[11], msg->data[12];
         target_right_received_ = true;
     }
 }
@@ -1085,13 +1139,13 @@ void QPControllerNode::targetRightCallback(const std_msgs::msg::Float64MultiArra
 void QPControllerNode::targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (msg->data.size() >= 12) {
-        target_pos_left_ << msg->data[0], msg->data[1], msg->data[2], 
-        Eigen::AngleAxisd rollAngle(msg->data[3], Eigen::Vector3d::UnitX());
-        Eigen::AngleAxisd pitchAngle(msg->data[4], Eigen::Vector3d::UnitY());
-        Eigen::AngleAxisd yawAngle(msg->data[5], Eigen::Vector3d::UnitZ());
-        target_rot_left_ = (yawAngle * pitchAngle * rollAngle).toRotationMatrix();
-        v_des_left_ << msg->data[6], msg->data[7], msg->data[8]; 
-        w_des_left_ << msg->data[9], msg->data[10], msg->data[11];
+        target_pos_left_ << msg->data[0], msg->data[1], msg->data[2];
+        Eigen::Quaterniond q(msg->data[6], msg->data[3], msg->data[4], msg->data[5]); 
+        R_des_left_ = q.toRotationMatrix();
+        Eigen::Vector3d ypr = R_des_left_.eulerAngles(2, 1, 0);
+        target_rot_left_ << ypr(2), ypr(1), ypr(0);
+        v_des_left_ << msg->data[7], msg->data[8], msg->data[9]; 
+        w_des_left_ << msg->data[10], msg->data[11], msg->data[12];
         target_left_received_ = true;
     }
 }
