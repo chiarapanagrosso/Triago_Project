@@ -8,6 +8,9 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
+#include "triago_qp_msgs/msg/qp_target.hpp" 
+#include "triago_qp_msgs/msg/qp_state.hpp" 
+#include <sensor_msgs/msg/joint_state.hpp>
 
 #include <casadi/casadi.hpp>
 #include <pinocchio/multibody/model.hpp>
@@ -28,8 +31,10 @@ private:
     // ============================================================================
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     void cbfCallback(const triago_cbf_msgs::msg::CBFParams::SharedPtr msg);
-    void targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
-    void targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
+    // void targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
+    // void targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
+    void targetRightCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg);
+    void targetLeftCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg);
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
     void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
 
@@ -55,8 +60,11 @@ private:
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
     rclcpp::Subscription<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_sub_;
-    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_right_;
-    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
+    // rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_right_;
+    // rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
+    rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr target_sub_right_;
+    rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr target_sub_left_;
+
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
     
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left;
@@ -66,8 +74,8 @@ private:
     // Debug/Visualization Publishers
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr slack_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vis_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr ref_state_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr real_state_pub_;
+    rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr ref_state_pub_;
+    rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr real_state_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_cbf_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_joints_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_vision_pub_;
@@ -95,7 +103,7 @@ private:
     double alpha_cbf_ = 0.0;
     bool cbf_received_ = false;
     int num_constraints_cbf_ = 0;
-    static constexpr int MAX_CBF_CONSTRAINTS = 50;
+    static constexpr int MAX_CBF_CONSTRAINTS = 80;
 
     // ============================================================================
     // VISION-BASED CBF CONSTRAINTS
@@ -139,6 +147,11 @@ private:
     casadi::Function solver_;
     std::map<std::string, casadi::DM> args_, res_;
     bool solver_initialized_ = false;
+    std::vector<double> prev_x_opt_;
+    std::vector<double> prev_lam_g_;
+    std::vector<double> prev_lam_x_;
+    
+
 
     // ============================================================================
     // PINOCCHIO FRAME INDICES & JACOBIAN CACHING

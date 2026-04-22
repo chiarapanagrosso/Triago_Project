@@ -39,7 +39,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
 
 
     // --- INJECT CUSTOM OPTICAL FRAME ---
-    std::string camera_link_name = "gripper_head_camera_rgbd_link"; 
+    std::string camera_link_name = "camera_head_camera_rgbd_link"; 
     
     if (model_.existFrame(camera_link_name)) {
         pinocchio::FrameIndex cam_frame_id = model_.getFrameId(camera_link_name);
@@ -175,8 +175,8 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
     
     // Cache Frame IDs
     ee_opt_id_ = model_.getFrameId("camera_optical_frame");
-    ee_left_id_ = model_.getFrameId("arm_left_tool_link");
-    ee_right_id_ = model_.getFrameId("arm_right_tool_link");
+    ee_left_id_ = model_.getFrameId("gripper_left_grasping_link");
+    ee_right_id_ = model_.getFrameId("gripper_right_grasping_link");
 
     // Cache Offsets
     left_col_offset_ = head_arm_indices_v_.size();
@@ -190,12 +190,12 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
         "/triago/cbf_results", 10, std::bind(&QPControllerNode::cbfCallback, this, std::placeholders::_1));
 
     camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-        "/gripper_head_camera_rgbd/color/camera_info", rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
+        "/camera_head_camera_rgbd/color/camera_info", rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
 
-    target_sub_right_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
+    target_sub_right_ = this->create_subscription<triago_qp_msgs::msg::QpTarget>(
         "/qp/target_state/right", 10, std::bind(&QPControllerNode::targetRightCallback, this, std::placeholders::_1));
 
-    target_sub_left_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
+    target_sub_left_ = this->create_subscription<triago_qp_msgs::msg::QpTarget>(
         "/qp/target_state/left", 10, std::bind(&QPControllerNode::targetLeftCallback, this, std::placeholders::_1));
 
     cmd_pub_left = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_left_joint_space_controller_vel/joint_velocity_cmd", 10);
@@ -205,8 +205,8 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
 
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/slack", 10);
     slack_vis_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_vision", 10);
-    ref_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/trajectory/reference_state", 10);
-    real_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/ee_real", 10);
+    ref_state_pub_ = this->create_publisher<triago_qp_msgs::msg::QpState>("/trajectory/reference_state", 10);
+    real_state_pub_ = this->create_publisher<triago_qp_msgs::msg::QpState>("/qp_debug/ee_real", 10);
     // lagrange_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_multipliers", 10);
     lagrange_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_cbf_multipliers", 10);
     lagrange_joints_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_joints_multipliers", 10);
@@ -243,41 +243,45 @@ void QPControllerNode::initCasadiSolver() {
     MX alpha_joints = MX::sym("alpha_joints", 1); // Tuning gain for joint limits
 
 
-
-    // 1. Define the maximum conflict angle we want to tolerate before yielding to CBF
-    // 90 degrees (M_PI/2) is the least aggressive, closer to 180 is more aggressive
-    double theta_max_rad = 100 * (M_PI / 180.0); //or 110
-
-    // 2. Calculate rho based on the amplification factor [cite: 315]
-    double sin_theta = std::sin(theta_max_rad);
-    double rho = 1.0 / (sin_theta * sin_theta);
-
-    // 3. Select a gain margin kappa such that 1 < kappa < rho [cite: 316-317]
-    double desired_kappa = 2.0; 
-        
-    // Guarantee that 1 < kappa < rho
-    double kappa = (desired_kappa < rho) ? desired_kappa : (1.0 + (rho - 1.0) * 0.5);
-
-    // 4. Solve for m and gamma [
-    double weight_slack = (rho - kappa) / (kappa - 1.0);
-    double gamma_param = (rho / weight_slack) + 1.0;
-
-
     // --- 1. Cost Function ---
     // 1. Create a targeted weighting vector for velocities
     std::vector<double> weight_vel_vec(n_dof_, 1.0); // Default all joints (Arms) to 1.0
     for(size_t i = 0; i < head_arm_indices_v_.size(); ++i) {
-        weight_vel_vec[i] = 0.1; // Make the Head joints "cheap" and agile
+        weight_vel_vec[i] = 0.1; // Make the Head joints "cheap" and agile (0.1)
     }
     
     // Convert to a CasADi Dense Matrix (DM)
     casadi::DM W_vel = casadi::DM(weight_vel_vec);
 
-    double weight_posture = 0.1; 
-    double weight_vel = 1.0;
-    double weight_smooth = 0.1; 
-    double weight_vis_slack = 10000.0;
-    
+    double weight_posture = 5.0; // Weight for posture regularization (tuning parameter) old 0.1
+    double weight_vel = 10.0;     //1.0; //try to increase this and see if it smooths more (but too high can cause tracking issues)
+    // Base slack penalty derived from CBF tuning, can be further scaled if needed (NOT WORKING, CAUSES CHATTERING) 
+    double weight_smooth = 2.0; // (100 smoothed but tracking was much worse) old 0.1 
+    double weight_vis_slack = 100.0;
+
+    //     // 1. Define the maximum conflict angle we want to tolerate before yielding to CBF
+    // // 90 degrees (M_PI/2) is the least aggressive, closer to 180 is more aggressive
+    // double theta_max_rad = 100 * (M_PI / 180.0); //or 110
+
+    // // 2. Calculate rho based on the amplification factor [cite: 315]
+    // double sin_theta = std::sin(theta_max_rad);
+    // double rho = 1.0 / (sin_theta * sin_theta);
+
+    // // 3. Select a gain margin kappa such that 1 < kappa < rho [cite: 316-317]
+    // double desired_kappa = 2.0; 
+        
+    // // Guarantee that 1 < kappa < rho
+    // double kappa = (desired_kappa < rho) ? desired_kappa : (1.0 + (rho - 1.0) * 0.5);
+
+    // // 4. Solve for m and gamma [
+    // double weight_slack_base = (rho - kappa) / (kappa - 1.0);
+    // double weight_slack = weight_vel * weight_slack_base; // Scale the slack penalty based on the velocity weight
+    // double gamma_param = (rho / weight_slack) + 1.0; 
+
+    double gamma_param = 2.0; // This is a direct penalty on the CLF constraint violation, higher means more aggressive correction (but can cause chattering if too high)
+    // double weight_slack = weight_vel /(1.0 + gamma_param); // Scale the slack penalty based on the velocity weight and gamma
+    double weight_slack = weight_vel* weight_smooth /(1.0 + gamma_param); 
+
     MX obj = 0.5 * weight_vel * mtimes(u.T(), u)  
            + 0.5 * weight_smooth * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd)) // Smoothness term 
            + 0.5 * weight_posture * mtimes((u - u_posture_ref).T(), (u - u_posture_ref)) 
@@ -377,9 +381,13 @@ void QPControllerNode::initCasadiSolver() {
  
     opts["print_time"] = false;
     opts["error_on_fail"] = false;
-    // opts["osqp"] = Dict{{"verbose", false}};
     opts["osqp"] = Dict{
-        {"verbose", false},         
+        {"verbose", false},   
+        {"eps_abs", 1e-5},      
+        {"eps_rel", 1e-5},      
+        {"max_iter", 4000}, 
+        {"polish", true}, 
+        {"adaptive_rho", true}       
     };
 
     solver_ = qpsol("solver", "osqp", qp, opts);
@@ -524,7 +532,8 @@ void QPControllerNode::controlLoop() {
     Eigen::MatrixXd NullSpaceProjector = Eigen::MatrixXd::Identity(n_dof_, n_dof_) - J_pinv * J_tot_;
 
     
-    if(camera_info_received_) { 
+    // if(camera_info_received_) { 
+    if (0) { // DISABLE VISION CONSTRAINTS TEMPORARILY
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
         // 1. Get Head Jacobian
@@ -659,7 +668,7 @@ void QPControllerNode::controlLoop() {
     for(int i=0; i<n_dof_; ++i) 
         p_values.push_back(q_local[joint_q_indices_[i]]);
 
-    p_values.push_back(5.0); // alpha_joints for joint limit constraints
+    p_values.push_back(0.5); // alpha_joints for joint limit constraints
  
 
     // 4. Solve
@@ -667,12 +676,20 @@ void QPControllerNode::controlLoop() {
         // args_["lbx"] = current_lbx;
         // args_["ubx"] = current_ubx;
         args_["p"] = p_values;
+        if (!prev_x_opt_.empty()) {
+            args_["x0"] = prev_x_opt_;       
+            args_["lam_g0"] = prev_lam_g_;   
+            args_["lam_x0"] = prev_lam_x_;  
+        }
         
         res_ = solver_(args_);
+        prev_x_opt_ = std::vector<double>(res_["x"]);
+        prev_lam_g_ = std::vector<double>(res_["lam_g"]);
+        prev_lam_x_ = std::vector<double>(res_["lam_x"]);
         casadi::Dict stats = solver_.stats();
         std::string return_status = stats["return_status"];
 
-        if (return_status != "solved" && return_status != "solved inaccurate") {
+        if (return_status != "solved" ) { //&& return_status != "solved inaccurate"
             RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
                 "QP Solver failed! Status: %s. EMERGENCY STOP!", return_status.c_str());
             
@@ -695,16 +712,39 @@ void QPControllerNode::controlLoop() {
         Eigen::VectorXd u_cmd(n_dof_);
         for(int i=0; i<n_dof_; ++i) u_cmd(i) = sol[i];
         
-        // Debug: Print head velocities
-        double head_vel_norm = 0.0;
-        for(int i=0; i < (int)head_arm_indices_v_.size(); ++i) {
-            head_vel_norm += u_cmd(i) * u_cmd(i);
+        // ==========================================
+        // TEST MATEMATICO DI SICUREZZA (QP vs TSID)
+        // ==========================================
+        if (num_constraints_cbf_ > 0) {
+            // Estraiamo la parte utile delle matrici CBF correnti
+            int cbf_rows = std::min((int)Hb_cbf_.rows(), MAX_CBF_CONSTRAINTS);
+            Eigen::MatrixXd H_check = Hb_cbf_.topRows(cbf_rows);
+            Eigen::VectorXd d_check = db_cbf_.head(cbf_rows);
+            
+            // Calcoliamo H * u
+            Eigen::VectorXd cbf_evaluation = H_check * u_cmd;
+            
+            bool qp_is_safe = true;
+            for (int i = 0; i < cbf_rows; ++i) {
+                // Se H*u è maggiore di d (con una piccolissima tolleranza numerica)
+                if (cbf_evaluation(i) > d_check(i) + 1e-4) {
+                    qp_is_safe = false;
+                    RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+                        "🚨 QP MATH FAILURE! Constraint %d violated by QP. H*u = %.4f, allowed d = %.4f", 
+                        i, cbf_evaluation(i), d_check(i));
+                }
+            }
+            
+            // if (!qp_is_safe && current_slack_norm > 0.01) {
+            //      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+            //          "⚠️ QP IS CHEATING! Math is 'safe', but it used %.4f slack. It is ignoring safety to track the target.", current_slack_norm);
+            // } else 
+            if (qp_is_safe) {
+                 // Se non vedi errori o warning, e il robot sbatte comunque:
+                RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "✅ QP Math is strictly safe. If collision happens, TSID is the culprit.");
+            }
         }
-        head_vel_norm = std::sqrt(head_vel_norm);
-        
-        // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-        //     "[VISION DEBUG] Head velocity command: [%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f] | Norm=%.6f",
-        //     u_cmd(0), u_cmd(1), u_cmd(2), u_cmd(3), u_cmd(4), u_cmd(5), (n_dof_ > 6 ? u_cmd(6) : 0.0), head_vel_norm);
+        // ==========================================
         
         // 6. Publish Command        
         std_msgs::msg::Float64MultiArray cmd_msg_left;
@@ -830,63 +870,70 @@ void QPControllerNode::controlLoop() {
             }
             slack_vis_pub_->publish(slack_vis_msg);
 
-            // B. Reference State (Plotter expects: [PosR, VelR, PosL, VelL] - 12 floats)
-            // Current Target is static position (Vel=0)
-            std_msgs::msg::Float64MultiArray ref_msg;
-            ref_msg.data.resize(12);
+            // B. Reference State 
+            triago_qp_msgs::msg::QpState ref_msg;
+            ref_msg.header.stamp = this->now();
+            ref_msg.header.frame_id = "base_footprint";
             // Right Pos
-            ref_msg.data[0] = target_pose(6);
-            ref_msg.data[1] = target_pose(7);
-            ref_msg.data[2] = target_pose(8);
+            ref_msg.ee_pose_right.position.x  = target_pose(6);
+            ref_msg.ee_pose_right.position.y  = target_pose(7);
+            ref_msg.ee_pose_right.position.z  = target_pose(8);
             // Right Vel 
-            ref_msg.data[3] = twist_des(6); 
-            ref_msg.data[4] = twist_des(7); 
-            ref_msg.data[5] = twist_des(8);
+            ref_msg.ee_twist_right.linear.x = twist_des(6); 
+            ref_msg.ee_twist_right.linear.y = twist_des(7); 
+            ref_msg.ee_twist_right.linear.z = twist_des(8);
             // Left Pos
-            ref_msg.data[6] = target_pose(0);
-            ref_msg.data[7] = target_pose(1);
-            ref_msg.data[8] = target_pose(2);
+            ref_msg.ee_pose_left.position.x = target_pose(0);
+            ref_msg.ee_pose_left.position.y = target_pose(1);
+            ref_msg.ee_pose_left.position.z = target_pose(2);
             // Left Vel (0)
-            ref_msg.data[9]  =  twist_des(0);
-            ref_msg.data[10] =  twist_des(1); 
-            ref_msg.data[11] =  twist_des(2);
+            ref_msg.ee_twist_left.linear.x = twist_des(0);
+            ref_msg.ee_twist_left.linear.y = twist_des(1);
+            ref_msg.ee_twist_left.linear.z = twist_des(2);
             ref_state_pub_->publish(ref_msg);
+
 
             // C. Real State (Plotter expects: [PosR, VelR, PosL, VelL] - 12 floats)
             // Compute Real Velocity via Jacobian (v_cart = J * v_joint)
             // Note: J_left_full_ is 6xNV. v_local is NV.
             Eigen::VectorXd twist_left_cart = J_left_full_ * v_local;
             Eigen::VectorXd twist_right_cart = J_right_full_ * v_local;
+            Eigen::Quaterniond q_right_curr(R_right_curr_);
+            Eigen::Quaterniond q_left_curr(R_left_curr_);
 
-            std_msgs::msg::Float64MultiArray real_msg;
-            real_msg.data.resize(24);
-            // Right: Pos(3) + RPY(3) + Vel(3) = 9 elements (indices 0-8)
-            real_msg.data[0] = pose_curr(6);      // Right pos_x
-            real_msg.data[1] = pose_curr(7);      // Right pos_y
-            real_msg.data[2] = pose_curr(8);      // Right pos_z
-            real_msg.data[3] = pose_curr(9); // Right roll
-            real_msg.data[4] = pose_curr(10); // Right pitch
-            real_msg.data[5] = pose_curr(11); // Right yaw
-            real_msg.data[6] = twist_right_cart(0); // Right vel_x
-            real_msg.data[7] = twist_right_cart(1); // Right vel_y
-            real_msg.data[8] = twist_right_cart(2); // Right vel_z
-            real_msg.data[9] = twist_right_cart(3);  // Right vel_roll
-            real_msg.data[10] = twist_right_cart(4); // Right vel_pitch
-            real_msg.data[11] = twist_right_cart(5); // Right vel_yaw
-            // Left: Pos(3) + RPY(3) + Vel(3) = 9 elements (indices 9-17)
-            real_msg.data[12] = pose_curr(0);      // Left pos_x
-            real_msg.data[13] = pose_curr(1);     // Left pos_y
-            real_msg.data[14] = pose_curr(2);     // Left pos_z
-            real_msg.data[15] = pose_curr(3);  // Left roll
-            real_msg.data[16] = pose_curr(4);  // Left pitch
-            real_msg.data[17] = pose_curr(5);  // Left yaw
-            real_msg.data[18] = twist_left_cart(0);  // Left vel_x
-            real_msg.data[19] = twist_left_cart(1);  // Left vel_y
-            real_msg.data[20] = twist_left_cart(2);  // Left vel_z
-            real_msg.data[21] = twist_left_cart(3);  // Left vel_roll
-            real_msg.data[22] = twist_left_cart(4);  // Left vel_pitch
-            real_msg.data[23] = twist_left_cart(5);  // Left vel_yaw
-            real_state_pub_->publish(real_msg);
+            triago_qp_msgs::msg::QpState real_msg;
+            real_msg.header.stamp = this->now();
+            real_msg.header.frame_id = "base_footprint";
+
+            real_msg.ee_pose_right.position.x = pose_curr(6);      
+            real_msg.ee_pose_right.position.y = pose_curr(7);      
+            real_msg.ee_pose_right.position.z = pose_curr(8);      
+            real_msg.ee_pose_right.orientation.x = q_right_curr.x();
+            real_msg.ee_pose_right.orientation.y = q_right_curr.y();
+            real_msg.ee_pose_right.orientation.z = q_right_curr.z();
+            real_msg.ee_pose_right.orientation.w = q_right_curr.w();
+            real_msg.ee_twist_right.linear.x = twist_right_cart(0); 
+            real_msg.ee_twist_right.linear.y = twist_right_cart(1); 
+            real_msg.ee_twist_right.linear.z = twist_right_cart(2); 
+            real_msg.ee_twist_right.angular.x = twist_right_cart(3);  
+            real_msg.ee_twist_right.angular.y = twist_right_cart(4); 
+            real_msg.ee_twist_right.angular.z = twist_right_cart(5); 
+
+            real_msg.ee_pose_left.position.x = pose_curr(0);      
+            real_msg.ee_pose_left.position.y = pose_curr(1);     
+            real_msg.ee_pose_left.position.z = pose_curr(2);     
+            real_msg.ee_pose_left.orientation.x = q_left_curr.x();
+            real_msg.ee_pose_left.orientation.y = q_left_curr.y();
+            real_msg.ee_pose_left.orientation.z = q_left_curr.z();
+            real_msg.ee_pose_left.orientation.w = q_left_curr.w();
+            real_msg.ee_twist_left.linear.x = twist_left_cart(0);  
+            real_msg.ee_twist_left.linear.y = twist_left_cart(1);  
+            real_msg.ee_twist_left.linear.z = twist_left_cart(2);  
+            real_msg.ee_twist_left.angular.x = twist_left_cart(3);  
+            real_msg.ee_twist_left.angular.y = twist_left_cart(4);  
+            real_msg.ee_twist_left.angular.z = twist_left_cart(5);  
+            
+            real_state_pub_->publish(real_msg); //can additionall publish head state if needed
 
             // D. Lagrange Multipliers (Dual Variables)
             std::vector<double> lam_g = std::vector<double>(res_["lam_g"]);
@@ -1121,33 +1168,33 @@ void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::Sh
 }
 
 
-void QPControllerNode::targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+void QPControllerNode::targetRightCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (msg->data.size() >= 12) {
-        target_pos_right_ << msg->data[0], msg->data[1], msg->data[2];
-        Eigen::Quaterniond q(msg->data[6], msg->data[3], msg->data[4], msg->data[5]); 
+        target_pos_right_ << msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
+        Eigen::Quaterniond q(msg->pose.orientation.w, msg->pose.orientation.x, 
+                             msg->pose.orientation.y, msg->pose.orientation.z);
+
         R_des_right_ = q.toRotationMatrix();
         Eigen::Vector3d ypr = R_des_right_.eulerAngles(2, 1, 0);
         target_rot_right_ << ypr(2), ypr(1), ypr(0);
-        v_des_right_ << msg->data[7], msg->data[8], msg->data[9]; 
-        w_des_right_ << msg->data[10], msg->data[11], msg->data[12];
+        v_des_right_ << msg->twist.linear.x, msg->twist.linear.y, msg->twist.linear.z;
+        w_des_right_ << msg->twist.angular.x, msg->twist.angular.y, msg->twist.angular.z;
         target_right_received_ = true;
-    }
+    
 }
 
 
-void QPControllerNode::targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+void QPControllerNode::targetLeftCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (msg->data.size() >= 12) {
-        target_pos_left_ << msg->data[0], msg->data[1], msg->data[2];
-        Eigen::Quaterniond q(msg->data[6], msg->data[3], msg->data[4], msg->data[5]); 
+        target_pos_left_ << msg->pose.position.x, msg->pose.position.y, msg->pose.position.z;
+        Eigen::Quaterniond q(msg->pose.orientation.w, msg->pose.orientation.x, 
+                             msg->pose.orientation.y, msg->pose.orientation.z);
         R_des_left_ = q.toRotationMatrix();
         Eigen::Vector3d ypr = R_des_left_.eulerAngles(2, 1, 0);
         target_rot_left_ << ypr(2), ypr(1), ypr(0);
-        v_des_left_ << msg->data[7], msg->data[8], msg->data[9]; 
-        w_des_left_ << msg->data[10], msg->data[11], msg->data[12];
+        v_des_left_ << msg->twist.linear.x, msg->twist.linear.y, msg->twist.linear.z;
+        w_des_left_ << msg->twist.angular.x, msg->twist.angular.y, msg->twist.angular.z;
         target_left_received_ = true;
-    }
 }
 
 

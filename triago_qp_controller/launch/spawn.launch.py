@@ -28,7 +28,7 @@ def generate_launch_description():
         launch_arguments=[
             ('end_effector_left', 'pal-pro-gripper'),
             ('end_effector_right', 'pal-pro-gripper'),
-            ('world_name', custom_worlds_path + '/pick_and_place'),
+            # ('world_name', custom_worlds_path + '/pick_and_place'),
         ]
     )
 

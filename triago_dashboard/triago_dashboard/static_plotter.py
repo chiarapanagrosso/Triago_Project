@@ -6,9 +6,9 @@ import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from triago_qp_msgs.msg import QpState, QpTarget
 from std_msgs.msg import Float64MultiArray, Float64
 from sensor_msgs.msg import JointState
-# from geometry_msgs.msg import PoseStamped
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from mpl_toolkits.mplot3d import Axes3D
@@ -18,11 +18,11 @@ import numpy as np
 
 class TriagoExperimentLogger(Node):
     def __init__(self):
-        super().__init__('triago_experiment_logger',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
+        super().__init__('triago_experiment_logger')
         
         # 1. Experiment Configuration
         self.trajectory_duration = 10.0 # [s] Expected minimum jerk duration
-        self.settling_duration = 0.0   # [s] Extra time for residual dynamics analysis
+        self.settling_duration = 5.0   # [s] Extra time for residual dynamics analysis
         self.total_duration = self.trajectory_duration + self.settling_duration
         
         self.left_joints = [f'arm_left_{i}_joint' for i in range(1, 8)]
@@ -42,15 +42,15 @@ class TriagoExperimentLogger(Node):
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
         
         # 5. Trigger Subscribers
-        self.create_subscription(Float64MultiArray, '/qp/target_state/right', self.trigger_callback, 10)
-        self.create_subscription(Float64MultiArray, '/qp/target_state/left', self.trigger_callback, 10)
+        self.create_subscription(QpTarget, '/qp/target_state/right', self.trigger_callback, 10)
+        self.create_subscription(QpTarget, '/qp/target_state/left', self.trigger_callback, 10)
 
         # 6. Data Subscribers
         self.create_subscription(Float64, '/qp_debug/slack', self.slack_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_cbf_multipliers', self.lagrange_cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
-        self.create_subscription(Float64MultiArray, '/trajectory/reference_state', self.cb_ref, qos_profile)
-        self.create_subscription(Float64MultiArray, '/qp_debug/ee_real', self.cb_real, qos_profile)
+        self.create_subscription(QpState, '/trajectory/reference_state', self.cb_ref, qos_profile)
+        self.create_subscription(QpState, '/qp_debug/ee_real', self.cb_real, qos_profile)
         self.create_subscription(Float64, '/triago/cbf_val', self.cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/arm_left_joint_space_controller_vel/joint_velocity_cmd', self.cmd_left_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/arm_right_joint_space_controller_vel/joint_velocity_cmd', self.cmd_right_callback, qos_profile)
@@ -63,7 +63,9 @@ class TriagoExperimentLogger(Node):
     def reset_buffers(self):
         """Clears all data lists to start a fresh recording."""
         self.data = {
-            'time_joint': [], 
+            # FIX: Independent time arrays for each joint to prevent mismatch crashes
+            'time_joint': {j: [] for j in self.all_joints}, 
+            
             'q': {j: [] for j in self.all_joints}, 
             'dq': {j: [] for j in self.all_joints}, 
             'u_cmd': {j: [] for j in self.all_joints},
@@ -104,29 +106,45 @@ class TriagoExperimentLogger(Node):
         if self.stop_timer:
             self.stop_timer.cancel()
         
-        # Generate, save and show plots. Then shutdown ROS smoothly.
         self.generate_and_save_plots()
         rclpy.shutdown()
 
-    # --- ROS 2 CALLBACKS (Logging strictly if is_recording == True) ---
-    def cb_ref(self, msg):
-        self.latest_ref = np.array(msg.data)
+    # --- ROS 2 CALLBACKS ---
+    def cb_ref(self, msg: QpState):
+        self.latest_ref = msg
 
-    def cb_real(self, msg):
+    def cb_real(self, msg: QpState):
         if not self.is_recording or self.latest_ref is None: return
         t = self.get_time()
-        real = np.array(msg.data); ref = self.latest_ref
+        real = msg
+        ref = self.latest_ref
         
+    # Extract Right Arm Poses and Velocities to Numpy arrays for math ops
+        ref_pos_r = np.array([ref.ee_pose_right.position.x, ref.ee_pose_right.position.y, ref.ee_pose_right.position.z])
+        real_pos_r = np.array([real.ee_pose_right.position.x, real.ee_pose_right.position.y, real.ee_pose_right.position.z])
+        
+        ref_vel_r = np.array([ref.ee_twist_right.linear.x, ref.ee_twist_right.linear.y, ref.ee_twist_right.linear.z])
+        real_vel_r = np.array([real.ee_twist_right.linear.x, real.ee_twist_right.linear.y, real.ee_twist_right.linear.z])
+        
+        # Extract Left Arm Poses and Velocities
+        ref_pos_l = np.array([ref.ee_pose_left.position.x, ref.ee_pose_left.position.y, ref.ee_pose_left.position.z])
+        real_pos_l = np.array([real.ee_pose_left.position.x, real.ee_pose_left.position.y, real.ee_pose_left.position.z])
+        
+        ref_vel_l = np.array([ref.ee_twist_left.linear.x, ref.ee_twist_left.linear.y, ref.ee_twist_left.linear.z])
+        real_vel_l = np.array([real.ee_twist_left.linear.x, real.ee_twist_left.linear.y, real.ee_twist_left.linear.z])
+
         self.data['time_traj'].append(t)
-        # Right Arm
-        self.data['ref_pos_r_x'].append(ref[0]); self.data['ref_pos_r_y'].append(ref[1]); self.data['ref_pos_r_z'].append(ref[2])
-        self.data['real_pos_r_x'].append(real[0]); self.data['real_pos_r_y'].append(real[1]); self.data['real_pos_r_z'].append(real[2])
-        # Left Arm
-        self.data['ref_pos_l_x'].append(ref[6]); self.data['ref_pos_l_y'].append(ref[7]); self.data['ref_pos_l_z'].append(ref[8])
-        self.data['real_pos_l_x'].append(real[6]); self.data['real_pos_l_y'].append(real[7]); self.data['real_pos_l_z'].append(real[8])
-        # Errors
-        self.data['err_pos_r'].append(np.linalg.norm(ref[0:3] - real[0:3])); self.data['err_vel_r'].append(np.linalg.norm(ref[3:6] - real[3:6]))
-        self.data['err_pos_l'].append(np.linalg.norm(ref[6:9] - real[6:9])); self.data['err_vel_l'].append(np.linalg.norm(ref[9:12] - real[9:12]))
+        
+        self.data['ref_pos_r_x'].append(ref_pos_r[0]); self.data['ref_pos_r_y'].append(ref_pos_r[1]); self.data['ref_pos_r_z'].append(ref_pos_r[2])
+        self.data['real_pos_r_x'].append(real_pos_r[0]); self.data['real_pos_r_y'].append(real_pos_r[1]); self.data['real_pos_r_z'].append(real_pos_r[2])
+        
+        self.data['ref_pos_l_x'].append(ref_pos_l[0]); self.data['ref_pos_l_y'].append(ref_pos_l[1]); self.data['ref_pos_l_z'].append(ref_pos_l[2])
+        self.data['real_pos_l_x'].append(real_pos_l[0]); self.data['real_pos_l_y'].append(real_pos_l[1]); self.data['real_pos_l_z'].append(real_pos_l[2])
+        
+        self.data['err_pos_r'].append(np.linalg.norm(ref_pos_r - real_pos_r))
+        self.data['err_vel_r'].append(np.linalg.norm(ref_vel_r - real_vel_r))
+        self.data['err_pos_l'].append(np.linalg.norm(ref_pos_l - real_pos_l))
+        self.data['err_vel_l'].append(np.linalg.norm(ref_vel_l - real_vel_l))
 
     def slack_callback(self, msg):
         if self.is_recording: self.data['time_slack'].append(self.get_time()); self.data['slack'].append(msg.data)
@@ -142,12 +160,11 @@ class TriagoExperimentLogger(Node):
     def lagrange_joints_callback(self, msg):
         if not self.is_recording: return
         self.data['time_lag_joints'].append(self.get_time())
-        if len(msg.data) >= 21: #7 Head + 7 Left + 7 Right
+        if len(msg.data) >= 21: 
             for i, j in enumerate(self.left_joints): 
                 self.data['lag_l'][j].append(msg.data[7+i])
             for i, j in enumerate(self.right_joints): 
                 self.data['lag_r'][j].append(msg.data[14+i])
-
 
     def freq_qp_callback(self, msg):
         if self.is_recording: self.data['time_freq_qp'].append(self.get_time()); self.data['freq_qp'].append(msg.data)
@@ -157,7 +174,6 @@ class TriagoExperimentLogger(Node):
 
     def cmd_left_callback(self, msg):
         if not self.is_recording: return
-        # u_cmd has its own asynchronous reception time, store as tuple (time, value)
         for i, j in enumerate(self.left_joints): self.data['u_cmd'][j].append((self.get_time(), msg.data[i]))
     
     def cmd_right_callback(self, msg):
@@ -167,27 +183,32 @@ class TriagoExperimentLogger(Node):
     def listener_callback(self, msg):
         if not self.is_recording: return
         name_to_idx = {name: i for i, name in enumerate(msg.name)}
-        if not all(j in name_to_idx for j in self.all_joints): return
+        t_curr = self.get_time()
         
-        self.data['time_joint'].append(self.get_time())
-        has_vel = len(msg.velocity) == len(msg.position)
+        # Aggiorna solo i giunti effettivamente presenti nel messaggio ricevuto
         for j in self.all_joints:
-            idx = name_to_idx[j]
-            self.data['q'][j].append(msg.position[idx])
-            self.data['dq'][j].append(msg.velocity[idx] if has_vel else 0.0)
+            if j in name_to_idx:
+                idx = name_to_idx[j]
+                
+                # Lettura diretta
+                pos = msg.position[idx] if idx < len(msg.position) else 0.0
+                vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
+                
+                self.data['time_joint'][j].append(t_curr)
+                self.data['q'][j].append(pos)
+                self.data['dq'][j].append(vel)
 
     # --- PLOTTING AND SAVING LOGIC ---
     def generate_and_save_plots(self):
         colors = plt.cm.jet(np.linspace(0, 1, 7))
         
-        # Helper to unpack u_cmd tuples
         def get_cmd_xy(joint_name):
             if not self.data['u_cmd'][joint_name]: return [], []
             t, y = zip(*self.data['u_cmd'][joint_name])
             return list(t), list(y)
 
         # =======================================================
-        # WINDOW 1: JOINTS (Identical to live plotter)
+        # WINDOW 1: JOINTS
         # =======================================================
         fig1, axs1 = plt.subplots(2, 2, figsize=(12, 8))
         fig1.suptitle('Bimanual State: $q$, $\dot{q}$ and $u_{cmd}$', fontsize=14)
@@ -200,20 +221,24 @@ class TriagoExperimentLogger(Node):
             ax.grid(True)
             ax.set_xlim(0, self.total_duration)
             ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
-        t_j = self.data['time_joint']
+        
+        # Plot left arm joints using independent time buffers
         for i, j in enumerate(self.left_joints):
-            axs1[0, 0].plot(t_j, self.data['q'][j], color=colors[i])
-            axs1[1, 0].plot(t_j, self.data['dq'][j], color=colors[i])
+            # Guard clause to avoid plotting empty arrays
+            if len(self.data['time_joint'][j]) > 0:
+                axs1[0, 0].plot(self.data['time_joint'][j], self.data['q'][j], color=colors[i])
+                axs1[1, 0].plot(self.data['time_joint'][j], self.data['dq'][j], color=colors[i])
             t_c, y_c = get_cmd_xy(j)
             axs1[1, 0].plot(t_c, y_c, color=colors[i], linestyle='--', alpha=0.5, linewidth=2)
             
+        # Plot right arm joints using independent time buffers
         for i, j in enumerate(self.right_joints):
-            axs1[0, 1].plot(t_j, self.data['q'][j], color=colors[i])
-            axs1[1, 1].plot(t_j, self.data['dq'][j], color=colors[i])
+            if len(self.data['time_joint'][j]) > 0:
+                axs1[0, 1].plot(self.data['time_joint'][j], self.data['q'][j], color=colors[i])
+                axs1[1, 1].plot(self.data['time_joint'][j], self.data['dq'][j], color=colors[i])
             t_c, y_c = get_cmd_xy(j)
             axs1[1, 1].plot(t_c, y_c, color=colors[i], linestyle='--', alpha=0.5, linewidth=2)
 
-        # Global Legends for Fig 1
         fig1.subplots_adjust(right=0.85, hspace=0.3)
         joint_lines = [Line2D([0], [0], color=colors[i], lw=2) for i in range(7)]
         fig1.legend(joint_lines, [f'Joint {i+1}' for i in range(7)], loc='center right', title='Joints')
@@ -298,7 +323,6 @@ class TriagoExperimentLogger(Node):
         ax5.plot(self.data['ref_pos_l_x'], self.data['ref_pos_l_y'], self.data['ref_pos_l_z'], 'b--', label='Ref Left', alpha=0.6)
         ax5.plot(self.data['real_pos_l_x'], self.data['real_pos_l_y'], self.data['real_pos_l_z'], 'b-', label='Real Left', linewidth=2)
         
-        # Fixed scaling as requested
         ax5.set_xlim(-1.0, 1.0)
         ax5.set_ylim(-1.0, 1.0)
         ax5.set_zlim(0.0, 1.0)
@@ -311,14 +335,12 @@ class TriagoExperimentLogger(Node):
         save_dir = os.path.expanduser('~//exchange/ros2_ws/src/triago_dashboard/plot_results')
         os.makedirs(save_dir, exist_ok=True)
         
-        # Timestamp guarantees no overwriting
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         exp_dir = os.path.join(save_dir, f"exp_{timestamp}")
         os.makedirs(exp_dir, exist_ok=True)
         
         self.get_logger().info(f'Saving plots to: {exp_dir}')
         
-        # Save as Vectorial Graphics (.pdf)
         fig1.savefig(os.path.join(exp_dir, 'fig1_joints.pdf'), format='pdf', bbox_inches='tight')
         fig2.savefig(os.path.join(exp_dir, 'fig2_safety_lagrange.pdf'), format='pdf', bbox_inches='tight')
         fig3.savefig(os.path.join(exp_dir, 'fig3_task_error.pdf'), format='pdf', bbox_inches='tight')
@@ -326,15 +348,12 @@ class TriagoExperimentLogger(Node):
         fig5.savefig(os.path.join(exp_dir, 'fig5_trajectory_3d.pdf'), format='pdf', bbox_inches='tight')
         
         self.get_logger().info('All plots saved successfully!')
-
-        # Show on screen as final step
         plt.show()
 
 def main(args=None):
     rclpy.init(args=args)
     node = TriagoExperimentLogger()
     try:
-        # Spins the node until rclpy.shutdown() is called inside stop_recording()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass

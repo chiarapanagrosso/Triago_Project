@@ -3,6 +3,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 
 #include <vector>
 #include <chrono>
@@ -10,6 +11,8 @@
 #include <Eigen/Geometry>
 
 // Include the actual controller
+#include "triago_qp_msgs/msg/qp_target.hpp" 
+#include "triago_qp_msgs/msg/qp_state.hpp" 
 #include "triago_qp_controller/qp_controller.hpp"
 
 using namespace std::chrono_literals;
@@ -23,12 +26,12 @@ public:
         this->declare_parameter("right_rpy", std::vector<double>({}));  
         this->declare_parameter("left_rpy", std::vector<double>({}));   
 
-        // Create publishers for the Float64MultiArray topic
-        pub_right_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/target_state/right", 10);
-        pub_left_  = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/target_state/left", 10);
+        // Create publishers for the target topic
+        pub_right_ = this->create_publisher<triago_qp_msgs::msg::QpTarget>("/qp/target_state/right", 10);
+        pub_left_  = this->create_publisher<triago_qp_msgs::msg::QpTarget>("/qp/target_state/left", 10);
 
         // Subscribe to the real feedback to know the robot's initial position
-        sub_ee_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
+        sub_ee_ = this->create_subscription<triago_qp_msgs::msg::QpState>(
             "/qp_debug/ee_real", 10, std::bind(&TargetShooter::eeCallback, this, std::placeholders::_1));
 
         // Marker publishers for RViz
@@ -41,7 +44,7 @@ public:
 
 private:
     // Helper to publish a marker
-    void publishMarker(rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr pub, const std::vector<double>& pos, int id, float r, float g, float b, const std::string& ns) {
+    void publishMarker(rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr pub, const Eigen::Vector3d& pos, int id, float r, float g, float b, const std::string& ns) {
         visualization_msgs::msg::Marker marker;
         marker.header.frame_id = "base_link";
         marker.header.stamp = this->now();
@@ -49,9 +52,9 @@ private:
         marker.id = id;
         marker.type = visualization_msgs::msg::Marker::SPHERE;
         marker.action = visualization_msgs::msg::Marker::ADD;
-        marker.pose.position.x = pos[0];
-        marker.pose.position.y = pos[1];
-        marker.pose.position.z = pos[2];
+        marker.pose.position.x = pos.x();
+        marker.pose.position.y = pos.y();
+        marker.pose.position.z = pos.z();
         marker.pose.orientation.x = 0.0;
         marker.pose.orientation.y = 0.0;
         marker.pose.orientation.z = 0.0;
@@ -66,75 +69,79 @@ private:
         pub->publish(marker);
     }
 
-    void eeCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
-        // Message format: [right_pos(3), right_rpy(3), right_vel(3), left_pos(3), left_rpy(3), left_vel(3)] = 18 elements
-        if (msg->data.size() >= 18) {            
-            if (!initialized_) {
-            // if (!initialized_ && msg->data.size() >= 18) {
-                // Right EE: position at [0-2], RPY at [3-5]
-                p_start_right_ = {msg->data[0], msg->data[1], msg->data[2]};
-                rpy_start_right_ = {msg->data[3], msg->data[4], msg->data[5]};
-                
-                // Left EE: position at [12-14], RPY at [15-17]
-                p_start_left_ = {msg->data[12], msg->data[13], msg->data[14]};
-                rpy_start_left_ = {msg->data[15], msg->data[16], msg->data[17]};
+    void eeCallback(const triago_qp_msgs::msg::QpState::SharedPtr msg) {         
+        if (!initialized_) {
+            // Right EE
+            p_start_right_= Eigen::Vector3d(
+                                    msg->ee_pose_right.position.x, 
+                                    msg->ee_pose_right.position.y, 
+                                    msg->ee_pose_right.position.z
+                                );
+            Eigen::Quaterniond q_r(
+                                    msg->ee_pose_right.orientation.w, 
+                                    msg->ee_pose_right.orientation.x, 
+                                    msg->ee_pose_right.orientation.y, 
+                                    msg->ee_pose_right.orientation.z
+                                );
+            R_start_right_ = q_r.toRotationMatrix();
+            
+            // Left EE
+            p_start_left_ = Eigen::Vector3d(
+                                    msg->ee_pose_left.position.x, 
+                                    msg->ee_pose_left.position.y, 
+                                    msg->ee_pose_left.position.z
+                                );
+            Eigen::Quaterniond q_l(
+                                    msg->ee_pose_left.orientation.w, 
+                                    msg->ee_pose_left.orientation.x, 
+                                    msg->ee_pose_left.orientation.y, 
+                                    msg->ee_pose_left.orientation.z
+                                );
+            R_start_left_ = q_l.toRotationMatrix();
 
-                std::vector<double> param_right_pos, param_left_pos;
-                std::vector<double> param_right_rpy, param_left_rpy;
-                this->get_parameter("right_pos", param_right_pos);
-                this->get_parameter("left_pos", param_left_pos);
-                this->get_parameter("right_rpy", param_right_rpy);
-                this->get_parameter("left_rpy", param_left_rpy);
+            auto p_goal_r = this->get_parameter("right_pos").as_double_array();
+            auto p_goal_l = this->get_parameter("left_pos").as_double_array();
+            auto rpy_goal_r = this->get_parameter("right_rpy").as_double_array();
+            auto rpy_goal_l = this->get_parameter("left_rpy").as_double_array();
 
-                // If the user passed a target position, use it. Otherwise, stay still
-                if (param_right_pos.size() == 3) { 
-                    p_goal_right_ = param_right_pos;
-                    active_right_ = true;
-                }
-                else 
-                    p_goal_right_ = p_start_right_;
-
-                if (param_left_pos.size() == 3) { 
-                    p_goal_left_ = param_left_pos; 
-                    active_left_ = true;
-                }
-                else  
-                    p_goal_left_ = p_start_left_;
-                
-                // Store preferred orientations (RPY) - use defaults if not provided
-                if (param_right_rpy.size() == 3) {
-                    rpy_right_ = param_right_rpy;
-                } else {
-                    rpy_right_ = rpy_start_right_;  // Default: zero RPY
-                }
-
-                if (param_left_rpy.size() == 3) {
-                    rpy_left_ = param_left_rpy;
-                } else {
-                    rpy_left_ = rpy_start_left_;  // Default: zero RPY
-                }
-                
-                if (!active_right_ && !active_left_) {
-                    RCLCPP_INFO(this->get_logger(), "No targets provided. TargetShooter is IDLE. You can use teleop safely.");
-                }
-
-                start_time_ = this->now();
-                initialized_ = true;
+            if (p_goal_r.size() == 3 && rpy_goal_r.size() == 3) {
+                p_goal_right_ = Eigen::Map<Eigen::Vector3d>(p_goal_r.data());
+                R_goal_right_ = rpyToMat(rpy_goal_r);
+                active_right_ = true;
+                RCLCPP_INFO(this->get_logger(), "Right Arm Target Registered.");
+            } else {
+                p_goal_right_ = p_start_right_;
+                R_goal_right_ = R_start_right_;
             }
+
+
+            if (p_goal_l.size() == 3 && rpy_goal_l.size() == 3) {
+                p_goal_left_ = Eigen::Map<Eigen::Vector3d>(p_goal_l.data());
+                R_goal_left_ = rpyToMat(rpy_goal_l);
+                active_left_ = true;
+            } else {                    
+                p_goal_left_ = p_start_left_;
+                R_goal_left_ = R_start_left_;
+            }
+            
+            if (!active_right_ && !active_left_) {
+                RCLCPP_INFO(this->get_logger(), "No targets provided. TargetShooter is IDLE.");
+            }
+
+            start_time_ = this->now();
+            initialized_ = true;
         }
     }
 
-    void computeMinimumJerk(const std::vector<double>& start, const std::vector<double>& goal, 
+    void computeMinimumJerk(const Eigen::Vector3d&start, const Eigen::Vector3d& goal, 
                             double t, double T,
-                            std::vector<double>& p_out, std::vector<double>& v_out) {
-        p_out.resize(3); 
-        v_out.assign(3, 0.0); // Default velocity set to 0
+                            Eigen::Vector3d& p_out, Eigen::Vector3d& v_out) {
 
         if (t <= 0.0) {
             p_out = start;
         } else if (t >= T) {
             p_out = goal;
-            
+            v_out = Eigen::Vector3d::Zero();
         } else {
             double tau = t / T;
             double tau2 = tau * tau;
@@ -142,44 +149,28 @@ private:
             double tau4 = tau3 * tau;
             double tau5 = tau4 * tau;
 
-            for (int i = 0; i < 3; ++i) {
-                // p(t) = p0 + (pf - p0) * (10*t^3 - 15*t^4 + 6*t^5)
-                p_out[i] = start[i] + (goal[i] - start[i]) * (10 * tau3 - 15 * tau4 + 6 * tau5);
-                // v(t) = (pf - p0)/T * (30*t^2 - 60*t^3 + 30*t^4)
-                v_out[i] = (goal[i] - start[i]) / T * (30 * tau2 - 60 * tau3 + 30 * tau4);
-            }
+            double s = 10.0 * tau3 - 15.0 * tau4 + 6.0 * tau5;
+            double s_dot = (30.0 * tau2 - 60.0 * tau3 + 30.0 * tau4) / T;
+
+            p_out = start + s * (goal - start);
+            v_out = s_dot * (goal - start);
         }
     }
 
-// Algoritmo di Siciliano (Equivalent Angle-Axis) per traiettorie di orientamento
-    void computeOrientationTrajectory(const std::vector<double>& start_rpy, const std::vector<double>& goal_rpy, 
-                                      double t, double T, std::vector<double>& quat_out, std::vector<double>& w_out) {
-        quat_out.resize(4);
-        w_out.assign(3, 0.0);
 
-        // Helper: Convertiamo gli RPY iniziali/finali in Matrici di Rotazione
-        auto rpyToMat = [](const std::vector<double>& rpy) {
-            Eigen::AngleAxisd roll(rpy[0], Eigen::Vector3d::UnitX());
-            Eigen::AngleAxisd pitch(rpy[1], Eigen::Vector3d::UnitY());
-            Eigen::AngleAxisd yaw(rpy[2], Eigen::Vector3d::UnitZ());
-            return (yaw * pitch * roll).toRotationMatrix();
-        };
-
-        Eigen::Matrix3d R_start = rpyToMat(start_rpy);
-        Eigen::Matrix3d R_goal = rpyToMat(goal_rpy);
+    void computeOrientationTrajectory(const Eigen::Matrix3d& R_start, const Eigen::Matrix3d& R_goal, 
+                                        double t, double T, Eigen::Quaterniond&quat_out, Eigen::Vector3d& w_out) {
 
         if (t <= 0.0) {
-            Eigen::Quaterniond q(R_start);
-            quat_out = {q.x(), q.y(), q.z(), q.w()};
+            quat_out= Eigen::Quaterniond(R_start);
             return;
         }
         if (t >= T) {
-            Eigen::Quaterniond q(R_goal);
-            quat_out = {q.x(), q.y(), q.z(), q.w()};
+            quat_out = Eigen::Quaterniond(R_goal);
+            w_out = Eigen::Vector3d::Zero();
             return;
         }
 
-        // Legge Oraria (Minimum Jerk Polynomial)
         double tau = t / T;
         double tau2 = tau * tau;
         double tau3 = tau2 * tau;
@@ -189,21 +180,16 @@ private:
         double s = 10 * tau3 - 15 * tau4 + 6 * tau5;
         double s_dot = (30 * tau2 - 60 * tau3 + 30 * tau4) / T;
 
-        // Siciliano Eq. 3.46: Errore asse-angolo
         Eigen::Matrix3d R_err = R_start.transpose() * R_goal;
         Eigen::AngleAxisd aa_err(R_err);
         double theta = aa_err.angle();
         Eigen::Vector3d axis = aa_err.axis();
 
-        // Rotazione interpolata
         Eigen::AngleAxisd aa_interp(s * theta, axis);
         Eigen::Matrix3d R_d = R_start * aa_interp.toRotationMatrix();
-        Eigen::Quaterniond q_d(R_d);
-        quat_out = {q_d.x(), q_d.y(), q_d.z(), q_d.w()};
+        quat_out = Eigen::Quaterniond(R_d);
 
-        // Siciliano Eq. 3.48: Feedforward Velocità Angolare (ω_d = R_start * axis * s_dot * theta)
-        Eigen::Vector3d w_d = R_start * axis * (s_dot * theta);
-        w_out = {w_d.x(), w_d.y(), w_d.z()};
+        w_out = R_start * axis * (s_dot * theta);
     }
 
     void timerCallback() {
@@ -211,51 +197,76 @@ private:
 
         double t = (this->now() - start_time_).seconds();
 
-        std::vector<double> p_curr_r, v_curr_r, p_curr_l, v_curr_l;
-        std::vector<double> q_curr_r, w_curr_r, q_curr_l, w_curr_l;
-
         if (active_right_) {
-            computeMinimumJerk(p_start_right_, p_goal_right_, t, traj_duration_, p_curr_r, v_curr_r);
-            computeOrientationTrajectory(rpy_start_right_, rpy_right_, t, traj_duration_, q_curr_r, w_curr_r);
-            publishState(pub_right_, p_curr_r, q_curr_r, v_curr_r, w_curr_r);
+            computeMinimumJerk(p_start_right_, p_goal_right_, t, traj_duration_, p_curr_r_, v_curr_r_);
+            computeOrientationTrajectory(R_start_right_, R_goal_right_, t, traj_duration_, q_curr_r_, w_curr_r_);
+            publishState(pub_right_, p_curr_r_, q_curr_r_, v_curr_r_, w_curr_r_);
             publishMarker(marker_pub_target_, p_goal_right_, 0, 0.0f, 1.0f, 0.0f, "target");
-            publishMarker(marker_pub_tracked_, p_curr_r, 1, 1.0f, 0.0f, 0.0f, "tracked");
+            publishMarker(marker_pub_tracked_, p_curr_r_, 1, 1.0f, 0.0f, 0.0f, "tracked");
         }
 
         if (active_left_) {
-            computeMinimumJerk(p_start_left_, p_goal_left_, t, traj_duration_, p_curr_l, v_curr_l);
-            computeOrientationTrajectory(rpy_start_left_, rpy_left_, t, traj_duration_, q_curr_l, w_curr_l);
-            publishState(pub_left_, p_curr_l, q_curr_l, v_curr_l, w_curr_l);
+            computeMinimumJerk(p_start_left_, p_goal_left_, t, traj_duration_, p_curr_l_, v_curr_l_);
+            computeOrientationTrajectory(R_start_left_, R_goal_left_, t, traj_duration_, q_curr_l_, w_curr_l_);
+            publishState(pub_left_, p_curr_l_, q_curr_l_, v_curr_l_, w_curr_l_);
             publishMarker(marker_pub_target_, p_goal_left_, 2, 0.0f, 1.0f, 0.0f, "target");
-            publishMarker(marker_pub_tracked_, p_curr_l, 3, 1.0f, 0.0f, 0.0f, "tracked");
+            publishMarker(marker_pub_tracked_, p_curr_l_, 3, 1.0f, 0.0f, 0.0f, "tracked");
         }
     }
 
-    void publishState(rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub, 
-                      const std::vector<double>& pos, const std::vector<double>& quat,
-                      const std::vector<double>& vel, const std::vector<double>& omega) {
-        std_msgs::msg::Float64MultiArray msg;
+    Eigen::Matrix3d rpyToMat(std::vector<double> rpy) 
+    {
+        Eigen::AngleAxisd rollAngle(rpy[0], Eigen::Vector3d::UnitX());
+        Eigen::AngleAxisd pitchAngle(rpy[1], Eigen::Vector3d::UnitY());
+        Eigen::AngleAxisd yawAngle(rpy[2], Eigen::Vector3d::UnitZ());
+        // Standard ROS convention (Yaw * Pitch * Roll)
+        Eigen::Quaterniond q = yawAngle * pitchAngle * rollAngle;
+        
+        return q.matrix();
+    }
+
+    void publishState(rclcpp::Publisher<triago_qp_msgs::msg::QpTarget>::SharedPtr pub, 
+                      const Eigen::Vector3d& pos, const Eigen::Quaterniond& quat,
+                      const Eigen::Vector3d& vel, const Eigen::Vector3d& omega) {
+        triago_qp_msgs::msg::QpTarget msg;
+        msg.header.stamp = this->get_clock()->now();
+        msg.header.frame_id = "base_footprint";
        // [px, py, pz, qx, qy, qz, qw, vx, vy, vz, wx, wy, wz]
-        msg.data.insert(msg.data.end(), pos.begin(), pos.end());
-        msg.data.insert(msg.data.end(), quat.begin(), quat.end());
-        msg.data.insert(msg.data.end(), vel.begin(), vel.end());
-        msg.data.insert(msg.data.end(), omega.begin(), omega.end());
+        msg.pose.position.x = pos[0];  
+        msg.pose.position.y = pos[1];
+        msg.pose.position.z = pos[2];
+
+        msg.pose.orientation.x = quat.x();
+        msg.pose.orientation.y = quat.y();
+        msg.pose.orientation.z = quat.z();
+        msg.pose.orientation.w = quat.w();
+        
+        msg.twist.linear.x = vel[0];
+        msg.twist.linear.y = vel[1];
+        msg.twist.linear.z = vel[2];
+
+        msg.twist.angular.x = omega[0];
+        msg.twist.angular.y = omega[1];
+        msg.twist.angular.z = omega[2];
         pub->publish(msg);
     }
 
     bool initialized_ = false;
     bool active_right_ = false; 
     bool active_left_ = false;
-    std::vector<double> p_start_right_, p_start_left_;
-    std::vector<double> p_goal_right_, p_goal_left_;
-    std::vector<double> rpy_start_right_, rpy_start_left_;  // Current RPY (for interpolation start)
-    std::vector<double> rpy_right_, rpy_left_;              // Target RPY
+    Eigen::Vector3d p_start_right_, p_start_left_;
+    Eigen::Vector3d p_goal_right_, p_goal_left_;
+    Eigen::Matrix3d R_start_right_, R_start_left_; 
+    Eigen::Matrix3d R_goal_right_, R_goal_left_;
+    Eigen::Vector3d p_curr_r_, v_curr_r_, p_curr_l_, v_curr_l_;
+    Eigen::Vector3d w_curr_r_, w_curr_l_;
+    Eigen::Quaterniond q_curr_r_,  q_curr_l_;
     rclcpp::Time start_time_;
     double traj_duration_ = 10.0; // Trajectory duration (in seconds)
 
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_right_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_left_;
-    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_ee_;
+    rclcpp::Publisher<triago_qp_msgs::msg::QpTarget>::SharedPtr pub_right_;
+    rclcpp::Publisher<triago_qp_msgs::msg::QpTarget>::SharedPtr pub_left_;
+    rclcpp::Subscription<triago_qp_msgs::msg::QpState>::SharedPtr sub_ee_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr marker_pub_target_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr marker_pub_tracked_;
     rclcpp::TimerBase::SharedPtr timer_;

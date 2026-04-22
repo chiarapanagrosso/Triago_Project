@@ -34,15 +34,14 @@ class JoypadStrategy(InputStrategy):
         val_y = self.apply_curve(msg.axes[0]) # Left Stick: Left/Right -> Y-axis
         val_z = self.apply_curve(msg.axes[4]) # Right Stick: Up/Down -> Z-axis
 
-        # Triggers for angular mode (usually axes 2 for LT and 5 for RT, resting at 1.0, pulled is -1.0)
-        lt_pressed = msg.axes[2] < 0.0
-        rt_pressed = msg.axes[5] < 0.0
+      
+   
 
         # ==========================================
         # INDEPENDENT LOGIC FOR LEFT ARM
         # ==========================================
         if msg.buttons[4] == 1: # LB (Left Bumper) button pressed
-            if lt_pressed:
+            if msg.axes[2] < 0.0:
                 self.manager.set_teleop_velocity('left', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:
                 self.manager.set_teleop_velocity('left', val_x, val_y, val_z, 0.0, 0.0, 0.0)
@@ -61,7 +60,7 @@ class JoypadStrategy(InputStrategy):
         # INDEPENDENT LOGIC FOR RIGHT ARM
         # ==========================================
         if msg.buttons[5] == 1: # RB (Right Bumper) button pressed
-            if rt_pressed:
+            if msg.axes[5] < 0.0:
                 self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:
                 self.manager.set_teleop_velocity('right', val_x, val_y, val_z, 0.0, 0.0, 0.0)
@@ -74,5 +73,3 @@ class JoypadStrategy(InputStrategy):
             # Instant release: acts as a natural watchdog
             if self.manager.mode_right == 'TELEOP':
                 self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-
-            

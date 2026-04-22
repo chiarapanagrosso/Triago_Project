@@ -15,6 +15,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(pinocchio REQUIRED)
 find_package(triago_cbf_msgs REQUIRED)
+find_package(triago_qp_msgs REQUIRED)
 find_package(casadi REQUIRED)
 find_package(urdf)
 
@@ -32,6 +33,7 @@ target_include_directories(qp_controller PUBLIC
 ament_target_dependencies(qp_controller
   rclcpp
   triago_cbf_msgs
+  triago_qp_msgs
   sensor_msgs
   std_msgs
   geometry_msgs
@@ -52,6 +54,7 @@ ament_target_dependencies(test_interactive
   geometry_msgs
   std_msgs
   visualization_msgs
+  triago_qp_msgs
 )
 
 target_link_libraries(test_interactive qp_controller)

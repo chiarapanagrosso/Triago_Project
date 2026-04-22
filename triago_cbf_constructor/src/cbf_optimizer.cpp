@@ -115,11 +115,11 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     // 4. Setup Robot buffer and wait for TF tree to stabilize
   robot_parts_ = {
         {"right_arm", "arm_right_", 0.072, true, false, 0.0},
-        {"right_wrist", "wrist_right_", 0.0, false, true, 2.0},
+        {"right_wrist", "wrist_right_", 0.0, false, false, 2.0},
         {"right_gripper", "gripper_right_", 0.0, false, false,0.0},
  
         {"left_arm", "arm_left_",0.072, true, false, 0.0},
-        {"left_wrist", "wrist_left_", 0.0, false,true, 2.0},
+        {"left_wrist", "wrist_left_", 0.0, false,false, 2.0},
         {"left_gripper", "gripper_left_", 0.0, false, false,0.0},
 
         {"mobile_base", "base_", 0.0, false, false, 0.0}, 
