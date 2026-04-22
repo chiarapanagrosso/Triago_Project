@@ -7,6 +7,7 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Float64MultiArray
+from triago_qp_msgs.msg import QpState, QpTarget
 from sensor_msgs.msg import JointState
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
@@ -32,8 +33,8 @@ class HeadExperimentLogger(Node):
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
         
         # 3. Trigger Subscriber (Starts recording when the arms get a target)
-        self.create_subscription(Float64MultiArray, '/qp/target_state/left', self.trigger_callback, 10)
-        self.create_subscription(Float64MultiArray, '/qp/target_state/right', self.trigger_callback, 10)
+        self.create_subscription(QpTarget, '/qp/target_state/right', self.trigger_callback, 10)
+        self.create_subscription(QpTarget, '/qp/target_state/left', self.trigger_callback, 10)
 
         # 4. Head-Specific Data Subscribers
         self.create_subscription(Float64MultiArray, '/qp/cbf_vision_constraint', self.vision_cbf_callback, qos_profile) 
@@ -52,7 +53,7 @@ class HeadExperimentLogger(Node):
             'dq': {j: [] for j in self.head_joints}, 
             'u_cmd': {j: [] for j in self.head_joints},
             'time_slack': [], 'slack': {'left': [], 'right': []},
-            'time_vis_cbf': [], 'vis_cbf': {'left': [], 'right': []}, # <-- New Buffers
+            'time_vis_cbf': [], 'vis_cbf': {'left': [], 'right': []},
             'time_lag_vision': [], 'lag_vision': {'left': [], 'right': []},
             'time_lag_joints': [], 'lag_head': {j: [] for j in self.head_joints}
         }
@@ -79,10 +80,9 @@ class HeadExperimentLogger(Node):
     # --- CALLBACKS ---
 
     def vision_cbf_callback(self, msg):
-        # <-- New callback to track the bounds
         if self.is_recording:
             self.data['time_vis_cbf'].append(self.get_time())
-            self.data['vis_cbf']['left'].append(msg.data[0])  # <-- Using the CBF value directly for better interpretability
+            self.data['vis_cbf']['left'].append(msg.data[0]) 
             self.data['vis_cbf']['right'].append(msg.data[1])
 
     def lagrange_joints_callback(self, msg): 
@@ -117,11 +117,14 @@ class HeadExperimentLogger(Node):
         if not all(j in name_to_idx for j in self.head_joints): return
         
         self.data['time_joint'].append(self.get_time())
-        has_vel = len(msg.velocity) == len(msg.position)
         for j in self.head_joints:
             idx = name_to_idx[j]
-            self.data['q'][j].append(msg.position[idx])
-            self.data['dq'][j].append(msg.velocity[idx] if has_vel else 0.0)
+            # [FIXED] Safely bounds-check position and velocity arrays
+            pos = msg.position[idx] if idx < len(msg.position) else 0.0
+            vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
+            
+            self.data['q'][j].append(pos)
+            self.data['dq'][j].append(vel)
 
     # --- PLOTTING ---
     def generate_and_save_plots(self):
@@ -154,22 +157,15 @@ class HeadExperimentLogger(Node):
 
         labels = ['left', 'right']
         
-        # Top: Vision Lagrangian Multipliers
-        # for i, label in enumerate(labels):
-        #     if self.data['lag_vision'][label]:
-        #         axs2[0].plot(self.data['time_lag_vision'], self.data['lag_vision'][label], color=colors[i*4], lw=2, label=label)
-        # axs2[0].set_ylabel('Lagrangian Value ($\lambda$)')
-        # axs2[0].set_title('Lagrangian Vision Constraint (If > 0, solver is at the boundary of the FOV)')
-        # axs2[0].legend(loc='center left', bbox_to_anchor=(1, 0.5))
-        
+        # Top: Vision Slack Variables (FIXED Buffer extraction)
         for i, label in enumerate(labels):
-            if self.data['lag_vision'][label]:
-                axs2[0].plot(self.data['time_lag_vision'], self.data['lag_vision'][label], color=colors[i*4], lw=2, label=label)
+            if self.data['slack'][label]:
+                axs2[0].plot(self.data['time_slack'], self.data['slack'][label], color=colors[i*4], lw=2, label=label)
         axs2[0].set_ylabel('Slack Value ($\delta$)')
         axs2[0].set_title('Slack Vision Constraint (If > 0, gripper point is out of FOV)')
         axs2[0].legend(loc='center left', bbox_to_anchor=(1, 0.5))
         
-        # Middle: Vision CBF Bounds (NEW)
+        # Middle: Vision CBF Bounds
         for i, label in enumerate(labels):
             if self.data['time_vis_cbf']:
                 axs2[1].plot(self.data['time_vis_cbf'], self.data['vis_cbf'][label], color=colors[i*4], lw=2, label=label)
@@ -178,7 +174,6 @@ class HeadExperimentLogger(Node):
         axs2[1].set_title('Vision Constraint Bound (If h_{vision} < 0, hand is out of safe zone)')
         axs2[1].legend(loc='center left', bbox_to_anchor=(1, 0.5))
         
-
         # Bottom: Head Joint Box Constraints
         axs2[2].set_title('Head Joint Limits (If > 0, a joint is hitting physical speed/position limits)')
         axs2[2].set_ylabel('Joint Multiplier ($\lambda_{box}$)')

@@ -29,7 +29,7 @@ class VisionVisualizerNode(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         
         # The frames we care about
-        self.camera_link = "gripper_head_camera_rgbd_link" 
+        self.camera_link = "camera_head_camera_rgbd_link" 
         self.left_ee_link = "gripper_left_grasping_link"
         self.right_ee_link = "gripper_right_grasping_link"
 
@@ -40,8 +40,8 @@ class VisionVisualizerNode(Node):
             history=QoSHistoryPolicy.KEEP_LAST, depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT
         )
         
-        self.create_subscription(CameraInfo, '/gripper_head_camera_rgbd/color/camera_info', self.info_callback, self.camera_qos)
-        self.create_subscription(Image, '/gripper_head_camera_rgbd/color/image_raw', self.image_callback, self.camera_qos)
+        self.create_subscription(CameraInfo, '/camera_head_camera_rgbd/color/camera_info', self.info_callback, self.camera_qos)
+        self.create_subscription(Image, '/camera_head_camera_rgbd/color/image_raw', self.image_callback, self.camera_qos)
         
         self.get_logger().info("Pure TF2 Vision Visualizer Initialized.")
 

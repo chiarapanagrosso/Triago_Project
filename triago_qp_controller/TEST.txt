@@ -17,3 +17,10 @@ TEST 3:
 OPEN HANDS -> CLOSE HANDS (10S)
     - START: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.8] -p right:=[0.5,-0.5,0.8]
     - END: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.6,0.0,0.6] -p right:=[0.6,-0.0,0.6]
+
+-----------------------------------------------------------------------------------------------------------------------
+
+TEST 1 (with orientation control):
+FREE SPACE (10S)
+    - START: tuck position
+    - END:   ros2 run triago_qp_controller test_interactive --ros-args -p left_pos:=[0.5,0.5,0.8] -p left_rpy:=[0.0,1.57,0.0] -p right_pos:=[0.5,-0.5,0.8] -p right_rpy:=[0.0,1.57,0.0]
