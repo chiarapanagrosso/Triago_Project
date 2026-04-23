@@ -253,34 +253,34 @@ void QPControllerNode::initCasadiSolver() {
     // Convert to a CasADi Dense Matrix (DM)
     casadi::DM W_vel = casadi::DM(weight_vel_vec);
 
-    double weight_posture = 5.0; // Weight for posture regularization (tuning parameter) old 0.1
-    double weight_vel = 10.0;     //1.0; //try to increase this and see if it smooths more (but too high can cause tracking issues)
+    double weight_posture = 0.0; // Weight for posture regularization (tuning parameter) old 0.1
+    double weight_vel = 10.0;     //1.0; changing from scalar to matrix changes the cbf vs clf geometric interpretation, so we need to retune this (tuning parameter) old 1.0
     // Base slack penalty derived from CBF tuning, can be further scaled if needed (NOT WORKING, CAUSES CHATTERING) 
-    double weight_smooth = 2.0; // (100 smoothed but tracking was much worse) old 0.1 
+    double weight_smooth = 0.0; // (100 smoothed but tracking was much worse) old 0.1 
     double weight_vis_slack = 100.0;
 
-    //     // 1. Define the maximum conflict angle we want to tolerate before yielding to CBF
-    // // 90 degrees (M_PI/2) is the least aggressive, closer to 180 is more aggressive
-    // double theta_max_rad = 100 * (M_PI / 180.0); //or 110
+        // 1. Define the maximum conflict angle we want to tolerate before yielding to CBF
+    // 90 degrees (M_PI/2) is the least aggressive, closer to 180 is more aggressive
+    double theta_max_rad = 120 * (M_PI / 180.0); //or 110
 
-    // // 2. Calculate rho based on the amplification factor [cite: 315]
-    // double sin_theta = std::sin(theta_max_rad);
-    // double rho = 1.0 / (sin_theta * sin_theta);
+    // 2. Calculate rho based on the amplification factor [cite: 315]
+    double sin_theta = std::sin(theta_max_rad);
+    double rho = 1.0 / (sin_theta * sin_theta);
 
-    // // 3. Select a gain margin kappa such that 1 < kappa < rho [cite: 316-317]
-    // double desired_kappa = 2.0; 
+    // 3. Select a gain margin kappa such that 1 < kappa < rho [cite: 316-317]
+    double desired_kappa = 4.0; 
         
-    // // Guarantee that 1 < kappa < rho
-    // double kappa = (desired_kappa < rho) ? desired_kappa : (1.0 + (rho - 1.0) * 0.5);
+    // Guarantee that 1 < kappa < rho
+    double kappa = (desired_kappa < rho) ? desired_kappa : (1.0 + (rho - 1.0) * 0.5);
 
-    // // 4. Solve for m and gamma [
-    // double weight_slack_base = (rho - kappa) / (kappa - 1.0);
-    // double weight_slack = weight_vel * weight_slack_base; // Scale the slack penalty based on the velocity weight
-    // double gamma_param = (rho / weight_slack) + 1.0; 
+    // 4. Solve for m and gamma [
+    double weight_slack_base = (rho - kappa) / (kappa - 1.0);
+    double weight_slack = weight_vel * weight_slack_base; // Scale the slack penalty based on the velocity weight
+    double gamma_param = (rho / weight_slack) + 1.0; 
 
-    double gamma_param = 2.0; // This is a direct penalty on the CLF constraint violation, higher means more aggressive correction (but can cause chattering if too high)
-    // double weight_slack = weight_vel /(1.0 + gamma_param); // Scale the slack penalty based on the velocity weight and gamma
-    double weight_slack = weight_vel* weight_smooth /(1.0 + gamma_param); 
+    // double gamma_param = 10.0; // This is a direct penalty on the CLF constraint violation, higher means more aggressive correction (but can cause chattering if too high)
+    // // double weight_slack = weight_vel /(1.0 + gamma_param); // Scale the slack penalty based on the velocity weight and gamma
+    // double weight_slack = weight_vel /(- 1.0 + gamma_param); 
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), u)  
            + 0.5 * weight_smooth * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd)) // Smoothness term 
@@ -416,12 +416,12 @@ void QPControllerNode::initCasadiSolver() {
 void QPControllerNode::controlLoop() {
 
 
-    // static auto last_loop_time = std::chrono::steady_clock::now();
-    //auto current_loop_time = std::chrono::steady_clock::now();
-    // double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
-    static rclcpp::Time last_loop_time = this->now();
-    rclcpp::Time current_loop_time = this->now();
-    auto dt_loop = (current_loop_time - last_loop_time).seconds();
+    static auto last_loop_time = std::chrono::steady_clock::now();
+    auto current_loop_time = std::chrono::steady_clock::now();
+    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    // static rclcpp::Time last_loop_time = this->now();
+    // rclcpp::Time current_loop_time = this->now();
+    // auto dt_loop = (current_loop_time - last_loop_time).seconds();
     last_loop_time = current_loop_time;
 
     if (dt_loop > 0.0) {
@@ -445,8 +445,8 @@ void QPControllerNode::controlLoop() {
         u_prev_cmd_ = Eigen::VectorXd::Zero(n_dof_);
     }
     
-    // auto start_time = std::chrono::steady_clock::now();
-    rclcpp::Time start_time = this->now();
+    auto start_time = std::chrono::steady_clock::now();
+    //rclcpp::Time start_time = this->now();
 
     // 1. Update Kinematics (Pinocchio)
     pinocchio::forwardKinematics(model_, data_, q_local,v_local);
@@ -532,8 +532,7 @@ void QPControllerNode::controlLoop() {
     Eigen::MatrixXd NullSpaceProjector = Eigen::MatrixXd::Identity(n_dof_, n_dof_) - J_pinv * J_tot_;
 
     
-    // if(camera_info_received_) { 
-    if (0) { // DISABLE VISION CONSTRAINTS TEMPORARILY
+    if(camera_info_received_) {  // DISABLE VISION CONSTRAINTS TEMPORARILY
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
         // 1. Get Head Jacobian
@@ -827,8 +826,10 @@ void QPControllerNode::controlLoop() {
 
         u_prev_cmd_ = u_cmd; 
 
-        auto end_time = this->now();
-        double elapsed_ms = (end_time - start_time).seconds() * 1000.0;
+        //auto end_time = this->now();
+        // double elapsed_ms = (end_time - start_time).seconds() * 1000.0;
+        auto end_time = std::chrono::steady_clock::now();   
+        std::chrono::duration<double> elapsed_compute = end_time - start_time;
 
             // --- Debug Log Start ---
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
@@ -856,7 +857,7 @@ void QPControllerNode::controlLoop() {
             pose_curr(6), pose_curr(7), pose_curr(8),
             target_pose(9), target_pose(10), target_pose(11),
             pose_curr(9), pose_curr(10), pose_curr(11),
-            current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_ms);
+            current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_compute);
 
         static int loop_count = 0;
         if (loop_count++ % 10 == 0) {
