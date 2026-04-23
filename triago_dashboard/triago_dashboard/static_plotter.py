@@ -155,7 +155,12 @@ class TriagoExperimentLogger(Node):
     def lagrange_cbf_callback(self, msg):
         if not self.is_recording: return
         self.data['time_lag_cbf'].append(self.get_time())
-        self.data['lag_cbf'].append(msg.data[0])
+        # self.data['lag_cbf'].append(msg.data[0])
+        # Append all received CBF, then plot the norm
+        lag_cbgf_values = msg.data
+        self.data['lag_cbf'].append(np.linalg.norm(lag_cbgf_values))
+
+  
 
     def lagrange_joints_callback(self, msg):
         if not self.is_recording: return

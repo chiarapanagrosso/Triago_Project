@@ -17,7 +17,6 @@
 #include <fstream>
 #include <thread>
 #include <chrono>
-
 #include <omp.h> 
 
 // Pinocchio Parsers & Algorithms
@@ -1210,13 +1209,13 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // ============================================================================
     // 1. TIMING & STATE RETRIEVAL
     // ============================================================================
-    // static auto last_loop_time = std::chrono::steady_clock::now();
-    // auto current_loop_time = std::chrono::steady_clock::now();
-    // double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    static auto last_loop_time = std::chrono::steady_clock::now();
+    auto current_loop_time = std::chrono::steady_clock::now();
+    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
 
-    static rclcpp::Time last_loop_time = this->now();
-    rclcpp::Time current_loop_time = this->now();
-    double dt_loop = (current_loop_time - last_loop_time).seconds();
+    // static rclcpp::Time last_loop_time = this->now();
+    // rclcpp::Time current_loop_time = this->now();
+    // double dt_loop = (current_loop_time - last_loop_time).seconds();
 
     last_loop_time = current_loop_time;
 
@@ -1558,9 +1557,12 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
 CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     
     // --- 1. TIMING & STATE RETRIEVAL ---
-    static rclcpp::Time last_loop_time = this->now();
-    rclcpp::Time current_loop_time = this->now();
-    double dt_loop = (current_loop_time - last_loop_time).seconds();
+    static auto last_loop_time = std::chrono::steady_clock::now();
+    auto current_loop_time = std::chrono::steady_clock::now();
+    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    // static rclcpp::Time last_loop_time = this->now();
+    // rclcpp::Time current_loop_time = this->now();
+    // double dt_loop = (current_loop_time - last_loop_time).seconds();
     last_loop_time = current_loop_time;
 
     if (dt_loop > 0.0 && freq_cbf_pub_) {
@@ -1795,13 +1797,13 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
 CBFConstructor::CBFResult CBFConstructor::solve() {
 
 
-    // static auto last_loop_time = std::chrono::steady_clock::now();
-    // auto current_loop_time = std::chrono::steady_clock::now();
-    // double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    static auto last_loop_time = std::chrono::steady_clock::now();
+    auto current_loop_time = std::chrono::steady_clock::now();
+    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
 
-    static rclcpp::Time last_loop_time = this->now();
-    rclcpp::Time current_loop_time = this->now();
-    double dt_loop = (current_loop_time - last_loop_time).seconds();
+    // static rclcpp::Time last_loop_time = this->now();
+    // rclcpp::Time current_loop_time = this->now();
+    // double dt_loop = (current_loop_time - last_loop_time).seconds();
 
     last_loop_time = current_loop_time;
 
