@@ -205,7 +205,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
 
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/slack", 10);
     slack_vis_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_vision", 10);
-    ref_state_pub_ = this->create_publisher<triago_qp_msgs::msg::QpState>("/trajectory/reference_state", 10);
+   // ref_state_pub_ = this->create_publisher<triago_qp_msgs::msg::QpState>("/trajectory/reference_state", 10);
     real_state_pub_ = this->create_publisher<triago_qp_msgs::msg::QpState>("/qp_debug/ee_real", 10);
     // lagrange_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_multipliers", 10);
     lagrange_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_cbf_multipliers", 10);
@@ -214,7 +214,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
     freq_qp_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/freq_qp", 10);
     vision_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/cbf_vision_constraint", 10);
     // Loop at 100Hz
-    timer_ = this->create_wall_timer(std::chrono::milliseconds(10), std::bind(&QPControllerNode::controlLoop, this));
+    timer_ = this->create_wall_timer(std::chrono::milliseconds(5), std::bind(&QPControllerNode::controlLoop, this));
 }
 
 void QPControllerNode::initCasadiSolver() {
@@ -254,14 +254,14 @@ void QPControllerNode::initCasadiSolver() {
     casadi::DM W_vel = casadi::DM(weight_vel_vec);
 
     double weight_posture = 0.0; // Weight for posture regularization (tuning parameter) old 0.1
-    double weight_vel = 10.0;     //1.0; changing from scalar to matrix changes the cbf vs clf geometric interpretation, so we need to retune this (tuning parameter) old 1.0
+    double weight_vel = 20.0;     //1.0; changing from scalar to matrix changes the cbf vs clf geometric interpretation, so we need to retune this (tuning parameter) old 1.0
     // Base slack penalty derived from CBF tuning, can be further scaled if needed (NOT WORKING, CAUSES CHATTERING) 
-    double weight_smooth = 0.0; // (100 smoothed but tracking was much worse) old 0.1 
+    double weight_smooth = 2.0; // (100 smoothed but tracking was much worse) old 0.1 
     double weight_vis_slack = 100.0;
 
         // 1. Define the maximum conflict angle we want to tolerate before yielding to CBF
     // 90 degrees (M_PI/2) is the least aggressive, closer to 180 is more aggressive
-    double theta_max_rad = 120 * (M_PI / 180.0); //or 110
+    double theta_max_rad = 110 * (M_PI / 180.0); //or 120
 
     // 2. Calculate rho based on the amplification factor [cite: 315]
     double sin_theta = std::sin(theta_max_rad);
@@ -277,10 +277,6 @@ void QPControllerNode::initCasadiSolver() {
     double weight_slack_base = (rho - kappa) / (kappa - 1.0);
     double weight_slack = weight_vel * weight_slack_base; // Scale the slack penalty based on the velocity weight
     double gamma_param = (rho / weight_slack) + 1.0; 
-
-    // double gamma_param = 10.0; // This is a direct penalty on the CLF constraint violation, higher means more aggressive correction (but can cause chattering if too high)
-    // // double weight_slack = weight_vel /(1.0 + gamma_param); // Scale the slack penalty based on the velocity weight and gamma
-    // double weight_slack = weight_vel /(- 1.0 + gamma_param); 
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), u)  
            + 0.5 * weight_smooth * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd)) // Smoothness term 
@@ -531,8 +527,8 @@ void QPControllerNode::controlLoop() {
     Eigen::MatrixXd J_pinv = J_tot_.completeOrthogonalDecomposition().pseudoInverse();
     Eigen::MatrixXd NullSpaceProjector = Eigen::MatrixXd::Identity(n_dof_, n_dof_) - J_pinv * J_tot_;
 
-    
-    if(camera_info_received_) {  // DISABLE VISION CONSTRAINTS TEMPORARILY
+    if(camera_info_received_) {
+    // if(0){    // DISABLE VISION CONSTRAINTS TEMPORARILY
         pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
         pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
         // 1. Get Head Jacobian
@@ -614,12 +610,14 @@ void QPControllerNode::controlLoop() {
     for (int c = 0; c < n_dof_; ++c) {
         for (int r = 0; r < MAX_CBF_CONSTRAINTS; ++r) {
             p_values.push_back(H_padded(r, c));
+            //p_values.push_back(0);
         }
     }
 
     // Poi il vettore dei termini noti
     for (int r = 0; r < MAX_CBF_CONSTRAINTS; ++r) {
         p_values.push_back(d_padded(r));
+        // p_values.push_back(0);
     }
 
 
@@ -667,7 +665,7 @@ void QPControllerNode::controlLoop() {
     for(int i=0; i<n_dof_; ++i) 
         p_values.push_back(q_local[joint_q_indices_[i]]);
 
-    p_values.push_back(0.5); // alpha_joints for joint limit constraints
+        p_values.push_back(0.5); // alpha_joints for joint limit constraints
  
 
     // 4. Solve
@@ -711,9 +709,9 @@ void QPControllerNode::controlLoop() {
         Eigen::VectorXd u_cmd(n_dof_);
         for(int i=0; i<n_dof_; ++i) u_cmd(i) = sol[i];
         
-        // ==========================================
-        // TEST MATEMATICO DI SICUREZZA (QP vs TSID)
-        // ==========================================
+        // // ==========================================
+        // // TEST MATEMATICO DI SICUREZZA (QP vs TSID)
+        // // ==========================================
         if (num_constraints_cbf_ > 0) {
             // Estraiamo la parte utile delle matrici CBF correnti
             int cbf_rows = std::min((int)Hb_cbf_.rows(), MAX_CBF_CONSTRAINTS);
@@ -743,7 +741,7 @@ void QPControllerNode::controlLoop() {
                 RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "✅ QP Math is strictly safe. If collision happens, TSID is the culprit.");
             }
         }
-        // ==========================================
+        // // ==========================================
         
         // 6. Publish Command        
         std_msgs::msg::Float64MultiArray cmd_msg_left;
@@ -871,27 +869,27 @@ void QPControllerNode::controlLoop() {
             }
             slack_vis_pub_->publish(slack_vis_msg);
 
-            // B. Reference State 
-            triago_qp_msgs::msg::QpState ref_msg;
-            ref_msg.header.stamp = this->now();
-            ref_msg.header.frame_id = "base_footprint";
-            // Right Pos
-            ref_msg.ee_pose_right.position.x  = target_pose(6);
-            ref_msg.ee_pose_right.position.y  = target_pose(7);
-            ref_msg.ee_pose_right.position.z  = target_pose(8);
-            // Right Vel 
-            ref_msg.ee_twist_right.linear.x = twist_des(6); 
-            ref_msg.ee_twist_right.linear.y = twist_des(7); 
-            ref_msg.ee_twist_right.linear.z = twist_des(8);
-            // Left Pos
-            ref_msg.ee_pose_left.position.x = target_pose(0);
-            ref_msg.ee_pose_left.position.y = target_pose(1);
-            ref_msg.ee_pose_left.position.z = target_pose(2);
-            // Left Vel (0)
-            ref_msg.ee_twist_left.linear.x = twist_des(0);
-            ref_msg.ee_twist_left.linear.y = twist_des(1);
-            ref_msg.ee_twist_left.linear.z = twist_des(2);
-            ref_state_pub_->publish(ref_msg);
+            // // B. Reference State 
+            // triago_qp_msgs::msg::QpState ref_msg;
+            // ref_msg.header.stamp = this->now();
+            // ref_msg.header.frame_id = "base_footprint";
+            // // Right Pos
+            // ref_msg.ee_pose_right.position.x  = target_pose(6);
+            // ref_msg.ee_pose_right.position.y  = target_pose(7);
+            // ref_msg.ee_pose_right.position.z  = target_pose(8);
+            // // Right Vel 
+            // ref_msg.ee_twist_right.linear.x = twist_des(6); 
+            // ref_msg.ee_twist_right.linear.y = twist_des(7); 
+            // ref_msg.ee_twist_right.linear.z = twist_des(8);
+            // // Left Pos
+            // ref_msg.ee_pose_left.position.x = target_pose(0);
+            // ref_msg.ee_pose_left.position.y = target_pose(1);
+            // ref_msg.ee_pose_left.position.z = target_pose(2);
+            // // Left Vel (0)
+            // ref_msg.ee_twist_left.linear.x = twist_des(0);
+            // ref_msg.ee_twist_left.linear.y = twist_des(1);
+            // ref_msg.ee_twist_left.linear.z = twist_des(2);
+            // ref_state_pub_->publish(ref_msg);
 
 
             // C. Real State (Plotter expects: [PosR, VelR, PosL, VelL] - 12 floats)

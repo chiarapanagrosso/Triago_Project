@@ -21,9 +21,9 @@ class TriagoExperimentLogger(Node):
         super().__init__('triago_experiment_logger')
         
         # 1. Experiment Configuration
-        self.trajectory_duration = 10.0 # [s] Expected minimum jerk duration
-        self.settling_duration = 5.0   # [s] Extra time for residual dynamics analysis
-        self.total_duration = self.trajectory_duration + self.settling_duration
+        self.trajectory_duration = 0.0 # [s] Expected minimum jerk duration
+        self.settling_duration = 10.0   # [s] Extra time for residual dynamics analysis
+        self.total_duration = 0.0
         
         self.left_joints = [f'arm_left_{i}_joint' for i in range(1, 8)]
         self.right_joints = [f'arm_right_{i}_joint' for i in range(1, 8)]
@@ -31,7 +31,8 @@ class TriagoExperimentLogger(Node):
         
         # 2. Data Structures (Lists for unlimited logging during the time window)
         self.reset_buffers()
-        self.latest_ref = None
+        self.latest_ref_r = None
+        self.latest_ref_l = None
         
         # 3. State Machine Variables
         self.is_recording = False
@@ -42,14 +43,14 @@ class TriagoExperimentLogger(Node):
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
         
         # 5. Trigger Subscribers
-        self.create_subscription(QpTarget, '/qp/target_state/right', self.trigger_callback, 10)
-        self.create_subscription(QpTarget, '/qp/target_state/left', self.trigger_callback, 10)
+        self.create_subscription(QpTarget, '/qp/target_state/right', self.target_right_callback, 10)
+        self.create_subscription(QpTarget, '/qp/target_state/left', self.target_left_callback, 10)
 
         # 6. Data Subscribers
         self.create_subscription(Float64, '/qp_debug/slack', self.slack_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_cbf_multipliers', self.lagrange_cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
-        self.create_subscription(QpState, '/trajectory/reference_state', self.cb_ref, qos_profile)
+        #self.create_subscription(QpState, '/trajectory/reference_state', self.cb_ref, qos_profile)
         self.create_subscription(QpState, '/qp_debug/ee_real', self.cb_real, qos_profile)
         self.create_subscription(Float64, '/triago/cbf_val', self.cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/arm_left_joint_space_controller_vel/joint_velocity_cmd', self.cmd_left_callback, qos_profile)
@@ -84,20 +85,56 @@ class TriagoExperimentLogger(Node):
             'time_freq_qp': [], 'freq_qp': [],
             'time_freq_cbf': [], 'freq_cbf': []
         }
+        self.prev_q = {j: None for j in self.all_joints}
+        self.prev_vel = {j: None for j in self.all_joints}
+        self.prev_t = {j: None for j in self.all_joints}
+        
 
     def get_time(self):
         """Returns relative time since the start of the recording."""
         if not self.is_recording: return 0.0
         return (self.get_clock().now().nanoseconds / 1e9) - self.start_time
-
-    def trigger_callback(self, msg):
-        """Starts the recording state machine."""
+    
+    def handle_recording_trigger(self, duration):
+        """Handles dynamic timer starts and extensions based on the received duration."""
         if not self.is_recording:
-            self.get_logger().info(f'Target Received! Starting recording for {self.total_duration} seconds...')
+            self.trajectory_duration = duration
+            self.total_duration = self.trajectory_duration + self.settling_duration
+            self.get_logger().info(f'Target Received! Starting recording for {self.total_duration:.2f}s (Traj: {duration:.2f}s + Settling: {self.settling_duration}s)...')
             self.reset_buffers()
             self.is_recording = True
             self.start_time = self.get_clock().now().nanoseconds / 1e9
             self.stop_timer = self.create_timer(self.total_duration, self.stop_recording)
+        else:
+            # Check if we need to extend the timer because the other arm has a longer duration
+            if duration > self.trajectory_duration:
+                self.trajectory_duration = duration
+                new_total = self.trajectory_duration + self.settling_duration
+                if new_total > self.total_duration:
+                    self.total_duration = new_total
+                    self.get_logger().info(f'Extended recording time to {self.total_duration:.2f}s due to longer trajectory.')
+                    if self.stop_timer:
+                        self.stop_timer.cancel()
+                    remaining = self.total_duration - self.get_time()
+                    if remaining > 0:
+                        self.stop_timer = self.create_timer(remaining, self.stop_recording)
+
+    # def trigger_callback(self, msg):
+    #     """Starts the recording state machine."""
+    #     if not self.is_recording:
+    #         self.get_logger().info(f'Target Received! Starting recording for {self.total_duration} seconds...')
+    #         self.reset_buffers()
+    #         self.is_recording = True
+    #         self.start_time = self.get_clock().now().nanoseconds / 1e9
+    #         self.stop_timer = self.create_timer(self.total_duration, self.stop_recording)
+
+    def target_right_callback(self, msg: QpTarget):
+        self.latest_ref_r = msg
+        self.handle_recording_trigger(msg.duration)
+
+    def target_left_callback(self, msg: QpTarget):
+        self.latest_ref_l = msg
+        self.handle_recording_trigger(msg.duration)
 
     def stop_recording(self):
         """Stops the recording state machine and triggers plotting."""
@@ -110,41 +147,87 @@ class TriagoExperimentLogger(Node):
         rclpy.shutdown()
 
     # --- ROS 2 CALLBACKS ---
-    def cb_ref(self, msg: QpState):
-        self.latest_ref = msg
+    # def cb_ref(self, msg: QpState):
+    #     self.f = msg
+
+    # def cb_real(self, msg: QpState):
+    #     if not self.is_recording or self.latest_ref is None: return
+    #     t = self.get_time()
+    #     real = msg
+    #     self.data['time_traj'].append(t)
+        
+    #     ref = self.latest_ref
+        
+    # # Extract Right Arm Poses and Velocities to Numpy arrays for math ops
+    #     ref_pos_r = np.array([ref.ee_pose_right.position.x, ref.ee_pose_right.position.y, ref.ee_pose_right.position.z])
+    #     real_pos_r = np.array([real.ee_pose_right.position.x, real.ee_pose_right.position.y, real.ee_pose_right.position.z])
+        
+    #     ref_vel_r = np.array([ref.ee_twist_right.linear.x, ref.ee_twist_right.linear.y, ref.ee_twist_right.linear.z])
+    #     real_vel_r = np.array([real.ee_twist_right.linear.x, real.ee_twist_right.linear.y, real.ee_twist_right.linear.z])
+        
+    #     # Extract Left Arm Poses and Velocities
+    #     ref_pos_l = np.array([ref.ee_pose_left.position.x, ref.ee_pose_left.position.y, ref.ee_pose_left.position.z])
+    #     real_pos_l = np.array([real.ee_pose_left.position.x, real.ee_pose_left.position.y, real.ee_pose_left.position.z])
+        
+    #     ref_vel_l = np.array([ref.ee_twist_left.linear.x, ref.ee_twist_left.linear.y, ref.ee_twist_left.linear.z])
+    #     real_vel_l = np.array([real.ee_twist_left.linear.x, real.ee_twist_left.linear.y, real.ee_twist_left.linear.z])
+
+        
+        
+    #     self.data['ref_pos_r_x'].append(ref_pos_r[0]); self.data['ref_pos_r_y'].append(ref_pos_r[1]); self.data['ref_pos_r_z'].append(ref_pos_r[2])
+    #     self.data['real_pos_r_x'].append(real_pos_r[0]); self.data['real_pos_r_y'].append(real_pos_r[1]); self.data['real_pos_r_z'].append(real_pos_r[2])
+        
+    #     self.data['ref_pos_l_x'].append(ref_pos_l[0]); self.data['ref_pos_l_y'].append(ref_pos_l[1]); self.data['ref_pos_l_z'].append(ref_pos_l[2])
+    #     self.data['real_pos_l_x'].append(real_pos_l[0]); self.data['real_pos_l_y'].append(real_pos_l[1]); self.data['real_pos_l_z'].append(real_pos_l[2])
+        
+    #     self.data['err_pos_r'].append(np.linalg.norm(ref_pos_r - real_pos_r))
+    #     self.data['err_vel_r'].append(np.linalg.norm(ref_vel_r - real_vel_r))
+    #     self.data['err_pos_l'].append(np.linalg.norm(ref_pos_l - real_pos_l))
+    #     self.data['err_vel_l'].append(np.linalg.norm(ref_vel_l - real_vel_l))
 
     def cb_real(self, msg: QpState):
-        if not self.is_recording or self.latest_ref is None: return
+        if not self.is_recording: return
         t = self.get_time()
         real = msg
-        ref = self.latest_ref
         
-    # Extract Right Arm Poses and Velocities to Numpy arrays for math ops
-        ref_pos_r = np.array([ref.ee_pose_right.position.x, ref.ee_pose_right.position.y, ref.ee_pose_right.position.z])
-        real_pos_r = np.array([real.ee_pose_right.position.x, real.ee_pose_right.position.y, real.ee_pose_right.position.z])
-        
-        ref_vel_r = np.array([ref.ee_twist_right.linear.x, ref.ee_twist_right.linear.y, ref.ee_twist_right.linear.z])
-        real_vel_r = np.array([real.ee_twist_right.linear.x, real.ee_twist_right.linear.y, real.ee_twist_right.linear.z])
-        
-        # Extract Left Arm Poses and Velocities
-        ref_pos_l = np.array([ref.ee_pose_left.position.x, ref.ee_pose_left.position.y, ref.ee_pose_left.position.z])
-        real_pos_l = np.array([real.ee_pose_left.position.x, real.ee_pose_left.position.y, real.ee_pose_left.position.z])
-        
-        ref_vel_l = np.array([ref.ee_twist_left.linear.x, ref.ee_twist_left.linear.y, ref.ee_twist_left.linear.z])
-        real_vel_l = np.array([real.ee_twist_left.linear.x, real.ee_twist_left.linear.y, real.ee_twist_left.linear.z])
-
         self.data['time_traj'].append(t)
-        
-        self.data['ref_pos_r_x'].append(ref_pos_r[0]); self.data['ref_pos_r_y'].append(ref_pos_r[1]); self.data['ref_pos_r_z'].append(ref_pos_r[2])
+        # --- Process Right Arm ---
+        real_pos_r = np.array([real.ee_pose_right.position.x, real.ee_pose_right.position.y, real.ee_pose_right.position.z])
+        real_vel_r = np.array([real.ee_twist_right.linear.x, real.ee_twist_right.linear.y, real.ee_twist_right.linear.z])
         self.data['real_pos_r_x'].append(real_pos_r[0]); self.data['real_pos_r_y'].append(real_pos_r[1]); self.data['real_pos_r_z'].append(real_pos_r[2])
         
-        self.data['ref_pos_l_x'].append(ref_pos_l[0]); self.data['ref_pos_l_y'].append(ref_pos_l[1]); self.data['ref_pos_l_z'].append(ref_pos_l[2])
+        if self.latest_ref_r is not None:
+            ref = self.latest_ref_r
+            ref_pos_r = np.array([ref.pose.position.x, ref.pose.position.y, ref.pose.position.z])
+            ref_vel_r = np.array([ref.twist.linear.x, ref.twist.linear.y, ref.twist.linear.z])
+            
+            self.data['ref_pos_r_x'].append(ref_pos_r[0]); self.data['ref_pos_r_y'].append(ref_pos_r[1]); self.data['ref_pos_r_z'].append(ref_pos_r[2])
+            self.data['err_pos_r'].append(np.linalg.norm(ref_pos_r - real_pos_r))
+            self.data['err_vel_r'].append(np.linalg.norm(ref_vel_r - real_vel_r))
+        else:
+            # If no target provided for right arm, align ref with real to avoid array size mismatches
+            self.data['ref_pos_r_x'].append(real_pos_r[0]); self.data['ref_pos_r_y'].append(real_pos_r[1]); self.data['ref_pos_r_z'].append(real_pos_r[2])
+            self.data['err_pos_r'].append(0.0)
+            self.data['err_vel_r'].append(0.0)
+
+        # --- Process Left Arm ---
+        real_pos_l = np.array([real.ee_pose_left.position.x, real.ee_pose_left.position.y, real.ee_pose_left.position.z])
+        real_vel_l = np.array([real.ee_twist_left.linear.x, real.ee_twist_left.linear.y, real.ee_twist_left.linear.z])
         self.data['real_pos_l_x'].append(real_pos_l[0]); self.data['real_pos_l_y'].append(real_pos_l[1]); self.data['real_pos_l_z'].append(real_pos_l[2])
         
-        self.data['err_pos_r'].append(np.linalg.norm(ref_pos_r - real_pos_r))
-        self.data['err_vel_r'].append(np.linalg.norm(ref_vel_r - real_vel_r))
-        self.data['err_pos_l'].append(np.linalg.norm(ref_pos_l - real_pos_l))
-        self.data['err_vel_l'].append(np.linalg.norm(ref_vel_l - real_vel_l))
+        if self.latest_ref_l is not None:
+            ref = self.latest_ref_l
+            ref_pos_l = np.array([ref.pose.position.x, ref.pose.position.y, ref.pose.position.z])
+            ref_vel_l = np.array([ref.twist.linear.x, ref.twist.linear.y, ref.twist.linear.z])
+            
+            self.data['ref_pos_l_x'].append(ref_pos_l[0]); self.data['ref_pos_l_y'].append(ref_pos_l[1]); self.data['ref_pos_l_z'].append(ref_pos_l[2])
+            self.data['err_pos_l'].append(np.linalg.norm(ref_pos_l - real_pos_l))
+            self.data['err_vel_l'].append(np.linalg.norm(ref_vel_l - real_vel_l))
+        else:
+            self.data['ref_pos_l_x'].append(real_pos_l[0]); self.data['ref_pos_l_y'].append(real_pos_l[1]); self.data['ref_pos_l_z'].append(real_pos_l[2])
+            self.data['err_pos_l'].append(0.0)
+            self.data['err_vel_l'].append(0.0)
+    
 
     def slack_callback(self, msg):
         if self.is_recording: self.data['time_slack'].append(self.get_time()); self.data['slack'].append(msg.data)
@@ -197,7 +280,26 @@ class TriagoExperimentLogger(Node):
                 
                 # Lettura diretta
                 pos = msg.position[idx] if idx < len(msg.position) else 0.0
-                vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
+                # vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
+                
+                # Compute Numerical Differentiation for velocity (dq/dt)
+                vel = 0.0
+                if self.prev_q[j] is not None and self.prev_t[j] is not None:
+                    dt = t_curr - self.prev_t[j]
+                    # Prevent division by zero if messages arrive with identical timestamps
+                    if dt > 1e-6: 
+                        vel_raw = (pos - self.prev_q[j]) / dt
+                    if self.prev_vel[j] is not None:
+                        # Simple low-pass filter to reduce noise in numerical differentiation
+                        alpha = 0.4
+                        vel = alpha * vel_raw + (1 - alpha) * self.prev_vel[j]
+                    else:
+                        vel = vel_raw
+                
+                # Update previous state memory for the next callback iteration
+                self.prev_q[j] = pos
+                self.prev_vel[j] = vel
+                self.prev_t[j] = t_curr
                 
                 self.data['time_joint'][j].append(t_curr)
                 self.data['q'][j].append(pos)
@@ -368,3 +470,14 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+
+
+
+
+
+
+
+
+
+
+    
