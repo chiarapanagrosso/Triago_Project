@@ -26,6 +26,11 @@ public:
         this->declare_parameter("right_rpy", std::vector<double>({}));  
         this->declare_parameter("left_rpy", std::vector<double>({}));   
 
+        this->declare_parameter("v_max_lin", 0.2); // max linear velocity in m/s (e.g., (0.05) 5 cm/s)
+        this->declare_parameter("w_max_ang", 0.2);  // max angular velocity in rad/s
+        this->declare_parameter("t_min", 1.0);      // minimum trajectory time in seconds
+
+
         // Create publishers for the target topic
         pub_right_ = this->create_publisher<triago_qp_msgs::msg::QpTarget>("/qp/target_state/right", 10);
         pub_left_  = this->create_publisher<triago_qp_msgs::msg::QpTarget>("/qp/target_state/left", 10);
@@ -103,12 +108,31 @@ private:
             auto p_goal_l = this->get_parameter("left_pos").as_double_array();
             auto rpy_goal_r = this->get_parameter("right_rpy").as_double_array();
             auto rpy_goal_l = this->get_parameter("left_rpy").as_double_array();
+            double v_max_lin = this->get_parameter("v_max_lin").as_double();
+            double w_max_ang = this->get_parameter("w_max_ang").as_double();
+            double t_min = this->get_parameter("t_min").as_double();
+
+
+            double required_time_r = t_min;
+            double required_time_l = t_min;
 
             if (p_goal_r.size() == 3 && rpy_goal_r.size() == 3) {
                 p_goal_right_ = Eigen::Map<Eigen::Vector3d>(p_goal_r.data());
                 R_goal_right_ = rpyToMat(rpy_goal_r);
                 active_right_ = true;
                 RCLCPP_INFO(this->get_logger(), "Right Arm Target Registered.");
+
+                // Linear distance
+                double dist_lin_r = (p_goal_right_ - p_start_right_).norm();
+                    
+                // Angular distance
+                Eigen::AngleAxisd aa_err_r(R_start_right_.transpose() * R_goal_right_);
+                double dist_ang_r = std::abs(aa_err_r.angle());
+
+                // Update required time if this arm needs more time
+                required_time_r = std::max(required_time_r, dist_lin_r / v_max_lin);
+                required_time_r = std::max(required_time_r, dist_ang_r / w_max_ang);
+                traj_duration_r_ = required_time_r;
             } else {
                 p_goal_right_ = p_start_right_;
                 R_goal_right_ = R_start_right_;
@@ -119,6 +143,17 @@ private:
                 p_goal_left_ = Eigen::Map<Eigen::Vector3d>(p_goal_l.data());
                 R_goal_left_ = rpyToMat(rpy_goal_l);
                 active_left_ = true;
+                // Linear distance
+                double dist_lin_l = (p_goal_left_ - p_start_left_).norm();
+                    
+                // Angular distance
+                Eigen::AngleAxisd aa_err_l(R_start_left_.transpose() * R_goal_left_);
+                double dist_ang_l = std::abs(aa_err_l.angle());
+
+                // Update required time if this arm needs more time
+                required_time_l = std::max(required_time_l, dist_lin_l / v_max_lin);
+                required_time_l = std::max(required_time_l, dist_ang_l / w_max_ang);
+                traj_duration_l_ = required_time_l;
             } else {                    
                 p_goal_left_ = p_start_left_;
                 R_goal_left_ = R_start_left_;
@@ -126,8 +161,9 @@ private:
             
             if (!active_right_ && !active_left_) {
                 RCLCPP_INFO(this->get_logger(), "No targets provided. TargetShooter is IDLE.");
+            } else {
+                RCLCPP_INFO(this->get_logger(), "Calculated Trajectory Durations - Right: %.2f s, Left: %.2f s", traj_duration_r_, traj_duration_l_);
             }
-
             start_time_ = this->now();
             initialized_ = true;
         }
@@ -198,17 +234,17 @@ private:
         double t = (this->now() - start_time_).seconds();
 
         if (active_right_) {
-            computeMinimumJerk(p_start_right_, p_goal_right_, t, traj_duration_, p_curr_r_, v_curr_r_);
-            computeOrientationTrajectory(R_start_right_, R_goal_right_, t, traj_duration_, q_curr_r_, w_curr_r_);
-            publishState(pub_right_, p_curr_r_, q_curr_r_, v_curr_r_, w_curr_r_);
+            computeMinimumJerk(p_start_right_, p_goal_right_, t, traj_duration_r_, p_curr_r_, v_curr_r_);
+            computeOrientationTrajectory(R_start_right_, R_goal_right_, t, traj_duration_r_, q_curr_r_, w_curr_r_);
+            publishState(pub_right_, p_curr_r_, q_curr_r_, v_curr_r_, w_curr_r_, traj_duration_r_);
             publishMarker(marker_pub_target_, p_goal_right_, 0, 0.0f, 1.0f, 0.0f, "target");
             publishMarker(marker_pub_tracked_, p_curr_r_, 1, 1.0f, 0.0f, 0.0f, "tracked");
         }
 
         if (active_left_) {
-            computeMinimumJerk(p_start_left_, p_goal_left_, t, traj_duration_, p_curr_l_, v_curr_l_);
-            computeOrientationTrajectory(R_start_left_, R_goal_left_, t, traj_duration_, q_curr_l_, w_curr_l_);
-            publishState(pub_left_, p_curr_l_, q_curr_l_, v_curr_l_, w_curr_l_);
+            computeMinimumJerk(p_start_left_, p_goal_left_, t, traj_duration_l_, p_curr_l_, v_curr_l_);
+            computeOrientationTrajectory(R_start_left_, R_goal_left_, t, traj_duration_l_, q_curr_l_, w_curr_l_);
+            publishState(pub_left_, p_curr_l_, q_curr_l_, v_curr_l_, w_curr_l_, traj_duration_l_);
             publishMarker(marker_pub_target_, p_goal_left_, 2, 0.0f, 1.0f, 0.0f, "target");
             publishMarker(marker_pub_tracked_, p_curr_l_, 3, 1.0f, 0.0f, 0.0f, "tracked");
         }
@@ -227,7 +263,7 @@ private:
 
     void publishState(rclcpp::Publisher<triago_qp_msgs::msg::QpTarget>::SharedPtr pub, 
                       const Eigen::Vector3d& pos, const Eigen::Quaterniond& quat,
-                      const Eigen::Vector3d& vel, const Eigen::Vector3d& omega) {
+                      const Eigen::Vector3d& vel, const Eigen::Vector3d& omega, double duration) {
         triago_qp_msgs::msg::QpTarget msg;
         msg.header.stamp = this->get_clock()->now();
         msg.header.frame_id = "base_footprint";
@@ -248,6 +284,8 @@ private:
         msg.twist.angular.x = omega[0];
         msg.twist.angular.y = omega[1];
         msg.twist.angular.z = omega[2];
+
+        msg.duration = duration;
         pub->publish(msg);
     }
 
@@ -262,7 +300,8 @@ private:
     Eigen::Vector3d w_curr_r_, w_curr_l_;
     Eigen::Quaterniond q_curr_r_,  q_curr_l_;
     rclcpp::Time start_time_;
-    double traj_duration_ = 10.0; // Trajectory duration (in seconds)
+    double traj_duration_r_ = 0.0; // Trajectory duration (in seconds)
+    double traj_duration_l_ = 0.0; // Trajectory duration (in seconds)
 
     rclcpp::Publisher<triago_qp_msgs::msg::QpTarget>::SharedPtr pub_right_;
     rclcpp::Publisher<triago_qp_msgs::msg::QpTarget>::SharedPtr pub_left_;

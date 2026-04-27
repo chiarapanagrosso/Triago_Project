@@ -53,7 +53,7 @@ private:
     void computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id, 
                                  const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red, 
                                  Eigen::MatrixXd& A_vis_out, double& b_vis_out);
-
+                                 
     // ============================================================================
     // ROS SUBSCRIPTIONS & PUBLISHERS
     // ============================================================================

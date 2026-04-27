@@ -18,7 +18,7 @@ class HeadExperimentLogger(Node):
         super().__init__('head_experiment_logger',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
         
         # 1. Experiment Configuration
-        self.total_duration = 10.0  # [s] Total recording time
+        self.total_duration = 15.0  # [s] Total recording time
         
         # Focus strictly on the Head
         self.head_joints = [f'arm_head_{i}_joint' for i in range(1, 8)]
@@ -42,7 +42,8 @@ class HeadExperimentLogger(Node):
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_vision_multipliers', self.lagrange_vision_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/arm_head_joint_space_controller_vel/joint_velocity_cmd', self.cmd_head_callback, qos_profile)
-        self.create_subscription(JointState, '/joint_states', self.listener_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/arm_head_joint_space_controller_vel/joint_velocity_cmd_curr', self.cmd_head_callback, qos_profile)
+        #self.create_subscription(JointState, '/joint_states', self.listener_callback, qos_profile)
 
         self.get_logger().info(f'Head Plotter Ready. Waiting for Target to record {self.total_duration}s...')
 
