@@ -276,7 +276,8 @@ void QPControllerNode::initCasadiSolver() {
     // 4. Solve for m and gamma [
     double weight_slack_base = (rho - kappa) / (kappa - 1.0);
     double weight_slack = weight_vel * weight_slack_base; // Scale the slack penalty based on the velocity weight
-    double gamma_param = (rho / weight_slack) + 1.0; 
+    //double gamma_param = (rho / weight_slack) + 1.0; 
+    double gamma_param = (rho / weight_slack_base) + 1.0; //to test
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), u)  
            + 0.5 * weight_smooth * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd)) // Smoothness term 

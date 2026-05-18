@@ -1,0 +1,10 @@
+prodmp_offline_extractor:
+  ros__parameters:
+    alpha_z: 25.0
+    alpha_s: 5.0
+    num_basis: 50 
+    #basis_width: 0.05
+    basis_width: 1.0
+    dt: 0.01
+    data_dir: "/home/user/exchange/ros2_ws/src/prodmp_processing/data"
+    output_filename: "prodmp_extracted_data"

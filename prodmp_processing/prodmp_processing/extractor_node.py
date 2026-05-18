@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from std_srvs.srv import Trigger
+import os
+import yaml 
+
+# Import your custom module
+from prodmp_processing.prodmp_extractor import ProDMPExtractor, generate_human_like_dataset
+from ament_index_python.packages import get_package_share_directory
+
+
+class OfflineExtractorNode(Node):
+    def __init__(self):
+        super().__init__('prodmp_offline_extractor')
+
+        # 1. Find the default config file dynamically
+        package_share_dir = get_package_share_directory('prodmp_processing')
+        default_yaml_path = os.path.join(package_share_dir, 'config', 'prodmp_params.yaml')
+        
+        # 2. Parse the YAML file to extract defaults
+        default_params = {}
+        if os.path.exists(default_yaml_path):
+            with open(default_yaml_path, 'r') as file:
+                yaml_content = yaml.safe_load(file)
+                try:
+                    # Navigate the standard ROS 2 YAML structure: node_name -> ros__parameters
+                    default_params = yaml_content['prodmp_offline_extractor']['ros__parameters']
+                    self.get_logger().info(f"Loaded defaults from {default_yaml_path}")
+                except KeyError:
+                    self.get_logger().warn("YAML found, but missing 'prodmp_offline_extractor/ros__parameters'. Using hardcoded defaults.")
+        else:
+            self.get_logger().warn(f"Config file not found at {default_yaml_path}. Using hardcoded defaults.")
+
+        # 3. Declare parameters with fallbacks from YAML
+        self.declare_parameter('data_dir', default_params.get('data_dir', '/tmp/prodmp_data'))
+        self.declare_parameter('filename_val', default_params.get('filename_val', 'prodmp_extracted_data'))
+        self.declare_parameter('alpha_z', default_params.get('alpha_z', 25.0))
+        self.declare_parameter('alpha_s', default_params.get('alpha_s', 1.0))
+        self.declare_parameter('dt', default_params.get('dt', 0.01))
+        self.declare_parameter('num_basis', default_params.get('num_basis', 30))
+        self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
+        
+        # 4. Fetch the final values
+        self.data_dir = self.get_parameter('data_dir').get_parameter_value().string_value
+        self.filename_val = self.get_parameter('filename_val').get_parameter_value().string_value
+        self.alpha_val = self.get_parameter('alpha_z').get_parameter_value().double_value
+        self.alpha_s_val = self.get_parameter('alpha_s').get_parameter_value().double_value
+        self.dt_val = self.get_parameter('dt').get_parameter_value().double_value
+        self.NUM_BASIS = self.get_parameter('num_basis').get_parameter_value().integer_value
+        self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
+        # overlap_factor = self.get_parameter('basis_width').get_parameter_value().double_value
+
+        # Ensure data directory exists
+        if not os.path.exists(self.data_dir):
+            os.makedirs(self.data_dir)
+            self.get_logger().info(f"Created data directory: {self.data_dir}")
+
+        # Instantiate the Extractor Class
+        self.extractor = ProDMPExtractor(alpha_z=self.alpha_val, alpha_s=self.alpha_s_val, dt=self.dt_val)
+        self.get_logger().info(f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, alpha_s={self.alpha_s_val}")    
+            
+    def execute_extraction_pipeline(self):
+        """
+        Orchestrates the formal ProDMP extraction pipeline.
+        """
+        try:
+            self.get_logger().info('Loading/Generating dataset...')
+            # In a real scenario, you would load ROS bags here. Using synthetic for now.
+            dataset, taus = generate_human_like_dataset(num_demos=6, start_pt=np.array([0.,0.,0.]), goal_pt=np.array([1.,1.,1.]))
+            
+            self.get_logger().info('Applying spatial filtering (Savitzky-Golay)...')
+            cleaned_dataset = self.extractor.preprocess_dataset(dataset)
+            
+            self.get_logger().info('Running Dynamic Time Warping (DTW) & DBA...')
+            barycenter = self.extractor.run_dba(cleaned_dataset, max_iter=20, epsilon=1e-5)
+            
+            self.get_logger().info("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
+            mu_w, s_phase_nom, f_avg, t_nom, tau_avg = self.extractor.extract_mean_weight_dba(barycenter, taus, self.NUM_BASIS, self.overlap)
+    
+            print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
+            sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
+            save_path = os.path.join(self.data_dir, self.filename_val)
+            
+            self.get_logger().info('Saving data to .npz format...')
+            nominal_pts = (barycenter[0, :], barycenter[-1, :])
+            self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_avg, 
+                           nominal_pts, mu_w, sigma_w, raw_weights, taus, cleaned_dataset)
+            
+            self.get_logger().info(f"SUCCESS: Extraction complete. Saved to {save_path}.npz")
+
+        except Exception as e:
+            self.get_logger().error(f"FAILED: Extraction error: {str(e)}")
+            raise e
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = OfflineExtractorNode()
+    node.execute_extraction_pipeline()
+    node.destroy_node()
+    rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()
