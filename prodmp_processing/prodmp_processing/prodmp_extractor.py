@@ -1,0 +1,433 @@
+"""
+prodmp_extractor.py
+
+This module implements the dual-path ProDMP extraction pipeline based on 
+recent LfD literature (e.g., Cai & Liu, 2023). It processes raw human 
+demonstrations (generated via kinesthetic teaching or haptic teleoperation) to:
+1. Extract the geometric mean trajectory using DTW/DBA.
+2. Train a baseline DMP on the DBA average to extract the mean weights (mu_w).
+3. Train individual DMPs on the RAW time-domain data to preserve real physical 
+   accelerations/forces, extracting individual weights.
+4. Compute the covariance matrix (Sigma_w) representing the safe movement variance.
+
+The output is saved as a compressed .npz archive, ready to be loaded by a 
+ROS2 real-time CBF/CLF QP controller.
+"""
+
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.interpolate import CubicSpline, UnivariateSpline
+from scipy.signal import savgol_filter, butter, filtfilt
+from typing import List, Tuple, Dict
+
+class ProDMPExtractor:
+    def __init__(self, alpha_z: float = 25.0, alpha_s: float = 1.0, dt: float = 0.01):
+        """
+        Initializes the Extractor with DMP dynamic parameters.
+        
+        Args:
+            alpha_z (float): Spring constant for the canonical dynamical system.
+            alpha_s (float): Phase decay constant.
+            dt (float): Nominal control timestep.
+        """
+        self.alpha_z = alpha_z
+        self.beta_z = alpha_z / 4.0  # Critical damping condition
+        self.alpha_s = alpha_s
+        self.dt = dt
+
+    @staticmethod
+    def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
+        """
+        Computes the minimal angle rotation matrix R between two direction vectors
+        using the Rodrigues formula. Essential for spatial invariance.
+        """
+        dot_prod = np.clip(np.dot(n_d, n), -1.0, 1.0)
+        theta = np.arccos(dot_prod)
+        
+        if np.isclose(theta, 0.0):
+            return np.eye(3)
+        elif np.isclose(theta, np.pi):
+            # Fallback for exact 180-degree rotation.
+            orthogonal_vector = np.array([1.0, 0.0, 0.0]) if not np.allclose(n_d, [1.0, 0.0, 0.0]) else np.array([0.0, 1.0, 0.0])
+            k = np.cross(n_d, orthogonal_vector)
+            k = k / np.linalg.norm(k)
+            S_k = np.array([
+                [0, -k[2], k[1]],
+                [k[2], 0, -k[0]],
+                [-k[1], k[0], 0]
+            ])
+            return -np.eye(3)
+        
+        k = np.cross(n_d, n)
+        k_norm = np.linalg.norm(k)
+        
+        if k_norm < 1e-6:
+            return np.eye(3)
+            
+        k = k / k_norm
+        S_k = np.array([
+            [0, -k[2], k[1]],
+            [k[2], 0, -k[0]],
+            [-k[1], k[0], 0]
+        ])
+        
+        R = np.eye(3) + np.sin(theta) * S_k + (1 - np.cos(theta)) * np.dot(S_k, S_k)
+        return R
+
+    def preprocess_dataset(self, dataset: List[Tuple[np.ndarray, np.ndarray]], window_length: int = 21, polyorder: int = 3) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """
+        Applies a low-pass filter (Savitzky-Golay) to all raw spatial trajectories
+        to remove high-frequency sensor noise BEFORE any dynamic processing.
+        """
+        cleaned_dataset = []
+        for t, p in dataset:
+            w = min(window_length, len(p) - 1 if len(p) % 2 == 0 else len(p))
+            if w % 2 == 0:
+                w -= 1
+            if w <= polyorder:
+                w = polyorder + 2 if (polyorder + 2) % 2 != 0 else polyorder + 3
+                
+            p_smooth = np.zeros_like(p)
+            for i in range(3):
+                p_smooth[:, i] = savgol_filter(p[:, i], window_length=w, polyorder=polyorder)
+            cleaned_dataset.append((t, p_smooth))
+        return cleaned_dataset
+
+    # --- DBA SECTION ---
+    def _compute_dtw(self, traj_a: np.ndarray, traj_b: np.ndarray) -> Tuple[float, List[Tuple[int, int]]]:
+        n, m = len(traj_a), len(traj_b)
+        D = np.full((n + 1, m + 1), np.inf)
+        D[0, 0] = 0
+        tb = np.zeros((n + 1, m + 1), dtype=int)
+        
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                dist = np.linalg.norm(traj_a[i-1] - traj_b[j-1])
+                costs = [D[i-1, j-1], D[i-1, j], D[i, j-1]]
+                best = np.argmin(costs)
+                D[i, j] = dist + costs[best]
+                tb[i, j] = best
+                
+        path = []
+        i, j = n, m
+        while i > 0 and j > 0:
+            path.append((i - 1, j - 1))
+            step = tb[i, j]
+            if step == 0:
+                i, j = i-1, j-1
+            elif step == 1:
+                i -= 1
+            else:
+                j -= 1
+        return D[n, m], path[::-1]
+
+    def _update_barycenter(self, current_avg: np.ndarray, dataset: List[Tuple[np.ndarray, np.ndarray]], paths: List[List[Tuple[int, int]]]) -> np.ndarray:
+        new_avg = np.zeros_like(current_avg)
+        counts = np.zeros(len(current_avg))
+        for k, path in enumerate(paths):
+            traj_k = dataset[k][1] 
+            for idx_k, idx_avg in path:
+                new_avg[idx_avg] += traj_k[idx_k]
+                counts[idx_avg] += 1
+        for j in range(len(current_avg)):
+            if counts[j] > 0: 
+                new_avg[j] /= counts[j]
+        return new_avg
+
+    def run_dba(self, dataset: List[Tuple[np.ndarray, np.ndarray]], max_iter: int = 20, epsilon: float = 1e-5) -> Tuple[np.ndarray, np.ndarray]:
+        barycenter = dataset[0][1].copy()
+        
+        # FIX: Dynamic and stronger smoothing window to remove DTW staircases
+        window_length = int(len(barycenter) * 0.1)
+        if window_length % 2 == 0: 
+            window_length += 1
+        window_length = max(5, window_length)
+        
+        for i in range(max_iter):
+            old_barycenter = barycenter.copy()
+            paths = []
+            for traj in dataset:
+                _, path = self._compute_dtw(traj[1], barycenter)
+                paths.append(path)
+                
+            barycenter = self._update_barycenter(old_barycenter, dataset, paths)
+            barycenter = savgol_filter(barycenter, window_length=window_length, polyorder=3, axis=0)
+            
+            spatial_shift = np.mean(np.linalg.norm(barycenter - old_barycenter, axis=1))
+            print(f"[DBA] Iteration {i}: Average Spatial Shift = {spatial_shift:.6f} m")
+            if spatial_shift < epsilon:
+                break           
+        return barycenter 
+    
+    # --- DYNAMIC INVERSION UTILS ---
+    # def _compute_derivatives(self, t: np.ndarray, y: np.ndarray, smoothing: float = 1e-4) -> Tuple[np.ndarray, np.ndarray]:
+    #     """Calculates velocity and acceleration strictly on the provided time axis."""
+    #     ydot = np.zeros_like(y)
+    #     yddot = np.zeros_like(y)
+    #     for dim in range(3):
+    #         spline = UnivariateSpline(t, y[:, dim], s=smoothing)
+    #         ydot[:, dim] = spline.derivative(n=1)(t)
+    #         yddot[:, dim] = spline.derivative(n=2)(t)
+    #     return ydot, yddot
+    
+    def _compute_derivatives(self, t: np.ndarray, y: np.ndarray, smoothing: float = 1e-4) -> Tuple[np.ndarray, np.ndarray]:
+        """Calculates robust velocity and acceleration using Zero-Phase Butterworth filtering."""
+        ydot = np.zeros_like(y)
+        yddot = np.zeros_like(y)
+        
+        # 1. Design a low-pass Butterworth filter
+        # (Cutoff frequency adjusted for human kinematic bandwidth, e.g., ~2-5 Hz)
+        fs = 1.0 / np.mean(np.diff(t))  # Sample rate
+        cutoff = min(5.0, fs / 3.0)     # Safely below Nyquist
+        b, a = butter(N=2, Wn=cutoff, fs=fs, btype='low', analog=False)
+
+        for dim in range(3):
+            # 2. Extract raw velocity via Spline derivative
+            spline = UnivariateSpline(t, y[:, dim], s=smoothing)
+            raw_vel = spline.derivative(n=1)(t)
+            
+            # 3. Apply Zero-Phase filter to velocity to remove DBA micro-jitters
+            filtered_vel = filtfilt(b, a, raw_vel)
+            ydot[:, dim] = filtered_vel
+            
+            # 4. Compute acceleration from the clean velocity profile
+            vel_spline = UnivariateSpline(t, filtered_vel, s=smoothing)
+            raw_acc = vel_spline.derivative(n=1)(t)
+            
+            # 5. Filter acceleration one last time for the forcing term formulation
+            yddot[:, dim] = filtfilt(b, a, raw_acc)
+            
+        return ydot, yddot
+
+    def _compute_inverse_dynamics(self, y: np.ndarray, ydot: np.ndarray, yddot: np.ndarray, tau: float) -> np.ndarray:
+        """Isolates the forcing term f(t) based on the linear spring-damper DMP model."""
+        g = y[-1, :]
+        f = np.zeros_like(y)
+        for step in range(len(y)):
+            f[step] = (tau**2) * yddot[step] - (self.alpha_z * self.beta_z) * (g - y[step]) + (self.alpha_z * tau) * ydot[step]
+        return f
+
+    def compute_rbf_matrix(self, s_phase: np.ndarray, num_basis: int, overlap_factor: float = 1.0) -> np.ndarray:
+        """Generates the normalized Gaussian RBF matrix Phi(s)."""
+        print('Generating Radial Basis Functions (RBF) with phase multiplier...')
+        t_norm = np.linspace(0, 1, num_basis)
+        c = np.exp(-self.alpha_s * t_norm)
+        
+        diffs = np.abs(np.diff(c))
+        sigma = np.append(diffs, diffs[-1]) * overlap_factor
+        
+        c = c.reshape(1, -1)
+        sigma = sigma.reshape(1, -1)
+        s_col = s_phase.reshape(-1, 1)
+        
+        psi = np.exp(-0.5 * ((s_col - c) / sigma)**2)
+        psi_normalized = psi / np.sum(psi, axis=1, keepdims=True)
+        return psi_normalized
+
+    def _ridge_regression(self, f_target: np.ndarray, phi: np.ndarray, lambda_reg: float = 1e-5) -> np.ndarray:
+        """Solves (Phi^T Phi + lambda I)^-1 Phi^T f to extract RBF weights."""
+        num_basis = phi.shape[1]
+        D = f_target.shape[1]
+        weights = np.zeros((D, num_basis))
+        
+        phi_t_phi = np.dot(phi.T, phi)
+        ridge_penalty = lambda_reg * np.eye(num_basis)
+        pseudo_inv = np.dot(np.linalg.inv(phi_t_phi + ridge_penalty), phi.T)
+        
+        for d in range(D):
+            weights[d] = np.dot(pseudo_inv, f_target[:, d])
+            
+        return weights
+
+    # --- DUAL-PATH PRODMP EXTRACTION PIPELINE ---
+    def extract_mean_weight_dba(self, barycenter: np.ndarray, taus: List[float], num_basis: int, overlap_factor: float ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        """PATH 1: Trains Nominal DMP utilizing the true averaged time vector."""
+        tau_avg = np.mean(taus)
+        N = len(barycenter)
+
+        t_nom = np.linspace(0, tau_avg, N)
+        s_phase = np.exp(-(self.alpha_s / tau_avg) * t_nom)
+        
+        # FIX: Increased smoothing parameter specifically for the averaged barycenter
+        ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter, smoothing=0.005)
+        
+        f_avg = self._compute_inverse_dynamics(barycenter, ydot_avg, yddot_avg, tau_avg)
+        
+        # FIX: Apply Canonical Magnitude Scaling to match the individual weights!
+        y0_nom = barycenter[0, :]
+        g_nom = barycenter[-1, :]
+        gamma_nom = np.linalg.norm(g_nom - y0_nom) + 1e-5
+        
+        f_canonical_avg = f_avg / gamma_nom
+        
+        phi = self.compute_rbf_matrix(s_phase, num_basis, overlap_factor)
+        mu_w = self._ridge_regression(f_canonical_avg, phi)
+        
+        return mu_w, s_phase, f_avg, t_nom, tau_avg
+
+    def extract_covariance_raw_data(self, cleaned_dataset: List[Tuple[np.ndarray, np.ndarray]], taus: List[float], barycenter: np.ndarray, mu_w: np.ndarray, num_basis: int, overlap_factor: float) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        PATH 2: Trains M independent DMPs on the raw unwarped data to preserve 
+        physical accelerations. Rotates forces to the nominal frame, extracts 
+        individual weights, and computes covariance wrt mu_w.
+        """
+        M = len(cleaned_dataset)
+        D = 3
+        all_raw_weights = np.zeros((M, D, num_basis))
+        
+        # Define Nominal Frame for spatial invariance mapping
+        y0_nom = barycenter[0, :]
+        g_nom = barycenter[-1, :]
+        dir_nom = g_nom - y0_nom
+        gamma_nom = np.linalg.norm(dir_nom) + 1e-5
+        n_nom = dir_nom / gamma_nom
+
+        for i, (t_raw, y_raw) in enumerate(cleaned_dataset):
+            tau_m = taus[i]
+            
+            # Independent Time-to-Phase mapping preserving real execution time
+            s_m = np.exp(-(self.alpha_s / tau_m) * t_raw)
+            
+            # Kinematics strictly on raw timestamps
+            ydot_raw, yddot_raw = self._compute_derivatives(t_raw, y_raw, smoothing=1e-4)
+            f_raw = self._compute_inverse_dynamics(y_raw, ydot_raw, yddot_raw, tau_m)
+            
+            # Spatial Invariance Projection: Rotate raw force to nominal DBA frame
+            y0_i = y_raw[0, :]
+            g_i = y_raw[-1, :]
+            dir_i = g_i - y0_i
+            gamma_i = np.linalg.norm(dir_i) + 1e-5
+            n_i = dir_i / gamma_i
+            
+            R_i = self.compute_rotation_matrix(n_nom, n_i)
+            
+            f_canonical = np.zeros_like(f_raw)
+            for step in range(len(f_raw)):
+                f_canonical[step] = (1.0 / gamma_i) * np.dot(R_i.T, f_raw[step])
+                
+            # Extract weights matching the phase s_m
+            
+            phi_m = self.compute_rbf_matrix(s_m, num_basis, overlap_factor)
+            w_m = self._ridge_regression(f_canonical, phi_m)
+            all_raw_weights[i] = w_m
+
+        # Compute Covariance Sigma_w mathematically linked to the DBA mean
+        sigma_w = np.zeros((D, num_basis, num_basis))
+        for d in range(D):
+            # Centering deviation relative to the geometric DBA mean (mu_w)
+            deviation = all_raw_weights[:, d, :] - mu_w[d] # Shape: (M, num_basis)
+            sigma_w[d] = np.dot(deviation.T, deviation) / (M - 1)
+            
+        return sigma_w, all_raw_weights
+
+# --- IO SECTION IN PRODMP_EXTRACTOR ---
+    def save_dataset(self, filename: str, barycenter: np.ndarray, s_phase: np.ndarray, 
+                     tau_avg: float, nominal_pts: Tuple[np.ndarray, np.ndarray], 
+                     mu_w: np.ndarray, sigma_w: np.ndarray,
+                     raw_weights: np.ndarray = None, taus: List[float] = None, raw_dataset: list = None):
+        """Saves ProDMP parameters and raw data for plotting/validation."""
+        filepath = f"{filename}.npz"
+        y0_nom, g_nom = nominal_pts
+
+        save_dict = {
+            'barycenter': barycenter,    
+            's_phase_nominal': s_phase,          
+            'tau_avg': tau_avg,
+            'y0_nom': y0_nom,
+            'g_nom': g_nom,
+            'mu_w': mu_w,                
+            'sigma_w': sigma_w           
+        }
+
+        # Save raw data for the analyzer tools (using object arrays for variable lengths)
+        if raw_weights is not None:
+            save_dict['raw_weights'] = raw_weights
+        if taus is not None:
+            save_dict['taus'] = np.array(taus)
+        if raw_dataset is not None:
+            save_dict['raw_t'] = np.array([d[0] for d in raw_dataset], dtype=object)
+            save_dict['raw_y'] = np.array([d[1] for d in raw_dataset], dtype=object)
+
+        np.savez_compressed(filepath, **save_dict)
+        print(f"[IO] Model successfully saved to {filepath}")
+
+
+# ==========================================
+# SYNTHETIC DATA GENERATOR (MOCK)
+# ==========================================
+def generate_human_like_dataset(num_demos=6, start_pt=np.array([0., 0., 0.]), goal_pt=np.array([1., 1., 1.])):
+    """Mock generator for standalone execution."""
+    trajectories, tau_list = [], []
+    dt = 0.01
+
+    noise_start = np.random.normal(0, 0.05, 3) 
+    noise_goal = np.array([0.0, 0.0, 0.0])
+
+    noisy_start_pt = start_pt + noise_start
+    noisy_goal_pt = goal_pt + noise_goal
+
+    direction = noisy_goal_pt - noisy_start_pt
+    length = np.linalg.norm(direction)
+    dir_norm = direction / length
+    
+    ref_vec = np.array([0.0, 0.0, 1.0]) 
+    if np.allclose(dir_norm, ref_vec) or np.allclose(dir_norm, -ref_vec):
+        ref_vec = np.array([0.0, 1.0, 0.0])
+        
+    ortho_1 = np.cross(dir_norm, ref_vec)
+    ortho_1 /= np.linalg.norm(ortho_1)
+    ortho_2 = np.cross(dir_norm, ortho_1)
+    
+    for _ in range(num_demos):
+        # Emulate human timing variability
+        tau_k = max(1.0, np.random.normal(3.0, 0.8))
+        tau_list.append(tau_k)
+        num_steps = int(tau_k / dt)
+        t = np.linspace(0, tau_k, num_steps)
+        
+        # Emulate human spatial variability (hesitations/sub-goals)
+        num_viapoints = np.random.randint(2, 5) 
+        s_viapoints = np.sort(np.random.uniform(0.2, 0.8, num_viapoints))
+        s_knots = np.concatenate(([0.0], s_viapoints, [1.0]))
+        
+        p_knots = np.zeros((len(s_knots), 3))
+        p_knots[0] = noisy_start_pt
+        p_knots[-1] = noisy_goal_pt
+        
+        for i, s in enumerate(s_viapoints):
+            p_knots[i+1] = noisy_start_pt + s * direction + np.random.normal(0, 0.015) * ortho_1 + np.random.normal(0, 0.015) * ortho_2
+            
+        p_smooth = CubicSpline(s_knots, p_knots, bc_type='clamped')(t / tau_k)
+        noise = np.random.normal(0.0, 0.001, size=(num_steps, 3))
+        trajectories.append((t, p_smooth + noise))
+        
+    return trajectories, tau_list
+
+
+# ==========================================
+# MAIN EXECUTION 
+# ==========================================
+if __name__ == "__main__":
+    print("1. Generating Synthetic Human Dataset...")
+    dataset, taus = generate_human_like_dataset(num_demos=6)
+
+    extractor = ProDMPExtractor()
+    NUM_BASIS = 50 
+
+    print("\n2. Pre-processing: Applying Spatial Filtering...")
+    cleaned_dataset = extractor.preprocess_dataset(dataset)
+    
+    print("\n3. Running DBA Optimization (Spatial Alignment)...")
+    barycenter = extractor.run_dba(cleaned_dataset, max_iter=20, epsilon=1e-5)
+    
+    print("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
+    mu_w, s_phase_nom, f_avg, t_nom, tau_avg = extractor.extract_mean_weight_dba(barycenter, taus, NUM_BASIS)
+    
+    print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
+    sigma_w, raw_weights = extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, NUM_BASIS)
+
+    print("\n6. Saving final ProDMP Statistical Model for ROS2...")
+    nominal_pts = (barycenter[0, :], barycenter[-1, :])
+    extractor.save_dataset("prodmp_cbf_model", barycenter, s_phase_nom, tau_avg, 
+                           nominal_pts, mu_w, sigma_w, raw_weights, taus, cleaned_dataset)
