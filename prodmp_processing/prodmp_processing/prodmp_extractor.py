@@ -21,6 +21,32 @@ from scipy.interpolate import CubicSpline, UnivariateSpline
 from scipy.signal import savgol_filter, butter, filtfilt
 from typing import List, Tuple, Dict
 
+
+def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: float = 1.5):
+    """
+    Appends stationary data to the end of each demonstration.
+    Simulates the human holding the robot perfectly still at the goal.
+    """
+    padded_dataset = []
+    padded_taus = []
+    
+    for t, y in dataset:
+        dt = t[1] - t[0]
+        pad_steps = int(pad_time / dt)
+        
+        # Create extra time steps
+        t_pad = t[-1] + np.linspace(dt, pad_time, pad_steps)
+        t_new = np.concatenate([t, t_pad])
+        
+        # Duplicate the final position for the extra time steps
+        y_pad = np.tile(y[-1, :], (pad_steps, 1))
+        y_new = np.vstack([y, y_pad])
+        
+        padded_dataset.append((t_new, y_new))
+        padded_taus.append(t_new[-1])
+        
+    return padded_dataset, padded_taus
+
 class ProDMPExtractor:
     def __init__(self, alpha_z: float = 25.0, alpha_s: float = 1.0, dt: float = 0.01):
         """
@@ -35,6 +61,7 @@ class ProDMPExtractor:
         self.beta_z = alpha_z / 4.0  # Critical damping condition
         self.alpha_s = alpha_s
         self.dt = dt
+        self.method = 'taper'  
 
     @staticmethod
     def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
@@ -200,12 +227,31 @@ class ProDMPExtractor:
             
         return ydot, yddot
 
-    def _compute_inverse_dynamics(self, y: np.ndarray, ydot: np.ndarray, yddot: np.ndarray, tau: float) -> np.ndarray:
+    def _compute_inverse_dynamics(self, y: np.ndarray, ydot: np.ndarray, yddot: np.ndarray, tau: float, s_phase: np.ndarray, method: str = 'taper') -> np.ndarray:
         """Isolates the forcing term f(t) based on the linear spring-damper DMP model."""
         g = y[-1, :]
         f = np.zeros_like(y)
         for step in range(len(y)):
             f[step] = (tau**2) * yddot[step] - (self.alpha_z * self.beta_z) * (g - y[step]) + (self.alpha_z * tau) * ydot[step]
+
+        if method == 'taper':
+            # Cosine Taper on the last 15% of the trajectory
+            num_steps = len(y)
+            taper_steps = max(1, int(num_steps * 0.15)) 
+            taper = 0.5 * (1.0 + np.cos(np.linspace(0, np.pi, taper_steps)))
+            fade_mask = np.ones(num_steps)
+            fade_mask[-taper_steps:] = taper
+            f = f * fade_mask.reshape(-1, 1)
+
+        # fade_out = np.tanh(s_phase * 20.0).reshape(-1, 1)
+        # f = f * fade_out
+
+        elif method == 'padding':
+            # No mathematical mask applied. 
+            # Because the data is padded with constant positions, the splines 
+            # naturally output yddot = 0 and ydot = 0, so f naturally goes to 0!
+            pass
+
         return f
 
     def compute_rbf_matrix(self, s_phase: np.ndarray, num_basis: int, overlap_factor: float = 1.0) -> np.ndarray:
@@ -222,8 +268,8 @@ class ProDMPExtractor:
         s_col = s_phase.reshape(-1, 1)
         
         psi = np.exp(-0.5 * ((s_col - c) / sigma)**2)
-        psi_normalized = psi / np.sum(psi, axis=1, keepdims=True)
-        return psi_normalized
+        psi_normalized = (psi / np.sum(psi, axis=1, keepdims=True)) * s_col
+        return psi_normalized 
 
     def _ridge_regression(self, f_target: np.ndarray, phi: np.ndarray, lambda_reg: float = 1e-5) -> np.ndarray:
         """Solves (Phi^T Phi + lambda I)^-1 Phi^T f to extract RBF weights."""
@@ -246,13 +292,14 @@ class ProDMPExtractor:
         tau_avg = np.mean(taus)
         N = len(barycenter)
 
+        # t_nom = np.linspace(0, tau_avg, N)
         t_nom = np.linspace(0, tau_avg, N)
         s_phase = np.exp(-(self.alpha_s / tau_avg) * t_nom)
         
         # FIX: Increased smoothing parameter specifically for the averaged barycenter
         ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter, smoothing=0.005)
         
-        f_avg = self._compute_inverse_dynamics(barycenter, ydot_avg, yddot_avg, tau_avg)
+        f_avg = self._compute_inverse_dynamics(barycenter, ydot_avg, yddot_avg, tau_avg, s_phase, self.method)
         
         # FIX: Apply Canonical Magnitude Scaling to match the individual weights!
         y0_nom = barycenter[0, :]
@@ -291,7 +338,7 @@ class ProDMPExtractor:
             
             # Kinematics strictly on raw timestamps
             ydot_raw, yddot_raw = self._compute_derivatives(t_raw, y_raw, smoothing=1e-4)
-            f_raw = self._compute_inverse_dynamics(y_raw, ydot_raw, yddot_raw, tau_m)
+            f_raw = self._compute_inverse_dynamics(y_raw, ydot_raw, yddot_raw, tau_m, s_m, self.method)
             
             # Spatial Invariance Projection: Rotate raw force to nominal DBA frame
             y0_i = y_raw[0, :]
@@ -361,7 +408,8 @@ def generate_human_like_dataset(num_demos=6, start_pt=np.array([0., 0., 0.]), go
     trajectories, tau_list = [], []
     dt = 0.01
 
-    noise_start = np.random.normal(0, 0.05, 3) 
+    # noise_start = np.random.normal(0, 0.05, 3) 
+    noise_start = np.array([0.0, 0.0, 0.0])
     noise_goal = np.array([0.0, 0.0, 0.0])
 
     noisy_start_pt = start_pt + noise_start
