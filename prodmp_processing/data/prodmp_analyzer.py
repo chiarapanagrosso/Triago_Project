@@ -76,7 +76,7 @@ def load_and_analyze_prodmp(file_path: str):
         im = axs_cov[dim].imshow(cov_matrix, cmap='viridis', origin='upper', 
                                  aspect='auto', vmin=vmin_global, vmax=vmax_global)
         # Using a diverging colormap or a sequential one for variance
-        im = axs_cov[dim].imshow(cov_matrix, cmap='viridis', origin='upper', aspect='auto')
+        # im = axs_cov[dim].imshow(cov_matrix, cmap='viridis', origin='upper', aspect='auto')
         axs_cov[dim].set_title(f"$\Sigma_w$ for {axes_labels[dim]}")
 
         axs_cov[dim].set_xticks(tick_positions)

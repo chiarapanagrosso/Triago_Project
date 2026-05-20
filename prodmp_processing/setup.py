@@ -23,7 +23,8 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'extractor_node = prodmp_processing.extractor_node:main'
+            'extractor_node = prodmp_processing.extractor_node:main',
+            'prodmp_visualizer = prodmp_processing.prodmp_visualizer:main',
         ],
     },
 )
