@@ -139,7 +139,10 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         std::vector<std::vector<std::string>> full_chain = extractChainFromURDF(part.search_prefix);
         
 
-        if (full_chain.empty()) continue;
+        if (full_chain.empty()) {
+            LOG_DEBUG(std::cout << "[CBFConstructor] Skipping " << part.search_prefix << " from chain extraction." << std::endl;)
+            continue;
+        }
 
         size_t total_links = 0;
 
@@ -533,17 +536,14 @@ void CBFConstructor::buildAutoCapsules() {
         
       
         // A. Extract chain links based on prefix
-       // std::vector<std::vector<std::string>> all_chains = chains_map_.at(cfg.name_id);
+        // std::vector<std::vector<std::string>> all_chains = chains_map_.at(cfg.name_id);
         
         // if(all_chains.empty()) {
         //      return; 
         // }
 
-         LOG_DEBUG(std::cout << "[DEBUG] Processing chain '" << cfg.name_id << "' with " << all_chains.size() << " sub-chains." << std::endl);
-
-        // A. Extract chain links based on prefix SAFELY
-        auto all_chains = chains_map_.find(cfg.name_id);
-        if (all_chains == chains_map_.end()) {
+        auto chain_it = chains_map_.find(cfg.name_id);
+        if (chain_it == chains_map_.end()) {
             RCLCPP_WARN(this->get_logger(), "[CBFConstructor] Chain name '%s' not found in chains_map_. Skipping.", cfg.name_id.c_str());
             return; 
         }
