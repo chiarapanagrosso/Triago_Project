@@ -3,13 +3,14 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from triago_qp_msgs.msg import QpState, QpTarget
-from visualization_msgs.msg import Marker
+from visualization_msgs.msg import MarkerArray, Marker
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
 from .strategies.base_strategy import InputStrategy
 from .strategies.joypad_strategy import JoypadStrategy
 from .strategies.rviz_strategy import RVizStrategy
 from .strategies.keyboard_strategy import KeyboardStrategy
+from triago_teleop_arms.strategies import HaptionStrategyFactory
 
 class TargetManager(Node):
     def __init__(self):
@@ -24,8 +25,9 @@ class TargetManager(Node):
         self.pub_gripper_right = self.create_publisher(
             JointTrajectory, '/gripper_right_controller/joint_trajectory', 10)
         
-        self.pub_marker_right = self.create_publisher(Marker, '/visualization_marker/right', 10)
-        self.pub_marker_left = self.create_publisher(Marker, '/visualization_marker/left', 10)
+
+        self.pub_marker_right = self.create_publisher(MarkerArray, '/visualization_marker/right_array', 10)
+        self.pub_marker_left = self.create_publisher(MarkerArray, '/visualization_marker/left_array', 10)
         # Subscriber for EE Pose
         self.sub_current_poses = self.create_subscription(QpState,'/qp_debug/ee_real', self.real_pose_callback, 10)
 
@@ -74,6 +76,11 @@ class TargetManager(Node):
         self.traj_duration = 2.0  
         self.dt = 0.01 # 100Hz
 
+        self.windup_right = False
+        self.windup_left = False
+        self.stress_right = 0.0
+        self.stress_left = 0.0
+
         self.strategies = []
         self.timer = self.create_timer(self.dt, self.control_loop)
     
@@ -105,6 +112,69 @@ class TargetManager(Node):
         msg.color.a = a
 
         return msg
+    
+    def rotate_vector(self, v, q):
+        """
+        Rotates a 3D vector by a quaternion [x,y,z,w]
+        """
+        q_vec = q[:3]
+        q_w = q[3]
+        cross1 = np.cross(q_vec, v)
+        cross2 = np.cross(q_vec, cross1)
+        return v + 2.0 * q_w * cross1 + 2.0 * cross2
+    
+    def create_gripper_marker_array(self, position, orientation, ns: str, r: float, g: float, b: float, a: float = 0.8):
+        """
+        Builds a composite MarkerArray mimicking a 2-finger gripper to visualize both position and orientation.
+        """
+        marker_array = MarkerArray()
+        now = self.get_clock().now().to_msg()
+
+        # Define the local dimensions and offsets of the gripper parts. 
+        # Assumes target 'position' is exactly between the fingertips (grasp center) 
+        # and the gripper body extends negatively along the local Z axis.
+        parts = [
+            # Tuple: (Local Pos [x,y,z], Size [x,y,z], id)
+            (np.array([-0.05, 0.0, 0.0]), np.array([0.04, 0.09, 0.04]), 0), # Base (Tool changer area)
+            (np.array([-0.003, 0.04, 0.0]), np.array([0.06, 0.01, 0.02]), 1), # Left Finger
+            (np.array([-0.003, -0.04, 0.0]), np.array([0.06, 0.01, 0.02]), 2) # Right Finger
+        ]
+
+        for local_pos, size, part_id in parts:
+            msg = Marker()
+            msg.header.frame_id = "base_footprint" 
+            msg.header.stamp = now
+            msg.ns = ns
+            msg.id = part_id
+            msg.type = Marker.CUBE
+            msg.action = Marker.ADD
+
+            # Rotate local offset into global frame based on current target orientation
+            global_pos = position + self.rotate_vector(local_pos, orientation)
+
+            msg.pose.position.x = float(global_pos[0])
+            msg.pose.position.y = float(global_pos[1])
+            msg.pose.position.z = float(global_pos[2])
+            
+            # The orientation of the blocks matches the target orientation
+            msg.pose.orientation.x = float(orientation[0])
+            msg.pose.orientation.y = float(orientation[1])
+            msg.pose.orientation.z = float(orientation[2])
+            msg.pose.orientation.w = float(orientation[3])
+
+            msg.scale.x = float(size[0])
+            msg.scale.y = float(size[1])
+            msg.scale.z = float(size[2])
+
+            msg.color.r = r
+            msg.color.g = g
+            msg.color.b = b
+            msg.color.a = a
+
+            marker_array.markers.append(msg)
+
+        return marker_array
+    
 
     def real_pose_callback(self, msg):
         """
@@ -160,34 +230,54 @@ class TargetManager(Node):
         dot_prod = np.clip(np.abs(np.dot(q_tgt, q_real)), 0.0, 1.0)
         e_R = 2.0 * np.arccos(dot_prod)
         
-        # 3. Check bounds
-        return (e_p < self.max_spring_dist) and (e_R < self.max_spring_angle)
-
+        stress_p = np.clip(e_p / self.max_spring_dist, 0.0, 1.0)
+        stress_R = np.clip(e_R / self.max_spring_angle, 0.0, 1.0)
+        
+        # Return the highest stress factor
+        return (e_p < self.max_spring_dist) and (e_R < self.max_spring_angle), float(max(stress_p, stress_R))
+    
+    def assemble_and_normalize(qx, qy, qz, qw):
+            q_goal = np.array([
+                qx,qy,qz,qw
+            ]) 
+            norm = np.linalg.norm(q_goal)
+            if norm < 1e-6:
+                return np.array([0.0, 0.0, 0.0, 1.0]) # Safe fallback
+            return q_goal / norm
+    
     def set_goal_pose(self, arm: str, x: float, y: float, z: float, qx: float = None, qy: float = None, qz: float = None, qw: float = None):
         now = time.time()
+        
+        # Helper to safely assemble and normalize goal quaternions
+        def assemble_and_normalize(q_curr):
+            q_goal = np.array([
+                qx if qx is not None else q_curr[0],
+                qy if qy is not None else q_curr[1],
+                qz if qz is not None else q_curr[2],
+                qw if qw is not None else q_curr[3]
+            ])
+            norm = np.linalg.norm(q_goal)
+            if norm < 1e-6:
+                return np.array([0.0, 0.0, 0.0, 1.0]) # Safe fallback
+            return q_goal / norm
+
         if arm == 'right':
             self.mode_right = 'MIN_JERK'
             self.p_start_right = np.copy(self.p_curr_right)
             self.p_goal_right = np.array([x, y, z])
             self.q_start_right = np.copy(self.q_curr_right)
-            # if rpy isn't provided, keep the current one
-            self.q_goal_right = np.array([qx if qx is not None else self.q_curr_right[0],
-                                           qy if qy is not None else self.q_curr_right[1],
-                                           qz if qz is not None else self.q_curr_right[2],
-                                           qw if qw is not None else self.q_curr_right[3]])
+            self.q_goal_right = assemble_and_normalize(self.q_curr_right)
             self.traj_start_time_right = now
+            
         if arm == 'left':
             self.mode_left = 'MIN_JERK'
             self.p_start_left = np.copy(self.p_curr_left)
             self.p_goal_left = np.array([x, y, z])
             self.q_start_left = np.copy(self.q_curr_left)
-            # if rpy isn't provided, keep the current one
-            self.q_goal_left = np.array([qx if qx is not None else self.q_curr_left[0],
-                                          qy if qy is not None else self.q_curr_left[1],
-                                          qz if qz is not None else self.q_curr_left[2],
-                                          qw if qw is not None else self.q_curr_left[3]])
+            self.q_goal_left = assemble_and_normalize(self.q_curr_left)
             self.traj_start_time_left = now
 
+            
     def compute_min_jerk(self, p0, pf, t, T):
         if t <= 0: return p0, np.zeros(3)
         if t >= T: return pf, np.zeros(3)
@@ -223,8 +313,7 @@ class TargetManager(Node):
         q_dot = 0.5 * self.quaternion_multiply(w_quat, q)
         q_next = q + q_dot * dt
         return q_next / np.linalg.norm(q_next)  # Normalize to prevent drift
-        
-        return rpy + np.array([roll_dot, pitch_dot, yaw_dot]) * dt
+    
     
     def slerp(self, q0, q1, tau):
         """ Spherical Linear Interpolation for quaternions. """
@@ -295,14 +384,16 @@ class TargetManager(Node):
             return
         now = time.time()
 
+        self.windup_right, self.stress_right = self.is_windup_safe(self.p_curr_right, self.q_curr_right, self.p_real_right, self.q_real_right)
+        self.windup_left, self.stress_left = self.is_windup_safe(self.p_curr_left, self.q_curr_left, self.p_real_left, self.q_real_left)
         # Right Arm Logic
         if self.mode_right == 'TELEOP':
-            if self.is_windup_safe(self.p_curr_right, self.q_curr_right, self.p_real_right, self.q_real_right):
+            # if self.windup_right:
                 self.p_curr_right += self.v_curr_right * self.dt
                 self.q_curr_right = self.integrate_angular_velocity(self.q_curr_right, self.w_curr_right, self.dt)
-            else:
-                self.v_curr_right = np.zeros(3)
-                self.w_curr_right = np.zeros(3)
+            # else:
+                # self.v_curr_right = np.zeros(3)
+                # self.w_curr_right = np.zeros(3)
         elif self.mode_right == 'MIN_JERK':
             t = now - self.traj_start_time_right
             p, v = self.compute_min_jerk(self.p_start_right, self.p_goal_right, t, self.traj_duration)
@@ -314,12 +405,12 @@ class TargetManager(Node):
 
         # Left Arm Logic
         if self.mode_left == 'TELEOP':
-            if self.is_windup_safe(self.p_curr_left, self.q_curr_left, self.p_real_left, self.q_real_left):
+            # if self.windup_left:
                 self.p_curr_left += self.v_curr_left * self.dt
                 self.q_curr_left = self.integrate_angular_velocity(self.q_curr_left, self.w_curr_left, self.dt)
-            else:
-                self.v_curr_left = np.zeros(3)
-                self.w_curr_left = np.zeros(3)
+            # else:
+                # self.v_curr_left = np.zeros(3)
+                # self.w_curr_left = np.zeros(3)
         elif self.mode_left == 'MIN_JERK':
             t = now - self.traj_start_time_left
             p, v = self.compute_min_jerk(self.p_start_left, self.p_goal_left, t, self.traj_duration)
@@ -366,9 +457,9 @@ class TargetManager(Node):
         self.pub_right.publish(msg_right)
         self.pub_left.publish(msg_left)
         
-        marker_msg_right = self.publish_marker(self.p_curr_right, "right_gripper_target", 1, 0.0, 1.0, 0.0, scale=0.04)
+        marker_msg_right = self.create_gripper_marker_array(self.p_curr_right, self.q_curr_right, "right_gripper_target", r=self.stress_right, g=1.0 - self.stress_right, b=0.0)
         self.pub_marker_right.publish(marker_msg_right)
-        marker_msg_left = self.publish_marker(self.p_curr_left, "left_gripper_target", 1, 0.0, 1.0, 0.0, scale=0.04)
+        marker_msg_left = self.create_gripper_marker_array(self.p_curr_left, self.q_curr_left, "left_gripper_target", r=self.stress_left, g=1.0 - self.stress_left, b=0.0)
         self.pub_marker_left.publish(marker_msg_left)
 
     def move_gripper(self, side: str, action: str):
@@ -416,6 +507,12 @@ def main(args=None):
             manager.add_strategy(KeyboardStrategy())
         elif selected_strategy == 'rviz':
             manager.add_strategy(RVizStrategy())
+        elif selected_strategy == 'haption_clutch':
+            manager.add_strategy(HaptionStrategyFactory.create_strategy('clutch'))
+        elif selected_strategy == 'haption_direct':
+            manager.add_strategy(HaptionStrategyFactory.create_strategy('direct'))
+        elif selected_strategy == 'haption_joystick':
+            manager.add_strategy(HaptionStrategyFactory.create_strategy('joystick'))
         else:
             manager.get_logger().error(f"Strategy '{selected_strategy}' not recognized. Using Keyboards as default.")
             manager.add_strategy(RVizStrategy())

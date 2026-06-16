@@ -24,6 +24,7 @@ setup(
     entry_points={
         'console_scripts': [
             'extractor_node = prodmp_processing.extractor_node:main',
+            'prodmp_reference_generator = prodmp_processing.prodmp_reference_generator:main',
             'prodmp_visualizer = prodmp_processing.prodmp_visualizer:main',
         ],
     },

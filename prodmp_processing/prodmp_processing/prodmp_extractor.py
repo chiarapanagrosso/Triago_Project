@@ -48,7 +48,7 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
     return padded_dataset, padded_taus
 
 class ProDMPExtractor:
-    def __init__(self, alpha_z: float = 25.0, alpha_s: float = 1.0, dt: float = 0.01):
+    def __init__(self, alpha_z: float = 25.0, alpha_s: float = 1.0, dt: float = 0.01, solver: str = 'ridge'):
         """
         Initializes the Extractor with DMP dynamic parameters.
         
@@ -56,11 +56,13 @@ class ProDMPExtractor:
             alpha_z (float): Spring constant for the canonical dynamical system.
             alpha_s (float): Phase decay constant.
             dt (float): Nominal control timestep.
+            solver (str): The regression solver to use ('lwr' or 'ridge').
         """
         self.alpha_z = alpha_z
         self.beta_z = alpha_z / 4.0  # Critical damping condition
         self.alpha_s = alpha_s
         self.dt = dt
+        self.solver = solver
         self.method = 'taper'  
 
     @staticmethod
@@ -162,8 +164,10 @@ class ProDMPExtractor:
                 new_avg[j] /= counts[j]
         return new_avg
 
-    def run_dba(self, dataset: List[Tuple[np.ndarray, np.ndarray]], max_iter: int = 20, epsilon: float = 1e-5) -> Tuple[np.ndarray, np.ndarray]:
-        barycenter = dataset[0][1].copy()
+    def run_dba(self, dataset: List[Tuple[np.ndarray, np.ndarray]], taus: List[float], max_iter: int = 20, epsilon: float = 1e-5) -> Tuple[np.ndarray, np.ndarray]:
+        tau_avg = np.mean(taus)
+        closest_idx = int(np.argmin(np.abs(np.array(taus) - tau_avg)))
+        barycenter = dataset[closest_idx][1].copy()
         
         # FIX: Dynamic and stronger smoothing window to remove DTW staircases
         window_length = int(len(barycenter) * 0.1)
@@ -185,7 +189,7 @@ class ProDMPExtractor:
             print(f"[DBA] Iteration {i}: Average Spatial Shift = {spatial_shift:.6f} m")
             if spatial_shift < epsilon:
                 break           
-        return barycenter 
+        return barycenter, tau_avg
     
     # --- DYNAMIC INVERSION UTILS ---
     # def _compute_derivatives(self, t: np.ndarray, y: np.ndarray, smoothing: float = 1e-4) -> Tuple[np.ndarray, np.ndarray]:
@@ -215,7 +219,9 @@ class ProDMPExtractor:
             raw_vel = spline.derivative(n=1)(t)
             
             # 3. Apply Zero-Phase filter to velocity to remove DBA micro-jitters
-            filtered_vel = filtfilt(b, a, raw_vel)
+
+            # filtered_vel = filtfilt(b, a, raw_vel)
+            filtered_vel = raw_vel 
             ydot[:, dim] = filtered_vel
             
             # 4. Compute acceleration from the clean velocity profile
@@ -223,7 +229,8 @@ class ProDMPExtractor:
             raw_acc = vel_spline.derivative(n=1)(t)
             
             # 5. Filter acceleration one last time for the forcing term formulation
-            yddot[:, dim] = filtfilt(b, a, raw_acc)
+            yddot[:, dim] = raw_acc
+            # yddot[:, dim] = filtfilt(b, a, raw_acc)
             
         return ydot, yddot
 
@@ -268,10 +275,11 @@ class ProDMPExtractor:
         s_col = s_phase.reshape(-1, 1)
         
         psi = np.exp(-0.5 * ((s_col - c) / sigma)**2)
-        psi_normalized = (psi / np.sum(psi, axis=1, keepdims=True)) * s_col
-        return psi_normalized 
+        # psi_normalized = (psi / np.sum(psi, axis=1, keepdims=True)) * s_col
+        phi = (psi / np.sum(psi, axis=1, keepdims=True)) 
+        return psi, phi 
 
-    def _ridge_regression(self, f_target: np.ndarray, phi: np.ndarray, lambda_reg: float = 1e-5) -> np.ndarray:
+    def _ridge_regression(self, f_target: np.ndarray, phi: np.ndarray, lambda_reg: float = 0.01) -> np.ndarray: #1e-5
         """Solves (Phi^T Phi + lambda I)^-1 Phi^T f to extract RBF weights."""
         num_basis = phi.shape[1]
         D = f_target.shape[1]
@@ -285,11 +293,38 @@ class ProDMPExtractor:
             weights[d] = np.dot(pseudo_inv, f_target[:, d])
             
         return weights
+    
+    def _lwr_regression(self, f_target: np.ndarray, psi: np.ndarray) -> np.ndarray:
+        """
+        Solves for DMP weights using Locally Weighted Regression (LWR).
+        Formula: w_i = sum(psi_i * f_target) / sum(psi_i)
+        
+        Args:
+            f_target: The target forcing term (N_steps, D_dims)
+            psi: The UNNORMALIZED Gaussian basis function activations (N_steps, K_basis)
+        Returns:
+            weights: The extracted weights (D_dims, K_basis)
+        """
+        num_basis = psi.shape[1]
+        D = f_target.shape[1]
+        weights = np.zeros((D, num_basis))
+        
+        # Solve for each weight (w_i) completely independently
+        for k in range(num_basis):
+            psi_k = psi[:, k]
+            sum_psi = np.sum(psi_k)
+            
+            # Prevent division by zero for basis functions that are totally inactive
+            if sum_psi > 1e-8:
+                for d in range(D):
+                    # The pure, scalar LWR equation
+                    weights[d, k] = np.sum(psi_k * f_target[:, d]) / sum_psi
+                    
+        return weights
 
     # --- DUAL-PATH PRODMP EXTRACTION PIPELINE ---
-    def extract_mean_weight_dba(self, barycenter: np.ndarray, taus: List[float], num_basis: int, overlap_factor: float ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    def extract_mean_weight_dba(self, barycenter: np.ndarray, tau_avg: float, num_basis: int, overlap_factor: float ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
         """PATH 1: Trains Nominal DMP utilizing the true averaged time vector."""
-        tau_avg = np.mean(taus)
         N = len(barycenter)
 
         # t_nom = np.linspace(0, tau_avg, N)
@@ -308,10 +343,13 @@ class ProDMPExtractor:
         
         f_canonical_avg = f_avg / gamma_nom
         
-        phi = self.compute_rbf_matrix(s_phase, num_basis, overlap_factor)
-        mu_w = self._ridge_regression(f_canonical_avg, phi)
+        psi, phi = self.compute_rbf_matrix(s_phase, num_basis, overlap_factor)
+        if self.solver == 'lwr':
+            mu_w = self._lwr_regression(f_canonical_avg, psi)
+        elif self.solver == 'ridge':
+            mu_w = self._ridge_regression(f_canonical_avg, phi)
         
-        return mu_w, s_phase, f_avg, t_nom, tau_avg
+        return mu_w, s_phase, f_avg, t_nom
 
     def extract_covariance_raw_data(self, cleaned_dataset: List[Tuple[np.ndarray, np.ndarray]], taus: List[float], barycenter: np.ndarray, mu_w: np.ndarray, num_basis: int, overlap_factor: float) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -355,8 +393,12 @@ class ProDMPExtractor:
                 
             # Extract weights matching the phase s_m
             
-            phi_m = self.compute_rbf_matrix(s_m, num_basis, overlap_factor)
-            w_m = self._ridge_regression(f_canonical, phi_m)
+            psi_m, phi_m = self.compute_rbf_matrix(s_m, num_basis, overlap_factor)
+            if self.solver == 'lwr':
+                w_m = self._lwr_regression(f_canonical, psi_m)
+            elif self.solver == 'ridge':
+                w_m = self._ridge_regression(f_canonical, phi_m)
+          
             all_raw_weights[i] = w_m
 
         # Compute Covariance Sigma_w mathematically linked to the DBA mean
@@ -403,7 +445,7 @@ class ProDMPExtractor:
 # ==========================================
 # SYNTHETIC DATA GENERATOR (MOCK)
 # ==========================================
-def generate_human_like_dataset(num_demos=6, start_pt=np.array([0., 0., 0.]), goal_pt=np.array([1., 1., 1.])):
+def generate_human_like_dataset(num_demos=6, start_pt=np.array([0., 0., 0.]), goal_pt=np.array([0.2, 0.2, 0.2])):
     """Mock generator for standalone execution."""
     trajectories, tau_list = [], []
     dt = 0.01
@@ -429,7 +471,7 @@ def generate_human_like_dataset(num_demos=6, start_pt=np.array([0., 0., 0.]), go
     
     for _ in range(num_demos):
         # Emulate human timing variability
-        tau_k = max(1.0, np.random.normal(3.0, 0.8))
+        tau_k = max(1.0, np.random.normal(6.0, 0.8))
         tau_list.append(tau_k)
         num_steps = int(tau_k / dt)
         t = np.linspace(0, tau_k, num_steps)
@@ -467,10 +509,10 @@ if __name__ == "__main__":
     cleaned_dataset = extractor.preprocess_dataset(dataset)
     
     print("\n3. Running DBA Optimization (Spatial Alignment)...")
-    barycenter = extractor.run_dba(cleaned_dataset, max_iter=20, epsilon=1e-5)
+    barycenter, tau_avg = extractor.run_dba(cleaned_dataset, taus, max_iter=20, epsilon=1e-5)
     
     print("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
-    mu_w, s_phase_nom, f_avg, t_nom, tau_avg = extractor.extract_mean_weight_dba(barycenter, taus, NUM_BASIS)
+    mu_w, s_phase_nom, f_avg, t_nom = extractor.extract_mean_weight_dba(barycenter, tau_avg, NUM_BASIS)
     
     print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
     sigma_w, raw_weights = extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, NUM_BASIS)

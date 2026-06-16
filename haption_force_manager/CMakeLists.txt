@@ -1,0 +1,44 @@
+cmake_minimum_required(VERSION 3.8)
+project(haption_force_manager)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+# Find dependencies
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(triago_qp_msgs REQUIRED)
+find_package(Eigen3 REQUIRED)
+
+# Add the main executable
+add_executable(haption_manager_node src/feedback_node.cpp)
+
+# Specify Include Directories (This allows #include "haption_force_manager/...")
+target_include_directories(haption_manager_node PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  ${EIGEN3_INCLUDE_DIRS}
+)
+
+# Link dependencies to the executable
+ament_target_dependencies(haption_manager_node
+  rclcpp
+  geometry_msgs
+  std_msgs
+  triago_qp_msgs
+)
+
+# Install rules for the executable
+install(TARGETS haption_manager_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+# Install rules for the include directory (useful if other packages need to inherit from your base class)
+install(DIRECTORY include/
+  DESTINATION include
+)
+
+ament_package()

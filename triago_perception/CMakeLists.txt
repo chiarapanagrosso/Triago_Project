@@ -1,0 +1,58 @@
+cmake_minimum_required(VERSION 3.8)
+project(triago_perception)
+
+# Default to C++14 or C++17 based on the ROS2 distribution
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# 1. Find ROS2 packages
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(pcl_conversions REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(tf2_sensor_msgs REQUIRED)
+
+# 2. Find Point Cloud Library (System-level dependency)
+find_package(PCL REQUIRED)
+
+# 3. Add executable and include directories
+add_executable(tabletop_perception_node src/tabletop_perception_node.cpp)
+
+# Include PCL headers
+target_include_directories(tabletop_perception_node PUBLIC
+  ${PCL_INCLUDE_DIRS}
+)
+
+# 4. Link ROS2 dependencies
+ament_target_dependencies(tabletop_perception_node
+  rclcpp
+  sensor_msgs
+  visualization_msgs
+  geometry_msgs
+  pcl_conversions
+  tf2_ros
+  tf2_sensor_msgs
+)
+
+# 5. Link PCL compiled libraries
+target_link_libraries(tabletop_perception_node ${PCL_LIBRARIES})
+
+# 6. Install rules for ROS2 execution
+install(TARGETS
+  tabletop_perception_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(DIRECTORY launch
+  DESTINATION share/${PROJECT_NAME}
+)
+
+ament_package()

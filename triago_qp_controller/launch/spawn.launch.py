@@ -28,7 +28,7 @@ def generate_launch_description():
         launch_arguments=[
             ('end_effector_left', 'pal-pro-gripper'),
             ('end_effector_right', 'pal-pro-gripper'),
-            # ('world_name', custom_worlds_path + '/pick_and_place'),
+            ('world_name', custom_worlds_path + '/pick_and_place'),
         ]
     )
 
@@ -90,14 +90,13 @@ def generate_launch_description():
         output='screen'
     )
 
-    # 4. The Magic: Register an Event Handler
     # This listens for any process exiting. If the exited process contains 'tuck_arm' 
     # in its command line execution, it triggers our sequence.
     handle_tuck_arm_exit = RegisterEventHandler(
         event_handler=OnProcessExit(
             on_exit=lambda event, context: (
                 [
-                    LogInfo(msg="[QP Controller] tuck_arm finished! Safely switching controllers..."),
+                    LogInfo(msg="tuck_arm finished! Safely switching controllers..."),
                     switch_right_arm,
                     switch_left_arm,
                     switch_head_arm,

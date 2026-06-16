@@ -21,7 +21,8 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(visualization_msgs)
-find_package(drake REQUIRED)
+find_package(octomap_msgs REQUIRED)
+find_package(octomap REQUIRED)
 find_package(OpenMP REQUIRED)
 
 # --- System Dependencies ---
@@ -32,7 +33,6 @@ find_package(fcl REQUIRED)
 # Use pkg-config to find tinyxml2
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(TINYXML2 REQUIRED tinyxml2)
-# find_package(drake REQUIRED) # Uncomment when ready
 
 add_library(triago_cbf_constructor
   src/cbf_optimizer.cpp
@@ -55,6 +55,8 @@ ament_target_dependencies(triago_cbf_constructor
   tf2_ros
   tf2_geometry_msgs
   visualization_msgs
+  octomap_msgs
+  octomap
 )
 
 # 2. Use target_link_libraries for System/Non-ROS packages
