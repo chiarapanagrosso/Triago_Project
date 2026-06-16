@@ -1,10 +1,18 @@
+shared_prodmp_params: &shared_params
+  alpha_z: 25.0
+  alpha_s: 5.0
+  num_basis: 50 
+  basis_width: 1.0
+  dt: 0.01
+  data_dir: "/home/user/exchange/ros2_ws/src/prodmp_processing/data"
+  output_filename: "prodmp_extracted_data"
+
 prodmp_offline_extractor:
   ros__parameters:
-    alpha_z: 25.0
-    alpha_s: 5.0
-    num_basis: 50 
-    basis_width: 1.0
-    dt: 0.01
+    <<: *shared_params
+    solver: "ridge"
     num_mc_samples: 100
-    data_dir: "/home/user/exchange/ros2_ws/src/prodmp_processing/data"
-    output_filename: "prodmp_extracted_data"
+
+prodmp_reference_generator:
+  ros__parameters:
+    <<: *shared_params

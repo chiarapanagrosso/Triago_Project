@@ -39,7 +39,7 @@
 namespace triago_cbf {
 
 CBFConstructor::CBFConstructor(double dt, int num_samples)
-                : Node("cbf_constructor_node",rclcpp::NodeOptions().append_parameter_override("use_sim_time", true)), solver_converged_(false), dt_(dt), N_(num_samples), gen_(std::random_device{}()){
+                : Node("cbf_constructor_node"), solver_converged_(false), dt_(dt), N_(num_samples), gen_(std::random_device{}()){
     // 1. Subscribe to /robot_description topic and retrieve URDF. Subscribe to /joint_states
     RCLCPP_INFO(this->get_logger(), "Initializing ROS 2 node. Waiting for URDF...");
     
@@ -218,6 +218,16 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
 
     LOG_DEBUG(std::cout << "[CBFConstructor] Registered " << arms_q_indices_.size() << " arm DoFs for sampling." << std::endl;)
         
+    obstacle_sub_ = this->create_subscription<visualization_msgs::msg::MarkerArray>(
+        "/perception/bounding_boxes", 10,
+        std::bind(&CBFConstructor::obstacleCallback, this, std::placeholders::_1)
+    );
+
+      
+
+    // octomap_sub_ = this->create_subscription<octomap_msgs::msg::Octomap>(
+    // "/octomap_binary", 1, 
+    // std::bind(&CBFConstructor::octomapCallback, this, std::placeholders::_1));
 
     // 7. Build auto-capsules using Pinocchio kinematics (NEW LOGIC)
     buildAutoCapsules();
@@ -290,6 +300,126 @@ void CBFConstructor::jointStateCallback(const sensor_msgs::msg::JointState::Shar
     }
 
 
+}
+
+void CBFConstructor::octomapCallback(const octomap_msgs::msg::Octomap::SharedPtr msg)
+{
+    // 1. Lock the geometry model (Thread Safety)
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+
+    // 2. Convert the ROS2 binary message into a native C++ OctoMap Tree
+    std::shared_ptr<octomap::OcTree> octree(
+        dynamic_cast<octomap::OcTree*>(octomap_msgs::binaryMsgToMap(*msg))
+    );
+
+    if (!octree) {
+        RCLCPP_ERROR(this->get_logger(), "Failed to create octree from ROS2 message");
+        return;
+    }
+
+    // 3. Wrap the C++ OctoMap into an HPP-FCL Collision Geometry
+    hpp::fcl::CollisionGeometryPtr_t fcl_octree(new hpp::fcl::OcTree(octree));
+
+    // We treat the entire environment as a single, massive collision object
+    std::string obs_name = "global_environment_octomap";
+
+    if (geom_model_.existGeometryName(obs_name)) {
+        // OBSTACLE EXISTS: Dynamically update the internal voxel structure
+        pinocchio::GeomIndex geom_id = geom_model_.getGeometryId(obs_name);
+        
+        // Instead of updating translation, we replace the entire geometry pointer.
+        // Pinocchio/FCL will automatically use the new voxel grid for the next computation.
+        geom_model_.geometryObjects[geom_id].geometry = fcl_octree;
+        
+    } 
+    else {
+        // NEW OBSTACLE (First loop): Add the global OctoMap to the Pinocchio model
+        RCLCPP_INFO(this->get_logger(), "Initializing Global OctoMap in CBF...");
+        
+        // The OctoMap is already natively expressed in the base frame, so placement is Identity
+        pinocchio::SE3 placement = pinocchio::SE3::Identity();
+        
+        // 0 is the universe (world) frame in Pinocchio
+        pinocchio::GeometryObject octomap_obj(obs_name, 0, placement, fcl_octree);
+        size_t new_obs_geom_id = geom_model_.addGeometryObject(octomap_obj);
+        
+        // --- INTELLIGENT COLLISION PAIRING ---
+        // Add collision pairs between the Robot Links and the massive OctoMap.
+        for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+            const auto& go = geom_model_.geometryObjects[i];
+
+            // ParentJoint > 0 means it's a moving part of the robot
+            if (go.parentJoint > 0) {
+                geom_model_.addCollisionPair(pinocchio::CollisionPair(i, new_obs_geom_id));
+            }
+        }
+        
+        // Reinitialize geom_data_ ONLY on the very first frame when the object is added.
+        // Subsequent updates just swap the pointer, so we save CPU time by not re-allocating.
+        geom_data_ = pinocchio::GeometryData(geom_model_);
+    }
+}
+
+void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray::SharedPtr msg)
+{
+    // Lock the geometry model to prevent the QP solver from reading while we write
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+
+    bool model_changed = false;
+
+    for (const auto& marker : msg->markers) {
+        // Construct a unique name (e.g., "table_bbox_0")
+        std::string obs_name = marker.ns + "_" + std::to_string(marker.id);
+
+        double x = marker.pose.position.x;
+        double y = marker.pose.position.y;
+        double z = marker.pose.position.z;
+        double quat_x = marker.pose.orientation.x;
+        double quat_y = marker.pose.orientation.y;
+        double quat_z = marker.pose.orientation.z;
+        double quat_w = marker.pose.orientation.w;
+        double sx = marker.scale.x;
+        double sy = marker.scale.y;
+        double sz = marker.scale.z;
+
+        Eigen::Quaterniond quat(quat_w, quat_x, quat_y, quat_z);
+
+
+        if (geom_model_.existGeometryName(obs_name)) {
+            // OBSTACLE EXISTS: Dynamically update its position in the world
+            pinocchio::GeomIndex geom_id = geom_model_.getGeometryId(obs_name);
+            geom_model_.geometryObjects[geom_id].placement.translation() = Eigen::Vector3d(x, y, z);
+            geom_model_.geometryObjects[geom_id].placement.rotation() = quat.toRotationMatrix();
+        } 
+
+        else {
+            // NEW OBSTACLE: Add it to the Pinocchio model
+            RCLCPP_INFO(this->get_logger(), "Adding new collision object to CBF: %s", obs_name.c_str());
+            
+            hpp::fcl::CollisionGeometryPtr_t fcl_box(new hpp::fcl::Box(sx, sy, sz));
+            pinocchio::SE3 placement(quat.toRotationMatrix(), Eigen::Vector3d(x, y, z));
+            
+            // 0 is the universe (world) frame in Pinocchio
+            pinocchio::GeometryObject box_obj(obs_name, 0, placement, fcl_box);
+            size_t new_obs_geom_id = geom_model_.addGeometryObject(box_obj);
+            
+            // Add collision pairs between the new obstacle and all robot links
+            for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+                const auto& go = geom_model_.geometryObjects[i];
+
+                if (go.parentJoint > 0) {
+                    geom_model_.addCollisionPair(pinocchio::CollisionPair(i, new_obs_geom_id));
+                }
+            }
+            model_changed = true;
+        }
+    }
+
+    // If a new object was added, we MUST reinitialize the geom_data_ struct
+    // so FCL knows about the new collision pairs.
+    if (model_changed) {
+        geom_data_ = pinocchio::GeometryData(geom_model_);
+    }
 }
 
 // Helper: Extract arms links names to define right and left chain
@@ -387,6 +517,7 @@ std::vector<std::vector<std::string>> CBFConstructor::extractChainFromURDF(const
 }
 
 void CBFConstructor::buildAutoCapsules() {
+
     
     geom_model_ = pinocchio::GeometryModel(); 
     Eigen::VectorXd q_neutral = pinocchio::neutral(model_); 
@@ -402,8 +533,24 @@ void CBFConstructor::buildAutoCapsules() {
         
       
         // A. Extract chain links based on prefix
-        std::vector<std::vector<std::string>> all_chains = chains_map_.at(cfg.name_id);
+       // std::vector<std::vector<std::string>> all_chains = chains_map_.at(cfg.name_id);
+        
+        // if(all_chains.empty()) {
+        //      return; 
+        // }
 
+         LOG_DEBUG(std::cout << "[DEBUG] Processing chain '" << cfg.name_id << "' with " << all_chains.size() << " sub-chains." << std::endl);
+
+        // A. Extract chain links based on prefix SAFELY
+        auto all_chains = chains_map_.find(cfg.name_id);
+        if (all_chains == chains_map_.end()) {
+            RCLCPP_WARN(this->get_logger(), "[CBFConstructor] Chain name '%s' not found in chains_map_. Skipping.", cfg.name_id.c_str());
+            return; 
+        }
+
+        std::vector<std::vector<std::string>> all_chains = chain_it->second;
+        
+        LOG_DEBUG(std::cout << "[DEBUG] Processing chain '" << cfg.name_id << "' with " << all_chains.size() << " sub-chains." << std::endl);
         if(all_chains.empty()) {
              return; 
         }
@@ -535,9 +682,11 @@ void CBFConstructor::buildAutoCapsules() {
                 RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Simplified Bounding Box on %s.", 
                     cfg.name_id.c_str(), palm_link.c_str());
             }
-
+            
+            LOG_DEBUG(std::cout << "bEFORE FOR CICLE building" << std::endl;)
             // Mark all links in this gripper as processed so we don't do anything else
             for(const auto& chain : all_chains) {
+                   LOG_DEBUG(std::cout << "Inside FOR CICLE building" << std::endl;)
                 for(const auto& link : chain) processed_links.insert(link);
             }
             return; // Exit here, do not run the auto-capsule logic for the fingers
@@ -1586,12 +1735,82 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
 
     rclcpp::Time start_time = this->now();
 
-    // --- 2. UPDATE KINEMATICS & DISTANCES ---
-    pinocchio::forwardKinematics(model_, data_, q_local);
-    pinocchio::updateFramePlacements(model_, data_);
-    pinocchio::computeJointJacobians(model_, data_, q_local); 
-    pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local);
-    pinocchio::computeDistances(geom_model_, geom_data_);
+    // // --- 2. UPDATE KINEMATICS & DISTANCES ---
+    // pinocchio::forwardKinematics(model_, data_, q_local);
+    // pinocchio::updateFramePlacements(model_, data_);
+    // pinocchio::computeJointJacobians(model_, data_, q_local); 
+    // pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local);
+    // pinocchio::computeDistances(geom_model_, geom_data_);
+
+    // auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
+    //     const auto& geom_obj = geom_model_.geometryObjects[geom_id];
+    //     pinocchio::JointIndex joint_id = geom_obj.parentJoint;
+        
+    //     Eigen::MatrixXd J_joint(6, model_.nv); 
+    //     J_joint.setZero();
+    //     pinocchio::getJointJacobian(model_, data_, joint_id, pinocchio::LOCAL_WORLD_ALIGNED, J_joint);
+
+    //     Eigen::Vector3d p_joint = data_.oMi[joint_id].translation();
+    //     Eigen::Vector3d lever = p_world - p_joint;
+        
+    //     Eigen::Matrix3d skew_lever;
+    //     skew_lever << 0, -lever.z(), lever.y(),
+    //                   lever.z(), 0, -lever.x(),
+    //                   -lever.y(), lever.x(), 0;
+        
+    //     // J_point_lin = J_lin - skew(lever) * J_ang
+    //     return J_joint.topRows(3) - skew_lever * J_joint.bottomRows(3);
+    // };
+
+    // // --- 3. FILTER ACTIVE PAIRS ---
+    // double detection_horizon = 0.10; 
+    
+    // struct ActivePair {
+    //     size_t id;
+    //     double dist;
+    //     Eigen::Vector3d p1, p2, normal;
+    // };
+
+    // std::vector<ActivePair> active_pairs;
+    // double h_curr_min = 1e9; 
+    // int pair_indx_min_ = -1;
+
+    // for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
+    //     const auto& res = geom_data_.distanceResults[k];
+        
+    //     if(res.min_distance < h_curr_min){
+    //         h_curr_min = res.min_distance;
+    //         pair_indx_min_ = k;
+    //     } 
+
+    //     if (res.min_distance < detection_horizon) {
+    //         ActivePair ap;
+    //         ap.id = k;
+    //         ap.dist = res.min_distance;
+    //         ap.p1 = res.nearest_points[0];
+    //         ap.p2 = res.nearest_points[1];
+            
+    //         // Hyperplane normal (n) = (p2 - p1) / ||p2 - p1||
+    //         Eigen::Vector3d n = (ap.p2 - ap.p1);
+    //         if(n.norm() > 1e-9) {
+    //             n.normalize();
+    //         }
+    //         else {
+    //             n << 0, 0, 1; 
+    //         } 
+    //         ap.normal = n;
+
+    //         active_pairs.push_back(ap);
+    //     }
+    // }
+
+    // if(pair_indx_min_ != -1) {
+    //     p1_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[0];
+    //     p2_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[1];
+    //     auto pair = geom_model_.collisionPairs[pair_indx_min_];
+    //     closest_geom1_ = geom_model_.geometryObjects[pair.first].name;
+    //     closest_geom2_ = geom_model_.geometryObjects[pair.second].name;
+    // }
 
     auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
         const auto& geom_obj = geom_model_.geometryObjects[geom_id];
@@ -1613,60 +1832,65 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         return J_joint.topRows(3) - skew_lever * J_joint.bottomRows(3);
     };
 
-    // --- 3. FILTER ACTIVE PAIRS ---
-    double detection_horizon = 0.10; 
-    
-    struct ActivePair {
-        size_t id;
-        double dist;
-        Eigen::Vector3d p1, p2, normal;
-    };
 
     std::vector<ActivePair> active_pairs;
     double h_curr_min = 1e9; 
     int pair_indx_min_ = -1;
+    double detection_horizon = 0.10; 
 
-    for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
-        const auto& res = geom_data_.distanceResults[k];
-        
-        if(res.min_distance < h_curr_min){
-            h_curr_min = res.min_distance;
-            pair_indx_min_ = k;
-        } 
+    // --- 2. UPDATE KINEMATICS & DISTANCES ---
+    pinocchio::forwardKinematics(model_, data_, q_local);
+    pinocchio::updateFramePlacements(model_, data_);
+    pinocchio::computeJointJacobians(model_, data_, q_local);
 
-        if (res.min_distance < detection_horizon) {
-            ActivePair ap;
-            ap.id = k;
-            ap.dist = res.min_distance;
-            ap.p1 = res.nearest_points[0];
-            ap.p2 = res.nearest_points[1];
+
+    {
+        std::lock_guard<std::mutex> lock(geom_mutex_); 
+
+        pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local);
+        pinocchio::computeDistances(geom_model_, geom_data_);
+
+        // Eseguiamo il filtraggio MENTRE il mutex è ancora bloccato,
+        // perché stiamo leggendo da geom_data_.distanceResults
+        for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
+            const auto& res = geom_data_.distanceResults[k];
             
-            // Hyperplane normal (n) = (p2 - p1) / ||p2 - p1||
-            Eigen::Vector3d n = (ap.p2 - ap.p1);
-            if(n.norm() > 1e-9) {
-                n.normalize();
-            }
-            else {
-                n << 0, 0, 1; 
+            if(res.min_distance < h_curr_min){
+                h_curr_min = res.min_distance;
+                pair_indx_min_ = k;
             } 
-            ap.normal = n;
 
-            active_pairs.push_back(ap);
+            if (res.min_distance < detection_horizon) {
+                ActivePair ap;
+                ap.id = k;
+                ap.dist = res.min_distance;
+                ap.p1 = res.nearest_points[0];
+                ap.p2 = res.nearest_points[1];
+                
+                Eigen::Vector3d n = (ap.p2 - ap.p1);
+                if(n.norm() > 1e-9) n.normalize();
+                else n << 0, 0, 1; 
+                ap.normal = n;
+
+                active_pairs.push_back(ap);
+            }
         }
-    }
 
-    if(pair_indx_min_ != -1) {
-        p1_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[0];
-        p2_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[1];
-        auto pair = geom_model_.collisionPairs[pair_indx_min_];
-        closest_geom1_ = geom_model_.geometryObjects[pair.first].name;
-        closest_geom2_ = geom_model_.geometryObjects[pair.second].name;
+        if(pair_indx_min_ != -1) {
+            p1_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[0];
+            p2_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[1];
+            auto pair = geom_model_.collisionPairs[pair_indx_min_];
+            closest_geom1_ = geom_model_.geometryObjects[pair.first].name;
+            closest_geom2_ = geom_model_.geometryObjects[pair.second].name;
+        }
+
     }
 
     if (h_curr_min < safety_margin_) {
         RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,  "CRITICAL: Robot is in deep collision! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", 
             h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str());
     }
+
     int num_constraints = 0;
     CBFResult result;
 

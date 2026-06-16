@@ -2,21 +2,29 @@
 #define TRIAGO_QP_CONTROLLER_
 
 #include <rclcpp/rclcpp.hpp>
+
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
-#include <triago_cbf_msgs/msg/cbf_params.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
+
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
-#include "triago_qp_msgs/msg/qp_target.hpp" 
-#include "triago_qp_msgs/msg/qp_state.hpp" 
-#include <sensor_msgs/msg/joint_state.hpp>
+
+#include <geometry_msgs/msg/wrench.hpp>
+
+#include <triago_cbf_msgs/msg/cbf_params.hpp>
+#include <triago_qp_msgs/msg/qp_target.hpp> 
+#include <triago_qp_msgs/msg/qp_state.hpp> 
+
 #include <casadi/casadi.hpp>
 #include <pinocchio/multibody/model.hpp>
 #include <pinocchio/multibody/data.hpp>
+#include <pinocchio/autodiff/casadi.hpp>
 #include <urdf/model.h>
 #include <chrono>
 #include <Eigen/Dense>
+#include <Eigen/SVD>
 
 namespace triago_qp_controller {
 
@@ -31,12 +39,11 @@ private:
     // ============================================================================
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     void cbfCallback(const triago_cbf_msgs::msg::CBFParams::SharedPtr msg);
-    // void targetRightCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
-    // void targetLeftCallback(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
     void targetRightCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg);
     void targetLeftCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg);
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
     void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
+
 
     // ============================================================================
     // CONTROL LOOP & SOLVER
@@ -60,8 +67,6 @@ private:
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
     rclcpp::Subscription<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_sub_;
-    // rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_right_;
-    // rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr target_sub_right_;
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr target_sub_left_;
 
@@ -70,18 +75,26 @@ private:
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_head;
+    // All'interno della classe QPControllerNode sotto i membri privati (private:)
+    rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_left_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_right_pub_;
     
     // Debug/Visualization Publishers
-    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr slack_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vis_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vis_pub_;  
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_sing_pub_;
     rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr ref_state_pub_;
     rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr real_state_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lambda_clf_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr manip_info_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_cbf_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_joints_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_vision_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr freq_qp_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr vision_cbf_pub_;
-    
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr svd_debug_pub_;
+
+
     rclcpp::TimerBase::SharedPtr timer_;
     std::mutex state_mutex_;
 
@@ -108,6 +121,7 @@ private:
     // ============================================================================
     // VISION-BASED CBF CONSTRAINTS
     // ============================================================================
+    bool use_vision_;
     bool camera_info_received_ = false;
     double a_semiax_ = 0.0, b_semiax_ = 0.0;  // Semi-axes of FOV ellipse
     double X_c_ = 0.0, Y_c_ = 0.0;              // Center of FOV ellipse
@@ -151,6 +165,20 @@ private:
     std::vector<double> prev_lam_g_;
     std::vector<double> prev_lam_x_;
     
+    double gamma_param_ = 0.0; // Jankovic gamma function parameter
+
+    casadi::Function manip_grad_func_;
+
+    // Integral Error States (12 DoF total: Pos/Rot for Left/Right)
+    Eigen::VectorXd e_int_ = Eigen::VectorXd::Zero(12);
+
+    // Anti-Windup Thresholds
+    const double MAX_E_INT_POS = 0.5; // Max positional integral windup (meters)
+    const double MAX_E_INT_ROT = 1.0; // Max rotational integral windup (radians)
+
+    // Integral Gains
+    double k_i_pos_ = 5.0; //5.0  
+    double k_i_rot_ = 2.0; //2.0
 
 
     // ============================================================================
@@ -174,7 +202,6 @@ private:
     std::vector<int> joint_q_indices_;
     std::vector<std::string> joint_names_;
     std::vector<double> q_min_lims_, q_max_lims_, v_max_lims_;
-    Eigen::VectorXd q_neutral_;
     Eigen::VectorXd u_prev_cmd_;
 
 };  // end class QPControllerNode

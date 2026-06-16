@@ -24,6 +24,8 @@ import os
 import yaml 
 from ament_index_python.packages import get_package_share_directory
 
+
+
 # ==========================================
 # MATHEMATICAL & SIMULATION FUNCTIONS
 # ==========================================
@@ -40,16 +42,20 @@ def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
     S_k = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
     return np.eye(3) + np.sin(theta) * S_k + (1 - np.cos(theta)) * np.dot(S_k, S_k)
 
-def compute_rbf_vector(s_val: float, num_basis: int, alpha_s: float, overlap_factor: float = 1.0) -> np.ndarray:
+def compute_rbf_vector(solver: str, s_val: float, num_basis: int, alpha_s: float, overlap_factor: float = 1.0) -> np.ndarray:
     t_norm = np.linspace(0, 1, num_basis)
     c = np.exp(-alpha_s * t_norm)
     diffs = np.abs(np.diff(c))
     sigma = np.append(diffs, diffs[-1]) * overlap_factor
     psi = np.exp(-0.5 * ((s_val - c) / (sigma + 1e-8))**2) 
-    psi = (psi / np.sum(psi)) * s_val
-    return psi
+    phi = (psi / np.sum(psi)) 
 
-def compute_rbf_matrix_validation(s_phase, num_basis, alpha_s=5.0, overlap_factor=1.0):
+    if solver == 'ridge':
+        return phi
+    elif solver == 'lwr':       
+        return psi
+
+def compute_rbf_matrix_validation(solver: str, s_phase: np.ndarray, num_basis: int, alpha_s: float = 5.0, overlap_factor: float = 1.0):
     t_norm = np.linspace(0, 1, num_basis)
     c = np.exp(-alpha_s * t_norm)
     
@@ -61,12 +67,14 @@ def compute_rbf_matrix_validation(s_phase, num_basis, alpha_s=5.0, overlap_facto
     sigma = sigma.reshape(1, -1)
     
     psi = np.exp(-0.5 * ((s_col - c) / (sigma + 1e-8))**2)
-    psi_normalized = (psi / np.sum(psi, axis=1, keepdims=True))
-    
-    phi = psi_normalized * s_col
-    return phi
+    phi = (psi / np.sum(psi, axis=1, keepdims=True))
+  
+    if solver == 'ridge':
+        return phi
+    elif solver == 'lwr':       
+        return psi
 
-def run_simulation(y0_nom, g_nom, weights, tau_new, y0_new, g_new, alpha_z, beta_z, alpha_s, dt=0.01):
+def run_simulation(solver, y0_nom, g_nom, weights, tau_new, y0_new, g_new, alpha_z, beta_z, alpha_s, dt=0.01):
 
     settling_time = 2.0  # Allow 1 extra second for the spring to pull to the exact goal
     total_time = tau_new + settling_time
@@ -94,7 +102,7 @@ def run_simulation(y0_nom, g_nom, weights, tau_new, y0_new, g_new, alpha_z, beta
         
         s = np.exp(-(alpha_s / tau_new) * t)
         
-        phi_s = compute_rbf_vector(s, num_basis, alpha_s)
+        phi_s = compute_rbf_vector(solver, s, num_basis, alpha_s)
         f_canonical = np.dot(weights, phi_s) 
         f_real = gamma_new * np.dot(R_new, f_canonical)
         
@@ -195,12 +203,17 @@ def plot_analyzer_covariance(sigma_w, s_phase):
     cbar.ax.yaxis.set_major_formatter(ticker.FuncFormatter(clean_log_format))
     cbar.set_label('Covariance Magnitude', rotation=270, labelpad=15)
 
-def plot_validator_forcing_bounds(s_phase, mu_w, sigma_w, raw_weights):
+
+# ==========================================
+# PLOTTING FUNCTIONS: SIMULATOR
+# ==========================================
+
+def plot_validator_forcing_bounds(solver: str, s_phase: np.ndarray, mu_w: np.ndarray, sigma_w: np.ndarray, raw_weights: np.ndarray):
     num_basis = mu_w.shape[1]
     M = raw_weights.shape[0]
     N = len(s_phase)
     
-    phi = compute_rbf_matrix_validation(s_phase, num_basis, alpha_s=5.0, overlap_factor=1.0)
+    phi = compute_rbf_matrix_validation(solver, s_phase, num_basis, alpha_s=5.0, overlap_factor=1.0)
     mu_f_reconstructed = np.dot(phi, mu_w.T)
     
     f_m_reconstructed = np.zeros((M, N, 3))
@@ -239,10 +252,6 @@ def plot_validator_forcing_bounds(s_phase, mu_w, sigma_w, raw_weights):
     axs[2].set_xlabel("Phase variable $s$ (1 = Start, 0 = Goal)")
     plt.tight_layout()
     plt.subplots_adjust(top=0.92)
-
-# ==========================================
-# PLOTTING FUNCTIONS: SIMULATOR
-# ==========================================
 
 def plot_3d_spatial(barycenter, y_base, y_spatial, y_fast, y_slow, g_nom, g_shifted):
     fig = plt.figure(figsize=(10, 8))
@@ -362,6 +371,7 @@ class ProDMPUnifiedVisualizerNode(Node):
 
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 25.0))
         self.declare_parameter('alpha_s', default_params.get('alpha_s', 5.0))
+        self.declare_parameter('solver', default_params.get('solver', 'ridge'))
         self.declare_parameter('data_dir', default_params.get('data_dir', '/home/user/exchange/ros2_ws/src/prodmp_processing/data'))
         self.declare_parameter('filename_val', default_params.get('filename_val', 'prodmp_extracted_data'))
         self.declare_parameter('num_mc_samples', default_params.get('num_mc_samples', 100))
@@ -369,6 +379,7 @@ class ProDMPUnifiedVisualizerNode(Node):
         self.alpha_z = self.get_parameter('alpha_z').value
         self.beta_z = self.alpha_z / 4.0 
         self.alpha_s = self.get_parameter('alpha_s').value
+        self.solver = self.get_parameter('solver').value
         self.data_dir = self.get_parameter('data_dir').value
         self.filename_val = self.get_parameter('filename_val').value
         self.num_samples = self.get_parameter('num_mc_samples').value
@@ -407,22 +418,22 @@ class ProDMPUnifiedVisualizerNode(Node):
         
         # 2. VALIDATOR PLOTS
         self.get_logger().info("Generating Phase 1 Validation Plots...")
-        plot_validator_forcing_bounds(s_phase, mu_w, sigma_w, raw_weights)
+        plot_validator_forcing_bounds(self.solver,s_phase, mu_w, sigma_w, raw_weights)
         
         # 3. SIMULATOR PLOTS
         self.get_logger().info("Running Deterministic & Monte Carlo Simulations...")
         dt_baseline = tau_avg / (len(barycenter) - 1)
         
-        t_base, y_base = run_simulation(y0_nom, g_nom, mu_w, tau_avg, y0_nom, g_nom, 
+        t_base, y_base = run_simulation(self.solver, y0_nom, g_nom, mu_w, tau_avg, y0_nom, g_nom, 
                                         self.alpha_z, self.beta_z, self.alpha_s, dt=dt_baseline)
         
         g_shifted = g_nom + np.array([0.2, -0.1, 0.15])
-        t_spatial, y_spatial = run_simulation(y0_nom, g_nom, mu_w, tau_avg, y0_nom, g_shifted, 
+        t_spatial, y_spatial = run_simulation(self.solver, y0_nom, g_nom, mu_w, tau_avg, y0_nom, g_shifted, 
                                               self.alpha_z, self.beta_z, self.alpha_s, dt=dt_baseline)
         
-        t_fast, y_fast = run_simulation(y0_nom, g_nom, mu_w, tau_avg * 0.5, y0_nom, g_nom, 
+        t_fast, y_fast = run_simulation(self.solver, y0_nom, g_nom, mu_w, tau_avg * 0.5, y0_nom, g_nom, 
                                         self.alpha_z, self.beta_z, self.alpha_s, dt=dt_baseline)
-        t_slow, y_slow = run_simulation(y0_nom, g_nom, mu_w, tau_avg * 2.0, y0_nom, g_nom, 
+        t_slow, y_slow = run_simulation(self.solver, y0_nom, g_nom, mu_w, tau_avg * 2.0, y0_nom, g_nom, 
                                         self.alpha_z, self.beta_z, self.alpha_s, dt=dt_baseline)
         
         mc_trajectories = []
@@ -433,7 +444,7 @@ class ProDMPUnifiedVisualizerNode(Node):
                 sig += np.eye(sig.shape[0]) * 1e-6 
                 w_sample[dim] = np.random.multivariate_normal(mu_w[dim], sig)
                 
-            _, y_mc = run_simulation(y0_nom, g_nom, w_sample, tau_avg, y0_nom, g_nom, 
+            _, y_mc = run_simulation(self.solver, y0_nom, g_nom, w_sample, tau_avg, y0_nom, g_nom, 
                                      self.alpha_z, self.beta_z, self.alpha_s, dt=dt_baseline)
             mc_trajectories.append(y_mc)
             

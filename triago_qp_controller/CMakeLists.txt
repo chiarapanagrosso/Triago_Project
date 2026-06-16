@@ -20,7 +20,6 @@ find_package(casadi REQUIRED)
 find_package(urdf)
 
 
-
 add_library(qp_controller 
             src/qp_controller.cpp)
 
@@ -47,21 +46,31 @@ target_link_libraries(qp_controller
   casadi
 )
 
-add_executable(test_interactive src/test_interactive.cpp)
 
-ament_target_dependencies(test_interactive 
+add_executable(qp_controller_node src/qp_controller_node.cpp)
+
+target_link_libraries(qp_controller_node qp_controller)
+
+add_executable(send_target src/send_target.cpp)
+
+ament_target_dependencies(send_target
   rclcpp
-  geometry_msgs
   std_msgs
   visualization_msgs
   triago_qp_msgs
 )
 
-target_link_libraries(test_interactive qp_controller)
 
-install(TARGETS test_interactive
+target_link_libraries(send_target qp_controller)
+
+
+install(TARGETS
+  qp_controller_node
+  send_target
   DESTINATION lib/${PROJECT_NAME}
 )
+
+
 
 install(PROGRAMS
   scripts/visualizer_node.py

@@ -38,6 +38,7 @@ class OfflineExtractorNode(Node):
         self.declare_parameter('filename_val', default_params.get('filename_val', 'prodmp_extracted_data'))
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 25.0))
         self.declare_parameter('alpha_s', default_params.get('alpha_s', 1.0))
+        self.declare_parameter('solver', default_params.get('solver', 'ridge'))  # New parameter for regression solver
         self.declare_parameter('dt', default_params.get('dt', 0.01))
         self.declare_parameter('num_basis', default_params.get('num_basis', 30))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
@@ -47,6 +48,7 @@ class OfflineExtractorNode(Node):
         self.filename_val = self.get_parameter('filename_val').get_parameter_value().string_value
         self.alpha_val = self.get_parameter('alpha_z').get_parameter_value().double_value
         self.alpha_s_val = self.get_parameter('alpha_s').get_parameter_value().double_value
+        self.solver = self.get_parameter('solver').get_parameter_value().string_value
         self.dt_val = self.get_parameter('dt').get_parameter_value().double_value
         self.NUM_BASIS = self.get_parameter('num_basis').get_parameter_value().integer_value
         self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
@@ -58,9 +60,9 @@ class OfflineExtractorNode(Node):
             self.get_logger().info(f"Created data directory: {self.data_dir}")
 
         # Instantiate the Extractor Class
-        self.extractor = ProDMPExtractor(alpha_z=self.alpha_val, alpha_s=self.alpha_s_val, dt=self.dt_val)
-        self.get_logger().info(f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, alpha_s={self.alpha_s_val}")    
-            
+        self.extractor = ProDMPExtractor(alpha_z=self.alpha_val, alpha_s=self.alpha_s_val, dt=self.dt_val, solver=self.solver)
+        self.get_logger().info(f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, alpha_s={self.alpha_s_val}, solver={self.solver}")    
+
     def execute_extraction_pipeline(self):
         """
         Orchestrates the formal ProDMP extraction pipeline.
@@ -68,16 +70,16 @@ class OfflineExtractorNode(Node):
         try:
             self.get_logger().info('Loading/Generating dataset...')
             # In a real scenario, you would load ROS bags here. Using synthetic for now.
-            dataset, taus = generate_human_like_dataset(num_demos=6, start_pt=np.array([0.,0.,0.]), goal_pt=np.array([1.,1.,1.]))
+            dataset, taus = generate_human_like_dataset(num_demos=6, start_pt=np.array([0.,0.,0.]), goal_pt=np.array([1.0,1.0,1.0]))
             
             self.get_logger().info('Applying spatial filtering (Savitzky-Golay)...')
             cleaned_dataset = self.extractor.preprocess_dataset(dataset)
             
             self.get_logger().info('Running Dynamic Time Warping (DTW) & DBA...')
-            barycenter = self.extractor.run_dba(cleaned_dataset, max_iter=20, epsilon=1e-5)
+            barycenter, tau_avg = self.extractor.run_dba(cleaned_dataset, taus, max_iter=20, epsilon=1e-5)
             
             self.get_logger().info("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
-            mu_w, s_phase_nom, f_avg, t_nom, tau_avg = self.extractor.extract_mean_weight_dba(barycenter, taus, self.NUM_BASIS, self.overlap)
+            mu_w, s_phase_nom, f_avg, t_nom = self.extractor.extract_mean_weight_dba(barycenter, tau_avg, self.NUM_BASIS, self.overlap)
     
             print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
             sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)

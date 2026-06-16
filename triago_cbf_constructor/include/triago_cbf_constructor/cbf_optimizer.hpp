@@ -40,6 +40,14 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 
+// --- Environment & Geometry ---
+#include <octomap/octomap.h>
+#include <octomap_msgs/msg/octomap.hpp>
+#include <octomap_msgs/conversions.h>
+#include <hpp/fcl/octree.h>
+
+
+
 namespace triago_cbf {
 
 class CBFConstructor : public rclcpp::Node {
@@ -80,9 +88,19 @@ private:
         double scale_factor = 1.0;
     };
 
+
+    struct ActivePair {
+        size_t id;
+        double dist;
+        Eigen::Vector3d p1, p2, normal;
+    };
+
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg); 
     // Helper: Subscribe to /robot_description and get URDF string
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
+
+    void obstacleCallback(const visualization_msgs::msg::MarkerArray::SharedPtr msg);
+    void octomapCallback(const octomap_msgs::msg::Octomap::SharedPtr msg);
 
     // Helper: Extract sorted chain of links for a given arm prefix (e.g., "arm_right_")
     std::vector<std::vector<std::string>> extractChainFromURDF(const std::string& chain_prefix);
@@ -136,6 +154,8 @@ private:
     // --- ROS 2 Subscribers ---
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
+    rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr obstacle_sub_;
+    //rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr octomap_sub_;
     // --- ROS 2 Publisher ---
     rclcpp::Publisher<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_result_pub_;
 
@@ -153,6 +173,8 @@ private:
     Eigen::VectorXd current_v_;
     // --- Mutex for accessing joint states from callbacks and main loop ---
     std::mutex state_mutex_;
+    std::mutex geom_mutex_; // Protects geom_model_ and geom_data_ during async updates
+
     // --- Arms Configuration Space Radius ---
     double reachable_radius_;
     // --- Arms Extracted 
@@ -179,7 +201,7 @@ private:
     double dt_;
     int N_;
     double alpha_ = 0.5; //alpha_ = 0.5
-    double safety_margin_ = 0.015;
+    double safety_margin_ = 0.01;
     
     // --- Random Number Generator ---
     std::mt19937 gen_;
