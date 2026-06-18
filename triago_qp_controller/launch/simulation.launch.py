@@ -117,7 +117,7 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'camera_link_name': qp_controller_params['camera_link_name'],
-            'camera_info_topic': qp_controller_params['camera_info_topic'],
+            'camera_name_prefix': qp_controller_params['camera_name_prefix'],
             'camera_optical_frame_name': qp_controller_params['camera_optical_frame_name'],
             'optical_translation': qp_controller_params['optical_translation'],
             'optical_rpy': qp_controller_params['optical_rpy'],

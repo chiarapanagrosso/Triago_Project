@@ -29,7 +29,7 @@ class VisionVisualizerNode(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         
         self.declare_parameter('camera_link_name', 'camera_head_camera_rgbd_link')
-        self.declare_parameter('camera_info_topic', '/camera_head_camera_rgbd/color/camera_info')
+        self.declare_parameter('camera_name_prefix', 'camera_head_camera_rgbd')
         self.declare_parameter('camera_optical_frame_name', 'camera_optical_frame')
         self.declare_parameter('optical_translation', [0.0, 0.0, 0.0])
         self.declare_parameter('optical_rpy', [-1.570, 0.0, -1.570])
@@ -38,7 +38,9 @@ class VisionVisualizerNode(Node):
 
         # The frames we care about
         self.camera_link = self.get_parameter('camera_link_name').value
-        camera_info_topic = self.get_parameter('camera_info_topic').value
+        camera_name_prefix = self._normalize_camera_name_prefix(
+            self.get_parameter('camera_name_prefix').value
+        )
         self.camera_optical_frame = self.get_parameter('camera_optical_frame_name').value
         self.optical_translation = np.array(self.get_parameter('optical_translation').value, dtype=float)
         self.optical_rotation = self._rotation_from_rpy(
@@ -46,8 +48,8 @@ class VisionVisualizerNode(Node):
         )
         self.left_ee_link = self.get_parameter('left_ee_frame_name').value
         self.right_ee_link = self.get_parameter('right_ee_frame_name').value
-        camera_topic_prefix = self._camera_topic_prefix_from_link(self.camera_link)
-        camera_image_topic = f'/{camera_topic_prefix}/color/image_raw'
+        camera_info_topic = f'/{camera_name_prefix}/color/camera_info'
+        camera_image_topic = f'/{camera_name_prefix}/color/image_raw'
 
         # 4. ROS Comms
         self.cv_image_pub = self.create_publisher(Image, '/triago/vision_debug_image', 10)
@@ -67,11 +69,8 @@ class VisionVisualizerNode(Node):
         )
 
     @staticmethod
-    def _camera_topic_prefix_from_link(camera_link):
-        topic_prefix = camera_link.lstrip('/')
-        if topic_prefix.endswith('_link'):
-            topic_prefix = topic_prefix[:-len('_link')]
-        return topic_prefix
+    def _normalize_camera_name_prefix(camera_name_prefix):
+        return camera_name_prefix.strip('/')
 
     @staticmethod
     def _rotation_from_rpy(rpy):

@@ -31,7 +31,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<std::string>("right_gripper_base_link_name", "gripper_right_base_link");
     this->declare_parameter<std::string>("right_ee_frame_name", "gripper_right_grasping_link");
     this->declare_parameter<std::string>("camera_link_name", "camera_head_camera_rgbd_link");
-    this->declare_parameter<std::string>("camera_info_topic", "/camera_head_camera_rgbd/color/camera_info");
+    this->declare_parameter<std::string>("camera_name_prefix", "camera_head_camera_rgbd");
     this->declare_parameter<std::string>("camera_optical_frame_name", "camera_optical_frame");
     this->declare_parameter<std::vector<double>>("optical_translation", {0.0, 0.0, 0.0});
     this->declare_parameter<std::vector<double>>("optical_rpy", {-1.570, 0.0, -1.570});
@@ -50,7 +50,14 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     std::string right_ee_frame_name = this->get_parameter("right_ee_frame_name").as_string();
 
     const std::string camera_link_name = this->get_parameter("camera_link_name").as_string();
-    const std::string camera_info_topic = this->get_parameter("camera_info_topic").as_string();
+    std::string camera_name_prefix = this->get_parameter("camera_name_prefix").as_string();
+    while (!camera_name_prefix.empty() && camera_name_prefix.front() == '/') {
+        camera_name_prefix.erase(0, 1);
+    }
+    while (!camera_name_prefix.empty() && camera_name_prefix.back() == '/') {
+        camera_name_prefix.pop_back();
+    }
+    const std::string camera_info_topic = "/" + camera_name_prefix + "/color/camera_info";
     const std::string camera_optical_frame_name = this->get_parameter("camera_optical_frame_name").as_string();
     auto toVector3d = [this](const std::string& parameter_name) {
         const auto values = this->get_parameter(parameter_name).as_double_array();

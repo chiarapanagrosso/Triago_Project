@@ -1,7 +1,7 @@
 qp_controller_node:
   ros__parameters:
     camera_link_name: camera_head_camera_rgbd_link
-    camera_info_topic: /camera_head_camera_rgbd/color/camera_info
+    camera_name_prefix: camera_head_camera_rgbd
     camera_optical_frame_name: camera_optical_frame
     optical_translation: [0.0, 0.0, 0.0]
     optical_rpy: [-1.570, 0.0, -1.570]
