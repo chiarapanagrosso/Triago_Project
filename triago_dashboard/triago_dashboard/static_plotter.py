@@ -19,10 +19,25 @@ import numpy as np
 class TriagoExperimentLogger(Node):
     def __init__(self):
         super().__init__('triago_experiment_logger')
+
+        self.declare_parameter('is_simulation', True)
+        self.declare_parameter('settling_time', 30.0)  # [s] Extra time for residual dynamics analysis
+
+        self.is_simulation = self.get_parameter(
+            'is_simulation'
+        ).get_parameter_value().bool_value
+
+        self.settling_time = self.get_parameter(
+            'settling_time'
+        ).get_parameter_value().double_value
+
+        self.get_logger().info(
+            f"Data source: {'SIMULATION' if self.is_simulation else 'REAL ROBOT'}"
+        )
         
         # 1. Experiment Configuration
         self.trajectory_duration = 0.0 # [s] Expected minimum jerk duration
-        self.settling_duration = 20.0   # [s] Extra time for residual dynamics analysis
+        self.settling_duration = self.settling_time   # [s] Extra time for residual dynamics analysis
         self.total_duration = 0.0
         
         self.left_joints = [f'arm_left_{i}_joint' for i in range(1, 8)]
@@ -51,7 +66,6 @@ class TriagoExperimentLogger(Node):
         self.create_subscription(Float64MultiArray, '/qp_debug/slack_scalar', self.slack_scalar_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_cbf_multipliers', self.lagrange_cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
-        #self.create_subscription(QpState, '/trajectory/reference_state', self.cb_ref, qos_profile)
         self.create_subscription(QpState, '/qp_debug/ee_real', self.cb_real, qos_profile)
         self.create_subscription(Float64, '/triago/cbf_val', self.cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/arm_left_joint_space_controller_vel/joint_velocity_cmd', self.cmd_left_callback, qos_profile)
@@ -62,12 +76,11 @@ class TriagoExperimentLogger(Node):
         self.create_subscription(Float64MultiArray, '/qp_debug/clf_lambdas', self.clf_lambdas_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/manip_info', self.manip_callback, qos_profile)
 
-        self.get_logger().info(f'Static Plotter Ready. Waiting for Target to record {self.total_duration}s...')
+        self.get_logger().info(f'Static Plotter Ready. Waiting for Target to record...')
 
     def reset_buffers(self):
         """Clears all data lists to start a fresh recording."""
         self.data = {
-            # FIX: Independent time arrays for each joint to prevent mismatch crashes
             'time_joint': {j: [] for j in self.all_joints}, 
             
             'q': {j: [] for j in self.all_joints}, 
@@ -81,16 +94,18 @@ class TriagoExperimentLogger(Node):
             'lag_l': {j: [] for j in self.left_joints}, 
             'lag_r': {j: [] for j in self.right_joints},
             'time_traj': [], 
-            # 'err_pos_r': [], 'err_vel_r': [], 'err_pos_l': [], 'err_vel_l': [],
-            # Errori di Posizione (Componenti)
+            
+            # Position Errors
             'err_pos_l': {'x': [], 'y': [], 'z': []},
             'err_quat_l': {'w': [], 'x': [], 'y': [], 'z': []},
             'err_pos_r': {'x': [], 'y': [], 'z': []},
             'err_quat_r': {'w': [], 'x': [], 'y': [], 'z': []},
 
+            # Velocity Errors
             'err_vel_l': {'x': [], 'y': [], 'z': [], 'w_x': [], 'w_y': [], 'w_z': []},
             'err_vel_r': {'x': [], 'y': [], 'z': [], 'w_x': [], 'w_y': [], 'w_z': []},
 
+            # Absolute Reference/Real Positions
             'ref_pos_l': {'x': [], 'y': [], 'z': []},
             'ref_ori_l': {'w': [], 'x': [], 'y': [], 'z': []},
             'ref_pos_r': {'x': [], 'y': [], 'z': []},
@@ -101,6 +116,17 @@ class TriagoExperimentLogger(Node):
             'real_pos_r': {'x': [], 'y': [], 'z': []},
             'real_ori_r': {'w': [], 'x': [], 'y': [], 'z': []},
 
+            # Absolute Reference/Real Velocities
+            'ref_linvel_l': {'x': [], 'y': [], 'z': []},
+            'ref_angvel_l': {'x': [], 'y': [], 'z': []},
+            'ref_linvel_r': {'x': [], 'y': [], 'z': []},
+            'ref_angvel_r': {'x': [], 'y': [], 'z': []},
+
+            'real_linvel_l': {'x': [], 'y': [], 'z': []},
+            'real_angvel_l': {'x': [], 'y': [], 'z': []},
+            'real_linvel_r': {'x': [], 'y': [], 'z': []},
+            'real_angvel_r': {'x': [], 'y': [], 'z': []},
+
             'time_freq_qp': [], 'freq_qp': [],
             'time_freq_cbf': [], 'freq_cbf': [],
             'time_clf_lambdas': [], 'lambda_l': [],'lambda_r': [],
@@ -110,30 +136,25 @@ class TriagoExperimentLogger(Node):
         self.prev_vel = {j: None for j in self.all_joints}
         self.prev_t = {j: None for j in self.all_joints}
         
-
     def get_time(self):
-        """Returns relative time since the start of the recording."""
         if not self.is_recording: return 0.0
         return (self.get_clock().now().nanoseconds / 1e9) - self.start_time
     
     def handle_recording_trigger(self, duration):
-        """Handles dynamic timer starts and extensions based on the received duration."""
         if not self.is_recording:
             self.trajectory_duration = duration
             self.total_duration = self.trajectory_duration + self.settling_duration
-            self.get_logger().info(f'Target Received! Starting recording for {self.total_duration:.2f}s (Traj: {duration:.2f}s + Settling: {self.settling_duration}s)...')
+            self.get_logger().info(f'Target Received! Starting recording for {self.total_duration:.2f}s...')
             self.reset_buffers()
             self.is_recording = True
             self.start_time = self.get_clock().now().nanoseconds / 1e9
             self.stop_timer = self.create_timer(self.total_duration, self.stop_recording)
         else:
-            # Check if we need to extend the timer because the other arm has a longer duration
             if duration > self.trajectory_duration:
                 self.trajectory_duration = duration
                 new_total = self.trajectory_duration + self.settling_duration
                 if new_total > self.total_duration:
                     self.total_duration = new_total
-                    self.get_logger().info(f'Extended recording time to {self.total_duration:.2f}s due to longer trajectory.')
                     if self.stop_timer:
                         self.stop_timer.cancel()
                     remaining = self.total_duration - self.get_time()
@@ -149,7 +170,6 @@ class TriagoExperimentLogger(Node):
         self.handle_recording_trigger(msg.duration)
 
     def stop_recording(self):
-        """Stops the recording state machine and triggers plotting."""
         self.get_logger().info('Recording Finished! Generating Static Plots and saving to disk...')
         self.is_recording = False
         if self.stop_timer:
@@ -157,8 +177,6 @@ class TriagoExperimentLogger(Node):
         
         self.generate_and_save_plots()
         rclpy.shutdown()
-
-    # --- ROS 2 CALLBACKS ---
 
     def cb_real(self, msg: QpState):
         if not self.is_recording: return
@@ -168,12 +186,8 @@ class TriagoExperimentLogger(Node):
         self.data['time_traj'].append(t)
 
         def get_quat_error(q_ref, q_real):
-            # geometry_msgs/Quaternion is [x, y, z, w]
-            # Conjugate of q_real: [w, -x, -y, -z]
             w1, x1, y1, z1 = q_ref.w, q_ref.x, q_ref.y, q_ref.z
-            w2, x2, y2, z2 = q_real.w, -q_real.x, -q_real.y, -q_real.z # Inverse
-            
-            # Quaternion Multiplication: q1 * q2
+            w2, x2, y2, z2 = q_real.w, -q_real.x, -q_real.y, -q_real.z
             we = w1*w2 - x1*x2 - y1*y2 - z1*z2
             xe = w1*x2 + x1*w2 + y1*z2 - z1*y2
             ye = w1*y2 - x1*z2 + y1*w2 + z1*x2
@@ -185,8 +199,13 @@ class TriagoExperimentLogger(Node):
         real_ori_r    = np.array([real.ee_pose_right.orientation.w,  real.ee_pose_right.orientation.x, real.ee_pose_right.orientation.y, real.ee_pose_right.orientation.z])
         real_linvel_r = np.array([real.ee_twist_right.linear.x,      real.ee_twist_right.linear.y,     real.ee_twist_right.linear.z])
         real_angvel_r = np.array([real.ee_twist_right.angular.x,     real.ee_twist_right.angular.y,    real.ee_twist_right.angular.z])
+        
         self.data['real_pos_r']['x'].append(real_pos_r[0]); self.data['real_pos_r']['y'].append(real_pos_r[1]); self.data['real_pos_r']['z'].append(real_pos_r[2])
         self.data['real_ori_r']['w'].append(real_ori_r[0]); self.data['real_ori_r']['x'].append(real_ori_r[1]); self.data['real_ori_r']['y'].append(real_ori_r[2]); self.data['real_ori_r']['z'].append(real_ori_r[3])
+        
+        self.data['real_linvel_r']['x'].append(real_linvel_r[0]); self.data['real_linvel_r']['y'].append(real_linvel_r[1]); self.data['real_linvel_r']['z'].append(real_linvel_r[2])
+        self.data['real_angvel_r']['x'].append(real_angvel_r[0]); self.data['real_angvel_r']['y'].append(real_angvel_r[1]); self.data['real_angvel_r']['z'].append(real_angvel_r[2])
+
         if self.latest_ref_r is not None:
             ref = self.latest_ref_r
             ref_pos_r    = np.array([ref.pose.position.x,    ref.pose.position.y,    ref.pose.position.z])
@@ -196,9 +215,12 @@ class TriagoExperimentLogger(Node):
 
             self.data['ref_pos_r']['x'].append(ref_pos_r[0]); self.data['ref_pos_r']['y'].append(ref_pos_r[1]); self.data['ref_pos_r']['z'].append(ref_pos_r[2])
             self.data['ref_ori_r']['w'].append(ref_ori_r[0]); self.data['ref_ori_r']['x'].append(ref_ori_r[1]); self.data['ref_ori_r']['y'].append(ref_ori_r[2]); self.data['ref_ori_r']['z'].append(ref_ori_r[3])
+            
+            self.data['ref_linvel_r']['x'].append(ref_linvel_r[0]); self.data['ref_linvel_r']['y'].append(ref_linvel_r[1]); self.data['ref_linvel_r']['z'].append(ref_linvel_r[2])
+            self.data['ref_angvel_r']['x'].append(ref_angvel_r[0]); self.data['ref_angvel_r']['y'].append(ref_angvel_r[1]); self.data['ref_angvel_r']['z'].append(ref_angvel_r[2])
 
             err_p_r      = real_pos_r    - ref_pos_r
-            err_q_r = get_quat_error(self.latest_ref_r.pose.orientation, msg.ee_pose_right.orientation)
+            err_q_r      = get_quat_error(self.latest_ref_r.pose.orientation, msg.ee_pose_right.orientation)
             err_linvel_r = real_linvel_r - ref_linvel_r
             err_angvel_r = real_angvel_r - ref_angvel_r
 
@@ -207,20 +229,28 @@ class TriagoExperimentLogger(Node):
             self.data['err_vel_r']['w_x'].append(err_angvel_r[0]); self.data['err_vel_r']['w_y'].append(err_angvel_r[1]); self.data['err_vel_r']['w_z'].append(err_angvel_r[2])
             self.data['err_quat_r']['w'].append(err_q_r[0]); self.data['err_quat_r']['x'].append(err_q_r[1]); self.data['err_quat_r']['y'].append(err_q_r[2]); self.data['err_quat_r']['z'].append(err_q_r[3])
         else:
-            # If no target provided for right arm, align ref with real to avoid array size mismatches
             self.data['ref_pos_r']['x'].append(real_pos_r[0]); self.data['ref_pos_r']['y'].append(real_pos_r[1]); self.data['ref_pos_r']['z'].append(real_pos_r[2])
             self.data['ref_ori_r']['w'].append(real_ori_r[0]); self.data['ref_ori_r']['x'].append(real_ori_r[1]); self.data['ref_ori_r']['y'].append(real_ori_r[2]); self.data['ref_ori_r']['z'].append(real_ori_r[3])
+            
+            self.data['ref_linvel_r']['x'].append(0.0); self.data['ref_linvel_r']['y'].append(0.0); self.data['ref_linvel_r']['z'].append(0.0)
+            self.data['ref_angvel_r']['x'].append(0.0); self.data['ref_angvel_r']['y'].append(0.0); self.data['ref_angvel_r']['z'].append(0.0)
+
             self.data['err_pos_r']['x'].append(0.0); self.data['err_pos_r']['y'].append(0.0); self.data['err_pos_r']['z'].append(0.0)
             self.data['err_vel_r']['x'].append(0.0);   self.data['err_vel_r']['y'].append(0.0);   self.data['err_vel_r']['z'].append(0.0)
             self.data['err_vel_r']['w_x'].append(0.0); self.data['err_vel_r']['w_y'].append(0.0); self.data['err_vel_r']['w_z'].append(0.0)
             self.data['err_quat_r']['w'].append(0.0); self.data['err_quat_r']['x'].append(0.0); self.data['err_quat_r']['y'].append(0.0); self.data['err_quat_r']['z'].append(0.0)
+        
         # --- Process Left Arm ---
         real_pos_l    = np.array([real.ee_pose_left.position.x,    real.ee_pose_left.position.y,    real.ee_pose_left.position.z])
         real_ori_l    = np.array([real.ee_pose_left.orientation.w,  real.ee_pose_left.orientation.x, real.ee_pose_left.orientation.y, real.ee_pose_left.orientation.z])
         real_velpos_l = np.array([real.ee_twist_left.linear.x,      real.ee_twist_left.linear.y,     real.ee_twist_left.linear.z])
         real_velori_l = np.array([real.ee_twist_left.angular.x,     real.ee_twist_left.angular.y,    real.ee_twist_left.angular.z])
+        
         self.data['real_pos_l']['x'].append(real_pos_l[0]); self.data['real_pos_l']['y'].append(real_pos_l[1]); self.data['real_pos_l']['z'].append(real_pos_l[2])
         self.data['real_ori_l']['w'].append(real_ori_l[0]); self.data['real_ori_l']['x'].append(real_ori_l[1]); self.data['real_ori_l']['y'].append(real_ori_l[2]); self.data['real_ori_l']['z'].append(real_ori_l[3])
+        
+        self.data['real_linvel_l']['x'].append(real_velpos_l[0]); self.data['real_linvel_l']['y'].append(real_velpos_l[1]); self.data['real_linvel_l']['z'].append(real_velpos_l[2])
+        self.data['real_angvel_l']['x'].append(real_velori_l[0]); self.data['real_angvel_l']['y'].append(real_velori_l[1]); self.data['real_angvel_l']['z'].append(real_velori_l[2])
 
         if self.latest_ref_l is not None:
             ref = self.latest_ref_l
@@ -228,11 +258,15 @@ class TriagoExperimentLogger(Node):
             ref_ori_l    = np.array([ref.pose.orientation.w,  ref.pose.orientation.x, ref.pose.orientation.y, ref.pose.orientation.z])
             ref_velpos_l = np.array([ref.twist.linear.x,      ref.twist.linear.y,     ref.twist.linear.z])
             ref_velori_l = np.array([ref.twist.angular.x,     ref.twist.angular.y,    ref.twist.angular.z])
+            
             self.data['ref_pos_l']['x'].append(ref_pos_l[0]); self.data['ref_pos_l']['y'].append(ref_pos_l[1]); self.data['ref_pos_l']['z'].append(ref_pos_l[2])
             self.data['ref_ori_l']['w'].append(ref_ori_l[0]); self.data['ref_ori_l']['x'].append(ref_ori_l[1]); self.data['ref_ori_l']['y'].append(ref_ori_l[2]); self.data['ref_ori_l']['z'].append(ref_ori_l[3])
 
+            self.data['ref_linvel_l']['x'].append(ref_velpos_l[0]); self.data['ref_linvel_l']['y'].append(ref_velpos_l[1]); self.data['ref_linvel_l']['z'].append(ref_velpos_l[2])
+            self.data['ref_angvel_l']['x'].append(ref_velori_l[0]); self.data['ref_angvel_l']['y'].append(ref_velori_l[1]); self.data['ref_angvel_l']['z'].append(ref_velori_l[2])
+
             err_p_l      = real_pos_l    - ref_pos_l
-            err_q_l = get_quat_error(self.latest_ref_l.pose.orientation, msg.ee_pose_left.orientation)
+            err_q_l      = get_quat_error(self.latest_ref_l.pose.orientation, msg.ee_pose_left.orientation)
             err_vpos_l   = real_velpos_l - ref_velpos_l
             err_vori_l   = real_velori_l - ref_velori_l
 
@@ -244,11 +278,14 @@ class TriagoExperimentLogger(Node):
         else:
             self.data['ref_pos_l']['x'].append(real_pos_l[0]); self.data['ref_pos_l']['y'].append(real_pos_l[1]); self.data['ref_pos_l']['z'].append(real_pos_l[2])
             self.data['ref_ori_l']['w'].append(real_ori_l[0]); self.data['ref_ori_l']['x'].append(real_ori_l[1]); self.data['ref_ori_l']['y'].append(real_ori_l[2]); self.data['ref_ori_l']['z'].append(real_ori_l[3])
+            
+            self.data['ref_linvel_l']['x'].append(0.0); self.data['ref_linvel_l']['y'].append(0.0); self.data['ref_linvel_l']['z'].append(0.0)
+            self.data['ref_angvel_l']['x'].append(0.0); self.data['ref_angvel_l']['y'].append(0.0); self.data['ref_angvel_l']['z'].append(0.0)
+
             self.data['err_pos_l']['x'].append(0.0); self.data['err_pos_l']['y'].append(0.0); self.data['err_pos_l']['z'].append(0.0)
             self.data['err_vel_l']['x'].append(0.0);   self.data['err_vel_l']['y'].append(0.0);   self.data['err_vel_l']['z'].append(0.0)
             self.data['err_vel_l']['w_x'].append(0.0); self.data['err_vel_l']['w_y'].append(0.0); self.data['err_vel_l']['w_z'].append(0.0)
             self.data['err_quat_l']['w'].append(0.0); self.data['err_quat_l']['x'].append(0.0); self.data['err_quat_l']['y'].append(0.0); self.data['err_quat_l']['z'].append(0.0)
-    
 
     def slack_callback(self, msg):
         if self.is_recording: self.data['time_slack'].append(self.get_time()); self.data['slack_l'].append(msg.data[0]); self.data['slack_r'].append(msg.data[1])
@@ -258,18 +295,15 @@ class TriagoExperimentLogger(Node):
             self.data['time_slack_scalar'].append(self.get_time()); 
             self.data['slack_scalar_l_pos'].append(msg.data[0]); self.data['slack_scalar_l_rot'].append(msg.data[1])
             self.data['slack_scalar_r_pos'].append(msg.data[2]); self.data['slack_scalar_r_rot'].append(msg.data[3])
+
     def cbf_callback(self, msg):
         if self.is_recording: self.data['time_cbf'].append(self.get_time()); self.data['cbf'].append(msg.data)
 
     def lagrange_cbf_callback(self, msg):
         if not self.is_recording: return
         self.data['time_lag_cbf'].append(self.get_time())
-        # self.data['lag_cbf'].append(msg.data[0])
-        # Append all received CBF, then plot the norm
         lag_cbgf_values = msg.data
         self.data['lag_cbf'].append(np.linalg.norm(lag_cbgf_values))
-
-  
 
     def lagrange_joints_callback(self, msg):
         if not self.is_recording: return
@@ -299,30 +333,24 @@ class TriagoExperimentLogger(Node):
         name_to_idx = {name: i for i, name in enumerate(msg.name)}
         t_curr = self.get_time()
         
-        # Aggiorna solo i giunti effettivamente presenti nel messaggio ricevuto
         for j in self.all_joints:
             if j in name_to_idx:
                 idx = name_to_idx[j]
-                
-                # Lettura diretta
                 pos = msg.position[idx] if idx < len(msg.position) else 0.0
-                # vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
+                if self.is_simulation:
+                    vel = 0.0
+                    if self.prev_q[j] is not None and self.prev_t[j] is not None:
+                        dt = t_curr - self.prev_t[j]
+                        if dt > 1e-6: 
+                            vel_raw = (pos - self.prev_q[j]) / dt
+                        if self.prev_vel[j] is not None:
+                            alpha = 0.4
+                            vel = alpha * vel_raw + (1 - alpha) * self.prev_vel[j]
+                        else:
+                            vel = vel_raw
+                else:
+                    vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
                 
-                # Compute Numerical Differentiation for velocity (dq/dt)
-                vel = 0.0
-                if self.prev_q[j] is not None and self.prev_t[j] is not None:
-                    dt = t_curr - self.prev_t[j]
-                    # Prevent division by zero if messages arrive with identical timestamps
-                    if dt > 1e-6: 
-                        vel_raw = (pos - self.prev_q[j]) / dt
-                    if self.prev_vel[j] is not None:
-                        # Simple low-pass filter to reduce noise in numerical differentiation
-                        alpha = 0.4
-                        vel = alpha * vel_raw + (1 - alpha) * self.prev_vel[j]
-                    else:
-                        vel = vel_raw
-                
-                # Update previous state memory for the next callback iteration
                 self.prev_q[j] = pos
                 self.prev_vel[j] = vel
                 self.prev_t[j] = t_curr
@@ -332,14 +360,12 @@ class TriagoExperimentLogger(Node):
                 self.data['dq'][j].append(vel)
 
     def clf_lambdas_callback(self, msg):
-        """Logs the time-varying Lyapunov decay rates for left and right arms."""
         if not self.is_recording: return
         self.data['time_clf_lambdas'].append(self.get_time())
         self.data['lambda_l'].append(msg.data[0])
         self.data['lambda_r'].append(msg.data[1])
 
     def manip_callback(self, msg):
-        """Logs the manipulability measures for left and right arms."""
         if not self.is_recording: return
         self.data['time_manip'].append(self.get_time())
         self.data['w_l'].append(msg.data[0])
@@ -359,26 +385,21 @@ class TriagoExperimentLogger(Node):
         # =======================================================
         fig1, axs1 = plt.subplots(2, 2, figsize=(12, 8))
         fig1.suptitle('Bimanual State: $q$, $\dot{q}$ and $u_{cmd}$', fontsize=14)
-        
         axs1[0, 0].set_title('Left Joint Position'); axs1[0, 1].set_title('Right Joint Position')
         axs1[1, 0].set_title('Left Joint Velocity'); axs1[1, 1].set_title('Right Joint Velocity')
         axs1[1, 0].set_xlabel('Time [s]'); axs1[1, 1].set_xlabel('Time [s]')
-
         for ax in axs1.flatten(): 
             ax.grid(True)
             ax.set_xlim(0, self.total_duration)
             ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
         
-        # Plot left arm joints using independent time buffers
         for i, j in enumerate(self.left_joints):
-            # Guard clause to avoid plotting empty arrays
             if len(self.data['time_joint'][j]) > 0:
                 axs1[0, 0].plot(self.data['time_joint'][j], self.data['q'][j], color=colors[i])
                 axs1[1, 0].plot(self.data['time_joint'][j], self.data['dq'][j], color=colors[i])
             t_c, y_c = get_cmd_xy(j)
             axs1[1, 0].plot(t_c, y_c, color=colors[i], linestyle='--', alpha=0.5, linewidth=2)
             
-        # Plot right arm joints using independent time buffers
         for i, j in enumerate(self.right_joints):
             if len(self.data['time_joint'][j]) > 0:
                 axs1[0, 1].plot(self.data['time_joint'][j], self.data['q'][j], color=colors[i])
@@ -402,8 +423,6 @@ class TriagoExperimentLogger(Node):
             ax.set_xlim(0, self.total_duration)
             ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
 
-        # axs2[0].plot(self.data['time_slack'], self.data['slack_l'], 'b-', label=r'$\delta_{Left}$')
-        # axs2[0].plot(self.data['time_slack'], self.data['slack_r'], 'r-', label=r'$\delta_{Right}$')
         axs2[0].plot(self.data['time_slack_scalar'], self.data['slack_scalar_l_pos'], 'b', label=r'$\delta_{Left,Pos}$')
         axs2[0].plot(self.data['time_slack_scalar'], self.data['slack_scalar_l_rot'], 'b--', label=r'$\delta_{Left,Rot}$')
         axs2[0].plot(self.data['time_slack_scalar'], self.data['slack_scalar_r_pos'], 'r', label=r'$\delta_{Right,Pos}$')
@@ -462,7 +481,6 @@ class TriagoExperimentLogger(Node):
         axs3[1,0].plot(t_err, self.data['ref_ori_r']['y'], 'm--', label=r'$refQ_{Right,y}$')
         axs3[1,0].plot(t_err, self.data['ref_ori_r']['z'], 'y--', label=r'$refQ_{Right,z}$')
         axs3[1,0].set_title('Right Arm: Quaternion Error'); axs3[1,0].legend()
-
         
         axs3[1,1].plot(t_err, self.data['real_ori_l']['w'], 'k-', label=r'$q_{Left,w}$')
         axs3[1,1].plot(t_err, self.data['real_ori_l']['x'], 'c-', label=r'$q_{Left,x}$')
@@ -522,15 +540,13 @@ class TriagoExperimentLogger(Node):
             if self.trajectory_duration > 0:
                 ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
 
-        # 1. Manipolability Plot
         axs6[0].plot(self.data['time_manip'], self.data['w_l'], 'b-', label=r'$w_{Left}$')
         axs6[0].plot(self.data['time_manip'], self.data['w_r'], 'r-', label=r'$w_{Right}$')
-        axs6[0].axhline(y=0.03, color='k', linestyle=':', label='Critical Threshold ($w_0$)') # Regola y=0.03 in base alla tua soglia effettiva
+        axs6[0].axhline(y=0.03, color='k', linestyle=':', label='Critical Threshold ($w_0$)')
         axs6[0].set_ylabel('Yoshikawa Index')
         axs6[0].set_title('Kinematic Manipulability', fontsize=10)
         axs6[0].legend(loc='upper right')
 
-        # 2. Adaptive CLF Lambdas Plot
         axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_l'], 'b-', label=r'$\lambda_{Left}$')
         axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_r'], 'r-', label=r'$\lambda_{Right}$')
         axs6[1].set_ylabel('Adaptive Gain')
@@ -541,12 +557,7 @@ class TriagoExperimentLogger(Node):
         fig6.subplots_adjust(hspace=0.3)
 
         # =======================================================
-        # WINDOW 7: TASK SPACE ERRORS (position, orientation, velocity)
-        # Layout: 4 rows × 2 cols
-        #   row 0 – position error          (Right | Left)
-        #   row 1 – orientation error quat  (Right | Left)
-        #   row 2 – linear velocity error   (Right | Left)
-        #   row 3 – angular velocity error  (Right | Left)
+        # WINDOW 7: TASK SPACE ERRORS
         # =======================================================
         fig7, axs7 = plt.subplots(4, 2, figsize=(14, 16), sharex=True)
         fig7.suptitle('Task Space Tracking Errors – Bimanual', fontsize=14)
@@ -559,7 +570,7 @@ class TriagoExperimentLogger(Node):
 
         t_err = self.data['time_traj']
 
-        # --- Row 0: Position error ---
+        # Row 0: Position error
         axs7[0, 0].plot(t_err, self.data['err_pos_r']['x'], 'r-', label=r'$e_{x}$')
         axs7[0, 0].plot(t_err, self.data['err_pos_r']['y'], 'g-', label=r'$e_{y}$')
         axs7[0, 0].plot(t_err, self.data['err_pos_r']['z'], 'b-', label=r'$e_{z}$')
@@ -570,22 +581,22 @@ class TriagoExperimentLogger(Node):
         axs7[0, 1].plot(t_err, self.data['err_pos_l']['z'], 'b-', label=r'$e_{z}$')
         axs7[0, 1].set_title('Left Arm – Position Error'); axs7[0, 1].legend()
 
-        # --- Row 1: Orientation error (quaternion) ---
+        # Row 1: Orientation error 
         axs7[1, 0].plot(t_err, self.data['err_quat_r']['w'], 'k-', label=r'$e_{q,w}$')
         axs7[1, 0].plot(t_err, self.data['err_quat_r']['x'], 'r-', label=r'$e_{q,x}$')
         axs7[1, 0].plot(t_err, self.data['err_quat_r']['y'], 'g-', label=r'$e_{q,y}$')
         axs7[1, 0].plot(t_err, self.data['err_quat_r']['z'], 'b-', label=r'$e_{q,z}$')
         axs7[1, 0].axhline(y=0, color='gray', linestyle=':', linewidth=1)
-        axs7[1, 0].set_title('Right Arm – Orientation Error (Quaternion)'); axs7[1, 0].set_ylabel('Quat error [-]'); axs7[1, 0].legend()
+        axs7[1, 0].set_title('Right Arm – Orientation Error'); axs7[1, 0].set_ylabel('Quat error [-]'); axs7[1, 0].legend()
 
         axs7[1, 1].plot(t_err, self.data['err_quat_l']['w'], 'k-', label=r'$e_{q,w}$')
         axs7[1, 1].plot(t_err, self.data['err_quat_l']['x'], 'r-', label=r'$e_{q,x}$')
         axs7[1, 1].plot(t_err, self.data['err_quat_l']['y'], 'g-', label=r'$e_{q,y}$')
         axs7[1, 1].plot(t_err, self.data['err_quat_l']['z'], 'b-', label=r'$e_{q,z}$')
         axs7[1, 1].axhline(y=0, color='gray', linestyle=':', linewidth=1)
-        axs7[1, 1].set_title('Left Arm – Orientation Error (Quaternion)'); axs7[1, 1].legend()
+        axs7[1, 1].set_title('Left Arm – Orientation Error'); axs7[1, 1].legend()
 
-        # --- Row 2: Linear velocity error ---
+        # Row 2: Linear velocity error
         axs7[2, 0].plot(t_err, self.data['err_vel_r']['x'], 'r-', label=r'$\dot{e}_{x}$')
         axs7[2, 0].plot(t_err, self.data['err_vel_r']['y'], 'g-', label=r'$\dot{e}_{y}$')
         axs7[2, 0].plot(t_err, self.data['err_vel_r']['z'], 'b-', label=r'$\dot{e}_{z}$')
@@ -596,7 +607,7 @@ class TriagoExperimentLogger(Node):
         axs7[2, 1].plot(t_err, self.data['err_vel_l']['z'], 'b-', label=r'$\dot{e}_{z}$')
         axs7[2, 1].set_title('Left Arm – Linear Velocity Error'); axs7[2, 1].legend()
 
-        # --- Row 3: Angular velocity error ---
+        # Row 3: Angular velocity error
         axs7[3, 0].plot(t_err, self.data['err_vel_r']['w_x'], 'r-', label=r'$\dot{e}_{\omega_x}$')
         axs7[3, 0].plot(t_err, self.data['err_vel_r']['w_y'], 'g-', label=r'$\dot{e}_{\omega_y}$')
         axs7[3, 0].plot(t_err, self.data['err_vel_r']['w_z'], 'b-', label=r'$\dot{e}_{\omega_z}$')
@@ -612,7 +623,63 @@ class TriagoExperimentLogger(Node):
         fig7.subplots_adjust(hspace=0.4, wspace=0.3)
 
         # =======================================================
-        # AUTO-SAVING LOGIC (Export to PDF)
+        # WINDOW 8: TASK SPACE VELOCITIES (REAL VS REF)
+        # =======================================================
+        fig8, axs8 = plt.subplots(2, 2, figsize=(14, 8), sharex=True)
+        fig8.suptitle('Bimanual Task Space Velocities (Real vs Reference)', fontsize=14)
+
+        for ax in axs8.flatten():
+            ax.grid(True, which='both', linestyle='--', alpha=0.5)
+            ax.set_xlim(0, self.total_duration)
+            if self.trajectory_duration > 0:
+                ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
+
+        # Row 0: Linear Velocities
+        axs8[0, 0].plot(t_err, self.data['real_linvel_r']['x'], 'r-', label=r'$v_{Real, x}$')
+        axs8[0, 0].plot(t_err, self.data['real_linvel_r']['y'], 'g-', label=r'$v_{Real, y}$')
+        axs8[0, 0].plot(t_err, self.data['real_linvel_r']['z'], 'b-', label=r'$v_{Real, z}$')
+        axs8[0, 0].plot(t_err, self.data['ref_linvel_r']['x'], 'r--', label=r'$v_{Ref, x}$', alpha=0.7)
+        axs8[0, 0].plot(t_err, self.data['ref_linvel_r']['y'], 'g--', label=r'$v_{Ref, y}$', alpha=0.7)
+        axs8[0, 0].plot(t_err, self.data['ref_linvel_r']['z'], 'b--', label=r'$v_{Ref, z}$', alpha=0.7)
+        axs8[0, 0].set_title('Right Arm - Linear Velocity')
+        axs8[0, 0].set_ylabel('Velocity [m/s]')
+        axs8[0, 0].legend(loc='upper right', fontsize='small')
+
+        axs8[0, 1].plot(t_err, self.data['real_linvel_l']['x'], 'r-', label=r'$v_{Real, x}$')
+        axs8[0, 1].plot(t_err, self.data['real_linvel_l']['y'], 'g-', label=r'$v_{Real, y}$')
+        axs8[0, 1].plot(t_err, self.data['real_linvel_l']['z'], 'b-', label=r'$v_{Real, z}$')
+        axs8[0, 1].plot(t_err, self.data['ref_linvel_l']['x'], 'r--', label=r'$v_{Ref, x}$', alpha=0.7)
+        axs8[0, 1].plot(t_err, self.data['ref_linvel_l']['y'], 'g--', label=r'$v_{Ref, y}$', alpha=0.7)
+        axs8[0, 1].plot(t_err, self.data['ref_linvel_l']['z'], 'b--', label=r'$v_{Ref, z}$', alpha=0.7)
+        axs8[0, 1].set_title('Left Arm - Linear Velocity')
+        axs8[0, 1].legend(loc='upper right', fontsize='small')
+
+        # Row 1: Angular Velocities
+        axs8[1, 0].plot(t_err, self.data['real_angvel_r']['x'], 'r-', label=r'$\omega_{Real, x}$')
+        axs8[1, 0].plot(t_err, self.data['real_angvel_r']['y'], 'g-', label=r'$\omega_{Real, y}$')
+        axs8[1, 0].plot(t_err, self.data['real_angvel_r']['z'], 'b-', label=r'$\omega_{Real, z}$')
+        axs8[1, 0].plot(t_err, self.data['ref_angvel_r']['x'], 'r--', label=r'$\omega_{Ref, x}$', alpha=0.7)
+        axs8[1, 0].plot(t_err, self.data['ref_angvel_r']['y'], 'g--', label=r'$\omega_{Ref, y}$', alpha=0.7)
+        axs8[1, 0].plot(t_err, self.data['ref_angvel_r']['z'], 'b--', label=r'$\omega_{Ref, z}$', alpha=0.7)
+        axs8[1, 0].set_title('Right Arm - Angular Velocity')
+        axs8[1, 0].set_xlabel('Time [s]')
+        axs8[1, 0].set_ylabel('Angular Vel [rad/s]')
+        axs8[1, 0].legend(loc='upper right', fontsize='small')
+
+        axs8[1, 1].plot(t_err, self.data['real_angvel_l']['x'], 'r-', label=r'$\omega_{Real, x}$')
+        axs8[1, 1].plot(t_err, self.data['real_angvel_l']['y'], 'g-', label=r'$\omega_{Real, y}$')
+        axs8[1, 1].plot(t_err, self.data['real_angvel_l']['z'], 'b-', label=r'$\omega_{Real, z}$')
+        axs8[1, 1].plot(t_err, self.data['ref_angvel_l']['x'], 'r--', label=r'$\omega_{Ref, x}$', alpha=0.7)
+        axs8[1, 1].plot(t_err, self.data['ref_angvel_l']['y'], 'g--', label=r'$\omega_{Ref, y}$', alpha=0.7)
+        axs8[1, 1].plot(t_err, self.data['ref_angvel_l']['z'], 'b--', label=r'$\omega_{Ref, z}$', alpha=0.7)
+        axs8[1, 1].set_title('Left Arm - Angular Velocity')
+        axs8[1, 1].set_xlabel('Time [s]')
+        axs8[1, 1].legend(loc='upper right', fontsize='small')
+
+        fig8.subplots_adjust(hspace=0.3, wspace=0.2)
+
+        # =======================================================
+        # AUTO-SAVING LOGIC
         # =======================================================
         save_dir = os.path.expanduser('~//exchange/ros2_ws/src/triago_dashboard/plot_results')
         os.makedirs(save_dir, exist_ok=True)
@@ -630,6 +697,8 @@ class TriagoExperimentLogger(Node):
         fig5.savefig(os.path.join(exp_dir, 'fig5_trajectory_3d.pdf'), format='pdf', bbox_inches='tight')
         fig6.savefig(os.path.join(exp_dir, 'fig6_manip_clf.pdf'), format='pdf', bbox_inches='tight')
         fig7.savefig(os.path.join(exp_dir, 'fig7_tracking_errors.pdf'), format='pdf', bbox_inches='tight')
+        fig8.savefig(os.path.join(exp_dir, 'fig8_task_velocities.pdf'), format='pdf', bbox_inches='tight') # <-- Added save call
+        
         self.get_logger().info('All plots saved successfully!')
         plt.show()
 

@@ -1,0 +1,41 @@
+qp_controller_node:
+  ros__parameters:
+    camera_link_name: camera_head_camera_rgbd_link
+    camera_info_topic: /camera_head_camera_rgbd/color/camera_info
+    camera_optical_frame_name: camera_optical_frame
+    optical_translation: [0.0, 0.0, 0.0]
+    optical_rpy: [-1.570, 0.0, -1.570]
+
+    left_gripper_base_link_name: gripper_left_base_link
+    left_ee_frame_name: gripper_left_grasping_link
+    right_gripper_base_link_name: gripper_right_base_link
+    right_ee_frame_name: gripper_right_grasping_link
+    grasp_translation: [0.0, 0.0, 0.157]
+    grasp_rpy: [0.0, -1.570, 0.0]
+
+    head_names:
+      - arm_head_1_joint
+      - arm_head_2_joint
+      - arm_head_3_joint
+      - arm_head_4_joint
+      - arm_head_5_joint
+      - arm_head_6_joint
+      - arm_head_7_joint
+
+    left_names:
+      - arm_left_1_joint
+      - arm_left_2_joint
+      - arm_left_3_joint
+      - arm_left_4_joint
+      - arm_left_5_joint
+      - arm_left_6_joint
+      - arm_left_7_joint
+
+    right_names:
+      - arm_right_1_joint
+      - arm_right_2_joint
+      - arm_right_3_joint
+      - arm_right_4_joint
+      - arm_right_5_joint
+      - arm_right_6_joint
+      - arm_right_7_joint

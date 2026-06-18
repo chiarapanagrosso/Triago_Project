@@ -2005,15 +2005,15 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         publishDistanceMarker(p1_curr_, p2_curr_, h_curr_min);
     }
 
-    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-        "\n--- HYPERPLANE SOLVER REPORT ---\n"
-        "  Active Constraints : %zu\n"
-        "  Current Distance : %.4f m\n"
-        "  Closest Pair     : [%s] <--> [%s]\n"
-        "  Elapsed Time     : %.4f ms\n"
-        "  Maximum Demand (d_val) : %.4f \n"
-        "-------------------------",
-        active_pairs.size(), h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str(), elapsed_ms, db_min);
+    // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+    //     "\n--- HYPERPLANE SOLVER REPORT ---\n"
+    //     "  Active Constraints : %zu\n"
+    //     "  Current Distance : %.4f m\n"
+    //     "  Closest Pair     : [%s] <--> [%s]\n"
+    //     "  Elapsed Time     : %.4f ms\n"
+    //     "  Maximum Demand (d_val) : %.4f \n"
+    //     "-------------------------",
+    //     active_pairs.size(), h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str(), elapsed_ms, db_min);
 
     return result;
 }

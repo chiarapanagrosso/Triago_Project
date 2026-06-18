@@ -77,7 +77,7 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(DIRECTORY launch rviz worlds models
+install(DIRECTORY launch rviz worlds models config
   DESTINATION share/${PROJECT_NAME}
 )
 

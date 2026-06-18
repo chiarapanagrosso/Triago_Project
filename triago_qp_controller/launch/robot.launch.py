@@ -1,4 +1,6 @@
 import os
+import yaml
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.substitutions import LaunchConfiguration
 from launch.actions import (
@@ -26,13 +28,19 @@ from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     ld = LaunchDescription()
+    pkg_share = get_package_share_directory('triago_qp_controller')
+    qp_controller_config_path = os.path.join(pkg_share, 'config', 'qp_controller_real.yaml')
+    with open(qp_controller_config_path, 'r') as config_file:
+        qp_controller_params = yaml.safe_load(config_file)['qp_controller_node']['ros__parameters']
+    grasp_translation = [str(value) for value in qp_controller_params['grasp_translation']]
+    grasp_rpy = [str(value) for value in qp_controller_params['grasp_rpy']]
 
 
     use_vision_arg = DeclareLaunchArgument(
         'use_vision',
-        default_value='true'
+        default_value='false'
     )
-    
+
     use_vision = LaunchConfiguration('use_vision')
     # 1. Define visualizer nodes
     rviz_config_path = PathJoinSubstitution([
@@ -53,7 +61,40 @@ def generate_launch_description():
         package='triago_qp_controller',
         executable='visualizer_node.py',
         name='vision_visualizer_node',
-        output='screen'
+        output='screen',
+        parameters=[{
+            'camera_link_name': qp_controller_params['camera_link_name'],
+            'camera_info_topic': qp_controller_params['camera_info_topic'],
+            'camera_optical_frame_name': qp_controller_params['camera_optical_frame_name'],
+            'optical_translation': qp_controller_params['optical_translation'],
+            'optical_rpy': qp_controller_params['optical_rpy'],
+            'left_ee_frame_name': qp_controller_params['left_ee_frame_name'],
+            'right_ee_frame_name': qp_controller_params['right_ee_frame_name']
+        }]
+    )
+
+    static_tf_left = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='static_tf_left_grasping',
+        arguments=[
+            *grasp_translation,
+            *grasp_rpy,
+            qp_controller_params['left_gripper_base_link_name'],
+            qp_controller_params['left_ee_frame_name']
+        ]
+    )
+
+    static_tf_right = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='static_tf_right_grasping',
+        arguments=[
+            *grasp_translation,
+            *grasp_rpy,
+            qp_controller_params['right_gripper_base_link_name'],
+            qp_controller_params['right_ee_frame_name']
+        ]
     )
 
     # 2. Define custom controller nodes for the Real Hardware
@@ -71,8 +112,13 @@ def generate_launch_description():
         name='qp_controller_node',
         output='screen',
         # Target positions omitted to remain null by default
-        parameters=[{'use_sim_time': False,
-                     'use_vision': use_vision}] # Explicitly False for real hardware
+        parameters=[
+            qp_controller_config_path,
+            {
+                'use_sim_time': False,
+                'use_vision': use_vision
+            }
+        ] # Explicitly False for real hardware
     )
 
     start_qp_action = TimerAction(
@@ -224,6 +270,8 @@ def generate_launch_description():
     # 5. Spawn User Nodes once the final controller switch process has evaluated
     spawn_process = GroupAction([
         LogInfo(msg="All hardware controllers verified/switched. Launching visualization and control nodes..."),
+        static_tf_left,
+        static_tf_right,
         rviz_visual,
         image_visualizer_node,
         cbf_node,
