@@ -5,12 +5,68 @@
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/spatial/explog.hpp>
+#include <stdexcept>
 
 using namespace casadi;
 
 namespace triago_qp_controller {
 
-QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOptions().append_parameter_override("use_sim_time", true)) { 
+QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
+
+    const std::vector<std::string> default_head_names = {
+        "arm_head_1_joint", "arm_head_2_joint", "arm_head_3_joint", "arm_head_4_joint",
+        "arm_head_5_joint", "arm_head_6_joint", "arm_head_7_joint"
+    };
+    const std::vector<std::string> default_left_names = {
+        "arm_left_1_joint", "arm_left_2_joint", "arm_left_3_joint", "arm_left_4_joint",
+        "arm_left_5_joint", "arm_left_6_joint", "arm_left_7_joint"
+    };
+    const std::vector<std::string> default_right_names = {
+        "arm_right_1_joint", "arm_right_2_joint", "arm_right_3_joint", "arm_right_4_joint",
+        "arm_right_5_joint", "arm_right_6_joint", "arm_right_7_joint"
+    };
+
+    this->declare_parameter<std::string>("left_gripper_base_link_name", "gripper_left_base_link");
+    this->declare_parameter<std::string>("left_ee_frame_name", "gripper_left_grasping_link");
+    this->declare_parameter<std::string>("right_gripper_base_link_name", "gripper_right_base_link");
+    this->declare_parameter<std::string>("right_ee_frame_name", "gripper_right_grasping_link");
+    this->declare_parameter<std::string>("camera_link_name", "camera_head_camera_rgbd_link");
+    this->declare_parameter<std::string>("camera_info_topic", "/camera_head_camera_rgbd/color/camera_info");
+    this->declare_parameter<std::string>("camera_optical_frame_name", "camera_optical_frame");
+    this->declare_parameter<std::vector<double>>("optical_translation", {0.0, 0.0, 0.0});
+    this->declare_parameter<std::vector<double>>("optical_rpy", {-1.570, 0.0, -1.570});
+    this->declare_parameter<std::vector<double>>("grasp_translation", {0.0, 0.0, 0.157});
+    this->declare_parameter<std::vector<double>>("grasp_rpy", {0.0, -1.570, 0.0});
+    this->declare_parameter<std::vector<std::string>>("head_names", default_head_names);
+    this->declare_parameter<std::vector<std::string>>("left_names", default_left_names);
+    this->declare_parameter<std::vector<std::string>>("right_names", default_right_names);
+    this->declare_parameter<bool>("use_vision", false);
+
+
+
+    std::string left_gripper_base_link_name = this->get_parameter("left_gripper_base_link_name").as_string();
+    std::string left_ee_frame_name = this->get_parameter("left_ee_frame_name").as_string();
+    std::string right_gripper_base_link_name = this->get_parameter("right_gripper_base_link_name").as_string();
+    std::string right_ee_frame_name = this->get_parameter("right_ee_frame_name").as_string();
+
+    const std::string camera_link_name = this->get_parameter("camera_link_name").as_string();
+    const std::string camera_info_topic = this->get_parameter("camera_info_topic").as_string();
+    const std::string camera_optical_frame_name = this->get_parameter("camera_optical_frame_name").as_string();
+    auto toVector3d = [this](const std::string& parameter_name) {
+        const auto values = this->get_parameter(parameter_name).as_double_array();
+        if (values.size() != 3) {
+            throw std::runtime_error(parameter_name + " must contain exactly 3 values.");
+        }
+        return Eigen::Vector3d(values[0], values[1], values[2]);
+    };
+    const Eigen::Vector3d optical_translation = toVector3d("optical_translation");
+    const Eigen::Vector3d optical_rpy = toVector3d("optical_rpy");
+    const Eigen::Vector3d grasp_translation = toVector3d("grasp_translation");
+    const Eigen::Vector3d grasp_rpy = toVector3d("grasp_rpy");
+    const std::vector<std::string> head_names = this->get_parameter("head_names").as_string_array();
+    const std::vector<std::string> left_names = this->get_parameter("left_names").as_string_array();
+    const std::vector<std::string> right_names = this->get_parameter("right_names").as_string_array();
+    use_vision_ = this->get_parameter("use_vision").as_bool();
 
     // 1. Builds Pinocchio Model
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
@@ -38,34 +94,27 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
 
     // --- INJECT CUSTOM OPTICAL FRAME ---
     if (use_vision_) {
-        std::string camera_link_name = "camera_head_camera_rgbd_link"; 
-        
-        if (model_.existFrame(camera_link_name)) {
-            pinocchio::FrameIndex cam_frame_id = model_.getFrameId(camera_link_name);
-            const pinocchio::Frame& cam_frame = model_.frames[cam_frame_id];
-
-            Eigen::Matrix3d R_opt;
-            R_opt <<  0,  0,  1,  
-                     -1,  0,  0,
-                      0, -1,  0;
-            
-            pinocchio::SE3 placement_opt_wrt_cam(R_opt, Eigen::Vector3d::Zero());
-            pinocchio::SE3 placement_opt_wrt_joint = cam_frame.placement * placement_opt_wrt_cam;
-
-            model_.addFrame(pinocchio::Frame(
-                "camera_optical_frame",     
-                cam_frame.parentJoint,      
-                cam_frame_id,               
-                placement_opt_wrt_joint,    
-                pinocchio::OP_FRAME         
-            ));
-            
-            RCLCPP_INFO(this->get_logger(), "Successfully injected 'camera_optical_frame' into Pinocchio model.");
-        } else {
-            RCLCPP_ERROR(this->get_logger(), "Could not find %s to attach optical frame!", camera_link_name.c_str());
+        if (!model_.existFrame(camera_optical_frame_name)) {
+            injectFrame(camera_link_name, camera_optical_frame_name, optical_translation, optical_rpy);
         }
     }
-    
+
+    if (!model_.existFrame(left_ee_frame_name)) {
+        injectFrame(left_gripper_base_link_name, left_ee_frame_name, grasp_translation, grasp_rpy);
+    }
+
+    if (!model_.existFrame(right_ee_frame_name)) {
+        injectFrame(right_gripper_base_link_name, right_ee_frame_name, grasp_translation, grasp_rpy);
+    }
+
+    if (use_vision_) {
+        ee_opt_id_ = model_.getFrameId(camera_optical_frame_name);
+    }
+
+
+    ee_left_id_ = model_.getFrameId(left_ee_frame_name);
+    ee_right_id_ = model_.getFrameId(right_ee_frame_name);
+
     data_ = pinocchio::Data(model_);
     q_current_ = pinocchio::neutral(model_); 
     v_current_ = Eigen::VectorXd::Zero(model_.nv);
@@ -97,7 +146,6 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
     };
     
     // Parse Head Joints
-    std::vector<std::string> head_names = {"arm_head_1_joint", "arm_head_2_joint", "arm_head_3_joint", "arm_head_4_joint", "arm_head_5_joint", "arm_head_6_joint", "arm_head_7_joint"};
     for(const auto& name : head_names) {
         if(model_.existJointName(name)) {
             int idx_v = model_.joints[model_.getJointId(name)].idx_v();
@@ -113,7 +161,6 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
     }
 
     // Parse Left Arm Joints
-    std::vector<std::string> left_names = {"arm_left_1_joint", "arm_left_2_joint", "arm_left_3_joint", "arm_left_4_joint", "arm_left_5_joint", "arm_left_6_joint", "arm_left_7_joint"}; 
     for(const auto& name : left_names) {
         if(model_.existJointName(name)) {
             int idx_v = model_.joints[model_.getJointId(name)].idx_v();
@@ -129,7 +176,6 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
     }
 
     // Parse Right Arm Joints
-    std::vector<std::string> right_names = {"arm_right_1_joint", "arm_right_2_joint", "arm_right_3_joint", "arm_right_4_joint", "arm_right_5_joint", "arm_right_6_joint", "arm_right_7_joint"}; 
     for(const auto& name : right_names) {
         if(model_.existJointName(name)) {
             int idx_v = model_.joints[model_.getJointId(name)].idx_v();
@@ -146,11 +192,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
 
     n_dof_ = static_cast<int>(head_arm_indices_v_.size() + left_arm_indices_v_.size() + right_arm_indices_v_.size());
     
-    if (use_vision_) {
-        ee_opt_id_ = model_.getFrameId("camera_optical_frame");
-    }
-    ee_left_id_ = model_.getFrameId("gripper_left_grasping_link");
-    ee_right_id_ = model_.getFrameId("gripper_right_grasping_link");
+
 
     left_col_offset_ = head_arm_indices_v_.size();
     right_col_offset_ = head_arm_indices_v_.size() + left_arm_indices_v_.size();
@@ -163,7 +205,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
         "/triago/cbf_results", 10, std::bind(&QPControllerNode::cbfCallback, this, std::placeholders::_1));
 
     camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-        "/camera_head_camera_rgbd/color/camera_info", rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
+        camera_info_topic, rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
 
     target_sub_right_ = this->create_subscription<triago_qp_msgs::msg::QpTarget>(
         "/qp/target_state/right", 10, std::bind(&QPControllerNode::targetRightCallback, this, std::placeholders::_1));
@@ -178,19 +220,16 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node", rclcpp::NodeOp
     haptic_wrench_right_pub_ = this->create_publisher<geometry_msgs::msg::Wrench>("/qp/cbf_haptic_wrench/right", 10);
 
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_scalar", 10);
-    // slack_vis_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_vision", 10);
     lambda_clf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/clf_lambdas", 10);
     manip_info_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/manip_info", 10);
     real_state_pub_ = this->create_publisher<triago_qp_msgs::msg::QpState>("/qp_debug/ee_real", 10);
     lagrange_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_cbf_multipliers", 10);
     lagrange_joints_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_joints_multipliers", 10);
-    // lagrange_vision_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_vision_multipliers", 10);
     freq_qp_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/freq_qp", 10);
-    // vision_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/cbf_vision_constraint", 10);
     
     if (use_vision_) {
         camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-            "/camera_head_camera_rgbd/color/camera_info", rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
+            camera_info_topic, rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
         
         slack_vis_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_vision", 10);
         lagrange_vision_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_vision_multipliers", 10);
@@ -219,11 +258,10 @@ void QPControllerNode::initCasadiSolver() {
     MX J_clf_sym = MX::sym("J_clf", 12, n_dof_); 
     MX e_clf_sym = MX::sym("e_clf", 12);         
     MX v_des_sym = MX::sym("v_des", 12);      
-\
-    // --- NEW: Integral Action Symbols ---
-    MX e_int_sym = MX::sym("e_int", 12);
-    MX K_i_pos_sym = MX::sym("K_i_pos", 1);
-    MX K_i_rot_sym = MX::sym("K_i_rot", 1);
+    // // --- NEW: Integral Action Symbols ---
+    // MX e_int_sym = MX::sym("e_int", 12);
+    // MX K_i_pos_sym = MX::sym("K_i_pos", 1);
+    // MX K_i_rot_sym = MX::sym("K_i_rot", 1);
     
     // Split Lambdas
     MX lambda_pos_left = MX::sym("lambda_pos_left", 1);
@@ -247,14 +285,14 @@ void QPControllerNode::initCasadiSolver() {
     }
     casadi::MX W_vel = casadi::MX::diag(weight_vel_vec);
 
-    double weight_vel = 5.0;     //5.0
+    double weight_vel = 1.0;     //5.0
     double weight_posture = 1.0; //1.0
     double weight_damping = 1.0;
     
     // Decoupled Slack Penalties - Lower weight for rotation allows the solver to 
     // sacrifice orientation near singularities to maintain position tracking.
-    double weight_slack_pos = 1000; //100000.0; 
-    double weight_slack_rot = 1000; //100000.0;  // 10x softer penalty on orientation
+    double weight_slack_pos = 10000; //1000.0;
+    double weight_slack_rot = 5000; //1000.0;  // 10x softer penalty on orientation
     double weight_vis_slack = 100.0;
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), mtimes(W_vel, u))  
@@ -286,9 +324,9 @@ void QPControllerNode::initCasadiSolver() {
     MX J_pos_left = J_clf_sym(casadi::Slice(0, 3), casadi::Slice(0, n_dof_));
     MX J_rot_left = J_clf_sym(casadi::Slice(3, 6), casadi::Slice(0, n_dof_));
 
-    // Left Arm Slices
-    MX e_int_pos_left = e_int_sym(casadi::Slice(0, 3));
-    MX e_int_rot_left = e_int_sym(casadi::Slice(3, 6));
+    // // Left Arm Slices
+    // MX e_int_pos_left = e_int_sym(casadi::Slice(0, 3));
+    // MX e_int_rot_left = e_int_sym(casadi::Slice(3, 6));
 
     // Right Arm Slices
     MX e_pos_right = e_clf_sym(casadi::Slice(6, 9));
@@ -298,57 +336,57 @@ void QPControllerNode::initCasadiSolver() {
     MX J_pos_right = J_clf_sym(casadi::Slice(6, 9), casadi::Slice(0, n_dof_));
     MX J_rot_right = J_clf_sym(casadi::Slice(9, 12), casadi::Slice(0, n_dof_));
 
-    // Right Arm Slices
-    MX e_int_pos_right = e_int_sym(casadi::Slice(6, 9));
-    MX e_int_rot_right = e_int_sym(casadi::Slice(9, 12));
-
-    // // CLF 1: Left Position
-    // MX V_pos_left = 0.5 * mtimes(e_pos_left.T(), e_pos_left);
-    // MX V_dot_pos_left = mtimes(e_pos_left.T(), mtimes(J_pos_left, u) - v_des_pos_left);
-    // g.push_back(V_dot_pos_left - delta_pos_left + lambda_pos_left * V_pos_left);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
-
-    // // CLF 2: Left Rotation
-    // MX V_rot_left = 0.5 * mtimes(e_rot_left.T(), e_rot_left);
-    // MX V_dot_rot_left = mtimes(e_rot_left.T(), mtimes(J_rot_left, u) - v_des_rot_left);
-    // g.push_back(V_dot_rot_left - delta_rot_left + lambda_rot_left * V_rot_left);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
-
-    // // CLF 3: Right Position
-    // MX V_pos_right = 0.5 * mtimes(e_pos_right.T(), e_pos_right);
-    // MX V_dot_pos_right = mtimes(e_pos_right.T(), mtimes(J_pos_right, u) - v_des_pos_right);
-    // g.push_back(V_dot_pos_right - delta_pos_right + lambda_pos_right * V_pos_right);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
-
-    // // CLF 4: Right Rotation
-    // MX V_rot_right = 0.5 * mtimes(e_rot_right.T(), e_rot_right);
-    // MX V_dot_rot_right = mtimes(e_rot_right.T(), mtimes(J_rot_right, u) - v_des_rot_right);
-    // g.push_back(V_dot_rot_right - delta_rot_right + lambda_rot_right * V_rot_right);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
+    // // Right Arm Slices
+    // MX e_int_pos_right = e_int_sym(casadi::Slice(6, 9));
+    // MX e_int_rot_right = e_int_sym(casadi::Slice(9, 12));
 
     // CLF 1: Left Position
     MX V_pos_left = 0.5 * mtimes(e_pos_left.T(), e_pos_left);
-    MX V_dot_pos_left = mtimes(e_pos_left.T(), mtimes(J_pos_left, u) - v_des_pos_left + K_i_pos_sym * e_int_pos_left);
+    MX V_dot_pos_left = mtimes(e_pos_left.T(), mtimes(J_pos_left, u) - v_des_pos_left);
     g.push_back(V_dot_pos_left - delta_pos_left + lambda_pos_left * V_pos_left);
     lbg_values.push_back(-inf); ubg_values.push_back(0.0);
 
     // CLF 2: Left Rotation
     MX V_rot_left = 0.5 * mtimes(e_rot_left.T(), e_rot_left);
-    MX V_dot_rot_left = mtimes(e_rot_left.T(), mtimes(J_rot_left, u) - v_des_rot_left + K_i_rot_sym * e_int_rot_left);
+    MX V_dot_rot_left = mtimes(e_rot_left.T(), mtimes(J_rot_left, u) - v_des_rot_left);
     g.push_back(V_dot_rot_left - delta_rot_left + lambda_rot_left * V_rot_left);
     lbg_values.push_back(-inf); ubg_values.push_back(0.0);
 
     // CLF 3: Right Position
     MX V_pos_right = 0.5 * mtimes(e_pos_right.T(), e_pos_right);
-    MX V_dot_pos_right = mtimes(e_pos_right.T(), mtimes(J_pos_right, u) - v_des_pos_right + K_i_pos_sym * e_int_pos_right);
+    MX V_dot_pos_right = mtimes(e_pos_right.T(), mtimes(J_pos_right, u) - v_des_pos_right);
     g.push_back(V_dot_pos_right - delta_pos_right + lambda_pos_right * V_pos_right);
     lbg_values.push_back(-inf); ubg_values.push_back(0.0);
 
     // CLF 4: Right Rotation
     MX V_rot_right = 0.5 * mtimes(e_rot_right.T(), e_rot_right);
-    MX V_dot_rot_right = mtimes(e_rot_right.T(), mtimes(J_rot_right, u) - v_des_rot_right + K_i_rot_sym * e_int_rot_right);
+    MX V_dot_rot_right = mtimes(e_rot_right.T(), mtimes(J_rot_right, u) - v_des_rot_right);
     g.push_back(V_dot_rot_right - delta_rot_right + lambda_rot_right * V_rot_right);
     lbg_values.push_back(-inf); ubg_values.push_back(0.0);
+
+    // // CLF 1: Left Position
+    // MX V_pos_left = 0.5 * mtimes(e_pos_left.T(), e_pos_left);
+    // MX V_dot_pos_left = mtimes(e_pos_left.T(), mtimes(J_pos_left, u) - v_des_pos_left + K_i_pos_sym * e_int_pos_left);
+    // g.push_back(V_dot_pos_left - delta_pos_left + lambda_pos_left * V_pos_left);
+    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
+
+    // // CLF 2: Left Rotation
+    // MX V_rot_left = 0.5 * mtimes(e_rot_left.T(), e_rot_left);
+    // MX V_dot_rot_left = mtimes(e_rot_left.T(), mtimes(J_rot_left, u) - v_des_rot_left + K_i_rot_sym * e_int_rot_left);
+    // g.push_back(V_dot_rot_left - delta_rot_left + lambda_rot_left * V_rot_left);
+    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
+
+    // // CLF 3: Right Position
+    // MX V_pos_right = 0.5 * mtimes(e_pos_right.T(), e_pos_right);
+    // MX V_dot_pos_right = mtimes(e_pos_right.T(), mtimes(J_pos_right, u) - v_des_pos_right + K_i_pos_sym * e_int_pos_right);
+    // g.push_back(V_dot_pos_right - delta_pos_right + lambda_pos_right * V_pos_right);
+    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
+
+    // // CLF 4: Right Rotation
+    // MX V_rot_right = 0.5 * mtimes(e_rot_right.T(), e_rot_right);
+    // MX V_dot_rot_right = mtimes(e_rot_right.T(), mtimes(J_rot_right, u) - v_des_rot_right + K_i_rot_sym * e_int_rot_right);
+    // g.push_back(V_dot_rot_right - delta_rot_right + lambda_rot_right * V_rot_right);
+    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
 
     // C. Vision CBF Constraints
     g.push_back(-mtimes(A_vis_left_sym, u) + b_vis_left_sym - delta_vis(0));
@@ -392,9 +430,9 @@ void QPControllerNode::initCasadiSolver() {
                        reshape(J_clf_sym, 12*n_dof_, 1),  
                        e_clf_sym, 
                        v_des_sym, 
-                       e_int_sym,        // <-- ADDED
-                        K_i_pos_sym,      // <-- ADDED
-                        K_i_rot_sym,      // <-- ADDED
+                    //    e_int_sym,        // <-- ADDED
+                    //     K_i_pos_sym,      // <-- ADDED
+                    //     K_i_rot_sym,      // <-- ADDED
                        lambda_pos_left,
                        lambda_rot_left,
                        lambda_pos_right,
@@ -414,12 +452,12 @@ void QPControllerNode::initCasadiSolver() {
     opts["print_time"] = false;
     opts["error_on_fail"] = false;
     opts["osqp"] = Dict{
-        {"verbose", false},   
-        {"eps_abs", 1e-5},      
-        {"eps_rel", 1e-5},      
-        {"max_iter", 4000}, 
-        {"polish", false}, 
-        {"adaptive_rho", false}       
+        {"verbose", false},
+        {"eps_abs", 1e-5},
+        {"eps_rel", 1e-5},
+        {"max_iter", 4000},
+        {"polish", true},
+        {"adaptive_rho", true}
     };
 
     solver_ = qpsol("solver", "osqp", qp, opts);
@@ -447,14 +485,14 @@ void QPControllerNode::initCasadiSolver() {
     J_right_full_.resize(6, model_.nv);
     J_tot_.resize(12, n_dof_);
     
-    J_head_optical_local_.resize(6, model_.nv);
-    J_head_optical_local_red_.resize(6, n_dof_);
-    J_left_red_.resize(6, n_dof_);
-    J_right_red_.resize(6, n_dof_);
+    J_head_optical_local_ = Eigen::MatrixXd::Zero(6, model_.nv);
+    J_head_optical_local_red_ = Eigen::MatrixXd::Zero(6, n_dof_);
+    J_left_red_ = Eigen::MatrixXd::Zero(6, n_dof_);
+    J_right_red_ = Eigen::MatrixXd::Zero(6, n_dof_);
     
     R_block_base_to_opt_ = Eigen::MatrixXd::Zero(6, 6);
-    A_vis_left_joint.resize(1, n_dof_);
-    A_vis_right_joint.resize(1, n_dof_);
+    A_vis_left_joint = Eigen::MatrixXd::Zero(1, n_dof_);
+    A_vis_right_joint = Eigen::MatrixXd::Zero(1, n_dof_);
 
 
     // ==============================================================================
@@ -611,7 +649,7 @@ void QPControllerNode::controlLoop() {
     // ERROR SATURATION (Hyperbolic Tangent)
     // Smoothly caps the error to prevent the CLF from demanding unachievable speeds
     // ==============================================================================
-    double eps_err = 0.05; // Saturation threshold
+    double eps_err = 0.05; // Saturation threshold 0.05
 
     for (int i = 0; i < current_error.size(); ++i) {
         // if(std::abs(error_vec(i)) > eps_err) 
@@ -621,39 +659,37 @@ void QPControllerNode::controlLoop() {
         
     }
 
-    e_int_ += current_error * dt_loop;
+    // // ==============================================================================
+    // // INTEGRAL ACTION & QP-AWARE ANTI-WINDUP
+    // // ==============================================================================
+    //     bool cbf_is_active = false;
 
-    // ==============================================================================
-    // INTEGRAL ACTION & QP-AWARE ANTI-WINDUP
-    // ==============================================================================
-        bool cbf_is_active = false;
+    //     // 1. Check if any CBF was active in the last iteration
+    //     if (!prev_lam_g_.empty() && prev_lam_g_.size() >= MAX_CBF_CONSTRAINTS) {
+    //         for (int i = 0; i < MAX_CBF_CONSTRAINTS; ++i) {
+    //             if (std::abs(prev_lam_g_[i]) > 1e-3) {
+    //                 cbf_is_active = true;
+    //                 break;
+    //             }
+    //         }
+    //     }
 
-        // 1. Check if any CBF was active in the last iteration
-        if (!prev_lam_g_.empty() && prev_lam_g_.size() >= MAX_CBF_CONSTRAINTS) {
-            for (int i = 0; i < MAX_CBF_CONSTRAINTS; ++i) {
-                if (std::abs(prev_lam_g_[i]) > 1e-3) {
-                    cbf_is_active = true;
-                    break;
-                }
-            }
-        }
+    //     // 2. Conditional Integration: Only integrate if no hard safety constraints are active
+    //     if (!cbf_is_active) {
+    //          // Integrate raw error
+    //          e_int_ += current_error * dt_loop;
+    //     }
 
-        // 2. Conditional Integration: Only integrate if no hard safety constraints are active
-        if (!cbf_is_active) {
-             // Integrate raw error
-             e_int_ += current_error * dt_loop;
-        }
-
-        // 3. Hard Saturation (Safety Cap)
-        for (int i = 0; i < 12; ++i) {
-            bool is_rot = (i >= 3 && i < 6) || (i >= 9 && i < 12);
-            double cap = is_rot ? MAX_E_INT_ROT : MAX_E_INT_POS;
+    //     // 3. Hard Saturation (Safety Cap)
+    //     for (int i = 0; i < 12; ++i) {
+    //         bool is_rot = (i >= 3 && i < 6) || (i >= 9 && i < 12);
+    //         double cap = is_rot ? MAX_E_INT_ROT : MAX_E_INT_POS;
             
-            if (e_int_(i) > cap) e_int_(i) = cap;
-            if (e_int_(i) < -cap) e_int_(i) = -cap;
-        }
+    //         if (e_int_(i) > cap) e_int_(i) = cap;
+    //         if (e_int_(i) < -cap) e_int_(i) = -cap;
+    //     }
 
-    // ==============================================================================
+    // // ==============================================================================
 
     J_left_full_.setZero();
     pinocchio::getFrameJacobian(model_, data_, ee_left_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_left_full_); 
@@ -727,9 +763,15 @@ void QPControllerNode::controlLoop() {
     // VISION CONSTRAINT COMPUTATION
     // ==============================================================================
     if (use_vision_ && camera_info_received_) {
-        pinocchio::FrameIndex gripper_left_id = model_.getFrameId("gripper_left_grasping_link");
-        pinocchio::FrameIndex gripper_right_id = model_.getFrameId("gripper_right_grasping_link");
         J_head_optical_local_.setZero();
+        J_head_optical_local_red_.setZero();
+        J_left_red_.setZero();
+        J_right_red_.setZero();
+        A_vis_left_joint.setZero();
+        A_vis_right_joint.setZero();
+        b_vis_left_active = 0.0;
+        b_vis_right_active = 0.0;
+
         pinocchio::getFrameJacobian(model_, data_, ee_opt_id_, pinocchio::LOCAL, J_head_optical_local_);
 
         for (size_t i = 0; i < head_arm_indices_v_.size(); ++i) J_head_optical_local_red_.col(i) = J_head_optical_local_.col(head_arm_indices_v_[i]);
@@ -745,20 +787,22 @@ void QPControllerNode::controlLoop() {
         for(size_t i = 0; i < left_arm_indices_v_.size(); ++i) v_left_red(left_col_offset_ + i) = v_local(left_arm_indices_v_[i]);
         for(size_t i = 0; i < right_arm_indices_v_.size(); ++i) v_right_red(right_col_offset_ + i) = v_local(right_arm_indices_v_[i]);
 
-        computeVisionConstraint("Left", gripper_left_id, J_left_red_, v_left_red, A_vis_left_joint, b_vis_left_active);
-        computeVisionConstraint("Right", gripper_right_id, J_right_red_, v_right_red, A_vis_right_joint, b_vis_right_active);
+        computeVisionConstraint("Left", ee_left_id_, J_left_red_, v_left_red, A_vis_left_joint, b_vis_left_active);
+        computeVisionConstraint("Right", ee_right_id_, J_right_red_, v_right_red, A_vis_right_joint, b_vis_right_active);
     } else {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, 
             "[VISION DEBUG] Camera info NOT received. Vision constraints inactive!");
         A_vis_left_joint.setZero();
         A_vis_right_joint.setZero();
+        b_vis_left_active = 0.0;
+        b_vis_right_active = 0.0;
     }
 
     // Split Lambdas (can be tuned independently now)
-    double lambda_pos_left = 10.0; 
-    double lambda_rot_left = 6.0; 
-    double lambda_pos_right = 10.0; 
-    double lambda_rot_right = 6.0; 
+    double lambda_pos_left = 10.0; //10.0
+    double lambda_rot_left = 8.0; //6.0
+    double lambda_pos_right = 10.0; //10.0
+    double lambda_rot_right = 8.0; //6.0
 
     // ==============================================================================
     // PREPARE INPUT FOR CASADI
@@ -795,12 +839,12 @@ void QPControllerNode::controlLoop() {
     for (int i=0; i<twist_des.size(); ++i)
         p_values.push_back(twist_des(i));   
     
-    //Integral Error
-    for (int i=0; i<12; ++i)
-        p_values.push_back(e_int_(i));
+    // //Integral Error
+    // for (int i=0; i<12; ++i)
+    //     p_values.push_back(e_int_(i));
         
-    p_values.push_back(k_i_pos_);
-    p_values.push_back(k_i_rot_);
+    // p_values.push_back(k_i_pos_);
+    // p_values.push_back(k_i_rot_);
 
     p_values.push_back(lambda_pos_left);  
     p_values.push_back(lambda_rot_left); 
@@ -1005,7 +1049,7 @@ void QPControllerNode::controlLoop() {
             pose_curr(6), pose_curr(7), pose_curr(8),
             target_pose(9), target_pose(10), target_pose(11),
             pose_curr(9), pose_curr(10), pose_curr(11),
-            current_error_norm, current_slack_norm, u_norm, v_current_norm, elapsed_compute);
+            current_error_norm, current_slack_norm, u_norm, v_current_norm, std::chrono::duration<double, std::milli>(elapsed_compute).count() );
 
 
         static int loop_count = 0;
@@ -1094,13 +1138,9 @@ void QPControllerNode::controlLoop() {
             }
 
             lagrange_cbf_pub_->publish(lagrange_cbf_msg);
-            //lagrange_vision_pub_->publish(lagrange_vision_msg);
             lagrange_joints_pub_->publish(lagrange_joints_msg);
 
-            // std_msgs::msg::Float64MultiArray vision_cbf_msg;
-            // vision_cbf_msg.data.push_back(h_val_left_);
-            // vision_cbf_msg.data.push_back(h_val_right_);
-            // vision_cbf_pub_->publish(vision_cbf_msg);
+
 
             if (use_vision_) {
                 std_msgs::msg::Float64MultiArray vision_cbf_msg;
@@ -1419,7 +1459,34 @@ void QPControllerNode::robotDescriptionCallback(std::shared_ptr<std_msgs::msg::S
     RCLCPP_INFO(this->get_logger(), "URDF successfully received.");
 } 
 
-} // namespace triago_qp_controller
+void QPControllerNode::injectFrame(const std::string &parent_link_name, const std::string &new_frame_name, const Eigen::Vector3d& translation, const Eigen::Vector3d& rpy) {
+    if (model_.existFrame(parent_link_name)) {
+        pinocchio::FrameIndex parent_frame_id = model_.getFrameId(parent_link_name);
+        const pinocchio::Frame& parent_frame = model_.frames[parent_frame_id];
+
+        Eigen::Matrix3d rotation = (Eigen::AngleAxisd(rpy.z(), Eigen::Vector3d::UnitZ()) *
+                                        Eigen::AngleAxisd(rpy.y(), Eigen::Vector3d::UnitY()) *
+                                        Eigen::AngleAxisd(rpy.x(), Eigen::Vector3d::UnitX())).toRotationMatrix();
+
+        pinocchio::SE3 placement_grasp_wrt_parent(rotation, translation);
+        pinocchio::SE3 placement_grasp_wrt_joint = parent_frame.placement * placement_grasp_wrt_parent;
+
+        model_.addFrame(pinocchio::Frame(
+            new_frame_name,
+            parent_frame.parentJoint,
+            parent_frame_id,
+            placement_grasp_wrt_joint,
+            pinocchio::OP_FRAME
+        ));
+        RCLCPP_INFO(this->get_logger(), "Successfully injected '%s' into Pinocchio model.", new_frame_name.c_str());
+    } else {
+        RCLCPP_FATAL(this->get_logger(), "CRITICAL: Parent frame '%s' not found! Cannot inject grasping frame.", parent_link_name.c_str());
+        throw std::runtime_error("Missing parent frame for gripper injection.");
+    }
+
+}
+
+};
 
 
 // int main(int argc, char ** argv) {

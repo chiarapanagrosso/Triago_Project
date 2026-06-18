@@ -106,6 +106,13 @@ private:
             R_goal_left_ = R_start_left_;
         }
 
+        // Calculate total rotational displacement in the base frame
+        Eigen::AngleAxisd angle_axis_base_r(R_goal_right_ * R_start_right_.transpose());
+        theta_base_r_ = angle_axis_base_r.axis() * angle_axis_base_r.angle();
+
+        Eigen::AngleAxisd angle_axis_base_l(R_goal_left_ * R_start_left_.transpose());
+        theta_base_l_ = angle_axis_base_l.axis() * angle_axis_base_l.angle();
+
         // =====================================================================
         // KINEMATIC TIME-SCALING LOGIC
         // =====================================================================
@@ -185,6 +192,9 @@ private:
         Eigen::Quaterniond q_goal_l(R_goal_left_);
         Eigen::Quaterniond q_des_l = q_start_l.slerp(s_l, q_goal_l);
 
+        Eigen::Vector3d w_des_r = ds_r * theta_base_r_;
+        Eigen::Vector3d w_des_l = ds_l * theta_base_l_;
+
         // Publish Targets
         triago_qp_msgs::msg::QpTarget msg_right;
         msg_right.pose.position.x = p_des_r.x();
@@ -197,6 +207,9 @@ private:
         msg_right.twist.linear.x = v_des_r.x();
         msg_right.twist.linear.y = v_des_r.y();
         msg_right.twist.linear.z = v_des_r.z();
+        msg_right.twist.angular.x = w_des_r.x();
+        msg_right.twist.angular.y = w_des_r.y();
+        msg_right.twist.angular.z = w_des_r.z();
         msg_right.duration = traj_duration_r_;
         pub_right_->publish(msg_right);
 
@@ -211,6 +224,9 @@ private:
         msg_left.twist.linear.x = v_des_l.x();
         msg_left.twist.linear.y = v_des_l.y();
         msg_left.twist.linear.z = v_des_l.z();
+        msg_left.twist.angular.x = w_des_l.x();
+        msg_left.twist.angular.y = w_des_l.y();
+        msg_left.twist.angular.z = w_des_l.z();
         msg_left.duration = traj_duration_l_;
         pub_left_->publish(msg_left);
     }
@@ -219,6 +235,7 @@ private:
     Eigen::Vector3d p_goal_right_, p_goal_left_;
     Eigen::Matrix3d R_start_right_, R_start_left_; 
     Eigen::Matrix3d R_goal_right_, R_goal_left_;
+    Eigen::Vector3d theta_base_r_, theta_base_l_;
     Eigen::Vector3d p_curr_r_, v_curr_r_, p_curr_l_, v_curr_l_;
     Eigen::Vector3d w_curr_r_, w_curr_l_;
     Eigen::Quaterniond q_curr_r_, q_curr_l_;

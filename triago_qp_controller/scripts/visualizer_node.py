@@ -28,10 +28,26 @@ class VisionVisualizerNode(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         
+        self.declare_parameter('camera_link_name', 'camera_head_camera_rgbd_link')
+        self.declare_parameter('camera_info_topic', '/camera_head_camera_rgbd/color/camera_info')
+        self.declare_parameter('camera_optical_frame_name', 'camera_optical_frame')
+        self.declare_parameter('optical_translation', [0.0, 0.0, 0.0])
+        self.declare_parameter('optical_rpy', [-1.570, 0.0, -1.570])
+        self.declare_parameter('left_ee_frame_name', 'gripper_left_grasping_link')
+        self.declare_parameter('right_ee_frame_name', 'gripper_right_grasping_link')
+
         # The frames we care about
-        self.camera_link = "camera_head_camera_rgbd_link" 
-        self.left_ee_link = "gripper_left_grasping_link"
-        self.right_ee_link = "gripper_right_grasping_link"
+        self.camera_link = self.get_parameter('camera_link_name').value
+        camera_info_topic = self.get_parameter('camera_info_topic').value
+        self.camera_optical_frame = self.get_parameter('camera_optical_frame_name').value
+        self.optical_translation = np.array(self.get_parameter('optical_translation').value, dtype=float)
+        self.optical_rotation = self._rotation_from_rpy(
+            np.array(self.get_parameter('optical_rpy').value, dtype=float)
+        )
+        self.left_ee_link = self.get_parameter('left_ee_frame_name').value
+        self.right_ee_link = self.get_parameter('right_ee_frame_name').value
+        camera_topic_prefix = self._camera_topic_prefix_from_link(self.camera_link)
+        camera_image_topic = f'/{camera_topic_prefix}/color/image_raw'
 
         # 4. ROS Comms
         self.cv_image_pub = self.create_publisher(Image, '/triago/vision_debug_image', 10)
@@ -40,10 +56,46 @@ class VisionVisualizerNode(Node):
             history=QoSHistoryPolicy.KEEP_LAST, depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT
         )
         
-        self.create_subscription(CameraInfo, '/camera_head_camera_rgbd/color/camera_info', self.info_callback, self.camera_qos)
-        self.create_subscription(Image, '/camera_head_camera_rgbd/color/image_raw', self.image_callback, self.camera_qos)
+        self.create_subscription(CameraInfo, camera_info_topic, self.info_callback, self.camera_qos)
+        self.create_subscription(Image, camera_image_topic, self.image_callback, self.camera_qos)
         
-        self.get_logger().info("Pure TF2 Vision Visualizer Initialized.")
+        self.get_logger().info(
+            f"Pure TF2 Vision Visualizer Initialized. "
+            f"camera={self.camera_link}, optical={self.camera_optical_frame}, "
+            f"left={self.left_ee_link}, right={self.right_ee_link}, "
+            f"camera_info_topic={camera_info_topic}, image_topic={camera_image_topic}"
+        )
+
+    @staticmethod
+    def _camera_topic_prefix_from_link(camera_link):
+        topic_prefix = camera_link.lstrip('/')
+        if topic_prefix.endswith('_link'):
+            topic_prefix = topic_prefix[:-len('_link')]
+        return topic_prefix
+
+    @staticmethod
+    def _rotation_from_rpy(rpy):
+        roll, pitch, yaw = rpy
+        cr, sr = np.cos(roll), np.sin(roll)
+        cp, sp = np.cos(pitch), np.sin(pitch)
+        cy, sy = np.cos(yaw), np.sin(yaw)
+
+        rx = np.array([
+            [1.0, 0.0, 0.0],
+            [0.0, cr, -sr],
+            [0.0, sr, cr],
+        ])
+        ry = np.array([
+            [cp, 0.0, sp],
+            [0.0, 1.0, 0.0],
+            [-sp, 0.0, cp],
+        ])
+        rz = np.array([
+            [cy, -sy, 0.0],
+            [sy, cy, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        return rz @ ry @ rx
 
     def info_callback(self, msg):
         if not self.camera_initialized:
@@ -69,16 +121,15 @@ class VisionVisualizerNode(Node):
         except TransformException as ex:
             return None, None
 
-        # 1. Extract standard ROS coordinates
-        x_ros = t.transform.translation.x
-        y_ros = t.transform.translation.y
-        z_ros = t.transform.translation.z
+        # Convert from camera_link coordinates into the injected optical frame.
+        p_camera = np.array([
+            t.transform.translation.x,
+            t.transform.translation.y,
+            t.transform.translation.z,
+        ])
 
-        # 2. Manual Optical Rotation (ROS -> Optical)
-        X_opt = -y_ros
-        Y_opt = -z_ros
-        Z_opt = x_ros
-        
+        X_opt, Y_opt, Z_opt = self.optical_rotation.T @ (p_camera - self.optical_translation)
+
         # 3. Z-Singularity check
         if Z_opt <= 0.05:
             return None, (X_opt, Y_opt, Z_opt)

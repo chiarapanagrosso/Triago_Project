@@ -1,0 +1,120 @@
+<?xml version="1.0" ?>
+<sdf version="1.4">
+  <world name="bimanual_manipulation_world">
+    
+    <physics type="ode">
+      <gravity>0.000000 0.000000 -9.810000</gravity>
+      <ode>
+        <solver>
+          <type>quick</type>
+          <iters>20</iters>
+          <sor>1.000000</sor>
+        </solver>
+        <constraints>
+          <cfm>0.000000</cfm>
+          <erp>0.200000</erp>
+          <contact_max_correcting_vel>100.000000</contact_max_correcting_vel>
+          <contact_surface_layer>0.001000</contact_surface_layer>
+        </constraints>
+      </ode>
+      <real_time_update_rate>1000.000000</real_time_update_rate>
+      <max_step_size>0.001000</max_step_size>
+      <real_time_factor>1.000000</real_time_factor>
+      <max_contacts>20</max_contacts>
+    </physics>
+
+    <!-- Includes standard global illumination -->
+    <include><uri>model://sun</uri></include>
+    
+    <!-- Includes standard ground plane for base collision -->
+    <include><uri>model://ground_plane</uri></include>
+
+    <!-- Defines the central workbench acting as the primary static obstacle -->
+    <model name="work_table">
+      <static>true</static>
+      <pose>1.000 0.0 0.35 0 0 0</pose> 
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.6 0.5 0.7</size></box></geometry>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.6 0.5 0.7</size></box></geometry>
+          <material>
+            <script>
+              <uri>file://media/materials/scripts/gazebo.material</uri>
+              <name>Gazebo/Wood</name> 
+            </script>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Defines the target placement manifold (Yellow Area) on the table surface -->
+    <model name="placement_area">
+      <static>true</static>
+      <pose>1.000 0.0 0.701 0 0 0</pose> <!-- Z is 0.70 (table) + 0.001 (half thickness) -->
+      <link name="link">
+        <!-- No collision tag needed; it acts as a visual 2D manifold constraint -->
+        <visual name="vis">
+          <geometry><cylinder><radius>0.15</radius><length>0.002</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Yellow</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Defines the right-arm manipulandum (Red Cylinder) at y = -0.20 -->
+    <model name="red_cylinder">
+      <static>false</static>
+      <pose>0.800 -0.20 0.775 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose> 
+          <mass>0.5</mass>
+          <inertia>
+            <ixx>0.001</ixx><iyy>0.001</iyy><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry>
+          <surface>
+            <friction>
+              <ode><mu>1.0</mu><mu2>1.0</mu2></ode>
+            </friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material>
+        </visual>
+       </link>
+    </model>
+
+    <!-- Defines the left-arm manipulandum (Blue Cylinder) at y = +0.20 -->
+    <model name="blue_cylinder">
+      <static>false</static>
+      <pose>0.800 0.20 0.775 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose> 
+          <mass>0.5</mass>
+          <inertia>
+            <ixx>0.001</ixx><iyy>0.001</iyy><izz>0.0001</izz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry>
+          <surface>
+            <friction>
+              <ode><mu>1.0</mu><mu2>1.0</mu2></ode>
+            </friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
+        </visual>
+       </link>
+    </model>
+
+  </world>
+</sdf>
