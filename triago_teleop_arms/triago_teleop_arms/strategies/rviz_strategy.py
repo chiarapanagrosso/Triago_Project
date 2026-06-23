@@ -6,6 +6,11 @@ from .base_strategy import InputStrategy
 class RVizStrategy(InputStrategy):
     def init_strategy(self, manager):
         self.manager = manager
+        manager.declare_parameter('rviz.marker_scale', 0.2)
+        manager.declare_parameter('rviz.sphere_scale', 0.06)
+        manager.declare_parameter('rviz.initialization_poll_s', 0.1)
+        self.marker_scale = float(manager.param('rviz.marker_scale'))
+        self.sphere_scale = float(manager.param('rviz.sphere_scale'))
         
         # Instantiate the Server using the TargetManager node as host
         self.server = InteractiveMarkerServer(self.manager, 'target_markers')
@@ -20,7 +25,7 @@ class RVizStrategy(InputStrategy):
         
         # Create a temporary timer to wait for the manager to get the real initial poses.
         # It checks every 0.1 seconds.
-        self.init_timer = self.manager.create_timer(0.1, self.wait_for_initial_pose)
+        self.init_timer = self.manager.create_timer(float(manager.param('rviz.initialization_poll_s')), self.wait_for_initial_pose)
 
     def wait_for_initial_pose(self):
         """Waits for the TargetManager to receive the real EE poses before spawning markers."""
@@ -51,10 +56,10 @@ class RVizStrategy(InputStrategy):
         int_marker = InteractiveMarker()
         
         # Use base_footprint as the absolute reference frame
-        int_marker.header.frame_id = "base_footprint" 
+        int_marker.header.frame_id = self.manager.base_frame
         int_marker.name = name
         int_marker.description = f"Target {name}"
-        int_marker.scale = 0.2 # Global scale of the marker
+        int_marker.scale = self.marker_scale
 
         # Set the marker exactly at the received position
         int_marker.pose.position.x = float(position[0])
@@ -64,9 +69,9 @@ class RVizStrategy(InputStrategy):
         # --- A. VISUAL PART (The Central Sphere) ---
         sphere_marker = Marker()
         sphere_marker.type = Marker.SPHERE
-        sphere_marker.scale.x = 0.06
-        sphere_marker.scale.y = 0.06
-        sphere_marker.scale.z = 0.06
+        sphere_marker.scale.x = self.sphere_scale
+        sphere_marker.scale.y = self.sphere_scale
+        sphere_marker.scale.z = self.sphere_scale
         sphere_marker.color.r = color[0]
         sphere_marker.color.g = color[1]
         sphere_marker.color.b = color[2]
@@ -133,4 +138,4 @@ class RVizStrategy(InputStrategy):
             self.gripper_states[arm] = new_state
             
             # Execute the movement
-            self.manager.move_gripper(arm, new_state)
+            self.manager.request_gripper(arm, new_state, source='rviz')

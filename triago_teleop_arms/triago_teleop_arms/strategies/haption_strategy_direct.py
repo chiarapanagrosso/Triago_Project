@@ -6,7 +6,6 @@ User moves the Haption device and the robot arm follows in real-time.
 Equivalent to teleop_triago.py from haption_teleoperation package.
 """
 
-import numpy as np
 from scipy.spatial.transform import Rotation as R
 from geometry_msgs.msg import Twist, Pose
 from .haption_strategy_base import HaptionStrategyBase
@@ -35,7 +34,6 @@ class HaptionStrategyDirect(HaptionStrategyBase):
         
         # Initialize target position to current robot pose on first valid message
         self.target_initialized = False
-        self.active_arm = 'right'
         
         self.manager.get_logger().info(
             "\n✓ HAPTION DIRECT TELEOPERATION ACTIVE\n"
@@ -56,24 +54,24 @@ class HaptionStrategyDirect(HaptionStrategyBase):
         # Initialize reference position on first velocity message
         # (ensures robot is in known state before accepting commands)
         if not self.target_initialized:
-            self.initialize_reference()
-            self.target_initialized = True
-        if self.target_initialized:
+            self.target_initialized = self.initialize_reference()
+        if self.target_initialized and self.motion_is_enabled():
             self.manager.set_teleop_velocity(
                 self.active_arm,
                 self.v_cmd[0], self.v_cmd[1], self.v_cmd[2],
                 self.w_cmd[0], self.w_cmd[1], self.w_cmd[2]
             )
+        elif self.target_initialized:
+            self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0)
 
     def on_button_pressed(self, button_index: int):            
-        if button_index == 1:  
+        if button_index == self.arm_switch_button:
             # --- SWITCH ARM ---
             # Critical Safety: Halt the currently active arm before abandoning control of it
-            self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-            
-            # Toggle the string identifier
-            self.active_arm = 'left' if self.active_arm == 'right' else 'right'
-            self.manager.get_logger().info(f"🔄 Switched control to: {self.active_arm.upper()} ARM")
+            self.toggle_arm()
+
+    def on_deadman_inactive(self):
+        self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0)
     
     def pose_callback(self, msg: Pose):
         """
@@ -99,8 +97,10 @@ class HaptionStrategyDirect(HaptionStrategyBase):
             self.manager.get_logger().info(
                 f"[HAPTION DIRECT] Reference initialized at position: {self.ref_pos}"
             )
+            return True
         else:
             self.manager.get_logger().warn(
                 "[HAPTION DIRECT] Waiting for TargetManager to provide initial robot pose..."
             )
+            return False
     

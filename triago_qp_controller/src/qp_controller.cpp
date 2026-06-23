@@ -292,7 +292,7 @@ void QPControllerNode::initCasadiSolver() {
     }
     casadi::MX W_vel = casadi::MX::diag(weight_vel_vec);
 
-    double weight_vel = 1.0;     //5.0
+    double weight_vel = 5.0;     //5.0
     double weight_posture = 1.0; //1.0
     double weight_damping = 1.0;
     

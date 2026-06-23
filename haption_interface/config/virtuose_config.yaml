@@ -1,4 +1,4 @@
-virtuose_server_node_config:
+/**:
   ros__parameters:
     virtuose:
       # ========================================
@@ -31,6 +31,7 @@ virtuose_server_node_config:
       # ========================================
       force_factor: 1.0  # Scales all force outputs (0.1 - 2.0 recommended)
       speed_factor: 1.0  # Scales all velocity outputs (0.1 - 2.0 recommended)
+
       
       # ========================================
       # Frame Definitions (7D: [x, y, z, qx, qy, qz, qw])

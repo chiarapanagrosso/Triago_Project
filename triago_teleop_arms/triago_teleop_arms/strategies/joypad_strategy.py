@@ -4,11 +4,19 @@ from .base_strategy import InputStrategy
 class JoypadStrategy(InputStrategy):
     def init_strategy(self, manager):
         self.manager = manager
-        self.sub = self.manager.create_subscription(Joy, '/joy', self.joy_cb, 10)
-        
-        # Driving parameters
-        self.max_vel = 0.2  # m/s
-        self.deadzone = 0.05 # Ignore stick values below 5% (anti-drift)
+        def parameter(name, default):
+            manager.declare_parameter(name, default)
+            return manager.param(name)
+        self.sub = self.manager.create_subscription(Joy, parameter('joypad.topic', 'joy'), self.joy_cb, 10)
+        self.max_vel = float(parameter('joypad.max_speed_mps', 0.2))
+        self.deadzone = float(parameter('joypad.deadzone', 0.05))
+        self.axes = [int(value) for value in parameter('joypad.axes.linear_xyz', [1, 0, 4])]
+        self.left_enable_button = int(parameter('joypad.buttons.left_enable', 4))
+        self.right_enable_button = int(parameter('joypad.buttons.right_enable', 5))
+        self.left_rotation_axis = int(parameter('joypad.axes.left_rotation_modifier', 2))
+        self.right_rotation_axis = int(parameter('joypad.axes.right_rotation_modifier', 5))
+        self.open_button = int(parameter('joypad.buttons.open_gripper', 0))
+        self.close_button = int(parameter('joypad.buttons.close_gripper', 2))
         
         self.manager.get_logger().info(
             "\n[JOYPAD STRATEGY ACTIVE]\n"
@@ -26,13 +34,11 @@ class JoypadStrategy(InputStrategy):
 
     def joy_cb(self, msg: Joy):
         # Safety check: ensure the controller has enough axes/buttons
-        if len(msg.axes) < 8 or len(msg.buttons) < 6:
+        if len(msg.axes) <= max(*self.axes, self.left_rotation_axis, self.right_rotation_axis) or len(msg.buttons) <= max(self.left_enable_button, self.right_enable_button, self.open_button, self.close_button):
             return
 
         # Axis Mapping 
-        val_x = self.apply_curve(msg.axes[1]) # Left Stick: Front/Back -> X-axis
-        val_y = self.apply_curve(msg.axes[0]) # Left Stick: Left/Right -> Y-axis
-        val_z = self.apply_curve(msg.axes[4]) # Right Stick: Up/Down -> Z-axis
+        val_x, val_y, val_z = (self.apply_curve(msg.axes[index]) for index in self.axes)
 
       
    
@@ -40,16 +46,16 @@ class JoypadStrategy(InputStrategy):
         # ==========================================
         # INDEPENDENT LOGIC FOR LEFT ARM
         # ==========================================
-        if msg.buttons[4] == 1: # LB (Left Bumper) button pressed
-            if msg.axes[2] < 0.0:
+        if msg.buttons[self.left_enable_button] == 1:
+            if msg.axes[self.left_rotation_axis] < 0.0:
                 self.manager.set_teleop_velocity('left', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:
                 self.manager.set_teleop_velocity('left', val_x, val_y, val_z, 0.0, 0.0, 0.0)
                 
-            if msg.buttons[0] == 1: # Button [A] to Open Left Gripper
-                self.manager.move_gripper('left', 'open')
-            elif msg.buttons[2] == 1: # Button [X] to Close Left Gripper
-                self.manager.move_gripper('left', 'close')
+            if msg.buttons[self.open_button] == 1:
+                self.manager.request_gripper('left', 'open', source='joypad')
+            elif msg.buttons[self.close_button] == 1:
+                self.manager.request_gripper('left', 'close', source='joypad')
         else:
             # Instant release: acts as a natural watchdog
             if self.manager.mode_left == 'TELEOP':
@@ -59,16 +65,16 @@ class JoypadStrategy(InputStrategy):
         # ==========================================
         # INDEPENDENT LOGIC FOR RIGHT ARM
         # ==========================================
-        if msg.buttons[5] == 1: # RB (Right Bumper) button pressed
-            if msg.axes[5] < 0.0:
+        if msg.buttons[self.right_enable_button] == 1:
+            if msg.axes[self.right_rotation_axis] < 0.0:
                 self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:
                 self.manager.set_teleop_velocity('right', val_x, val_y, val_z, 0.0, 0.0, 0.0)
                 
-            if msg.buttons[0] == 1: # Button [A] to Open Right Gripper
-                self.manager.move_gripper('right', 'open')
-            elif msg.buttons[2] == 1: # Button [X] to Close Right Gripper
-                self.manager.move_gripper('right', 'close')
+            if msg.buttons[self.open_button] == 1:
+                self.manager.request_gripper('right', 'open', source='joypad')
+            elif msg.buttons[self.close_button] == 1:
+                self.manager.request_gripper('right', 'close', source='joypad')
         else:
             # Instant release: acts as a natural watchdog
             if self.manager.mode_right == 'TELEOP':

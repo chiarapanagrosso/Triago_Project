@@ -1,0 +1,39 @@
+# Haption force manager
+
+`haption_force_manager` owns haptic-force policy. It combines joystick
+centering, optional feedback, and released-deadman hold into one final wrench
+for the Virtuose bridge. It is normally started by `triago_teleop_arms`:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms.launch.py \
+  strategy:=haption_clutch feedback:=pose_error
+```
+
+Feedback is off by default. Choose exactly one type:
+
+- `qp_residual`: damping feedback from the difference between QP output twist
+  and requested target twist.
+- `pose_error`: virtual spring feedback from the difference between real and
+  target end-effector pose.
+- `workspace_boundaries`: forwards and scales per-arm workspace/CBF wrenches
+  supplied by the QP stack.
+
+It can also run independently:
+
+```bash
+ros2 launch haption_force_manager haption_feedback.launch.py strategy:=pose_error
+```
+
+All endpoints, rates, gains, low-pass filters, and limits are in
+`config/haption_feedback.yaml`. The force router is the only publisher of
+`virtuose/force_cmd`; it accepts separate joystick and external-feedback
+requests, combines them, and caps the final wrench. Topics are relative by
+default, so the package works under ROS namespaces. A feedback wrench is zero
+until the selected active arm and the strategy's required input messages are
+available.
+When used with `haption_clutch`, feedback is automatically disabled while the
+clutch button is held and resumes when it is released.
+
+External feedback can be used with `haption_joystick`: the joystick spring and
+the selected feedback strategy publish separate inputs, which the force router
+combines and limits before commanding the bridge.

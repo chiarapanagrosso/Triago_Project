@@ -68,11 +68,12 @@ class HaptionStrategyClutch(HaptionStrategyBase):
         
         # Initialize reference position on first velocity message
         if not self.target_initialized:
-            self.initialize_reference()
-            self.target_initialized = True
+            self.target_initialized = self.initialize_reference()
 
         if self.target_initialized:
-            if not self.clutch_engaged:
+            if not self.motion_is_enabled():
+                self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0)
+            elif not self.clutch_engaged:
                 # Pass actual velocities to let TargetManager integrate the movement
                 self.manager.set_teleop_velocity(
                     self.active_arm,
@@ -84,38 +85,39 @@ class HaptionStrategyClutch(HaptionStrategyBase):
                 self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     
     def on_button_pressed(self, button_index: int):
-        if button_index == 0:  
+        if button_index == self.clutch_button:
             # --- CLUTCH ENGAGED ---
             self.clutch_engaged = True
+            self.set_feedback_enabled(False)
             
             # Instantly halt the active arm
             self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             self.manager.get_logger().info("🔒 CLUTCH ENGAGED - Robot frozen.")
 
+    def on_deadman_inactive(self):
+        self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0)
+
     def on_button_released(self, button_index: int):
-        if button_index == 0:  
+        if button_index == self.clutch_button:
             # --- CLUTCH RELEASED ---
             self.clutch_engaged = False
+            self.set_feedback_enabled(True)
             self.manager.get_logger().info("🔓 CLUTCH RELEASED - Tracking resumed.")
 
     def on_button_single_click(self, button_index: int):
-        if button_index == 1:
+        if button_index == self.gripper_button:
             # 1. Invert the logical state for the active arm
             current_state = self.gripper_closed[self.active_arm]
             self.gripper_closed[self.active_arm] = not current_state
             action = 'close' if self.gripper_closed[self.active_arm] else 'open'
-            self.manager.move_gripper(self.active_arm, action)
+            self.manager.request_gripper(self.active_arm, action, source='haption_clutch')
             self.manager.get_logger().info(f"[{self.active_arm.upper()} GRIPPER] Commanded to: {action.upper()}")
 
     def on_button_double_click(self, button_index: int):
-        if button_index == 1:
+        if button_index == self.arm_switch_button:
             # Switch Arm Command
             # 1. Halt the current arm before abandoning control of it
-            self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-            
-            # 2. Swap the active string
-            self.active_arm = 'left' if self.active_arm == 'right' else 'right'
-            self.manager.get_logger().info(f"🔄 Switched control to: {self.active_arm.upper()} ARM")
+            self.toggle_arm()
 
     def initialize_reference(self):
         """
@@ -132,8 +134,10 @@ class HaptionStrategyClutch(HaptionStrategyBase):
             self.manager.get_logger().info(
                 f"[HAPTION CLUTCH] Reference initialized at position: {self.ref_pos}"
             )
+            return True
         else:
             self.manager.get_logger().warn(
                 "[HAPTION CLUTCH] Waiting for TargetManager to provide initial robot pose..."
             )
+            return False
     

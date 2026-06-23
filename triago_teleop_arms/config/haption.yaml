@@ -1,0 +1,74 @@
+/**:
+  ros__parameters:
+    # Single Haption profile. Adjust these values for either the real robot or simulation.
+    strategy: haption_clutch
+
+    control.rate_hz: 100.0
+    control.min_jerk_duration_s: 2.0
+
+    topics.qp_state: qp_debug/ee_real
+    topics.qp_target_left: qp/target_state/left
+    topics.qp_target_right: qp/target_state/right
+    topics.marker_left: visualization_marker/left_array
+    topics.marker_right: visualization_marker/right_array
+
+    grippers.left.command_topic: gripper_left_controller/joint_trajectory
+    grippers.right.command_topic: gripper_right_controller/joint_trajectory
+    grippers.left.joint_name: gripper_left_finger_joint
+    grippers.right.joint_name: gripper_right_finger_joint
+    grippers.left.open_position: 0.08
+    grippers.right.open_position: 0.08
+    grippers.left.closed_position: 0.0
+    grippers.right.closed_position: 0.0
+    grippers.command_duration_s: 1.0
+
+    safety.target_policy: disabled  # disabled or hold
+    safety.max_position_error_m: 0.10
+    safety.max_orientation_error_rad: 0.15
+
+    visualization.enabled: true
+    visualization.frame_id: base_footprint
+
+    # Device topics are relative: the same configuration supports namespaces.
+    haption.velocity_topic: virtuose/velocity
+    haption.pose_topic: virtuose/pose
+    haption.buttons_topic: virtuose/buttons
+    haption.feedback_enabled_topic: virtuose/feedback_enabled
+    haption.joystick_mode_topic: virtuose/joystick_mode_active
+    haption.deadman_topic: virtuose/deadman
+    haption.require_deadman: true
+    haption.deadman_timeout_s: 0.20
+    haption.active_arm_topic: virtuose/active_arm
+    haption.joystick.force_topic: virtuose/joystick_force_cmd
+    haption.initial_active_arm: right
+    haption.double_click_timeout_s: 0.30
+    haption.linear_scale: 1.0
+    haption.angular_scale: 1.0
+    # 180 degree rotation around Z: Haption X/Y becomes TRIAGo -X/-Y.
+    haption.master_to_robot_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
+    haption.max_linear_speed_mps: 0.0       # 0 disables limiting
+    haption.max_angular_speed_radps: 0.0    # 0 disables limiting
+    haption.buttons.clutch: 0
+    haption.buttons.gripper: 1
+    haption.buttons.arm_switch: 1
+
+    # Used only with strategy:=haption_joystick.
+    haption.joystick.neutral_position_m: [0.5, -0.03, -0.03]
+    haption.joystick.neutral_orientation_xyzw: [0.0, 0.7071068, 0.0, 0.7071068]
+    haption.joystick.homing_position_tolerance_m: 0.02
+    haption.joystick.homing_orientation_tolerance_rad: 0.08
+    # Position-only homing avoids blocking startup on the handle orientation.
+    haption.joystick.require_homing_orientation: false
+    haption.joystick.homing_rate_hz: 50.0
+    haption.joystick.linear_deadband_m: 0.02
+    haption.joystick.angular_deadband_rad: 0.15
+    haption.joystick.linear_gain: 2.5
+    haption.joystick.angular_gain: 1.5
+    # Stronger centering makes deadman-held homing reliable and gives a clearer
+    # resistance as the operator displaces the handle from neutral.
+    haption.joystick.linear_stiffness_n_per_m: 50.0
+    haption.joystick.angular_stiffness_nm_per_rad: 0.8
+    haption.joystick.linear_damping_ns_per_m: 5.0
+    haption.joystick.angular_damping_nms_per_rad: 0.012
+    haption.joystick.max_force_n: 15.0
+    haption.joystick.max_torque_nm: 0.0     # 0 disables limiting

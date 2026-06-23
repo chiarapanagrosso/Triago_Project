@@ -7,9 +7,13 @@
 #include <iostream>
 #include <chrono>
 #include <array>
+#include <algorithm>
+#include <cmath>
+#include <mutex>
 #include <vector>
 #include <unordered_map>
 #include <string>
+#include <utility>
 #include "VirtuoseAPI.h"
 
 // ROS 2 Libraries
@@ -17,7 +21,7 @@
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/wrench.hpp>
-//  #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/int8_multi_array.hpp>
 
 using namespace std;
@@ -54,15 +58,16 @@ public:
 
         // Publish an array of integers representing button states
         button_pub_ = this->create_publisher<std_msgs::msg::Int8MultiArray>("virtuose/buttons", 10);
+        deadman_pub_ = this->create_publisher<std_msgs::msg::Bool>("virtuose/deadman", 10);
         // button_pub_ = this->create_publisher<std_msgs::msg::Bool>(
         //     "virtuose/button", sub_queue_depth_
         // );
 
 
         
-        // Subscribe to force commands
+        // The bridge accepts one final wrench and forwards it to the hardware.
         force_sub_ = this->create_subscription<geometry_msgs::msg::Wrench>(
-            "/virtuose/force_cmd", sub_queue_depth_, 
+            "virtuose/force_cmd", sub_queue_depth_,
             std::bind(&VirtuoseServerNodeConfig::ForceCallback, this, std::placeholders::_1)
         );
 
@@ -113,13 +118,15 @@ private:
     VirtContext VC = NULL;
     
     // ===============================> Command Interface Variables
-    float current_force[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 6> current_force_{};
+    std::mutex force_mutex_;
 
     // ROS 2 Objects
     rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr pose_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr velocity_pub_;
     rclcpp::Subscription<geometry_msgs::msg::Wrench>::SharedPtr force_sub_;
     rclcpp::Publisher<std_msgs::msg::Int8MultiArray>::SharedPtr button_pub_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr deadman_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
 
     // ===============================> Load Configuration from YAML (CURRNTLY THEY ARE JUST DECLARED AND USED AS DEFAULT)
@@ -326,7 +333,8 @@ private:
     }
 
     // ===============================> State Interface
-    int VirtuoseStateInterface(float *pose, float *velocity, int *btn1, int *btn2){
+    int VirtuoseStateInterface(
+        float *pose, float *velocity, int *btn1, int *btn2, int *deadman_state){
         // Get Virtuose Pose (in observation frame - already rotated to Triago base)
         virtGetPosition(VC, pose);
         // Get Virtuose Velocity (in observation frame speed)
@@ -335,6 +343,7 @@ private:
         // Get Button State: 1 is right button, 2 is left button
         virtGetButton(VC, 1, btn1);
         virtGetButton(VC, 2, btn2);
+        virtGetDeadMan(VC, deadman_state);
         
         return 0;
     }
@@ -355,19 +364,19 @@ private:
         return result;
     }
 
-    // Callback to update the internal force variable asynchronously
     void ForceCallback(const geometry_msgs::msg::Wrench::SharedPtr msg) {
-        current_force[0] = msg->force.x;
-        current_force[1] = msg->force.y;
-        current_force[2] = msg->force.z;
-        current_force[3] = msg->torque.x;
-        current_force[4] = msg->torque.y;
-        current_force[5] = msg->torque.z;
+        std::lock_guard<std::mutex> lock(force_mutex_);
+        current_force_[0] = msg->force.x;
+        current_force_[1] = msg->force.y;
+        current_force_[2] = msg->force.z;
+        current_force_[3] = msg->torque.x;
+        current_force_[4] = msg->torque.y;
+        current_force_[5] = msg->torque.z;
 
         if (debug_mode_) {
             // Throttled to prevent flooding the terminal if GUI sends at high frequency
             RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
-                "[DEBUG FORCE IN] x:%.2f y:%.2f z:%.2f", current_force[0], current_force[1], current_force[2]);
+                "[DEBUG FORCE IN] x:%.2f y:%.2f z:%.2f", current_force_[0], current_force_[1], current_force_[2]);
         }
     }
 
@@ -377,11 +386,16 @@ private:
         float pose[7];
         float velocity[6];
         // int button_state = 0;
-        int btn1 = 0, btn2 = 0;
+        int btn1 = 0, btn2 = 0, deadman_state = 0;
         
         // State Interface (pose/velocity already in Triago frame from observation_frame setting)
         // VirtuoseStateInterface(pose, velocity, &button_state);
-        VirtuoseStateInterface(pose, velocity, &btn1, &btn2);
+        VirtuoseStateInterface(pose, velocity, &btn1, &btn2, &deadman_state);
+        std::array<float, 6> command_force;
+        {
+            std::lock_guard<std::mutex> lock(force_mutex_);
+            command_force = current_force_;
+        }
         // Hardware diagnostics
         if (debug_mode_) {
             int power_state = 0;
@@ -425,8 +439,12 @@ private:
         btn_array_msg.data.push_back(btn2);
         button_pub_->publish(btn_array_msg);
 
+        std_msgs::msg::Bool deadman_msg;
+        deadman_msg.data = deadman_state != 0;
+        deadman_pub_->publish(deadman_msg);
+
         // =================> Command Interface
-        VirtuoseCommandInterface(current_force);
+        VirtuoseCommandInterface(command_force.data());
     }
 };
 
