@@ -1,0 +1,50 @@
+/**:
+  ros__parameters:
+    # The teleop launch overrides this with feedback:=<type>.
+    feedback.strategy: none
+    feedback.publish_rate_hz: 250.0
+    feedback.force_topic: virtuose/external_force_cmd
+    feedback.active_arm_topic: virtuose/active_arm
+    feedback.enabled_topic: virtuose/feedback_enabled
+    feedback.require_enable_signal: true
+    feedback.max_force_n: 10.0
+    feedback.max_torque_nm: 1.0
+    feedback.log_wrench: false
+    # TRIAGo base to Haption base: 180 degree rotation about Z.
+    feedback.robot_to_haption_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
+
+    feedback.topics.qp_state: qp_debug/ee_real
+    feedback.topics.target_left: qp/target_state/left
+    feedback.topics.target_right: qp/target_state/right
+    feedback.topics.workspace_wrench_left: qp/cbf_haptic_wrench/left
+    feedback.topics.workspace_wrench_right: qp/cbf_haptic_wrench/right
+
+    feedback.qp_residual.linear_damping_gain: 20.0
+    feedback.qp_residual.angular_damping_gain: 0.2
+    feedback.qp_residual.lpf_alpha: 0.4
+
+    # Stronger virtual spring makes position tracking error more perceptible.
+    feedback.pose_error.linear_stiffness_n_per_m: 30.0
+    feedback.pose_error.angular_stiffness_nm_per_rad: 1.0
+
+    feedback.workspace_boundaries.force_gain: 5.0
+    feedback.workspace_boundaries.torque_gain: 1.0
+    feedback.workspace_boundaries.lpf_alpha: 0.4
+
+    # The router is the only publisher of virtuose/force_cmd. It combines the
+    # joystick centering request, optional external feedback, and—in direct or
+    # clutch mode—the released-deadman parking wrench.
+    router.rate_hz: 250.0
+    router.external_force_topic: virtuose/external_force_cmd
+    router.joystick_force_topic: virtuose/joystick_force_cmd
+    router.final_force_topic: virtuose/force_cmd
+    router.deadman_topic: virtuose/deadman
+    router.joystick_mode_topic: virtuose/joystick_mode_active
+    router.pose_topic: virtuose/pose
+    router.velocity_topic: virtuose/velocity
+    router.max_force_n: 20.0
+    router.max_torque_nm: 2.0
+    router.deadman_hold.enabled: true
+    router.deadman_hold.linear_stiffness_n_per_m: 40.0
+    router.deadman_hold.linear_damping_ns_per_m: 4.0
+    router.deadman_hold.max_force_n: 12.0

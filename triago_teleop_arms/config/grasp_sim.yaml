@@ -1,0 +1,118 @@
+/**:
+  ros__parameters:
+    # Set false to retain ordinary finger-only open/close behavior.
+    grasp_module.enabled: true
+    grasp_module.robot_model: triago
+    grasp_module.model_states_topic: /model_states
+    grasp_module.attach_service: /ATTACHLINK
+    grasp_module.detach_service: /DETACHLINK
+
+    # Physical Gazebo links used by the link-attacher.  The QP targets still
+    # use the virtual grasping frames configured in qp_controller_sim.yaml.
+    # gripper_*_grasping_link is TF-only and its fixed chain is lumped by
+    # Gazebo. arm_*_7_link is the exposed solid wrist link to which the
+    # gripper base is rigidly fused, so LinkAttacher can use it reliably.
+    grasp_module.left.ee_link: arm_left_7_link
+    grasp_module.right.ee_link: arm_right_7_link
+
+    grasp_module.acquisition_radius_m: 0.30
+    grasp_module.pregrasp_distance_m: 0.08
+    grasp_module.lift_distance_m: 0.12
+    grasp_module.table_normal: [0.0, 0.0, 1.0]
+    # /model_states poses are in Gazebo world; QP targets are expressed in
+    # base_footprint.  This is the fixed transform from TRIAGo's Gazebo model
+    # origin to base_footprint.
+    grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
+    grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
+    grasp_module.position_tolerance_m: 0.015
+    grasp_module.orientation_tolerance_rad: 0.12
+    grasp_module.approach_duration_s: 2.0
+    grasp_module.lift_duration_s: 1.5
+    # These are absolute phase deadlines, independent of the nominal
+    # minimum-jerk trajectory duration.
+    grasp_module.pregrasp_timeout_s: 15.0
+    grasp_module.final_approach_timeout_s: 15.0
+    grasp_module.close_timeout_s: 5.0
+    grasp_module.lift_timeout_s: 10.0
+    # Gazebo's world coordinates and the QP base_footprint frame are aligned
+    # in tutorial.world because TRIAGo is spawned at the origin.
+    grasp_module.reference_frame: base_footprint
+    grasp_module.visualization_topic: /grasp_module/markers
+
+    # Gazebo model states contain poses, not collision/visual geometry.  These
+    # marker definitions recreate the tutorial scene in RViz, including the
+    # table that is relevant for approach collision awareness.
+    grasp_module.scene_yaml: |
+      ground_plane:
+        gazebo_model: ground_plane
+        fallback_pose:
+          position: [0.0, 0.0, -0.01]
+          rpy: [0.0, 0.0, 0.0]
+        visualization:
+          shape: cube
+          dimensions: [4.0, 4.0, 0.02]
+          color: [0.35, 0.35, 0.35, 0.25]
+      work_table:
+        gazebo_model: work_table
+        fallback_pose:
+          position: [1.0, 0.0, 0.35]
+          rpy: [0.0, 0.0, 0.0]
+        visualization:
+          shape: cube
+          dimensions: [0.6, 0.5, 0.7]
+          color: [0.45, 0.25, 0.10, 0.70]
+      placement_area:
+        gazebo_model: placement_area
+        fallback_pose:
+          position: [1.0, 0.0, 0.701]
+          rpy: [0.0, 0.0, 0.0]
+        visualization:
+          shape: cylinder
+          dimensions: [0.15, 0.002]  # radius [m], length [m]
+          color: [1.0, 1.0, 0.0, 0.35]
+
+    # Each entry specifies a grasp pose T_object_grasp.  approach_axis_grasp
+    # points from pregrasp towards grasp, expressed in the grasp frame.
+    # These initial poses are for triago_qp_controller/worlds/tutorial.world
+    # and should be tuned against the actual pal-pro-gripper geometry.
+    grasp_module.registry_yaml: |
+      red_cylinder:
+        gazebo_model: red_cylinder
+        gazebo_link: link
+        visualization:
+          shape: cylinder
+          dimensions: [0.02, 0.15]  # radius [m], length [m]
+          color: [1.0, 0.0, 0.0, 0.65]
+        grasps:
+          - name: lateral_ring
+            # Generate equally valid lateral grasps around the cylinder.  The
+            # cylinder local Z is its longitudinal axis: every generated EE
+            # local X/Y plane is perpendicular to it, while EE local +X is the
+            # radial approach direction used for its pregrasp.
+            generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            yaw_samples: 12
+            position: [0.0, 0.0, 0.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]
+      blue_cylinder:
+        gazebo_model: blue_cylinder
+        gazebo_link: link
+        visualization:
+          shape: cylinder
+          dimensions: [0.02, 0.15]  # radius [m], length [m]
+          color: [0.0, 0.0, 1.0, 0.65]
+        grasps:
+          - name: lateral_ring
+            # Generate equally valid lateral grasps around the cylinder.  The
+            # cylinder local Z is its longitudinal axis: every generated EE
+            # local X/Y plane is perpendicular to it, while EE local +X is the
+            # radial approach direction used for its pregrasp.
+            generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            yaw_samples: 12
+            position: [0.0, 0.0, 0.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]

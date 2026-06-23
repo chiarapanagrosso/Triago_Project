@@ -9,7 +9,10 @@ from .base_strategy import InputStrategy
 class KeyboardStrategy(InputStrategy):
     def init_strategy(self, manager):
         self.manager = manager
-        self.max_vel = 0.2  # m/s 
+        manager.declare_parameter('keyboard.max_speed_mps', 0.2)
+        manager.declare_parameter('keyboard.watchdog_timeout_s', 0.2)
+        self.max_vel = float(manager.param('keyboard.max_speed_mps'))
+        self.watchdog_timeout_ns = int(float(manager.param('keyboard.watchdog_timeout_s')) * 1e9)
         
         # KEYBOARD BINDINGS FOR LEFT ARM (WASD + QE)
         self.left_bindings = {
@@ -122,23 +125,23 @@ class KeyboardStrategy(InputStrategy):
             
             # Left Gripper: 'r' to Open, 'f' to Close
             if key == 'r':
-                self.manager.move_gripper('left', 'open')
+                self.manager.request_gripper('left', 'open', source='keyboard')
             elif key == 'f':
-                self.manager.move_gripper('left', 'close')
+                self.manager.request_gripper('left', 'close', source='keyboard')
                 
             # Right Gripper: 'p' to Open, 'm' to Close
             elif key == 'p':
-                self.manager.move_gripper('right', 'open')
+                self.manager.request_gripper('right', 'open', source='keyboard')
             elif key == 'm':
-                self.manager.move_gripper('right', 'close')
+                self.manager.request_gripper('right', 'close', source='keyboard')
 
 
     def watchdog_timer(self):
         #Stop arms if no key is detected for more than 0.2 seconds
         now = self.manager.get_clock().now()
-        if (now - self.last_key_left).nanoseconds > 2e8: 
+        if (now - self.last_key_left).nanoseconds > self.watchdog_timeout_ns:
             if self.manager.mode_left == 'TELEOP':
                 self.manager.set_teleop_velocity('left', 0.0, 0.0, 0.0)
-        if (now - self.last_key_right).nanoseconds > 2e8:
+        if (now - self.last_key_right).nanoseconds > self.watchdog_timeout_ns:
             if self.manager.mode_right == 'TELEOP':
                 self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0)

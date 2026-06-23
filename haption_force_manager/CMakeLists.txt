@@ -15,6 +15,7 @@ find_package(Eigen3 REQUIRED)
 
 # Add the main executable
 add_executable(haption_manager_node src/feedback_node.cpp)
+add_executable(haption_force_router src/force_router_node.cpp)
 
 # Specify Include Directories (This allows #include "haption_force_manager/...")
 target_include_directories(haption_manager_node PUBLIC
@@ -30,15 +31,20 @@ ament_target_dependencies(haption_manager_node
   std_msgs
   triago_qp_msgs
 )
+ament_target_dependencies(haption_force_router rclcpp geometry_msgs std_msgs)
 
 # Install rules for the executable
-install(TARGETS haption_manager_node
+install(TARGETS haption_manager_node haption_force_router
   DESTINATION lib/${PROJECT_NAME}
 )
 
 # Install rules for the include directory (useful if other packages need to inherit from your base class)
 install(DIRECTORY include/
   DESTINATION include
+)
+
+install(DIRECTORY launch config
+  DESTINATION share/${PROJECT_NAME}
 )
 
 ament_package()

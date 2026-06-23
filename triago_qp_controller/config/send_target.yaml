@@ -1,0 +1,29 @@
+target_shooter_node:
+  ros__parameters:
+    right_pos: [0.6, -0.5, 1.0]
+    left_pos: [0.6, 0.5, 1.0]
+    right_rpy: [0.0, 1.57, 0.0]
+    left_rpy: [0.0, 1.57, 0.0]
+    duration: 5.0
+    v_max: 0.15
+    w_max: 0.3
+
+record_topics:
+  - /qp/target_state/right
+  - /qp/target_state/left
+  - /qp_debug/slack
+  - /qp_debug/slack_scalar
+  - /qp_debug/lagrange_cbf_multipliers
+  - /qp_debug/lagrange_joints_multipliers
+  - /qp_debug/ee_real
+  - /triago/cbf_val
+  - /arm_left_joint_space_controller_vel/joint_velocity_cmd
+  - /arm_right_joint_space_controller_vel/joint_velocity_cmd
+  - /joint_states
+  - /qp_debug/freq_qp
+  - /triago/freq_cbf
+  - /qp_debug/clf_lambdas
+  - /qp_debug/manip_info
+  - /qp/cbf_vision_constraint
+  - /qp_debug/slack_vision
+  - /qp_debug/lagrange_vision_multipliers

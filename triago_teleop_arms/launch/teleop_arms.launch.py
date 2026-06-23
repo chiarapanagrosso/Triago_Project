@@ -1,112 +1,74 @@
+"""Launch TRIAGo arm teleoperation with a selected configured input device."""
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
-from launch.conditions import IfCondition, UnlessCondition
 from launch_ros.actions import Node
+from ament_index_python.packages import get_package_share_directory
+import os
+
 
 def generate_launch_description():
-
-    strategy_arg = DeclareLaunchArgument(
-        'strategy',
-        default_value='rviz',
-        description="Choose input strategy: 'rviz', 'joypad', o 'keyboard', 'haption_direct', 'haption_clutch','haption_joystick'"
-    )
-
-    feedback_arg = DeclareLaunchArgument(
-        'feedback_strategy',
-        default_value='',
-        description="Choose feedback strategy: "
-    )
-
-    strategy_val = LaunchConfiguration('strategy')
-    feedback_val = LaunchConfiguration('feedback_strategy')
-
-    is_keyboard_condition = PythonExpression(["'", strategy_val, "' == 'keyboard'"])
-    is_joypad_condition = PythonExpression(["'", strategy_val, "' == 'joypad'"])
-    is_haption_condition = PythonExpression([
-        "'", strategy_val, "' == 'haption_direct' or ",
-        "'", strategy_val, "' == 'haption_clutch' or ",
-        "'", strategy_val, "' == 'haption_joystick'"
+    share = get_package_share_directory('triago_teleop_arms')
+    haption_interface_share = get_package_share_directory('haption_interface')
+    config_default = os.path.join(share, 'config', 'haption.yaml')
+    joy_default = os.path.join(share, 'config', 'joypad.yaml')
+    strategy = LaunchConfiguration('strategy')
+    feedback = LaunchConfiguration('feedback')
+    feedback_config = LaunchConfiguration('feedback_config')
+    is_haption = PythonExpression([
+        "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
     ])
-    is_feedback_specified_condition = PythonExpression(["'", feedback_val, "' != ''"])
-
-    target_manager_node_key = Node(
-        package='triago_teleop_arms',
-        executable='target_manager',
-        name='target_manager_node',
-        output='screen',
-        emulate_tty=True,
-        prefix=["xterm "
-                "-title 'Triago Teleop Control Panel' "
-                "-geometry 75x20 "
-                "-bg  '#1e1e1e' "
-                "-fg '#00ff00' "
-                "-fa 'Monospace' "
-                "-fs 14 "
-                "-e"],                                      
-        parameters=[{
-            'strategy': strategy_val
-        }],
-        condition=IfCondition(is_keyboard_condition)
-    )
-
-    target_manager_node = Node(
-        package='triago_teleop_arms',
-        executable='target_manager',
-        name='target_manager_node',
-        output='screen',
-        emulate_tty=True,
-        parameters=[{
-            'strategy': strategy_val
-        }],
-        condition=UnlessCondition(is_keyboard_condition)
-    )
-
-    joy_driver_node = Node(
-        package='joy',
-        executable='joy_node',
-        name='joy_node',
-        output='screen',
-        emulate_tty=True, 
-        parameters=[{
-            'deadzone': 0.05,        
-            'autorepeat_rate': 20.0,  
-            'device_id': 0         
-        }],
-        condition=IfCondition(is_joypad_condition)
-    )
-
-    haption_server_node = Node(
-        package='haption_interface',
-        executable='virtuose_server_node_config',
-        name='virtuose_server',
-        output='screen',
-        emulate_tty=True,
-        parameters=[
-            {'debug_mode': False}
-        ],
-        condition=IfCondition(is_haption_condition)
-    )
-
-    haption_force_node = Node(
-        package='haption_force_manager',
-        executable='haption_manager_node',
-        output='screen',
-        emulate_tty=True,
-        parameters=[
-            {'strategy_name': feedback_val}
-        ],
-        condition=IfCondition(PythonExpression([
-            is_haption_condition, " and ",
-            is_feedback_specified_condition]))
-    )
 
     return LaunchDescription([
-        strategy_arg,
-        feedback_arg,
-        target_manager_node_key,
-        target_manager_node,
-        joy_driver_node,
-        haption_server_node,
-        haption_force_node
+        DeclareLaunchArgument('strategy', default_value='haption_clutch',
+                              description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
+        DeclareLaunchArgument('config', default_value=config_default,
+                              description='TargetManager ROS parameter YAML file.'),
+        DeclareLaunchArgument('joy_config', default_value=joy_default,
+                              description='joy_node ROS parameter YAML file.'),
+        DeclareLaunchArgument('start_haption_server', default_value='true',
+                              description='Start haption_interface with Haption strategies.'),
+        DeclareLaunchArgument(
+            'virtuose_config',
+            default_value=os.path.join(haption_interface_share, 'config', 'virtuose_config.yaml'),
+            description='virtuose_server_node_config ROS parameter YAML file.'),
+        DeclareLaunchArgument('feedback', default_value='none',
+                              description='Haption feedback: none, qp_residual, pose_error, or workspace_boundaries.'),
+        DeclareLaunchArgument(
+            'feedback_config',
+            default_value=os.path.join(
+                get_package_share_directory('haption_force_manager'),
+                'config', 'haption_feedback.yaml'),
+            description='Haption force-manager ROS parameter YAML file.'),
+        Node(
+            package='triago_teleop_arms', executable='target_manager', name='target_manager',
+            output='screen', emulate_tty=True,
+            parameters=[LaunchConfiguration('config'), {'strategy': strategy}],
+        ),
+        Node(
+            package='joy', executable='joy_node', name='joy_node', output='screen',
+            parameters=[LaunchConfiguration('joy_config')],
+            condition=IfCondition(PythonExpression(["'", strategy, "' == 'joypad'"])),
+        ),
+        Node(
+            package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
+            output='screen', emulate_tty=True,
+            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
+            condition=IfCondition(PythonExpression([is_haption, " and '", LaunchConfiguration('start_haption_server'), "' == 'true'"])),
+        ),
+        Node(
+            package='haption_force_manager', executable='haption_force_router',
+            name='haption_force_router', output='screen', emulate_tty=True,
+            parameters=[feedback_config], condition=IfCondition(is_haption),
+        ),
+        Node(
+            package='haption_force_manager', executable='haption_manager_node',
+            name='haption_force_manager', output='screen', emulate_tty=True,
+            parameters=[feedback_config, {'feedback.strategy': feedback}],
+            condition=IfCondition(PythonExpression([
+                is_haption, " and '", feedback, "' != 'none'"
+            ])),
+        ),
     ])

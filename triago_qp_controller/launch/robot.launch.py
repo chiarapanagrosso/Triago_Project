@@ -1,4 +1,5 @@
 import os
+import subprocess
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -11,6 +12,7 @@ from launch.actions import (
     GroupAction, 
     EmitEvent, 
     LogInfo,
+    OpaqueFunction,
     TimerAction
 )
 from launch.conditions import IfCondition, UnlessCondition
@@ -302,24 +304,33 @@ def generate_launch_description():
         )
     ))
 
-    # 6. Safety Teardown: Revert controllers on Shutdown
-    activated_controllers_str = " ".join(activated_controllers)
-    deactivated_controllers_str = " ".join(deactivated_controllers)
+    def switch_back_to_default_controllers(context, *args, **kwargs):
+        command = [
+            "ros2",
+            "control",
+            "switch_controllers",
+            "--deactivate",
+            *activated_controllers,
+            "--activate",
+            *deactivated_controllers,
+        ]
+
+        try:
+            subprocess.run(command, check=True, timeout=10.0)
+        except FileNotFoundError:
+            return [LogInfo(msg="Shutdown controller switch skipped: ros2 executable not found.")]
+        except subprocess.TimeoutExpired:
+            return [LogInfo(msg="Shutdown controller switch timed out; controllers may still be in QP mode.")]
+        except subprocess.CalledProcessError as exc:
+            return [LogInfo(msg=f"Shutdown controller switch failed with exit code {exc.returncode}.")]
+
+        return [LogInfo(msg="Hardware controllers restored to default controllers.")]
 
     ld.add_action(RegisterEventHandler(
         OnShutdown(
             on_shutdown=[
                 LogInfo(msg="Shutting down: Reverting hardware to default controllers..."),
-                ExecuteProcess(
-                    cmd=[[
-                        FindExecutable(name='ros2'),
-                        ' control switch_controllers',
-                        ' --deactivate ' + activated_controllers_str,
-                        ' --activate ' + deactivated_controllers_str
-                    ]],
-                    output='screen',
-                    shell=True
-                )
+                OpaqueFunction(function=switch_back_to_default_controllers)
             ]
         )
     ))

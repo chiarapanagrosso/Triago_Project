@@ -1231,9 +1231,6 @@ std::vector<Eigen::VectorXd> CBFConstructor::generateSamples(const Eigen::Vector
 
     return samples;
 }
-// ============================================================================
-// SMART SAMPLING STRATEGY GOES HERE
-// ============================================================================
 
 
 // ============================================================================
@@ -1709,9 +1706,6 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     static auto last_loop_time = std::chrono::steady_clock::now();
     auto current_loop_time = std::chrono::steady_clock::now();
     double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
-    // static rclcpp::Time last_loop_time = this->now();
-    // rclcpp::Time current_loop_time = this->now();
-    // double dt_loop = (current_loop_time - last_loop_time).seconds();
     last_loop_time = current_loop_time;
 
     if (dt_loop > 0.0 && freq_cbf_pub_) {
@@ -1734,83 +1728,6 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     }
 
     rclcpp::Time start_time = this->now();
-
-    // // --- 2. UPDATE KINEMATICS & DISTANCES ---
-    // pinocchio::forwardKinematics(model_, data_, q_local);
-    // pinocchio::updateFramePlacements(model_, data_);
-    // pinocchio::computeJointJacobians(model_, data_, q_local); 
-    // pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local);
-    // pinocchio::computeDistances(geom_model_, geom_data_);
-
-    // auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
-    //     const auto& geom_obj = geom_model_.geometryObjects[geom_id];
-    //     pinocchio::JointIndex joint_id = geom_obj.parentJoint;
-        
-    //     Eigen::MatrixXd J_joint(6, model_.nv); 
-    //     J_joint.setZero();
-    //     pinocchio::getJointJacobian(model_, data_, joint_id, pinocchio::LOCAL_WORLD_ALIGNED, J_joint);
-
-    //     Eigen::Vector3d p_joint = data_.oMi[joint_id].translation();
-    //     Eigen::Vector3d lever = p_world - p_joint;
-        
-    //     Eigen::Matrix3d skew_lever;
-    //     skew_lever << 0, -lever.z(), lever.y(),
-    //                   lever.z(), 0, -lever.x(),
-    //                   -lever.y(), lever.x(), 0;
-        
-    //     // J_point_lin = J_lin - skew(lever) * J_ang
-    //     return J_joint.topRows(3) - skew_lever * J_joint.bottomRows(3);
-    // };
-
-    // // --- 3. FILTER ACTIVE PAIRS ---
-    // double detection_horizon = 0.10; 
-    
-    // struct ActivePair {
-    //     size_t id;
-    //     double dist;
-    //     Eigen::Vector3d p1, p2, normal;
-    // };
-
-    // std::vector<ActivePair> active_pairs;
-    // double h_curr_min = 1e9; 
-    // int pair_indx_min_ = -1;
-
-    // for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
-    //     const auto& res = geom_data_.distanceResults[k];
-        
-    //     if(res.min_distance < h_curr_min){
-    //         h_curr_min = res.min_distance;
-    //         pair_indx_min_ = k;
-    //     } 
-
-    //     if (res.min_distance < detection_horizon) {
-    //         ActivePair ap;
-    //         ap.id = k;
-    //         ap.dist = res.min_distance;
-    //         ap.p1 = res.nearest_points[0];
-    //         ap.p2 = res.nearest_points[1];
-            
-    //         // Hyperplane normal (n) = (p2 - p1) / ||p2 - p1||
-    //         Eigen::Vector3d n = (ap.p2 - ap.p1);
-    //         if(n.norm() > 1e-9) {
-    //             n.normalize();
-    //         }
-    //         else {
-    //             n << 0, 0, 1; 
-    //         } 
-    //         ap.normal = n;
-
-    //         active_pairs.push_back(ap);
-    //     }
-    // }
-
-    // if(pair_indx_min_ != -1) {
-    //     p1_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[0];
-    //     p2_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[1];
-    //     auto pair = geom_model_.collisionPairs[pair_indx_min_];
-    //     closest_geom1_ = geom_model_.geometryObjects[pair.first].name;
-    //     closest_geom2_ = geom_model_.geometryObjects[pair.second].name;
-    // }
 
     auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
         const auto& geom_obj = geom_model_.geometryObjects[geom_id];
@@ -1891,6 +1808,10 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
             h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str());
     }
 
+    std::sort(active_pairs.begin(), active_pairs.end(), [](const ActivePair& a, const ActivePair& b) {
+        return a.dist < b.dist; 
+    });
+
     int num_constraints = 0;
     CBFResult result;
 
@@ -1898,8 +1819,6 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     std::vector<Eigen::VectorXd> valid_H;
     std::vector<double> valid_d;
     
-    // double alpha = 0.5;
-    // double safety_margin = 0.02;
 
     for (size_t i = 0; i < active_pairs.size(); ++i) {
         const auto& pair = active_pairs[i];
@@ -1944,8 +1863,6 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         valid_H.push_back(H_cbf);
         // Usiamo il dynamic_margin_i invece del safety_margin_ fisso
         valid_d.push_back(alpha_ * (pair.dist - dynamic_margin_i));
-        valid_H.push_back(H_cbf);
-        valid_d.push_back(alpha_ * (pair.dist - safety_margin_));
     }
 
     num_constraints = valid_H.size();

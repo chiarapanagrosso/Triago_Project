@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 
 import os
+import json
+import time
 from datetime import datetime
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -14,6 +17,11 @@ from matplotlib.lines import Line2D
 from mpl_toolkits.mplot3d import Axes3D
 import numpy as np
 
+try:
+    import plotly.graph_objects as go
+except ImportError:
+    go = None
+
 # --- INRIA Research Standard: Offline Experiment Analyzer ---
 
 class TriagoExperimentLogger(Node):
@@ -22,6 +30,7 @@ class TriagoExperimentLogger(Node):
 
         self.declare_parameter('is_simulation', True)
         self.declare_parameter('settling_time', 30.0)  # [s] Extra time for residual dynamics analysis
+        self.declare_parameter('recording_inactivity_timeout', 5.0)  # [s] Finalize early when rosbag playback ends
 
         self.is_simulation = self.get_parameter(
             'is_simulation'
@@ -29,6 +38,9 @@ class TriagoExperimentLogger(Node):
 
         self.settling_time = self.get_parameter(
             'settling_time'
+        ).get_parameter_value().double_value
+        self.recording_inactivity_timeout = self.get_parameter(
+            'recording_inactivity_timeout'
         ).get_parameter_value().double_value
 
         self.get_logger().info(
@@ -53,6 +65,12 @@ class TriagoExperimentLogger(Node):
         self.is_recording = False
         self.start_time = None
         self.stop_timer = None
+        self.last_record_activity_wall_time = None
+        self.inactivity_timer = self.create_timer(
+            1.0,
+            self.check_recording_inactivity,
+            clock=Clock(clock_type=ClockType.STEADY_TIME)
+        )
         
         # 4. QoS Profile
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
@@ -139,8 +157,40 @@ class TriagoExperimentLogger(Node):
     def get_time(self):
         if not self.is_recording: return 0.0
         return (self.get_clock().now().nanoseconds / 1e9) - self.start_time
+
+    def get_recorded_duration(self):
+        max_time = 0.0
+
+        for key, values in self.data.items():
+            if key.startswith('time_') and isinstance(values, list) and values:
+                max_time = max(max_time, max(values))
+
+        for joint_times in self.data['time_joint'].values():
+            if joint_times:
+                max_time = max(max_time, max(joint_times))
+
+        for joint_commands in self.data['u_cmd'].values():
+            if joint_commands:
+                max_time = max(max_time, max(t for t, _ in joint_commands))
+
+        return max_time
+
+    def mark_record_activity(self):
+        self.last_record_activity_wall_time = time.monotonic()
+
+    def check_recording_inactivity(self):
+        if not self.is_recording or self.last_record_activity_wall_time is None:
+            return
+
+        inactive_for = time.monotonic() - self.last_record_activity_wall_time
+        if inactive_for >= self.recording_inactivity_timeout:
+            self.get_logger().info(
+                f'No rosbag data for {inactive_for:.1f}s. Finalizing plots early...'
+            )
+            self.stop_recording()
     
     def handle_recording_trigger(self, duration):
+        self.mark_record_activity()
         if not self.is_recording:
             self.trajectory_duration = duration
             self.total_duration = self.trajectory_duration + self.settling_duration
@@ -170,16 +220,22 @@ class TriagoExperimentLogger(Node):
         self.handle_recording_trigger(msg.duration)
 
     def stop_recording(self):
+        if not self.is_recording:
+            return
+
         self.get_logger().info('Recording Finished! Generating Static Plots and saving to disk...')
         self.is_recording = False
+        self.last_record_activity_wall_time = None
         if self.stop_timer:
             self.stop_timer.cancel()
+            self.stop_timer = None
         
         self.generate_and_save_plots()
         rclpy.shutdown()
 
     def cb_real(self, msg: QpState):
         if not self.is_recording: return
+        self.mark_record_activity()
         t = self.get_time()
         real = msg
         
@@ -288,25 +344,28 @@ class TriagoExperimentLogger(Node):
             self.data['err_quat_l']['w'].append(0.0); self.data['err_quat_l']['x'].append(0.0); self.data['err_quat_l']['y'].append(0.0); self.data['err_quat_l']['z'].append(0.0)
 
     def slack_callback(self, msg):
-        if self.is_recording: self.data['time_slack'].append(self.get_time()); self.data['slack_l'].append(msg.data[0]); self.data['slack_r'].append(msg.data[1])
+        if self.is_recording: self.mark_record_activity(); self.data['time_slack'].append(self.get_time()); self.data['slack_l'].append(msg.data[0]); self.data['slack_r'].append(msg.data[1])
 
     def slack_scalar_callback(self, msg):
         if self.is_recording: 
+            self.mark_record_activity()
             self.data['time_slack_scalar'].append(self.get_time()); 
             self.data['slack_scalar_l_pos'].append(msg.data[0]); self.data['slack_scalar_l_rot'].append(msg.data[1])
             self.data['slack_scalar_r_pos'].append(msg.data[2]); self.data['slack_scalar_r_rot'].append(msg.data[3])
 
     def cbf_callback(self, msg):
-        if self.is_recording: self.data['time_cbf'].append(self.get_time()); self.data['cbf'].append(msg.data)
+        if self.is_recording: self.mark_record_activity(); self.data['time_cbf'].append(self.get_time()); self.data['cbf'].append(msg.data)
 
     def lagrange_cbf_callback(self, msg):
         if not self.is_recording: return
+        self.mark_record_activity()
         self.data['time_lag_cbf'].append(self.get_time())
         lag_cbgf_values = msg.data
         self.data['lag_cbf'].append(np.linalg.norm(lag_cbgf_values))
 
     def lagrange_joints_callback(self, msg):
         if not self.is_recording: return
+        self.mark_record_activity()
         self.data['time_lag_joints'].append(self.get_time())
         if len(msg.data) >= 21: 
             for i, j in enumerate(self.left_joints): 
@@ -315,21 +374,24 @@ class TriagoExperimentLogger(Node):
                 self.data['lag_r'][j].append(msg.data[14+i])
 
     def freq_qp_callback(self, msg):
-        if self.is_recording: self.data['time_freq_qp'].append(self.get_time()); self.data['freq_qp'].append(msg.data)
+        if self.is_recording: self.mark_record_activity(); self.data['time_freq_qp'].append(self.get_time()); self.data['freq_qp'].append(msg.data)
 
     def freq_cbf_callback(self, msg):
-        if self.is_recording: self.data['time_freq_cbf'].append(self.get_time()); self.data['freq_cbf'].append(msg.data)
+        if self.is_recording: self.mark_record_activity(); self.data['time_freq_cbf'].append(self.get_time()); self.data['freq_cbf'].append(msg.data)
 
     def cmd_left_callback(self, msg):
         if not self.is_recording: return
+        self.mark_record_activity()
         for i, j in enumerate(self.left_joints): self.data['u_cmd'][j].append((self.get_time(), msg.data[i]))
     
     def cmd_right_callback(self, msg):
         if not self.is_recording: return
+        self.mark_record_activity()
         for i, j in enumerate(self.right_joints): self.data['u_cmd'][j].append((self.get_time(), msg.data[i]))
 
     def listener_callback(self, msg):
         if not self.is_recording: return
+        self.mark_record_activity()
         name_to_idx = {name: i for i, name in enumerate(msg.name)}
         t_curr = self.get_time()
         
@@ -343,11 +405,13 @@ class TriagoExperimentLogger(Node):
                         dt = t_curr - self.prev_t[j]
                         if dt > 1e-6: 
                             vel_raw = (pos - self.prev_q[j]) / dt
-                        if self.prev_vel[j] is not None:
-                            alpha = 0.4
-                            vel = alpha * vel_raw + (1 - alpha) * self.prev_vel[j]
+                            if self.prev_vel[j] is not None:
+                                alpha = 0.4
+                                vel = alpha * vel_raw + (1 - alpha) * self.prev_vel[j]
+                            else:
+                                vel = vel_raw
                         else:
-                            vel = vel_raw
+                            vel = self.prev_vel[j] if self.prev_vel[j] is not None else 0.0
                 else:
                     vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
                 
@@ -361,19 +425,117 @@ class TriagoExperimentLogger(Node):
 
     def clf_lambdas_callback(self, msg):
         if not self.is_recording: return
+        self.mark_record_activity()
         self.data['time_clf_lambdas'].append(self.get_time())
         self.data['lambda_l'].append(msg.data[0])
         self.data['lambda_r'].append(msg.data[1])
 
     def manip_callback(self, msg):
         if not self.is_recording: return
+        self.mark_record_activity()
         self.data['time_manip'].append(self.get_time())
         self.data['w_l'].append(msg.data[0])
         self.data['w_r'].append(msg.data[1])
 
     # --- PLOTTING AND SAVING LOGIC ---
+    def save_interactive_trajectory_plot(self, output_path):
+        traces = [
+            {
+                'x': self.data['ref_pos_r']['x'],
+                'y': self.data['ref_pos_r']['y'],
+                'z': self.data['ref_pos_r']['z'],
+                'mode': 'lines',
+                'type': 'scatter3d',
+                'name': 'Ref Right',
+                'line': {'color': 'red', 'dash': 'dash', 'width': 4},
+            },
+            {
+                'x': self.data['real_pos_r']['x'],
+                'y': self.data['real_pos_r']['y'],
+                'z': self.data['real_pos_r']['z'],
+                'mode': 'lines',
+                'type': 'scatter3d',
+                'name': 'Real Right',
+                'line': {'color': 'red', 'width': 6},
+            },
+            {
+                'x': self.data['ref_pos_l']['x'],
+                'y': self.data['ref_pos_l']['y'],
+                'z': self.data['ref_pos_l']['z'],
+                'mode': 'lines',
+                'type': 'scatter3d',
+                'name': 'Ref Left',
+                'line': {'color': 'blue', 'dash': 'dash', 'width': 4},
+            },
+            {
+                'x': self.data['real_pos_l']['x'],
+                'y': self.data['real_pos_l']['y'],
+                'z': self.data['real_pos_l']['z'],
+                'mode': 'lines',
+                'type': 'scatter3d',
+                'name': 'Real Left',
+                'line': {'color': 'blue', 'width': 6},
+            },
+        ]
+
+        layout = {
+            'title': 'Bimanual 3D Task Space Trajectories',
+            'scene': {
+                'xaxis_title': 'X [m]',
+                'yaxis_title': 'Y [m]',
+                'zaxis_title': 'Z [m]',
+                'xaxis': {'range': [-1.0, 1.0]},
+                'yaxis': {'range': [-1.0, 1.0]},
+                'zaxis': {'range': [0.0, 1.0]},
+                'aspectmode': 'cube',
+                'camera': {'eye': {'x': 2.5, 'y': 0.25, 'z': 0.35}},
+            },
+            'legend': {'x': 0.02, 'y': 0.98},
+            'margin': {'l': 0, 'r': 0, 'b': 0, 't': 45},
+        }
+
+        if go is not None:
+            fig = go.Figure(data=traces, layout=layout)
+            fig.write_html(output_path, include_plotlyjs=True)
+            return
+
+        self.get_logger().warn(
+            'Python Plotly is not installed; writing CDN-based interactive 3D HTML instead.'
+        )
+        html = f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Bimanual 3D Task Space Trajectories</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    html, body, #plot {{
+      width: 100%;
+      height: 100%;
+      margin: 0;
+    }}
+  </style>
+</head>
+<body>
+  <div id="plot"></div>
+  <script>
+    const traces = {json.dumps(traces)};
+    const layout = {json.dumps(layout)};
+    Plotly.newPlot('plot', traces, layout, {{responsive: true}});
+  </script>
+</body>
+</html>
+"""
+        with open(output_path, 'w', encoding='utf-8') as html_file:
+            html_file.write(html)
+
     def generate_and_save_plots(self):
         colors = plt.cm.jet(np.linspace(0, 1, 7))
+        plot_duration = self.get_recorded_duration()
+        if plot_duration <= 0.0:
+            plot_duration = self.total_duration
+
+        self.get_logger().info(f'Plot time window: 0.00s to {plot_duration:.2f}s from recorded data.')
         
         def get_cmd_xy(joint_name):
             if not self.data['u_cmd'][joint_name]: return [], []
@@ -390,7 +552,7 @@ class TriagoExperimentLogger(Node):
         axs1[1, 0].set_xlabel('Time [s]'); axs1[1, 1].set_xlabel('Time [s]')
         for ax in axs1.flatten(): 
             ax.grid(True)
-            ax.set_xlim(0, self.total_duration)
+            ax.set_xlim(0, plot_duration)
             ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
         
         for i, j in enumerate(self.left_joints):
@@ -420,7 +582,7 @@ class TriagoExperimentLogger(Node):
         fig2.suptitle('QP Safety, Relaxation & Lagrange Multipliers', fontsize=14)
         for ax in axs2: 
             ax.grid(True)
-            ax.set_xlim(0, self.total_duration)
+            ax.set_xlim(0, plot_duration)
             ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
 
         axs2[0].plot(self.data['time_slack_scalar'], self.data['slack_scalar_l_pos'], 'b', label=r'$\delta_{Left,Pos}$')
@@ -451,11 +613,11 @@ class TriagoExperimentLogger(Node):
         # =======================================================
         # WINDOW 3: TASK SPACE ERRORS
         # =======================================================
-        fig3, axs3 = plt.subplots(2, 2, figsize=(6, 6), sharex=True)
+        fig3, axs3 = plt.subplots(2, 2, figsize=(14, 8), sharex=True)
         fig3.suptitle('Task Space Error Norm', fontsize=14)
         for ax in axs3.flatten(): 
             ax.grid(True, which='both', linestyle='--', alpha=0.5)
-            ax.set_xlim(0, self.total_duration)
+            ax.set_xlim(0, plot_duration)
             ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
         t_err = self.data['time_traj']
         axs3[0,0].plot(t_err, self.data['real_pos_r']['x'], 'r-',label=r'$p_{Right,x}$')
@@ -501,7 +663,7 @@ class TriagoExperimentLogger(Node):
         fig4.suptitle('Real-Time Performance', fontsize=14)
         for ax in ax4: 
             ax.grid(True)
-            ax.set_xlim(0, self.total_duration)
+            ax.set_xlim(0, plot_duration)
         
         ax4[0].plot(self.data['time_freq_qp'], self.data['freq_qp'], 'b-', label='QP Controller')
         ax4[0].axhline(y=100, color='r', linestyle=':', label='Target (100Hz)')
@@ -525,6 +687,7 @@ class TriagoExperimentLogger(Node):
         ax5.set_xlim(-1.0, 1.0)
         ax5.set_ylim(-1.0, 1.0)
         ax5.set_zlim(0.0, 1.0)
+        ax5.view_init(elev=12, azim=8)
         ax5.set_xlabel('X [m]'); ax5.set_ylabel('Y [m]'); ax5.set_zlabel('Z [m]')
         ax5.legend()
 
@@ -536,7 +699,7 @@ class TriagoExperimentLogger(Node):
 
         for ax in axs6:
             ax.grid(True)
-            ax.set_xlim(0, self.total_duration)
+            ax.set_xlim(0, plot_duration)
             if self.trajectory_duration > 0:
                 ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
 
@@ -564,7 +727,7 @@ class TriagoExperimentLogger(Node):
 
         for ax in axs7.flatten():
             ax.grid(True, which='both', linestyle='--', alpha=0.5)
-            ax.set_xlim(0, self.total_duration)
+            ax.set_xlim(0, plot_duration)
             if self.trajectory_duration > 0:
                 ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
 
@@ -630,7 +793,7 @@ class TriagoExperimentLogger(Node):
 
         for ax in axs8.flatten():
             ax.grid(True, which='both', linestyle='--', alpha=0.5)
-            ax.set_xlim(0, self.total_duration)
+            ax.set_xlim(0, plot_duration)
             if self.trajectory_duration > 0:
                 ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
 
@@ -681,11 +844,12 @@ class TriagoExperimentLogger(Node):
         # =======================================================
         # AUTO-SAVING LOGIC
         # =======================================================
-        save_dir = os.path.expanduser('~//exchange/ros2_ws/src/triago_dashboard/plot_results')
+        save_dir = os.path.expanduser('~/exchange/plot_results')
         os.makedirs(save_dir, exist_ok=True)
         
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        exp_dir = os.path.join(save_dir, f"exp_{timestamp}")
+        results_prefix = "Gazebo_Results" if self.is_simulation else "Triago_Results"
+        exp_dir = os.path.join(save_dir, f"{results_prefix}_exp_{timestamp}")
         os.makedirs(exp_dir, exist_ok=True)
         
         self.get_logger().info(f'Saving plots to: {exp_dir}')
@@ -695,9 +859,10 @@ class TriagoExperimentLogger(Node):
         fig3.savefig(os.path.join(exp_dir, 'fig3_task_error.pdf'), format='pdf', bbox_inches='tight')
         fig4.savefig(os.path.join(exp_dir, 'fig4_computation_freq.pdf'), format='pdf', bbox_inches='tight')
         fig5.savefig(os.path.join(exp_dir, 'fig5_trajectory_3d.pdf'), format='pdf', bbox_inches='tight')
+        self.save_interactive_trajectory_plot(os.path.join(exp_dir, 'fig5_trajectory_3d_interactive.html'))
         fig6.savefig(os.path.join(exp_dir, 'fig6_manip_clf.pdf'), format='pdf', bbox_inches='tight')
         fig7.savefig(os.path.join(exp_dir, 'fig7_tracking_errors.pdf'), format='pdf', bbox_inches='tight')
-        fig8.savefig(os.path.join(exp_dir, 'fig8_task_velocities.pdf'), format='pdf', bbox_inches='tight') # <-- Added save call
+        fig8.savefig(os.path.join(exp_dir, 'fig8_task_velocities.pdf'), format='pdf', bbox_inches='tight')
         
         self.get_logger().info('All plots saved successfully!')
         plt.show()

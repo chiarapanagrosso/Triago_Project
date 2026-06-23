@@ -1,527 +1,370 @@
-import time
+"""Target manager shared by all TRIAGo arm teleoperation input devices."""
+
 import numpy as np
 import rclpy
-from rclpy.node import Node
-from triago_qp_msgs.msg import QpState, QpTarget
-from visualization_msgs.msg import MarkerArray, Marker
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
-from .strategies.base_strategy import InputStrategy
+from rclpy.node import Node
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from triago_qp_msgs.msg import QpState, QpTarget
+from visualization_msgs.msg import Marker, MarkerArray
+
+from .grasp_module_manager import GraspModuleManager
+from .strategies import HaptionStrategyFactory
 from .strategies.joypad_strategy import JoypadStrategy
-from .strategies.rviz_strategy import RVizStrategy
 from .strategies.keyboard_strategy import KeyboardStrategy
-from triago_teleop_arms.strategies import HaptionStrategyFactory
+from .strategies.rviz_strategy import RVizStrategy
+
 
 class TargetManager(Node):
+    """Convert a selected input strategy into left/right QP target messages.
+
+    All robot-specific endpoints and limits live in ROS parameters.  Strategies
+    use :meth:`param` so the parameter contract is declared in one place.
+    """
+
     def __init__(self):
-        super().__init__('target_manager_node')
-        
-        # Publishers for QP controller
-        self.pub_right = self.create_publisher(QpTarget, '/qp/target_state/right', 10)
-        self.pub_left = self.create_publisher(QpTarget, '/qp/target_state/left', 10)
-        # Publisher for Gripper Contrrollers
+        super().__init__('target_manager')
+        self._declare_parameters()
+
+        self.dt = 1.0 / float(self.param('control.rate_hz'))
+        self.traj_duration = float(self.param('control.min_jerk_duration_s'))
+        self.base_frame = self.param('visualization.frame_id')
+        self.visualization_enabled = bool(self.param('visualization.enabled'))
+        self.safety_policy = self.param('safety.target_policy')
+        self.max_spring_dist = float(self.param('safety.max_position_error_m'))
+        self.max_spring_angle = float(self.param('safety.max_orientation_error_rad'))
+
+        self.pub_right = self.create_publisher(
+            QpTarget, self.param('topics.qp_target_right'), 10)
+        self.pub_left = self.create_publisher(
+            QpTarget, self.param('topics.qp_target_left'), 10)
         self.pub_gripper_left = self.create_publisher(
-            JointTrajectory, '/gripper_left_controller/joint_trajectory', 10)
+            JointTrajectory, self.param('grippers.left.command_topic'), 10)
         self.pub_gripper_right = self.create_publisher(
-            JointTrajectory, '/gripper_right_controller/joint_trajectory', 10)
-        
+            JointTrajectory, self.param('grippers.right.command_topic'), 10)
+        self.pub_marker_right = self.create_publisher(
+            MarkerArray, self.param('topics.marker_right'), 10)
+        self.pub_marker_left = self.create_publisher(
+            MarkerArray, self.param('topics.marker_left'), 10)
+        self.sub_current_poses = self.create_subscription(
+            QpState, self.param('topics.qp_state'), self.real_pose_callback, 10)
 
-        self.pub_marker_right = self.create_publisher(MarkerArray, '/visualization_marker/right_array', 10)
-        self.pub_marker_left = self.create_publisher(MarkerArray, '/visualization_marker/left_array', 10)
-        # Subscriber for EE Pose
-        self.sub_current_poses = self.create_subscription(QpState,'/qp_debug/ee_real', self.real_pose_callback, 10)
-
-        # Current State (Position: 3D, Orientation: 3D (RPY) -> Total 6D)
-        self.p_curr_right = None
-        self.v_curr_right = None
-        self.q_curr_right = None
-        self.w_curr_right = None
-        self.p_curr_left = None
-        self.v_curr_left = None
-        self.q_curr_left = None
-        self.w_curr_left = None
-
-        # Physical State Tracking for Admittance/Coupling
-        self.p_real_right = None
-        self.q_real_right = None
-        self.p_real_left = None
-        self.q_real_left = None
-        
-        # Coupling Tolerances (5 cm and ~8.5 degrees)
-        self.max_spring_dist = 0.1
-        self.max_spring_angle = 0.15
-
+        self.p_curr_right = self.v_curr_right = None
+        self.q_curr_right = self.w_curr_right = None
+        self.p_curr_left = self.v_curr_left = None
+        self.q_curr_left = self.w_curr_left = None
+        self.p_real_right = self.q_real_right = None
+        self.p_real_left = self.q_real_left = None
         self.is_initialized = False
 
-        # Gripper limits (Standard for Tiago parallel gripper: 0.0 is closed, 0.045 is open)
-        # [!] You might need to tune the 'open' value based on your specific gripper model
-        self.gripper_open_pos = 0.08 
-        self.gripper_closed_pos = 0.0
-
-        # JoyPad Teleop Mode  
-        self.mode_right = 'TELEOP' 
-        self.p_start_right = np.zeros(3)
-        self.p_goal_right = np.zeros(3)
-        self.q_start_right = np.array([0.0, 0.0, 0.0, 1.0])
-        self.q_goal_right = np.array([0.0, 0.0, 0.0, 1.0])
-        self.traj_start_time_right = 0.0
-        
-        self.mode_left = 'TELEOP'
-        self.p_start_left = np.zeros(3)
-        self.p_goal_left = np.zeros(3)
-        self.q_start_left = np.array([0.0, 0.0, 0.0, 1.0])
-        self.q_goal_left = np.array([0.0, 0.0, 0.0, 1.0])
-        self.traj_start_time_left = 0.0
-
-        self.traj_duration = 2.0  
-        self.dt = 0.01 # 100Hz
-
-        self.windup_right = False
-        self.windup_left = False
-        self.stress_right = 0.0
-        self.stress_left = 0.0
-
-        self.strategies = []
+        self.mode_right = self.mode_left = 'TELEOP'
+        # Exactly one producer may update an arm target at a time.  The grasp
+        # module claims an arm during its autonomous transaction; all input
+        # strategies remain regular teleop producers.
+        self.motion_owner = {'left': 'teleop', 'right': 'teleop'}
+        self.p_start_right = self.p_goal_right = np.zeros(3)
+        self.p_start_left = self.p_goal_left = np.zeros(3)
+        self.q_start_right = self.q_goal_right = np.array([0.0, 0.0, 0.0, 1.0])
+        self.q_start_left = self.q_goal_left = np.array([0.0, 0.0, 0.0, 1.0])
+        self.traj_start_time_right = self.traj_start_time_left = 0.0
+        self.stress_right = self.stress_left = 0.0
+        # Strategies may suppress QP output while a device is initializing.
+        self.target_publishing_enabled = True
+        self.traj_duration_right = self.traj_duration_left = self.traj_duration
+        self.grasp_module = GraspModuleManager(self)
         self.timer = self.create_timer(self.dt, self.control_loop)
-    
-    def publish_marker(self, position, ns: str, marker_id: int, r: float, g: float, b: float, a: float = 0.8, scale: float = 0.05):
-        """
-        Publishes a spherical marker to RViz.
-        """
-        msg = Marker()
-        # [!] Change "world" to "base_footprint" or "base_link" if your TF tree requires it
-        msg.header.frame_id = "base_footprint"
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.ns = ns
-        msg.id = marker_id
-        msg.type = Marker.SPHERE
-        msg.action = Marker.ADD
 
-        msg.pose.position.x = float(position[0])
-        msg.pose.position.y = float(position[1])
-        msg.pose.position.z = float(position[2])
-        msg.pose.orientation.w = 1.0 
+    def _declare_parameters(self):
+        """Declare the complete public configuration contract and defaults."""
+        defaults = {
+            'strategy': 'haption_direct',
+            'control.rate_hz': 100.0,
+            'control.min_jerk_duration_s': 2.0,
+            'topics.qp_state': 'qp_debug/ee_real',
+            'topics.qp_target_left': 'qp/target_state/left',
+            'topics.qp_target_right': 'qp/target_state/right',
+            'topics.marker_left': 'visualization_marker/left_array',
+            'topics.marker_right': 'visualization_marker/right_array',
+            'grippers.left.command_topic': 'gripper_left_controller/joint_trajectory',
+            'grippers.right.command_topic': 'gripper_right_controller/joint_trajectory',
+            'grippers.left.joint_name': 'gripper_left_finger_joint',
+            'grippers.right.joint_name': 'gripper_right_finger_joint',
+            'grippers.left.open_position': 0.08,
+            'grippers.right.open_position': 0.08,
+            'grippers.left.closed_position': 0.045,
+            'grippers.right.closed_position': 0.045,
+            'grippers.command_duration_s': 1.0,
+            'grasp_module.enabled': False,
+            'grasp_module.robot_model': 'triago',
+            'grasp_module.model_states_topic': '/model_states',
+            'grasp_module.attach_service': '/ATTACHLINK',
+            'grasp_module.detach_service': '/DETACHLINK',
+            'grasp_module.left.ee_link': 'gripper_left_base_link',
+            'grasp_module.right.ee_link': 'gripper_right_base_link',
+            'grasp_module.acquisition_radius_m': 0.30,
+            'grasp_module.pregrasp_distance_m': 0.08,
+            'grasp_module.lift_distance_m': 0.12,
+            'grasp_module.table_normal': [0.0, 0.0, 1.0],
+            # Transform from the Gazebo model origin to the QP base frame.
+            # TRIAGo currently spawns with base_footprint coincident with its
+            # Gazebo model origin, but keep the conversion configurable.
+            'grasp_module.model_to_base_translation': [0.0, 0.0, 0.0],
+            'grasp_module.model_to_base_rpy': [0.0, 0.0, 0.0],
+            'grasp_module.position_tolerance_m': 0.015,
+            'grasp_module.orientation_tolerance_rad': 0.12,
+            'grasp_module.approach_duration_s': 2.0,
+            'grasp_module.lift_duration_s': 1.5,
+            'grasp_module.pregrasp_timeout_s': 15.0,
+            'grasp_module.final_approach_timeout_s': 15.0,
+            'grasp_module.close_timeout_s': 5.0,
+            'grasp_module.lift_timeout_s': 10.0,
+            'grasp_module.reference_frame': 'base_footprint',
+            'grasp_module.visualization_topic': '/grasp_module/markers',
+            'grasp_module.registry_yaml': '',
+            'grasp_module.scene_yaml': '',
+            'safety.target_policy': 'disabled',
+            'safety.max_position_error_m': 0.10,
+            'safety.max_orientation_error_rad': 0.15,
+            'visualization.enabled': True,
+            'visualization.frame_id': 'base_footprint',
+            'visualization.gripper_alpha': 0.8,
+            'visualization.gripper_parts': [
+                -0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
+                -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
+                -0.003, -0.04, 0.0, 0.06, 0.01, 0.02,
+            ],
+        }
+        for name, value in defaults.items():
+            self.declare_parameter(name, value)
 
-        msg.scale.x = scale
-        msg.scale.y = scale
-        msg.scale.z = scale
-
-        msg.color.r = r
-        msg.color.g = g
-        msg.color.b = b
-        msg.color.a = a
-
-        return msg
-    
-    def rotate_vector(self, v, q):
-        """
-        Rotates a 3D vector by a quaternion [x,y,z,w]
-        """
-        q_vec = q[:3]
-        q_w = q[3]
-        cross1 = np.cross(q_vec, v)
-        cross2 = np.cross(q_vec, cross1)
-        return v + 2.0 * q_w * cross1 + 2.0 * cross2
-    
-    def create_gripper_marker_array(self, position, orientation, ns: str, r: float, g: float, b: float, a: float = 0.8):
-        """
-        Builds a composite MarkerArray mimicking a 2-finger gripper to visualize both position and orientation.
-        """
-        marker_array = MarkerArray()
-        now = self.get_clock().now().to_msg()
-
-        # Define the local dimensions and offsets of the gripper parts. 
-        # Assumes target 'position' is exactly between the fingertips (grasp center) 
-        # and the gripper body extends negatively along the local Z axis.
-        parts = [
-            # Tuple: (Local Pos [x,y,z], Size [x,y,z], id)
-            (np.array([-0.05, 0.0, 0.0]), np.array([0.04, 0.09, 0.04]), 0), # Base (Tool changer area)
-            (np.array([-0.003, 0.04, 0.0]), np.array([0.06, 0.01, 0.02]), 1), # Left Finger
-            (np.array([-0.003, -0.04, 0.0]), np.array([0.06, 0.01, 0.02]), 2) # Right Finger
-        ]
-
-        for local_pos, size, part_id in parts:
-            msg = Marker()
-            msg.header.frame_id = "base_footprint" 
-            msg.header.stamp = now
-            msg.ns = ns
-            msg.id = part_id
-            msg.type = Marker.CUBE
-            msg.action = Marker.ADD
-
-            # Rotate local offset into global frame based on current target orientation
-            global_pos = position + self.rotate_vector(local_pos, orientation)
-
-            msg.pose.position.x = float(global_pos[0])
-            msg.pose.position.y = float(global_pos[1])
-            msg.pose.position.z = float(global_pos[2])
-            
-            # The orientation of the blocks matches the target orientation
-            msg.pose.orientation.x = float(orientation[0])
-            msg.pose.orientation.y = float(orientation[1])
-            msg.pose.orientation.z = float(orientation[2])
-            msg.pose.orientation.w = float(orientation[3])
-
-            msg.scale.x = float(size[0])
-            msg.scale.y = float(size[1])
-            msg.scale.z = float(size[2])
-
-            msg.color.r = r
-            msg.color.g = g
-            msg.color.b = b
-            msg.color.a = a
-
-            marker_array.markers.append(msg)
-
-        return marker_array
-    
+    def param(self, name):
+        """Return a declared parameter value; strategies use this accessor."""
+        return self.get_parameter(name).value
 
     def real_pose_callback(self, msg):
-        """
-        Continuously tracks the real EE pose and initializes targets on the first pass.
-        """
         self.p_real_right = np.array([msg.ee_pose_right.position.x, msg.ee_pose_right.position.y, msg.ee_pose_right.position.z])
         self.q_real_right = np.array([msg.ee_pose_right.orientation.x, msg.ee_pose_right.orientation.y, msg.ee_pose_right.orientation.z, msg.ee_pose_right.orientation.w])
-        
         self.p_real_left = np.array([msg.ee_pose_left.position.x, msg.ee_pose_left.position.y, msg.ee_pose_left.position.z])
         self.q_real_left = np.array([msg.ee_pose_left.orientation.x, msg.ee_pose_left.orientation.y, msg.ee_pose_left.orientation.z, msg.ee_pose_left.orientation.w])
-        
-        if not self.is_initialized:
+        if self.is_initialized:
+            return
+        self.p_curr_right, self.q_curr_right = self.p_real_right.copy(), self.q_real_right.copy()
+        self.p_curr_left, self.q_curr_left = self.p_real_left.copy(), self.q_real_left.copy()
+        self.v_curr_right = self.w_curr_right = np.zeros(3)
+        self.v_curr_left = self.w_curr_left = np.zeros(3)
+        self.is_initialized = True
+        self.get_logger().info('Targets initialized from the current robot poses.')
 
-            # Deep copy to prevent memory aliasing (chasing bug)
-            self.p_curr_right = np.array([msg.ee_pose_right.position.x, msg.ee_pose_right.position.y, msg.ee_pose_right.position.z])
-
-            self.q_curr_right = np.array([msg.ee_pose_right.orientation.x, msg.ee_pose_right.orientation.y, msg.ee_pose_right.orientation.z, msg.ee_pose_right.orientation.w])
-            self.v_curr_right = np.zeros(3)
-            self.w_curr_right = np.zeros(3)
-            
-            self.p_curr_left = np.array([msg.ee_pose_left.position.x, msg.ee_pose_left.position.y, msg.ee_pose_left.position.z])
-            self.q_curr_left = np.array([msg.ee_pose_left.orientation.x, msg.ee_pose_left.orientation.y, msg.ee_pose_left.orientation.z, msg.ee_pose_left.orientation.w])
-            self.v_curr_left = np.zeros(3)
-            self.w_curr_left = np.zeros(3)
-
-            self.is_initialized = True
-            self.get_logger().info("Successfully initialized targets to current robot poses!")
-
-    def add_strategy(self, strategy: InputStrategy):
+    def add_strategy(self, strategy):
         strategy.init_strategy(self)
-        self.strategies.append(strategy)
 
-    def set_teleop_velocity(self, arm: str, vx: float, vy: float, vz: float, wx: float = 0.0, wy: float = 0.0, wz: float = 0.0):
-        if arm == 'right':
-            self.mode_right = 'TELEOP'
-            self.v_curr_right = np.array([vx, vy, vz])
-            self.w_curr_right = np.array([wx, wy, wz])
-        if arm == 'left':
-            self.mode_left = 'TELEOP'
-            self.v_curr_left = np.array([vx, vy, vz])
-            self.w_curr_left = np.array([wx, wy, wz])
+    def set_target_publishing(self, enabled):
+        """Enable or suppress QP target publication without changing state."""
+        self.target_publishing_enabled = bool(enabled)
+
+    def claim_motion(self, arm, owner):
+        """Give an autonomous component exclusive control of one arm target."""
+        if arm not in ('left', 'right'):
+            self.get_logger().error(f"Unknown arm '{arm}'.")
+            return False
+        current_owner = self.motion_owner[arm]
+        if current_owner not in ('teleop', owner):
+            self.get_logger().warn(
+                f"Cannot give {arm} to {owner}; it is controlled by {current_owner}.")
+            return False
+        self.motion_owner[arm] = owner
+        return True
+
+    def release_motion(self, arm, owner):
+        """Return an arm to teleop and seed its target from the achieved pose."""
+        if arm not in ('left', 'right') or self.motion_owner[arm] != owner:
+            return False
+        real_position = getattr(self, f'p_real_{arm}')
+        real_orientation = getattr(self, f'q_real_{arm}')
+        if real_position is not None and real_orientation is not None:
+            setattr(self, f'p_curr_{arm}', real_position.copy())
+            setattr(self, f'q_curr_{arm}', real_orientation.copy())
+        setattr(self, f'v_curr_{arm}', np.zeros(3))
+        setattr(self, f'w_curr_{arm}', np.zeros(3))
+        setattr(self, f'mode_{arm}', 'TELEOP')
+        self.motion_owner[arm] = 'teleop'
+        return True
+
+    def set_teleop_velocity(self, arm, vx, vy, vz, wx=0.0, wy=0.0, wz=0.0):
+        if arm not in ('left', 'right'):
+            self.get_logger().error(f"Unknown arm '{arm}'.")
+            return False
+        if self.motion_owner[arm] != 'teleop':
+            return False
+        setattr(self, f'mode_{arm}', 'TELEOP')
+        setattr(self, f'v_curr_{arm}', np.array([vx, vy, vz], dtype=float))
+        setattr(self, f'w_curr_{arm}', np.array([wx, wy, wz], dtype=float))
+        return True
+
+    def set_goal_pose(self, arm, x, y, z, qx=None, qy=None, qz=None, qw=None,
+                      duration_s=None, source='teleop'):
+        if arm not in ('left', 'right') or not self.is_initialized:
+            return False
+        if self.motion_owner[arm] != source:
+            return False
+        q_curr = getattr(self, f'q_curr_{arm}')
+        q_goal = np.array([qx if qx is not None else q_curr[0], qy if qy is not None else q_curr[1], qz if qz is not None else q_curr[2], qw if qw is not None else q_curr[3]])
+        norm = np.linalg.norm(q_goal)
+        if norm < 1e-6:
+            self.get_logger().warn('Ignoring goal with a zero quaternion.')
+            return False
+        setattr(self, f'mode_{arm}', 'MIN_JERK')
+        setattr(self, f'p_start_{arm}', getattr(self, f'p_curr_{arm}').copy())
+        setattr(self, f'p_goal_{arm}', np.array([x, y, z], dtype=float))
+        setattr(self, f'q_start_{arm}', q_curr.copy())
+        setattr(self, f'q_goal_{arm}', q_goal / norm)
+        setattr(self, f'traj_duration_{arm}', self.traj_duration if duration_s is None else float(duration_s))
+        setattr(self, f'traj_start_time_{arm}', self.now_seconds())
+        return True
+
+    def now_seconds(self):
+        return self.get_clock().now().nanoseconds * 1e-9
 
     def is_windup_safe(self, p_tgt, q_tgt, p_real, q_real):
-        """Evaluates Euclidean and Geodesic distances to authorize virtual target integration."""
         if p_real is None or q_real is None:
-            return False # Safety default
-            
-        # 1. Translational Error (L2 Norm)
-        e_p = np.linalg.norm(p_tgt - p_real)
-        
-        # 2. Rotational Error (Geodesic distance on S3)
-        # Clip dot product to [-1, 1] to prevent NaN in arccos due to numerical precision
-        dot_prod = np.clip(np.abs(np.dot(q_tgt, q_real)), 0.0, 1.0)
-        e_R = 2.0 * np.arccos(dot_prod)
-        
-        stress_p = np.clip(e_p / self.max_spring_dist, 0.0, 1.0)
-        stress_R = np.clip(e_R / self.max_spring_angle, 0.0, 1.0)
-        
-        # Return the highest stress factor
-        return (e_p < self.max_spring_dist) and (e_R < self.max_spring_angle), float(max(stress_p, stress_R))
-    
-    def assemble_and_normalize(qx, qy, qz, qw):
-            q_goal = np.array([
-                qx,qy,qz,qw
-            ]) 
-            norm = np.linalg.norm(q_goal)
-            if norm < 1e-6:
-                return np.array([0.0, 0.0, 0.0, 1.0]) # Safe fallback
-            return q_goal / norm
-    
-    def set_goal_pose(self, arm: str, x: float, y: float, z: float, qx: float = None, qy: float = None, qz: float = None, qw: float = None):
-        now = time.time()
-        
-        # Helper to safely assemble and normalize goal quaternions
-        def assemble_and_normalize(q_curr):
-            q_goal = np.array([
-                qx if qx is not None else q_curr[0],
-                qy if qy is not None else q_curr[1],
-                qz if qz is not None else q_curr[2],
-                qw if qw is not None else q_curr[3]
-            ])
-            norm = np.linalg.norm(q_goal)
-            if norm < 1e-6:
-                return np.array([0.0, 0.0, 0.0, 1.0]) # Safe fallback
-            return q_goal / norm
+            return False, 1.0
+        position_error = np.linalg.norm(p_tgt - p_real)
+        rotation_error = 2.0 * np.arccos(np.clip(abs(np.dot(q_tgt, q_real)), 0.0, 1.0))
+        stress = max(position_error / self.max_spring_dist, rotation_error / self.max_spring_angle)
+        return position_error < self.max_spring_dist and rotation_error < self.max_spring_angle, float(np.clip(stress, 0.0, 1.0))
 
-        if arm == 'right':
-            self.mode_right = 'MIN_JERK'
-            self.p_start_right = np.copy(self.p_curr_right)
-            self.p_goal_right = np.array([x, y, z])
-            self.q_start_right = np.copy(self.q_curr_right)
-            self.q_goal_right = assemble_and_normalize(self.q_curr_right)
-            self.traj_start_time_right = now
-            
-        if arm == 'left':
-            self.mode_left = 'MIN_JERK'
-            self.p_start_left = np.copy(self.p_curr_left)
-            self.p_goal_left = np.array([x, y, z])
-            self.q_start_left = np.copy(self.q_curr_left)
-            self.q_goal_left = assemble_and_normalize(self.q_curr_left)
-            self.traj_start_time_left = now
-
-            
-    def compute_min_jerk(self, p0, pf, t, T):
-        if t <= 0: return p0, np.zeros(3)
-        if t >= T: return pf, np.zeros(3)
-        tau = t / T
-        tau2, tau3, tau4, tau5 = tau**2, tau**3, tau**4, tau**5
-        pos = p0 + (pf - p0) * (10*tau3 - 15*tau4 + 6*tau5)
-        vel = (pf - p0) / T * (30*tau2 - 60*tau3 + 30*tau4)
-        return pos, vel
-    
-    def quaternion_multiply(self, q1, q0):
-        """
-        Multiplies two quaternions q1 * q0 following Hamilton convention.
-        Assumes layout is [x, y, z, w].
-        """
+    @staticmethod
+    def quaternion_multiply(q1, q0):
         x1, y1, z1, w1 = q1
         x0, y0, z0, w0 = q0
-        return np.array([
-            w1*x0 + x1*w0 + y1*z0 - z1*y0,
-            w1*y0 - x1*z0 + y1*w0 + z1*x0,
-            w1*z0 + x1*y0 - y1*x0 + z1*w0,
-            w1*w0 - x1*x0 - y1*y0 - z1*z0
-        ], dtype=np.float64)
+        return np.array([w1*x0 + x1*w0 + y1*z0 - z1*y0, w1*y0 - x1*z0 + y1*w0 + z1*x0, w1*z0 + x1*y0 - y1*x0, w1*w0 - x1*x0 - y1*y0 - z1*z0])
 
-    def integrate_angular_velocity(self, q, w, dt):
-        """
-        Integrates angular velocity [wx, wy, wz] into quaternion q.
-        Formula: q_next = q_curr + 0.5 * dt * (omega \otimes q_curr)
-        """
-        wx, wy, wz = w
-        # Form pure quaternion from angular velocity [x, y, z, w]
-        w_quat = np.array([wx, wy, wz, 0.0])
-        
-        q_dot = 0.5 * self.quaternion_multiply(w_quat, q)
-        q_next = q + q_dot * dt
-        return q_next / np.linalg.norm(q_next)  # Normalize to prevent drift
-    
-    
-    def slerp(self, q0, q1, tau):
-        """ Spherical Linear Interpolation for quaternions. """
-        q0 = q0 / np.linalg.norm(q0)
-        q1 = q1 / np.linalg.norm(q1)
-        
+    def integrate_angular_velocity(self, q, w):
+        q_next = q + 0.5 * self.quaternion_multiply(np.array([*w, 0.0]), q) * self.dt
+        return q_next / np.linalg.norm(q_next)
+
+    @staticmethod
+    def compute_min_jerk(p0, pf, t, duration):
+        if t <= 0.0:
+            return p0, np.zeros(3)
+        if t >= duration:
+            return pf, np.zeros(3)
+        tau = t / duration
+        return p0 + (pf - p0) * (10*tau**3 - 15*tau**4 + 6*tau**5), (pf - p0) / duration * (30*tau**2 - 60*tau**3 + 30*tau**4)
+
+    @staticmethod
+    def slerp(q0, q1, ratio):
+        q0, q1 = q0 / np.linalg.norm(q0), q1 / np.linalg.norm(q1)
         dot = np.dot(q0, q1)
-        
-        # If dot is negative, Slerp will take the long way around. 
-        # Flip one quaternion to take the shortest path.
         if dot < 0.0:
-            q1 = -q1
-            dot = -dot
-            
-        # If quaternions are extremely close, linearly interpolate to avoid division by zero
+            q1, dot = -q1, -dot
         if dot > 0.9995:
-            q_res = q0 + tau * (q1 - q0)
-            return q_res / np.linalg.norm(q_res)
-            
-        theta_0 = np.arccos(dot)
-        theta = theta_0 * tau
-        sin_theta = np.sin(theta)
-        sin_theta_0 = np.sin(theta_0)
-        
-        s0 = np.cos(theta) - dot * sin_theta / sin_theta_0
-        s1 = sin_theta / sin_theta_0
-        
-        return (s0 * q0) + (s1 * q1)
+            result = q0 + ratio * (q1 - q0)
+            return result / np.linalg.norm(result)
+        theta = np.arccos(np.clip(dot, -1.0, 1.0))
+        return (np.sin((1.0 - ratio) * theta) * q0 + np.sin(ratio * theta) * q1) / np.sin(theta)
 
-    def compute_orientation_min_jerk(self, q0, qf, t, T):
-        """ Minimum jerk trajectory for Quaternions using SLERP and derivative formulation. """
-        if t <= 0: return q0, np.zeros(3)
-        if t >= T: return qf, np.zeros(3)
-        
-        tau = t / T
-        # S(t) is the min-jerk polynomial scaling factor [0, 1]
-        s_t = 10*tau**3 - 15*tau**4 + 6*tau**5
-        # s_dot is the time-derivative of S(t)
-        s_dot = (1.0 / T) * (30*tau**2 - 60*tau**3 + 30*tau**4)
-        
-        q_curr = self.slerp(q0, qf, s_t)
-        
-        # Calculate relative rotation from q0 to qf to find total angular displacement vector
-        q0_inv = np.array([-q0[0], -q0[1], -q0[2], q0[3]])
-        
-        # Take dot product to ensure shortest path before difference calculation
-        qf_corrected = -qf if np.dot(q0, qf) < 0 else qf
-        q_rel = self.quaternion_multiply(qf_corrected, q0_inv)
-        
-        # Extract axis-angle from relative quaternion
-        angle = 2 * np.arccos(np.clip(q_rel[3], -1.0, 1.0))
-        axis = q_rel[:3]
-        sin_half_angle = np.linalg.norm(axis)
-        
-        if sin_half_angle > 1e-6:
-            axis = axis / sin_half_angle
+    def _update_arm(self, arm, now):
+        if getattr(self, f'mode_{arm}') == 'TELEOP':
+            safe, stress = self.is_windup_safe(getattr(self, f'p_curr_{arm}'), getattr(self, f'q_curr_{arm}'), getattr(self, f'p_real_{arm}'), getattr(self, f'q_real_{arm}'))
+            if self.safety_policy == 'hold' and not safe:
+                self.set_teleop_velocity(arm, 0.0, 0.0, 0.0)
+            else:
+                setattr(self, f'p_curr_{arm}', getattr(self, f'p_curr_{arm}') + getattr(self, f'v_curr_{arm}') * self.dt)
+                setattr(self, f'q_curr_{arm}', self.integrate_angular_velocity(getattr(self, f'q_curr_{arm}'), getattr(self, f'w_curr_{arm}')))
+            if arm == 'right':
+                self.stress_right = stress
+            else:
+                self.stress_left = stress
         else:
-            axis = np.zeros(3)
-            
-        # The angular velocity is the total angular displacement scaled by the min-jerk velocity
-        total_angular_displacement = axis * angle
-        w_curr = total_angular_displacement * s_dot
-        
-        return q_curr, w_curr
+            t = now - getattr(self, f'traj_start_time_{arm}')
+            duration = getattr(self, f'traj_duration_{arm}')
+            p, v = self.compute_min_jerk(getattr(self, f'p_start_{arm}'), getattr(self, f'p_goal_{arm}'), t, duration)
+            setattr(self, f'p_curr_{arm}', p)
+            setattr(self, f'v_curr_{arm}', v)
+            ratio = float(np.clip(t / duration, 0.0, 1.0))
+            setattr(self, f'q_curr_{arm}', self.slerp(getattr(self, f'q_start_{arm}'), getattr(self, f'q_goal_{arm}'), ratio))
+            setattr(self, f'w_curr_{arm}', np.zeros(3))
+
+    def _target_message(self, arm):
+        msg = QpTarget()
+        p, q = getattr(self, f'p_curr_{arm}'), getattr(self, f'q_curr_{arm}')
+        v, w = getattr(self, f'v_curr_{arm}'), getattr(self, f'w_curr_{arm}')
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = map(float, p)
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = map(float, q)
+        msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z = map(float, v)
+        msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z = map(float, w)
+        return msg
+
+    def create_gripper_marker_array(self, position, orientation, namespace, stress):
+        values = np.asarray(self.param('visualization.gripper_parts'), dtype=float).reshape(-1, 6)
+        result, now = MarkerArray(), self.get_clock().now().to_msg()
+        for marker_id, values_for_part in enumerate(values):
+            offset, size = values_for_part[:3], values_for_part[3:]
+            marker = Marker()
+            marker.header.frame_id, marker.header.stamp = self.base_frame, now
+            marker.ns, marker.id, marker.type, marker.action = namespace, marker_id, Marker.CUBE, Marker.ADD
+            q_vec, q_w = orientation[:3], orientation[3]
+            rotated = offset + 2.0 * q_w * np.cross(q_vec, offset) + 2.0 * np.cross(q_vec, np.cross(q_vec, offset))
+            marker.pose.position.x, marker.pose.position.y, marker.pose.position.z = map(float, position + rotated)
+            marker.pose.orientation.x, marker.pose.orientation.y, marker.pose.orientation.z, marker.pose.orientation.w = map(float, orientation)
+            marker.scale.x, marker.scale.y, marker.scale.z = map(float, size)
+            marker.color.r, marker.color.g, marker.color.b = stress, 1.0 - stress, 0.0
+            marker.color.a = float(self.param('visualization.gripper_alpha'))
+            result.markers.append(marker)
+        return result
 
     def control_loop(self):
-        if not self.is_initialized:
+        if not self.is_initialized or not self.target_publishing_enabled:
             return
-        now = time.time()
+        now = self.now_seconds()
+        self.grasp_module.tick()
+        for arm in ('right', 'left'):
+            self._update_arm(arm, now)
+        self.pub_right.publish(self._target_message('right'))
+        self.pub_left.publish(self._target_message('left'))
+        if self.visualization_enabled:
+            self.pub_marker_right.publish(self.create_gripper_marker_array(self.p_curr_right, self.q_curr_right, 'right_gripper_target', self.stress_right))
+            self.pub_marker_left.publish(self.create_gripper_marker_array(self.p_curr_left, self.q_curr_left, 'left_gripper_target', self.stress_left))
 
-        self.windup_right, self.stress_right = self.is_windup_safe(self.p_curr_right, self.q_curr_right, self.p_real_right, self.q_real_right)
-        self.windup_left, self.stress_left = self.is_windup_safe(self.p_curr_left, self.q_curr_left, self.p_real_left, self.q_real_left)
-        # Right Arm Logic
-        if self.mode_right == 'TELEOP':
-            # if self.windup_right:
-                self.p_curr_right += self.v_curr_right * self.dt
-                self.q_curr_right = self.integrate_angular_velocity(self.q_curr_right, self.w_curr_right, self.dt)
-            # else:
-                # self.v_curr_right = np.zeros(3)
-                # self.w_curr_right = np.zeros(3)
-        elif self.mode_right == 'MIN_JERK':
-            t = now - self.traj_start_time_right
-            p, v = self.compute_min_jerk(self.p_start_right, self.p_goal_right, t, self.traj_duration)
-            q, w = self.compute_orientation_min_jerk(self.q_start_right, self.q_goal_right, t, self.traj_duration)
-            self.p_curr_right = p
-            self.v_curr_right = v
-            self.q_curr_right = q
-            self.w_curr_right = w
+    def request_gripper(self, side, action, source='unknown'):
+        """Submit a generic open/close intent from any input peripheral."""
+        return self.grasp_module.request_gripper(side, action, source)
 
-        # Left Arm Logic
-        if self.mode_left == 'TELEOP':
-            # if self.windup_left:
-                self.p_curr_left += self.v_curr_left * self.dt
-                self.q_curr_left = self.integrate_angular_velocity(self.q_curr_left, self.w_curr_left, self.dt)
-            # else:
-                # self.v_curr_left = np.zeros(3)
-                # self.w_curr_left = np.zeros(3)
-        elif self.mode_left == 'MIN_JERK':
-            t = now - self.traj_start_time_left
-            p, v = self.compute_min_jerk(self.p_start_left, self.p_goal_left, t, self.traj_duration)
-            q, w = self.compute_orientation_min_jerk(self.q_start_left, self.q_goal_left, t, self.traj_duration)
-            self.p_curr_left = p
-            self.v_curr_left = v
-            self.q_curr_left = q
-            self.w_curr_left = w
-
-        
-        msg_right = QpTarget()
-        
-        msg_right.pose.position.x = self.p_curr_right[0]
-        msg_right.pose.position.y = self.p_curr_right[1]
-        msg_right.pose.position.z = self.p_curr_right[2]
-        msg_right.pose.orientation.x = self.q_curr_right[0]
-        msg_right.pose.orientation.y = self.q_curr_right[1]
-        msg_right.pose.orientation.z = self.q_curr_right[2]
-        msg_right.pose.orientation.w = self.q_curr_right[3]
-        msg_right.twist.linear.x = self.v_curr_right[0]
-        msg_right.twist.linear.y = self.v_curr_right[1]
-        msg_right.twist.linear.z = self.v_curr_right[2]
-        msg_right.twist.angular.x = self.w_curr_right[0]
-        msg_right.twist.angular.y = self.w_curr_right[1]
-        msg_right.twist.angular.z = self.w_curr_right[2]
-
-
-        msg_left = QpTarget()
-
-        msg_left.pose.position.x = self.p_curr_left[0]
-        msg_left.pose.position.y = self.p_curr_left[1]
-        msg_left.pose.position.z = self.p_curr_left[2]
-        msg_left.pose.orientation.x = self.q_curr_left[0]
-        msg_left.pose.orientation.y = self.q_curr_left[1]
-        msg_left.pose.orientation.z = self.q_curr_left[2]
-        msg_left.pose.orientation.w = self.q_curr_left[3]
-        msg_left.twist.linear.x = self.v_curr_left[0]
-        msg_left.twist.linear.y = self.v_curr_left[1]
-        msg_left.twist.linear.z = self.v_curr_left[2]
-        msg_left.twist.angular.x = self.w_curr_left[0]
-        msg_left.twist.angular.y = self.w_curr_left[1]
-        msg_left.twist.angular.z = self.w_curr_left[2]
-
-        self.pub_right.publish(msg_right)
-        self.pub_left.publish(msg_left)
-        
-        marker_msg_right = self.create_gripper_marker_array(self.p_curr_right, self.q_curr_right, "right_gripper_target", r=self.stress_right, g=1.0 - self.stress_right, b=0.0)
-        self.pub_marker_right.publish(marker_msg_right)
-        marker_msg_left = self.create_gripper_marker_array(self.p_curr_left, self.q_curr_left, "left_gripper_target", r=self.stress_left, g=1.0 - self.stress_left, b=0.0)
-        self.pub_marker_left.publish(marker_msg_left)
-
-    def move_gripper(self, side: str, action: str):
-        """
-        Sends a JointTrajectory message to open or close the specified gripper.
-        """
-        msg = JointTrajectory()
-        # msg.header.stamp = self.get_clock().now().to_msg()
-        
-        # [!] Replace these strings with the exact names from 'ros2 param get'
-        if side == 'left':
-            msg.joint_names = ['gripper_left_finger_joint']
-        else:
-            msg.joint_names = ['gripper_right_finger_joint']
-
-        point = JointTrajectoryPoint()
-        
-        # Determine the target position
-        target_pos = self.gripper_open_pos if action == 'open' else self.gripper_closed_pos
-        
-        # Apply the position to both fingers
-        point.positions = [float(target_pos)]
-        
-        # Time to reach the target (e.g., 0.5 seconds for a smooth movement)
-        point.time_from_start = Duration(sec=1, nanosec=000000000) 
-        
+    def _command_gripper_fingers(self, side, action):
+        """Publish a low-level finger trajectory; only the grasp module calls this."""
+        if side not in ('left', 'right') or action not in ('open', 'close'):
+            self.get_logger().error(f"Invalid gripper command: {side}/{action}.")
+            return
+        msg, point = JointTrajectory(), JointTrajectoryPoint()
+        msg.joint_names = [self.param(f'grippers.{side}.joint_name')]
+        position_name = 'open_position' if action == 'open' else 'closed_position'
+        point.positions = [float(self.param(f'grippers.{side}.{position_name}'))]
+        duration = float(self.param('grippers.command_duration_s'))
+        point.time_from_start = Duration(sec=int(duration), nanosec=int((duration % 1.0) * 1e9))
         msg.points = [point]
+        (self.pub_gripper_left if side == 'left' else self.pub_gripper_right).publish(msg)
 
-        # Publish to the correct controller
-        if side == 'left':
-            self.pub_gripper_left.publish(msg)
-        else:
-            self.pub_gripper_right.publish(msg)
 
 def main(args=None):
-        rclpy.init(args=args)
-        manager = TargetManager()
-
-        manager.declare_parameter('strategy', 'rviz')
-        selected_strategy = manager.get_parameter('strategy').get_parameter_value().string_value.lower()
-        
-        if selected_strategy == 'joypad':
-            manager.add_strategy(JoypadStrategy())
-        elif selected_strategy == 'keyboard':
-            manager.add_strategy(KeyboardStrategy())
-        elif selected_strategy == 'rviz':
-            manager.add_strategy(RVizStrategy())
-        elif selected_strategy == 'haption_clutch':
-            manager.add_strategy(HaptionStrategyFactory.create_strategy('clutch'))
-        elif selected_strategy == 'haption_direct':
-            manager.add_strategy(HaptionStrategyFactory.create_strategy('direct'))
-        elif selected_strategy == 'haption_joystick':
-            manager.add_strategy(HaptionStrategyFactory.create_strategy('joystick'))
-        else:
-            manager.get_logger().error(f"Strategy '{selected_strategy}' not recognized. Using Keyboards as default.")
-            manager.add_strategy(RVizStrategy())
-
-        manager.get_logger().info(f"Teleoperarion Started with Strategy: {selected_strategy.upper()}")
-        
+    rclpy.init(args=args)
+    manager = TargetManager()
+    selected = str(manager.param('strategy')).lower()
+    strategies = {
+        'joypad': JoypadStrategy,
+        'keyboard': KeyboardStrategy,
+        'rviz': RVizStrategy,
+        'haption_direct': lambda: HaptionStrategyFactory.create_strategy('direct'),
+        'haption_clutch': lambda: HaptionStrategyFactory.create_strategy('clutch'),
+        'haption_joystick': lambda: HaptionStrategyFactory.create_strategy('joystick'),
+    }
+    if selected not in strategies:
+        manager.get_logger().error(f"Unknown strategy '{selected}'. Falling back to RViz.")
+        selected = 'rviz'
+    manager.add_strategy(strategies[selected]())
+    manager.get_logger().info(f'Teleoperation started with strategy: {selected}.')
+    try:
         rclpy.spin(manager)
+    finally:
         manager.destroy_node()
         rclpy.shutdown()
-
-if __name__ == '__main__':
-    main()
