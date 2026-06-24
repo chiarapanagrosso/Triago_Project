@@ -22,7 +22,7 @@ def generate_launch_description():
     ])
 
     return LaunchDescription([
-        DeclareLaunchArgument('strategy', default_value='haption_clutch',
+        DeclareLaunchArgument('strategy', default_value='rviz',
                               description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
         DeclareLaunchArgument('config', default_value=config_default,
                               description='TargetManager ROS parameter YAML file.'),

@@ -12,8 +12,20 @@ Haption is the primary supported device and the default launch profile.
 Build and source the workspace, then start Haption clutch teleoperation:
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms.launch.py
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py
 ```
+
+For the Gazebo grasp simulation, use its dedicated entry point instead:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py
+```
+
+These entry points select their TargetManager configuration automatically:
+`teleop_arms_robot.launch.py` uses `haption.yaml`;
+`teleop_arms_sim.launch.py` uses `grasp_sim.yaml`.  Both retain the exact
+launch arguments and default values of `teleop_arms.launch.py`, including an
+optional `config:=...` override.
 
 The launch also loads `haption_interface/config/virtuose_config.yaml`. Override
 it with `virtuose_config:=/path/to/your.yaml` when needed.
@@ -49,11 +61,21 @@ The shipped files are deliberately small and editable:
 
 | File | Purpose |
 | --- | --- |
-| `config/haption.yaml` | The single Haption configuration: robot endpoints, device calibration, grippers, safety, and joystick tuning. |
+| `config/haption.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers, safety, and joystick tuning. |
+| `config/grasp_sim.yaml` | Standalone simulation TargetManager profile: all normal teleoperation settings plus the Gazebo grasp module and object registry. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
 
-Edit `haption.yaml` for either the real robot or simulation, then pass a
-copy with the launch `config:=...` argument when you need a different setup.
+Pass exactly one TargetManager profile with `config:=...`: use `haption.yaml`
+on hardware and `grasp_sim.yaml` in the Gazebo grasp simulation.  `joypad.yaml`
+is separate only because it configures the `joy_node`, not TargetManager.
+For example:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms.launch.py \
+  strategy:=haption_clutch \
+  config:=$PWD/src/triago_teleop_arms/config/grasp_sim.yaml
+```
+
 The `/**` YAML root intentionally applies the file even if the node is launched
 in a namespace.
 

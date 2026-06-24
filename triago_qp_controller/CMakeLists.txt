@@ -74,6 +74,8 @@ install(TARGETS
 
 install(PROGRAMS
   scripts/visualizer_node.py
+  scripts/base_stabilizer_node.py
+  scripts/base_drift_evaluator.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
