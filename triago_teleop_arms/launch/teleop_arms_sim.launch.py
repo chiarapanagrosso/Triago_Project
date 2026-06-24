@@ -1,0 +1,74 @@
+"""Launch TRIAGo arm teleoperation for the Gazebo grasp simulation."""
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch_ros.actions import Node
+from ament_index_python.packages import get_package_share_directory
+import os
+
+
+def generate_launch_description():
+    share = get_package_share_directory('triago_teleop_arms')
+    haption_interface_share = get_package_share_directory('haption_interface')
+    config_default = os.path.join(share, 'config', 'grasp_sim.yaml')
+    joy_default = os.path.join(share, 'config', 'joypad.yaml')
+    strategy = LaunchConfiguration('strategy')
+    feedback = LaunchConfiguration('feedback')
+    feedback_config = LaunchConfiguration('feedback_config')
+    is_haption = PythonExpression([
+        "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
+    ])
+
+    return LaunchDescription([
+        DeclareLaunchArgument('strategy', default_value='rviz',
+                              description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
+        DeclareLaunchArgument('config', default_value=config_default,
+                              description='TargetManager ROS parameter YAML file.'),
+        DeclareLaunchArgument('joy_config', default_value=joy_default,
+                              description='joy_node ROS parameter YAML file.'),
+        DeclareLaunchArgument('start_haption_server', default_value='true',
+                              description='Start haption_interface with Haption strategies.'),
+        DeclareLaunchArgument(
+            'virtuose_config',
+            default_value=os.path.join(haption_interface_share, 'config', 'virtuose_config.yaml'),
+            description='virtuose_server_node_config ROS parameter YAML file.'),
+        DeclareLaunchArgument('feedback', default_value='none',
+                              description='Haption feedback: none, qp_residual, pose_error, or workspace_boundaries.'),
+        DeclareLaunchArgument(
+            'feedback_config',
+            default_value=os.path.join(
+                get_package_share_directory('haption_force_manager'),
+                'config', 'haption_feedback.yaml'),
+            description='Haption force-manager ROS parameter YAML file.'),
+        Node(
+            package='triago_teleop_arms', executable='target_manager', name='target_manager',
+            output='screen', emulate_tty=True,
+            parameters=[LaunchConfiguration('config'), {'strategy': strategy}],
+        ),
+        Node(
+            package='joy', executable='joy_node', name='joy_node', output='screen',
+            parameters=[LaunchConfiguration('joy_config')],
+            condition=IfCondition(PythonExpression(["'", strategy, "' == 'joypad'"])),
+        ),
+        Node(
+            package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
+            output='screen', emulate_tty=True,
+            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
+            condition=IfCondition(PythonExpression([is_haption, " and '", LaunchConfiguration('start_haption_server'), "' == 'true'"])),
+        ),
+        Node(
+            package='haption_force_manager', executable='haption_force_router',
+            name='haption_force_router', output='screen', emulate_tty=True,
+            parameters=[feedback_config], condition=IfCondition(is_haption),
+        ),
+        Node(
+            package='haption_force_manager', executable='haption_manager_node',
+            name='haption_force_manager', output='screen', emulate_tty=True,
+            parameters=[feedback_config, {'feedback.strategy': feedback}],
+            condition=IfCondition(PythonExpression([
+                is_haption, " and '", feedback, "' != 'none'"
+            ])),
+        ),
+    ])

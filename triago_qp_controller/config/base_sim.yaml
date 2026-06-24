@@ -1,0 +1,22 @@
+/**:
+  ros__parameters:
+    # Shared world-pose reference for stabilization and drift evaluation.
+    odom_topic: /mobile_base_controller/odom
+    target_x: 0.0
+    target_y: 0.0
+    target_yaw: 0.0
+
+base_stabilizer:
+  ros__parameters:
+    cmd_vel_topic: /cmd_vel
+    k_x: 20.0
+    k_y: 20.0
+    k_yaw: 30.0
+    max_linear_speed: 0.5
+    max_angular_speed: 1.5
+
+base_drift_evaluator:
+  ros__parameters:
+    window_seconds: 10.0
+    base_length: 0.54
+    base_width: 0.54

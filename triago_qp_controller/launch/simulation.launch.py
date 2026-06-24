@@ -12,6 +12,7 @@ from launch.actions import (
 )
 from launch.substitutions import LaunchConfiguration
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -44,6 +45,7 @@ def generate_launch_description():
     )
 
     world_name = LaunchConfiguration('world_name')
+    start_base_stabilizer = LaunchConfiguration('start_base_stabilizer')
 
     # 1. Start Gazebo Sim (This includes the PAL tuck_arm node)
     gazebo_sim = IncludeLaunchDescription(
@@ -126,6 +128,15 @@ def generate_launch_description():
         }]
     )
 
+    base_stabilizer = Node(
+        package='triago_qp_controller',
+        executable='base_stabilizer_node.py',
+        name='base_stabilizer',
+        output='screen',
+        parameters=[os.path.join(pkg_share, 'config', 'base_sim.yaml')],
+        condition=IfCondition(start_base_stabilizer),
+    )
+
     # 4. Define custom controller nodes (previously in simulation.launch.py)
     cbf_node = Node(
         package='triago_cbf_constructor',
@@ -198,5 +209,9 @@ def generate_launch_description():
         gazebo_sim,
         load_tsid_controllers,
         handle_tuck_arm_exit,
+        DeclareLaunchArgument(
+            'start_base_stabilizer', default_value='true',
+            description='Run the Gazebo-only base stabilizer.'),
+        base_stabilizer,
         start_simulation_controllers
     ])
