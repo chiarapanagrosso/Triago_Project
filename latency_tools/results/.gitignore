@@ -1,0 +1,4 @@
+# Generated latency artifacts (CSV copies, PDFs, PNGs) live here.
+# Keep the folder in git but ignore its generated contents by default.
+*
+!.gitignore
