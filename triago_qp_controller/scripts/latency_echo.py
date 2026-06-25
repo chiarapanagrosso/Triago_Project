@@ -12,7 +12,7 @@ files needed). After deployment, run it on the robot with:
 It listens for probe pings on ``/latency/ping`` and immediately re-publishes
 them on ``/latency/pong``, preserving the original send timestamp and appending
 the robot-side receive/send timestamps. Paired with the ``latency_probe`` node
-(``ros2 run triago_teleop_arms latency_probe`` inside Docker) it implements the
+(``ros2 run triago_teleop_arms latency_probe.py`` inside Docker) it implements the
 NTP four-timestamp algorithm, yielding BOTH the one-way network+DDS latency and
 the clock offset between the two machines WITHOUT requiring synced clocks.
 

@@ -14,6 +14,9 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
+        # Diagnostic/utility scripts kept out of the main package source.
+        # Installed into lib/<pkg> so `ros2 run triago_teleop_arms <script>.py` works.
+        (os.path.join('lib', package_name), glob('scripts/*.py')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -24,8 +27,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'target_manager = triago_teleop_arms.target_manager:main',
-            'latency_probe = triago_teleop_arms.latency_probe:main'
+            'target_manager = triago_teleop_arms.target_manager:main'
         ],
     },
 )
