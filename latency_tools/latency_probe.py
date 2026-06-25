@@ -116,14 +116,21 @@ class LatencyProbe(Node):
                 t1 = int(part[3:])
             elif part.startswith("t2="):
                 t2 = int(part[3:])
-        if t1 is None or t2 is None:
-            return
-        round_trip = (t3 - t0) - (t2 - t1)
+        if t1 is not None and t2 is not None:
+            # Full NTP mode (latency_echo.py on the robot): remote processing
+            # time (t2 - t1) is removed, and the clock offset is recoverable.
+            round_trip = (t3 - t0) - (t2 - t1)
+            offset = ((t1 - t0) + (t2 - t3)) / 2.0
+            self.offsets.append(offset * NS_TO_MS)
+        else:
+            # Relay mode (e.g. `ros2 run topic_tools relay`): the reply carries
+            # no robot-side stamps. Round-trip is timed entirely on the probe
+            # clock, so it is still clock-offset-free; we just cannot subtract
+            # the (tiny) relay processing time or recover the offset.
+            round_trip = t3 - t0
         one_way = round_trip / 2.0
-        offset = ((t1 - t0) + (t2 - t3)) / 2.0
         self.rtts.append(round_trip * NS_TO_MS)
         self.one_ways.append(one_way * NS_TO_MS)
-        self.offsets.append(offset * NS_TO_MS)
         self.recv += 1
 
     def report_and_exit(self):
@@ -136,13 +143,15 @@ class LatencyProbe(Node):
         loss = self.sent - self.recv
         loss_pct = (loss / self.sent * 100.0) if self.sent else 0.0
         print("\n" + "=" * 64)
-        print("  CROSS-MACHINE LATENCY REPORT (NTP round-trip method)")
+        print("  CROSS-MACHINE LATENCY REPORT (round-trip method)")
         print("=" * 64)
         print(f"  sent={self.sent}  received={self.recv}  "
               f"lost={loss} ({loss_pct:.2f}%)")
         if n == 0:
-            print("  No replies received. Check that latency_echo.py is running")
-            print("  on the robot and that both are on the same ROS_DOMAIN_ID/DDS.")
+            print("  No replies received. Check that the responder is running")
+            print("  on the robot (latency_echo.py OR `ros2 run topic_tools")
+            print("  relay /latency/ping /latency/pong`) and that both machines")
+            print("  share the same ROS_DOMAIN_ID / RMW / DDS config.")
             print("=" * 64)
             return
 
@@ -159,11 +168,16 @@ class LatencyProbe(Node):
         block("ONE-WAY latency", self.one_ways,
               "  <- delay from publish on one machine to receive on the other")
         block("ROUND-TRIP delay", self.rtts)
-        off_mean = statistics.mean(self.offsets)
-        off_med = pct(sorted(self.offsets), 50)
-        print(f"\n  CLOCK OFFSET (robot clock - probe clock)")
-        print(f"    mean={off_mean:.3f} ms  median={off_med:.3f} ms")
-        print(f"    -> 'ros2 topic delay' on stamped topics is biased by ~this.")
+        if self.offsets:
+            off_mean = statistics.mean(self.offsets)
+            off_med = pct(sorted(self.offsets), 50)
+            print(f"\n  CLOCK OFFSET (robot clock - probe clock)")
+            print(f"    mean={off_mean:.3f} ms  median={off_med:.3f} ms")
+            print(f"    -> 'ros2 topic delay' on stamped topics is biased by ~this.")
+        else:
+            print(f"\n  CLOCK OFFSET: not available in relay mode")
+            print(f"    (round-trip is still offset-free; one-way assumes a")
+            print(f"     symmetric path. Use latency_echo.py to also get offset.)")
         print("=" * 64 + "\n")
 
 
