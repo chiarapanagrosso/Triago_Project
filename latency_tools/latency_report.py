@@ -2,7 +2,7 @@
 """Generate a readable latency report from latency_probe CSV output.
 
 The probe writes per-ping samples with:
-    ros2 run triago_teleop_arms latency_probe --count 2000 --csv run.csv
+    ros2 run triago_teleop_arms latency_probe.py --count 2000 --csv run.csv
 
 Then turn that into a full report:
     python3 latency_tools/latency_report.py run.csv --loop-hz 100

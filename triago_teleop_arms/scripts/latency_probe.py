@@ -5,9 +5,9 @@ This node is part of the ``triago_teleop_arms`` package so it is built and
 deployed to the Docker container by the normal build flow (no loose files
 needed). After deployment, run it in Docker with:
 
-    ros2 run triago_teleop_arms latency_probe --rate 100 --count 1000
+    ros2 run triago_teleop_arms latency_probe.py --rate 100 --count 1000
     # mirror the control topics' QoS / size to be representative:
-    ros2 run triago_teleop_arms latency_probe --rate 100 \
+    ros2 run triago_teleop_arms latency_probe.py --rate 100 \
         --reliability reliable --payload-bytes 400
 
 The robot side must run a responder, either:
