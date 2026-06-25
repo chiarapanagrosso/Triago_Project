@@ -250,32 +250,6 @@ def make_plots(data, prefix):
     return made
 
 
-METHODOLOGY = (
-    "METHODOLOGY - round-trip (NTP four-timestamp) method\n"
-    "\n"
-    "A probe node (Docker) sends timestamped 'ping' messages to a responder\n"
-    "node (robot), which echoes them straight back as 'pong'. Four timestamps\n"
-    "are captured per message:\n"
-    "    t0 = ping sent      (Docker clock)\n"
-    "    t1 = ping received  (robot clock)\n"
-    "    t2 = pong sent      (robot clock)\n"
-    "    t3 = pong received  (Docker clock)\n"
-    "\n"
-    "From these:\n"
-    "    round_trip   = (t3 - t0) - (t2 - t1)     # robot processing removed\n"
-    "    one_way      ~= round_trip / 2           # assumes a symmetric path\n"
-    "    clock_offset = ((t1 - t0) + (t2 - t3))/2 # robot clock - Docker clock\n"
-    "\n"
-    "Because every quantity is derived from a SINGLE machine's clock, the\n"
-    "measurement needs NO prior clock synchronisation between the two\n"
-    "computers. 'one_way' is the publish->receive delay across the network +\n"
-    "DDS; 'jitter' (std-dev) is its variability, which matters most for control\n"
-    "stability. The clock_offset is exactly the bias that would corrupt a\n"
-    "one-way 'ros2 topic delay' reading on a timestamped topic.\n"
-    "(In relay mode the offset is unavailable, but round-trip stays valid.)"
-)
-
-
 # Presentation-ready methodology as a structured document. Each block is a
 # (kind, payload) tuple rendered by FlowDoc with proper typography (styled
 # headings, wrapped paragraphs, bullet lists, formula blocks and real tables).
@@ -626,45 +600,41 @@ def make_pdf(data, loop_hz, path, label, methodology=False):
     offs = [o for o in data["offset"] if o is not None]
     loss = loss_stats(data["seq"])
 
-    def stat_line(name, s):
-        return (f"  {name:<18} min={s['min']:7.3f}  mean={s['mean']:7.3f}  "
-                f"med={s['median']:7.3f}  p95={s['p95']:7.3f}  "
-                f"p99={s['p99']:7.3f}  max={s['max']:7.3f}  "
-                f"jit={s['jitter']:6.3f}")
+    def fmt3(x):
+        return f"{x:.3f}"
 
-    summary = ["SUMMARY (milliseconds)",
-               "",
-               stat_line("one-way", ow),
-               stat_line("round-trip", rtt)]
+    def stat_row(name, s):
+        return [name, fmt3(s["min"]), fmt3(s["mean"]), fmt3(s["median"]),
+                fmt3(s["p95"]), fmt3(s["p99"]), fmt3(s["max"]), fmt3(s["jitter"])]
+
+    headers = ["metric", "min", "mean", "median", "p95", "p99", "max", "jitter"]
+    widths = [0.22, 0.111, 0.111, 0.111, 0.111, 0.111, 0.111, 0.112]
+    rows = [stat_row("one-way", ow), stat_row("round-trip", rtt)]
     if offs:
-        summary.append(stat_line("clock offset", summarize(offs)))
-    else:
-        summary.append("  clock offset       not available (relay mode)")
-    summary.append("")
-    summary.append(f"  samples received   {ow['n']}")
-    if loss:
-        summary.append(f"  packet loss        {loss['lost']}/{loss['expected']} "
-                       f"({loss['loss_pct']:.2f}%)")
-    summary.append("")
-    summary.append("VERDICT")
-    summary.append("")
+        rows.append(stat_row("clock offset", summarize(offs)))
+
+    blocks = [
+        ("title", "Cross-machine latency report"),
+        ("subtitle", f"source: {label}"),
+        ("h2", "Summary (milliseconds)"),
+        ("table", headers, rows, widths),
+    ]
+    loss_txt = (f", packet loss {loss['lost']}/{loss['expected']} "
+                f"({loss['loss_pct']:.2f}%)" if loss else "")
+    blocks.append(("p", f"Samples received: {ow['n']}{loss_txt}."))
+    if not offs:
+        blocks.append(("p", "Clock offset: not available (relay mode)."))
+    blocks.append(("h2", "Verdict"))
     for ln in verdict(ow, loss, loop_hz):
-        summary.append(f"  {ln}")
+        blocks.append(("bullet", ln))
 
     with PdfPages(path) as pdf:
         if methodology:
             _methodology_pages(pdf, plt)
-        # --- Page 1: title, methodology, summary, verdict (text only) ---
-        fig = plt.figure(figsize=(8.27, 11.69))  # A4 portrait
-        fig.text(0.06, 0.965, "Cross-machine latency report",
-                 fontsize=18, weight="bold")
-        fig.text(0.06, 0.945, f"source: {label}", fontsize=9, color="#555555")
-        fig.text(0.06, 0.90, METHODOLOGY, fontsize=8.5, family="monospace",
-                 va="top")
-        fig.text(0.06, 0.40, "\n".join(summary), fontsize=9,
-                 family="monospace", va="top")
-        pdf.savefig(fig)
-        plt.close(fig)
+        # --- Page 1: styled summary + verdict ---
+        doc = FlowDoc(pdf, plt)
+        doc.render(blocks)
+        doc.close()
 
         # --- Page 2: plots ---
         fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))  # A4 landscape
@@ -731,57 +701,58 @@ def make_pdf_compare(da, la, db, lb, loop_hz, path, methodology=False):
     owa, owb = summarize(da["one_way"]), summarize(db["one_way"])
     lossa, lossb = loss_stats(da["seq"]), loss_stats(db["seq"])
 
-    def cmp_line(metric):
-        a, b = owa[metric], owb[metric]
-        ratio = (b / a) if a else float("inf")
-        return f"  {metric:<10}{a:>14.3f}{b:>14.3f}{ratio:>12.2f}x"
-
-    lines = ["COMPARISON SUMMARY (one-way latency, milliseconds)",
-             "",
-             f"  {'metric':<10}{la[:14]:>14}{lb[:14]:>14}{'B/A':>12}",
-             "  " + "-" * 48]
-    for m in ("min", "mean", "median", "p95", "p99", "max", "jitter"):
-        lines.append(cmp_line(m))
-    lines.append("")
-    la_loss = f"{lossa['loss_pct']:.2f}%" if lossa else "n/a"
-    lb_loss = f"{lossb['loss_pct']:.2f}%" if lossb else "n/a"
-    lines.append(f"  packet loss   A={la_loss}   B={lb_loss}")
-    lines.append("")
-    # Plain-language interpretation of the difference.
-    lines.append("INTERPRETATION")
-    lines.append("")
+    period = 1000.0 / loop_hz
     mean_x = (owb["mean"] / owa["mean"]) if owa["mean"] else float("inf")
     jit_x = (owb["jitter"] / owa["jitter"]) if owa["jitter"] else float("inf")
-    period = 1000.0 / loop_hz
-    lines.append(f"  Typical (mean) latency changed {mean_x:.1f}x: "
-                 f"{owa['mean']:.3f} -> {owb['mean']:.3f} ms.")
-    lines.append(f"  Jitter (variability) changed {jit_x:.1f}x: "
-                 f"{owa['jitter']:.3f} -> {owb['jitter']:.3f} ms.")
-    lines.append(f"  Worst-case latency: {owa['max']:.3f} -> {owb['max']:.3f} ms "
-                 f"(= {owb['max']/period:.1f} control periods at {loop_hz:.0f} Hz).")
+
+    def fmt3(x):
+        return f"{x:.3f}"
+
+    def cmp_row(metric):
+        a, b = owa[metric], owb[metric]
+        ratio = (b / a) if a else float("inf")
+        return [metric, fmt3(a), fmt3(b), f"{ratio:.2f}x"]
+
+    headers = ["metric", la[:16], lb[:16], "B/A"]
+    widths = [0.28, 0.24, 0.24, 0.24]
+    rows = [cmp_row(m) for m in
+            ("min", "mean", "median", "p95", "p99", "max", "jitter")]
+
+    la_loss = f"{lossa['loss_pct']:.2f}%" if lossa else "n/a"
+    lb_loss = f"{lossb['loss_pct']:.2f}%" if lossb else "n/a"
+
+    blocks = [
+        ("title", "Latency comparison report"),
+        ("subtitle", f"A = {la}    B = {lb}"),
+        ("h2", "Summary (one-way latency, ms)"),
+        ("table", headers, rows, widths),
+        ("p", f"Packet loss - A: {la_loss}, B: {lb_loss}."),
+        ("h2", "Interpretation"),
+        ("bullet", f"Typical (mean) latency changed {mean_x:.1f}x: "
+                   f"{owa['mean']:.3f} -> {owb['mean']:.3f} ms."),
+        ("bullet", f"Jitter (variability) changed {jit_x:.1f}x: "
+                   f"{owa['jitter']:.3f} -> {owb['jitter']:.3f} ms."),
+        ("bullet", f"Worst-case latency: {owa['max']:.3f} -> {owb['max']:.3f} ms "
+                   f"(= {owb['max']/period:.1f} control periods at "
+                   f"{loop_hz:.0f} Hz)."),
+    ]
     if owb["max"] > period:
-        lines.append("  -> Run B has spikes exceeding one control period. The")
-        lines.append("     average is fine; the TAIL (max/jitter) is the concern.")
-        lines.append("     Likely CPU/scheduling contention under load, not the")
-        lines.append("     raw network. Inspect the time-series for periodicity.")
+        blocks.append(("bullet",
+            "Run B has spikes exceeding one control period; the average is "
+            "fine but the tail (max/jitter) is the concern - likely "
+            "CPU/scheduling contention under load, not the raw network. "
+            "Inspect the time-series for periodicity."))
     else:
-        lines.append("  -> Both runs stay within one control period; healthy.")
+        blocks.append(("bullet",
+            "Both runs stay within one control period; healthy."))
 
     with PdfPages(path) as pdf:
         if methodology:
             _methodology_pages(pdf, plt)
-        # Page 1: methodology + comparison table + interpretation.
-        fig = plt.figure(figsize=(8.27, 11.69))
-        fig.text(0.06, 0.965, "Latency comparison report",
-                 fontsize=18, weight="bold")
-        fig.text(0.06, 0.945, f"A = {la}    B = {lb}", fontsize=9,
-                 color="#555555")
-        fig.text(0.06, 0.90, METHODOLOGY, fontsize=8.5, family="monospace",
-                 va="top")
-        fig.text(0.06, 0.42, "\n".join(lines), fontsize=9, family="monospace",
-                 va="top")
-        pdf.savefig(fig)
-        plt.close(fig)
+        # Page 1: styled comparison table + interpretation.
+        doc = FlowDoc(pdf, plt)
+        doc.render(blocks)
+        doc.close()
 
         # Page 2: overlaid plots.
         fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))
