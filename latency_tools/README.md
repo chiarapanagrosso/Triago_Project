@@ -107,6 +107,30 @@ CLOCK OFFSET (robot clock - probe clock)
 > Match `--reliability` and `--payload-bytes` to the real topics, and use the
 > same `--rate` as the control loop (100 Hz), so the numbers are representative.
 
+### Step 3 - generate a full report (stats, histogram, verdict, plots)
+
+Have the probe dump per-ping samples, then turn them into a report:
+
+```bash
+# in docker: record raw samples
+ros2 run triago_teleop_arms latency_probe --count 2000 --csv run.csv
+
+# anywhere with python3: build the report
+python3 latency_tools/latency_report.py run.csv --loop-hz 100
+python3 latency_tools/latency_report.py run.csv --loop-hz 100 --out report.md --plots
+```
+
+`latency_report.py` prints summary stats (min/mean/median/p95/p99/p99.9/max/
+jitter) for one-way, round-trip and clock offset, an ASCII histogram, a
+packet-loss count, and a **control-loop verdict** that compares the worst-case
+latency/jitter to one control period (`--loop-hz`). With `--out` it writes a
+Markdown report; with `--plots` it writes histogram / time-series / CDF PNGs
+(needs matplotlib). To A/B two QoS settings:
+
+```bash
+python3 latency_tools/latency_report.py reliable.csv --compare best_effort.csv --loop-hz 100
+```
+
 ---
 
 ## Method B — Header timestamps on the real topics (needs synced clocks)
@@ -175,6 +199,7 @@ topics.
 | responder | `triago_qp_controller/scripts/latency_echo.py` (robot) | `ros2 run triago_qp_controller latency_echo.py` |
 | probe | `triago_teleop_arms` console entry point (docker) | `ros2 run triago_teleop_arms latency_probe` |
 | diagnostics | `latency_tools/check_network.sh` (no build) | `./latency_tools/check_network.sh <peer_ip>` |
+| report generator | `latency_tools/latency_report.py` (no build) | `python3 latency_tools/latency_report.py run.csv --loop-hz 100` |
 
 No-deploy alternative to the responder: `ros2 run topic_tools relay
 /latency/ping /latency/pong`.
