@@ -1,12 +1,54 @@
 """Launch TRIAGo arm teleoperation for the Gazebo grasp simulation."""
 
+import os
+import subprocess
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
-from ament_index_python.packages import get_package_share_directory
-import os
+
+
+HAPTION_STRATEGIES = {'haption_direct', 'haption_clutch', 'haption_joystick'}
+HAPTION_NODE_NAMES = {'/virtuose_server', '/virtuose_server_node_config'}
+HAPTION_TOPICS = {'/virtuose/pose', '/virtuose/velocity', '/virtuose/deadman'}
+
+
+def _ros2_list(kind):
+    try:
+        result = subprocess.run(
+            ['ros2', kind, 'list'],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return set()
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def _haption_server_running():
+    return bool(HAPTION_NODE_NAMES & _ros2_list('node') or HAPTION_TOPICS & _ros2_list('topic'))
+
+
+def _maybe_start_haption_server(context, *args, **kwargs):
+    strategy = context.perform_substitution(LaunchConfiguration('strategy'))
+    if strategy not in HAPTION_STRATEGIES:
+        return []
+
+    if _haption_server_running():
+        return [LogInfo(msg='Haption server already running; reusing existing /virtuose interface.')]
+
+    return [
+        Node(
+            package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
+            output='screen', emulate_tty=True,
+            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
+        )
+    ]
 
 
 def generate_launch_description():
@@ -28,8 +70,6 @@ def generate_launch_description():
                               description='TargetManager ROS parameter YAML file.'),
         DeclareLaunchArgument('joy_config', default_value=joy_default,
                               description='joy_node ROS parameter YAML file.'),
-        DeclareLaunchArgument('start_haption_server', default_value='true',
-                              description='Start haption_interface with Haption strategies.'),
         DeclareLaunchArgument(
             'virtuose_config',
             default_value=os.path.join(haption_interface_share, 'config', 'virtuose_config.yaml'),
@@ -52,12 +92,7 @@ def generate_launch_description():
             parameters=[LaunchConfiguration('joy_config')],
             condition=IfCondition(PythonExpression(["'", strategy, "' == 'joypad'"])),
         ),
-        Node(
-            package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
-            output='screen', emulate_tty=True,
-            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
-            condition=IfCondition(PythonExpression([is_haption, " and '", LaunchConfiguration('start_haption_server'), "' == 'true'"])),
-        ),
+        OpaqueFunction(function=_maybe_start_haption_server),
         Node(
             package='haption_force_manager', executable='haption_force_router',
             name='haption_force_router', output='screen', emulate_tty=True,

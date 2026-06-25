@@ -38,11 +38,9 @@ ros2 launch triago_teleop_arms teleop_arms.launch.py strategy:=haption_clutch
 ros2 launch triago_teleop_arms teleop_arms.launch.py strategy:=haption_joystick
 ```
 
-If a Haption server is already running, do not start a second server:
-
-```bash
-ros2 launch triago_teleop_arms teleop_arms.launch.py start_haption_server:=false
-```
+The Haption server is started automatically when `strategy` is one of
+`haption_direct`, `haption_clutch`, or `haption_joystick`. It is not exposed as
+a separate launch argument.
 
 Other inputs remain available:
 
