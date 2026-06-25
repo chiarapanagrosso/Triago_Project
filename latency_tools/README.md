@@ -1,9 +1,17 @@
 # Cross-machine latency analysis (QP controller <-> arm teleop)
 
 Tools to measure and diagnose the delay between the **real robot** (running the
-QP controller via `simulation.launch` / `robot.launch.py`) and the **Docker
-container** (running `teleop_arms_robot.launch.py`), which share the same DDS /
-`ROS_DOMAIN_ID`.
+QP controller) and the **Docker container** (running
+`teleop_arms_robot.launch.py`), which share the same DDS / `ROS_DOMAIN_ID`.
+
+> **Deployment note:** the measurement nodes live *inside the packages that get
+> built and deployed*, not as loose scripts (loose scripts never reach the
+> robot). So they ship with your normal `colcon build` + deploy:
+> - robot responder  -> `triago_qp_controller` (C++ pkg, installs the script)
+> - docker probe      -> `triago_teleop_arms`   (console entry point)
+>
+> This folder keeps only the docs and the pure-shell diagnostics
+> (`check_network.sh`), which need no build.
 
 ## The pipeline being measured
 
@@ -18,60 +26,74 @@ container** (running `teleop_arms_robot.launch.py`), which share the same DDS /
    REAL ROBOT (qp_controller targetLeft/RightCallback)
 ```
 
-So the teleop control loop crosses the network **twice**:
-`ee_real` (robot -> docker) and `target_state/*` (docker -> robot).
+The teleop control loop crosses the network **twice**: `ee_real`
+(robot -> docker) and `target_state/*` (docker -> robot).
 
 ## The core problem: you are comparing two clocks
 
-A one-way delay measured as `receive_time(machineB) - publish_time(machineA)`
-is only correct if both machines agree on the time. A 5 ms clock offset makes
-every one-way number wrong by 5 ms (it can even go negative). There are two
-ways to deal with this, and this folder supports both.
+A one-way delay measured as `receive_time(B) - publish_time(A)` is only correct
+if both machines agree on the time. A 5 ms clock offset makes every one-way
+number wrong by 5 ms (it can even go negative).
 
 | Method | Needs clock sync? | What it gives |
 |--------|-------------------|----------------|
-| **A. Round-trip (NTP)** — `latency_echo.py` + `latency_probe.py` | **No** | one-way latency, round-trip, jitter, loss, **and** the clock offset |
-| **B. Header timestamp** — `ros2 topic delay` / `check_network.sh` | **Yes** | direct one-way delay on the real topics |
+| **A. Round-trip** — `latency_probe` + responder | **No** | one-way latency, round-trip, jitter, loss, (and clock offset in echo mode) |
+| **B. Header timestamp** — `ros2 topic delay` | **Yes** | direct one-way delay on the real topics |
 
-Recommended: run **Method A first**. It is the reliable ground truth and it
-also tells you the clock offset, which then tells you how much to trust
-Method B.
+Run **Method A first**: it is the reliable ground truth and (in echo mode) also
+reports the clock offset, which tells you how much to trust Method B.
 
 ---
 
-## Method A — Round-trip, no clock sync needed (recommended)
+## Method A — Round-trip (recommended, no clock sync needed)
 
-Uses the IEEE-1588 / NTP four-timestamp trick so each derived quantity uses a
-single clock as reference:
+Four-timestamp (NTP) scheme; each derived value uses a single clock as
+reference:
 
 ```
-t0 = probe send   (probe/docker clock)
+t0 = probe send   (docker clock)
 t1 = robot recv   (robot clock)
 t2 = robot send   (robot clock)
-t3 = probe recv   (probe/docker clock)
+t3 = probe recv   (docker clock)
 
 round_trip  = (t3 - t0) - (t2 - t1)        # remote processing removed
 one_way     ~= round_trip / 2              # assumes symmetric path
 clock_offset = ((t1 - t0) + (t2 - t3)) / 2 # robot clock - probe clock
 ```
 
-### 1. On the REAL ROBOT (same shell env as the QP controller):
+### Step 1 - start a responder ON THE ROBOT
+
+**Option A1 - deployed echo node (recommended, also gives clock offset).**
+After building/deploying `triago_qp_controller`:
 
 ```bash
-python3 latency_tools/latency_echo.py
-# To characterise the control topics, mirror their QoS:
-python3 latency_tools/latency_echo.py --reliability reliable --depth 10
+ros2 run triago_qp_controller latency_echo.py
+# mirror the control topics' QoS:
+ros2 run triago_qp_controller latency_echo.py --reliability reliable --depth 10
 ```
 
-### 2. Inside the DOCKER container:
+**Option A2 - no-build fallback (`topic_tools relay`).** Needs no file on the
+robot at all; `topic_tools` ships with ROS 2 desktop:
 
 ```bash
-python3 latency_tools/latency_probe.py --rate 100 --count 1000
-# Mirror QoS + message size of QpState/QpTarget (~300-450 B):
-python3 latency_tools/latency_probe.py --rate 100 --reliability reliable --payload-bytes 400
+ros2 run topic_tools relay /latency/ping /latency/pong
 ```
 
-The probe prints a report like:
+The relay forwards the message, so the round-trip is timed entirely on the
+**docker clock** -> still **clock-offset-free**. You only lose the (tiny) relay
+processing subtraction and the clock-offset readout.
+
+### Step 2 - run the probe INSIDE DOCKER
+
+After building/deploying `triago_teleop_arms`:
+
+```bash
+ros2 run triago_teleop_arms latency_probe --rate 100 --count 1000
+# mirror QoS + message size of QpState/QpTarget (~300-450 B):
+ros2 run triago_teleop_arms latency_probe --rate 100 --reliability reliable --payload-bytes 400
+```
+
+The probe auto-detects echo vs relay mode and prints:
 
 ```
 ONE-WAY latency
@@ -79,41 +101,34 @@ ONE-WAY latency
   p95=1.40  p99=2.10  max=5.6  ms
   jitter (std)=0.32 ms
 CLOCK OFFSET (robot clock - probe clock)
-  mean=4.812 ms  median=4.800 ms
+  mean=4.812 ms  median=4.800 ms       # echo mode only; "not available" with relay
 ```
 
-> Match `--reliability` and `--payload-bytes` to the real topics so the numbers
-> are representative. Run at the same `--rate` as the control loop (100 Hz).
+> Match `--reliability` and `--payload-bytes` to the real topics, and use the
+> same `--rate` as the control loop (100 Hz), so the numbers are representative.
 
 ---
 
 ## Method B — Header timestamps on the real topics (needs synced clocks)
 
-Both real topics now carry a stamped header:
+Both real topics carry a stamped header:
 - `/qp_debug/ee_real` — stamped by the QP controller (already in the code).
-- `/qp/target_state/{left,right}` — stamped by `target_manager` **after the
-  patch in this change** (previously the header was left empty, so
-  `ros2 topic delay` could not work on this direction). **Rebuild
-  `triago_teleop_arms` for the patch to take effect.**
+- `/qp/target_state/{left,right}` — stamped by `target_manager` after the patch
+  in this change (previously the header was empty, so `ros2 topic delay` could
+  not work on this direction). **Rebuild `triago_teleop_arms`** for it to apply.
 
-Then, with clocks synced (see below):
+With clocks synced:
 
 ```bash
-# robot -> docker  (run inside docker)
-ros2 topic delay /qp_debug/ee_real
-
-# docker -> robot  (run on the robot)
-ros2 topic delay /qp/target_state/right
+ros2 topic delay /qp_debug/ee_real       # robot -> docker  (run in docker)
+ros2 topic delay /qp/target_state/right  # docker -> robot  (run on the robot)
 ros2 topic delay /qp/target_state/left
 ```
 
 ### Synchronising the clocks
-
-- The Docker container shares the **host kernel clock**, so sync the *host*,
-  not the container.
-- `chrony` (point both machines at the same source) gets ~1 ms on a LAN.
-- `linuxptp` (PTP, IEEE-1588) gets sub-millisecond if NICs support hardware
-  timestamping — appropriate for a tight control loop.
+- The Docker container shares the **host kernel clock**, so sync the *host*.
+- `chrony` (same source on both) gets ~1 ms on a LAN; `linuxptp` (PTP) gets
+  sub-ms with NIC hardware timestamping.
 - Verify with `chronyc tracking`; compare its offset to the offset reported by
   Method A.
 
@@ -121,56 +136,45 @@ ros2 topic delay /qp/target_state/left
 
 ## One-shot diagnostics: `check_network.sh`
 
-Run on **both** machines and compare:
+Pure shell (no build). Run on **both** machines and compare:
 
 ```bash
-# inside docker, PEER_IP = robot IP
-./latency_tools/check_network.sh 192.168.x.x 5
-# on the robot, PEER_IP = docker-host IP
-./latency_tools/check_network.sh 192.168.y.y 5
+./latency_tools/check_network.sh <PEER_IP> 5   # PEER_IP = the other machine
 ```
 
-It reports, in order:
-1. **Environment** — `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`, `ROS_LOCALHOST_ONLY`,
-   `CYCLONEDDS_URI` (must match across machines).
-2. **Clock sync** — chrony/ntp offset (the bias of Method B).
-3. **Reachability** — `ping` RTT + jitter, route/interface to the peer.
-4. **DDS discovery / multicast** — participant list + how to test multicast.
-5. **Topic rate** — `ros2 topic hz` on the three control topics.
-6. **Bandwidth** — `ros2 topic bw`.
-7. **One-way delay** — `ros2 topic delay` (Method B).
-8. **QoS profiles** — `ros2 topic info --verbose` to catch mismatches.
+Reports: environment (`ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`,
+`ROS_LOCALHOST_ONLY`, `CYCLONEDDS_URI`), clock sync, ping RTT/jitter, DDS
+discovery/multicast, `ros2 topic hz/bw/delay`, and QoS on the three control
+topics.
 
 ---
 
-## What to check, and likely culprits in this setup
+## What to check, and likely culprits
 
-- **Clock offset first.** Establish it with Method A before trusting any
-  `ros2 topic delay` reading.
-- **`ros2 topic hz` on both ends.** If the robot publishes `ee_real` at 100 Hz
-  but docker sees 70 Hz with high jitter, you have drops/buffering, not just
-  latency.
-- **Docker networking.** If the container is **not** on `--network host`, DDS
-  goes through a NAT/bridge that adds latency and frequently breaks multicast
-  discovery. Host networking is strongly recommended for real-time teleop.
-- **QoS choice.** Both control topics currently use the **default RELIABLE,
-  KEEP_LAST depth 10** profile. Under packet loss, RELIABLE retransmits and can
-  cause head-of-line blocking / latency spikes. For a high-rate streaming
-  control signal where only the latest sample matters, consider **BEST_EFFORT,
-  depth 1**. Use Method A with both settings to compare.
-- **Multicast.** Confirm `ros2 multicast send` / `ros2 multicast receive` work
-  across the two machines; if not, configure CycloneDDS `Peers` for unicast
-  discovery.
-- **Loop rates.** QP loop = 10 ms (100 Hz), teleop = 100 Hz. End-to-end
-  command age also includes up to one loop period on each side on top of the
-  network latency.
-- **Socket buffers (CycloneDDS).** For bursty/high-rate data, set
-  `CYCLONEDDS_URI` to an XML that enlarges the receive socket buffer.
+- **Clock offset first** (Method A, echo mode) before trusting `ros2 topic delay`.
+- **`ros2 topic hz` on both ends:** publisher 100 Hz but subscriber lower/jittery
+  = drops/buffering, not just latency.
+- **Docker networking:** if the container is **not** on `--network host`, DDS
+  traverses a NAT/bridge that adds latency and often breaks multicast discovery.
+  Host networking is strongly recommended for real-time teleop.
+- **QoS:** both control topics use the default **RELIABLE, KEEP_LAST depth 10**.
+  Under loss, RELIABLE retransmits and can cause latency spikes; for a high-rate
+  streaming command where only the latest sample matters, try **BEST_EFFORT,
+  depth 1** and compare with Method A.
+- **Multicast:** confirm `ros2 multicast send` / `receive` across machines; if
+  it fails, set CycloneDDS `Peers` for unicast discovery.
+- **Loop rates:** QP loop = 10 ms, teleop = 100 Hz; end-to-end command age also
+  includes up to one loop period per side on top of network latency.
+- **Socket buffers:** for bursty/high-rate data, set `CYCLONEDDS_URI` to an XML
+  enlarging the receive socket buffer.
 
-## Files
+## Files / where each node lives
 
-| File | Runs on | Purpose |
-|------|---------|---------|
-| `latency_echo.py`  | robot  | echoes pings back (Method A) |
-| `latency_probe.py` | docker | sends pings, prints one-way/RTT/offset (Method A) |
-| `check_network.sh` | both   | environment + clock + network + topic diagnostics |
+| Node | Package (deploys to) | How to run |
+|------|----------------------|------------|
+| responder | `triago_qp_controller/scripts/latency_echo.py` (robot) | `ros2 run triago_qp_controller latency_echo.py` |
+| probe | `triago_teleop_arms` console entry point (docker) | `ros2 run triago_teleop_arms latency_probe` |
+| diagnostics | `latency_tools/check_network.sh` (no build) | `./latency_tools/check_network.sh <peer_ip>` |
+
+No-deploy alternative to the responder: `ros2 run topic_tools relay
+/latency/ping /latency/pong`.
