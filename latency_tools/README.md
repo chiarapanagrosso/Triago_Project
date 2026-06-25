@@ -55,23 +55,54 @@ one_way     ~= round_trip / 2              # assumes symmetric path
 clock_offset = ((t1 - t0) + (t2 - t3)) / 2 # robot clock - probe clock
 ```
 
-### 1. On the REAL ROBOT (same shell env as the QP controller):
+There are two ways to provide the robot-side responder. **Pick A1 if you cannot
+copy new files onto the robot** (recommended for deployed robots); pick A2 if
+you also want the clock offset.
+
+### A1. No-deploy responder: `topic_tools relay` (nothing to install/copy)
+
+`topic_tools` ships with every ROS 2 desktop install, so this needs **no file
+on the robot** — just a shell:
 
 ```bash
+# ON THE ROBOT (no custom script needed):
+ros2 run topic_tools relay /latency/ping /latency/pong
+```
+
+```bash
+# INSIDE DOCKER:
+python3 latency_tools/latency_probe.py --rate 100 --count 1000
+```
+
+The relay simply forwards the message, so the round-trip is timed entirely on
+the **Docker clock** -> it is still **clock-offset-free**. You get one-way
+latency, round-trip, jitter and packet loss. The only things you lose vs A2 are
+the (tiny) relay processing subtraction and the clock-offset readout.
+
+> If `topic_tools` is missing on the robot, install with
+> `sudo apt install ros-$ROS_DISTRO-topic-tools`, or use A2.
+
+### A2. Full responder: `latency_echo.py` (also reports clock offset)
+
+Use this only if you can run the script on the robot (e.g. include it in your
+deployment, or copy it once with `scp`/`docker cp`). It additionally removes
+the remote processing time and recovers the clock offset.
+
+```bash
+# ON THE ROBOT (same shell env as the QP controller):
 python3 latency_tools/latency_echo.py
 # To characterise the control topics, mirror their QoS:
 python3 latency_tools/latency_echo.py --reliability reliable --depth 10
 ```
 
-### 2. Inside the DOCKER container:
-
 ```bash
+# INSIDE DOCKER:
 python3 latency_tools/latency_probe.py --rate 100 --count 1000
 # Mirror QoS + message size of QpState/QpTarget (~300-450 B):
 python3 latency_tools/latency_probe.py --rate 100 --reliability reliable --payload-bytes 400
 ```
 
-The probe prints a report like:
+The probe auto-detects which responder is in use and prints a report:
 
 ```
 ONE-WAY latency
@@ -79,7 +110,7 @@ ONE-WAY latency
   p95=1.40  p99=2.10  max=5.6  ms
   jitter (std)=0.32 ms
 CLOCK OFFSET (robot clock - probe clock)
-  mean=4.812 ms  median=4.800 ms
+  mean=4.812 ms  median=4.800 ms       # (A2 only; "not available" in A1/relay)
 ```
 
 > Match `--reliability` and `--payload-bytes` to the real topics so the numbers
@@ -171,6 +202,10 @@ It reports, in order:
 
 | File | Runs on | Purpose |
 |------|---------|---------|
-| `latency_echo.py`  | robot  | echoes pings back (Method A) |
-| `latency_probe.py` | docker | sends pings, prints one-way/RTT/offset (Method A) |
+| `latency_echo.py`  | robot  | full responder (A2): echoes pings, enables clock-offset readout. Needs the file on the robot. |
+| `latency_probe.py` | docker | sends pings, prints one-way/RTT/jitter/loss (and offset in A2) |
 | `check_network.sh` | both   | environment + clock + network + topic diagnostics |
+
+> **No-deploy tip:** if you can't put files on the robot, you don't need
+> `latency_echo.py` at all — use `ros2 run topic_tools relay /latency/ping
+> /latency/pong` on the robot (method A1) and only `latency_probe.py` in docker.
