@@ -15,8 +15,8 @@ What it produces (no third-party deps required):
   * a control-loop verdict: how the worst-case latency/jitter compares to one
     control period (--loop-hz), which is what actually matters for teleop,
   * a Markdown file (--out report.md) you can commit or share,
-  * optional PNG plots (histogram, time-series, CDF) if matplotlib is present
-    (--plots).
+  * a PDF report with embedded plots + a methodology section (--pdf report.pdf),
+  * optional standalone PNG plots if matplotlib is present (--plots).
 
 Compare two runs (e.g. BEST_EFFORT vs RELIABLE):
     python3 latency_tools/latency_report.py reliable.csv --compare best_effort.csv
@@ -244,14 +244,147 @@ def make_plots(data, prefix):
     return made
 
 
+METHODOLOGY = (
+    "METHODOLOGY - round-trip (NTP four-timestamp) method\n"
+    "\n"
+    "A probe node (Docker) sends timestamped 'ping' messages to a responder\n"
+    "node (robot), which echoes them straight back as 'pong'. Four timestamps\n"
+    "are captured per message:\n"
+    "    t0 = ping sent      (Docker clock)\n"
+    "    t1 = ping received  (robot clock)\n"
+    "    t2 = pong sent      (robot clock)\n"
+    "    t3 = pong received  (Docker clock)\n"
+    "\n"
+    "From these:\n"
+    "    round_trip   = (t3 - t0) - (t2 - t1)     # robot processing removed\n"
+    "    one_way      ~= round_trip / 2           # assumes a symmetric path\n"
+    "    clock_offset = ((t1 - t0) + (t2 - t3))/2 # robot clock - Docker clock\n"
+    "\n"
+    "Because every quantity is derived from a SINGLE machine's clock, the\n"
+    "measurement needs NO prior clock synchronisation between the two\n"
+    "computers. 'one_way' is the publish->receive delay across the network +\n"
+    "DDS; 'jitter' (std-dev) is its variability, which matters most for control\n"
+    "stability. The clock_offset is exactly the bias that would corrupt a\n"
+    "one-way 'ros2 topic delay' reading on a timestamped topic.\n"
+    "(In relay mode the offset is unavailable, but round-trip stays valid.)"
+)
+
+
+def make_pdf(data, loop_hz, path, label):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+    except ImportError:
+        print("  (matplotlib not installed - cannot build PDF; "
+              "install with 'pip install matplotlib')")
+        return None
+
+    ow = summarize(data["one_way"])
+    rtt = summarize(data["rtt"])
+    offs = [o for o in data["offset"] if o is not None]
+    loss = loss_stats(data["seq"])
+
+    def stat_line(name, s):
+        return (f"  {name:<18} min={s['min']:7.3f}  mean={s['mean']:7.3f}  "
+                f"med={s['median']:7.3f}  p95={s['p95']:7.3f}  "
+                f"p99={s['p99']:7.3f}  max={s['max']:7.3f}  "
+                f"jit={s['jitter']:6.3f}")
+
+    summary = ["SUMMARY (milliseconds)",
+               "",
+               stat_line("one-way", ow),
+               stat_line("round-trip", rtt)]
+    if offs:
+        summary.append(stat_line("clock offset", summarize(offs)))
+    else:
+        summary.append("  clock offset       not available (relay mode)")
+    summary.append("")
+    summary.append(f"  samples received   {ow['n']}")
+    if loss:
+        summary.append(f"  packet loss        {loss['lost']}/{loss['expected']} "
+                       f"({loss['loss_pct']:.2f}%)")
+    summary.append("")
+    summary.append("VERDICT")
+    summary.append("")
+    for ln in verdict(ow, loss, loop_hz):
+        summary.append(f"  {ln}")
+
+    with PdfPages(path) as pdf:
+        # --- Page 1: title, methodology, summary, verdict (text only) ---
+        fig = plt.figure(figsize=(8.27, 11.69))  # A4 portrait
+        fig.text(0.06, 0.965, "Cross-machine latency report",
+                 fontsize=18, weight="bold")
+        fig.text(0.06, 0.945, f"source: {label}", fontsize=9, color="#555555")
+        fig.text(0.06, 0.90, METHODOLOGY, fontsize=8.5, family="monospace",
+                 va="top")
+        fig.text(0.06, 0.40, "\n".join(summary), fontsize=9,
+                 family="monospace", va="top")
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        # --- Page 2: plots ---
+        fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))  # A4 landscape
+        fig.suptitle(f"Latency plots - {label}", fontsize=14, weight="bold")
+
+        ax = axes[0][0]
+        ax.hist(data["one_way"], bins=40, color="#3b7dd8")
+        ax.set_title("One-way latency distribution")
+        ax.set_xlabel("one-way latency (ms)")
+        ax.set_ylabel("count")
+
+        ax = axes[0][1]
+        ax.plot(data["ts"], data["one_way"], linewidth=0.6, color="#3b7dd8")
+        ax.set_title("One-way latency over time")
+        ax.set_xlabel("time since start (s)")
+        ax.set_ylabel("one-way latency (ms)")
+
+        ax = axes[1][0]
+        s = sorted(data["one_way"])
+        cdf = [100.0 * (i + 1) / len(s) for i in range(len(s))]
+        ax.plot(s, cdf, color="#3b7dd8")
+        for q in (95, 99):
+            ax.axvline(pct(s, q), color="#d8643b", linestyle="--", linewidth=0.8)
+            ax.text(pct(s, q), 50, f" p{q}", color="#d8643b", fontsize=8)
+        ax.set_title("One-way latency CDF")
+        ax.set_xlabel("one-way latency (ms)")
+        ax.set_ylabel("percentile (%)")
+
+        ax = axes[1][1]
+        if offs:
+            ax.plot(data["ts"], [o if o is not None else float("nan")
+                                 for o in data["offset"]],
+                    linewidth=0.6, color="#6aa84f")
+            ax.set_title("Clock offset over time (robot - Docker)")
+            ax.set_xlabel("time since start (s)")
+            ax.set_ylabel("offset (ms)")
+        else:
+            ax.axis("off")
+            ax.text(0.5, 0.5, "clock offset\nnot available\n(relay mode)",
+                    ha="center", va="center", fontsize=11, color="#999999")
+
+        fig.tight_layout(rect=[0, 0, 1, 0.96])
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        d = pdf.infodict()
+        d["Title"] = f"Cross-machine latency report - {label}"
+        d["Subject"] = "ROS 2 QP-controller <-> teleop round-trip latency"
+    return path
+
+
 def main():
     p = argparse.ArgumentParser(description="Report generator for latency_probe CSV.")
     p.add_argument("csv", help="CSV produced by 'latency_probe --csv ...'")
     p.add_argument("--loop-hz", type=float, default=100.0,
                    help="Control loop rate, for the verdict (default 100).")
     p.add_argument("--out", default=None, help="Write a Markdown report here.")
+    p.add_argument("--pdf", nargs="?", const="__auto__", default=None,
+                   help="Write a PDF report (plots + methodology). "
+                        "Optionally give a path; defaults to <csv>.pdf.")
     p.add_argument("--plots", action="store_true",
-                   help="Also write PNG plots (needs matplotlib).")
+                   help="Also write standalone PNG plots (needs matplotlib).")
     p.add_argument("--compare", default=None,
                    help="A second CSV to compare against (A/B QoS runs).")
     args = p.parse_args()
@@ -283,6 +416,13 @@ def main():
         with open(args.out, "w") as f:
             f.write(markdown_report(data, args.loop_hz, f"Latency report - {label}"))
         print(f"\nMarkdown report written to: {args.out}")
+
+    if args.pdf:
+        pdf_path = (os.path.splitext(args.csv)[0] + ".pdf"
+                    if args.pdf == "__auto__" else args.pdf)
+        result = make_pdf(data, args.loop_hz, pdf_path, label)
+        if result:
+            print(f"\nPDF report written to: {result}")
 
     if args.plots:
         prefix = os.path.splitext(args.csv)[0]
