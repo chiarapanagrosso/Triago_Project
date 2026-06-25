@@ -276,7 +276,143 @@ METHODOLOGY = (
 )
 
 
-def make_pdf(data, loop_hz, path, label):
+# Full presentation-ready methodology, rendered as front pages of the PDF when
+# --methodology is given. Lines are pre-wrapped (~92 cols) for monospace A4.
+METHODOLOGY_DOC = r"""CROSS-MACHINE COMMUNICATION LATENCY - METHODOLOGY & INTERPRETATION
+
+Evaluation of the communication delay between the arm teleoperation
+(triago_teleop_arms, in a Docker container) and the QP controller (on the real
+robot), which share a single CycloneDDS domain.
+
+================================================================================
+PART 1 - METHODOLOGY (Method A: round-trip / NTP four-timestamp)
+================================================================================
+
+SETUP
+  Two machines share a CycloneDDS domain: the robot (QP controller) and the
+  Docker container (triago_teleop_arms). Two small dedicated nodes are added:
+    - a PROBE (Docker) publishing timestamped messages on /latency/ping;
+    - an ECHO/responder (robot) re-publishing them on /latency/pong.
+  A message travels Docker -> robot -> Docker, and four timestamps are taken:
+    t0 = ping sent     (Docker clock)
+    t1 = ping received (robot clock)
+    t2 = pong sent     (robot clock)
+    t3 = pong received (Docker clock)
+
+FORMULAS
+    round_trip   = (t3 - t0) - (t2 - t1)        # robot processing removed
+    one_way     ~= round_trip / 2               # assumes a symmetric path
+    clock_offset = ((t1 - t0) + (t2 - t3)) / 2  # robot clock - Docker clock
+
+WHY THIS METHOD
+  A naive one-way measurement (arrival_on_robot - send_on_Docker) mixes two
+  different clocks: if they disagree by X ms, the result is wrong by X ms and
+  can even be negative. Method A derives every quantity from a SINGLE machine's
+  clock (t0,t3 on Docker; t1,t2 on the robot, used only as same-machine
+  differences). Therefore NO clock synchronisation (NTP/PTP) is required to get
+  a valid latency number - a major advantage on a deployed robot.
+
+LIMITATIONS (stated honestly)
+  1. It measures a DEDICATED path, not the literal control topics. It is a
+     representative proxy (same machines, DDS, network, domain), made
+     representative by matching QoS (RELIABLE), size (~400 B) and rate (100 Hz).
+  2. It injects a small amount of traffic (observer effect): ~40 KB/s + minor
+     CPU - negligible vs link capacity, but non-zero.
+  3. One-way assumes a symmetric path; round-trip and offset do not.
+  4. Run idle (baseline) AND with the full system running (loaded) to reflect
+     realistic contention.
+  The actual control topics can be measured with 'ros2 topic delay' (both
+  /qp_debug/ee_real and /qp/target_state/* carry a stamped header), but that
+  needs synced clocks; Method A's offset quantifies the bias of such a reading.
+
+================================================================================
+PART 2 - PARAMETERS REPORTED AND PLOTTED
+================================================================================
+
+CORE MEASURED QUANTITIES
+  one-way latency  : publish-to-receive delay between the two machines.
+  round-trip delay : full Docker->robot->Docker time (~2x one-way); the delay
+                     seen by any closed loop.
+  clock offset     : difference between the two machine clocks.
+  packet loss      : fraction of pings with no reply (sequence-number gaps).
+
+LATENCY STATISTICS (the distribution)
+  min        : best case - floor set by raw network/DDS.
+  mean       : average - typical case, but sensitive to spikes.
+  median p50 : middle value - typical case, robust to spikes.
+  p95/p99/p99.9 : 95/99/99.9% of messages are faster - the TAIL.
+  max        : single worst message - worst disturbance the controller sees.
+  jitter (std-dev) : spread/variability - MOST important for control.
+  If mean >> median the distribution is skewed by spikes; the high percentiles
+  and max quantify those spikes, which is what perturbs a control loop.
+
+PLOTS
+  Histogram          : how often each latency occurs; long right tail = spikes.
+  Latency over time  : are spikes one-off or periodic?
+  CDF                : read any percentile directly (p95/p99 marked).
+  Clock offset/time  : stable = good; sloping = drift.
+  Bar chart (compare): mean/p99/max/jitter, baseline vs loaded.
+
+================================================================================
+PART 3 - CONSEQUENCES OF DELAY (teleop in Docker <-> QP controller on robot)
+================================================================================
+
+Data flow (the loop crosses the network twice):
+  Docker -> robot : triago_teleop_arms publishes QpTarget (desired EE pose) on
+                    /qp/target_state/*.
+  robot -> Docker : QP controller publishes QpState (real state) on
+                    /qp_debug/ee_real (visualisation + any force feedback).
+
+1. COMMAND LAG (Docker -> robot): the robot feels sluggish/less responsive;
+   the operator over-corrects, which can induce oscillation.
+
+2. STALE FEEDBACK (robot -> Docker): the operator/feedback sees old state.
+   Critical if a haptic/force loop is present (haption_force_manager).
+
+3. CLOSED-LOOP INSTABILITY (key for bilateral teleop): delay inside a feedback
+   loop adds phase lag; beyond a threshold it reduces the stability margin and
+   can cause oscillation or instability. Higher gains tolerate less delay -
+   hence passivity / wave-variable methods in haptic teleoperation.
+
+4. JITTER IS WORSE THAN CONSTANT DELAY: controllers assume a fixed sample
+   interval; jitter breaks it - bursty setpoints, noisier velocity estimates,
+   jerky motion. A constant delay is easy to compensate, a random one is not.
+
+5. SPIKES AND SAFETY (QP + CBF): safety constraints assume CURRENT state. A
+   spike (e.g. ~46 ms ~= 4-5 cycles at 100 Hz) makes the safety filter act on
+   stale state (degrading the guarantee), and a delayed-then-resumed target
+   creates a position jump -> large velocity/accel command -> jerk, limit or
+   constraint violation, or abrupt CBF intervention.
+
+6. PACKET LOSS x QoS: RELIABLE retransmits a lost packet -> head-of-line
+   blocking -> latency spikes under load. BEST_EFFORT drops it -> a stale
+   setpoint is held until the next arrives. A trade-off, now quantifiable.
+
+TYING IT TO THE MEASUREMENTS
+  Typical ~1 ms latency -> negligible for a 10 ms control cycle; steady state is
+  fine. Jitter ~2 ms and max ~46 ms under load -> the presentable concern:
+  occasional spikes of several control cycles that cause transient tracking
+  errors, jerk, and (with a networked haptic loop) degraded stability.
+  Mitigation - QoS tuning, CPU/scheduling/real-time priority, Docker
+  host-networking - can now be measured change-by-change.
+"""
+
+
+def _methodology_pages(pdf, plt, lines_per_page=58, fontsize=7.6):
+    """Render METHODOLOGY_DOC across one or more A4 portrait text pages."""
+    lines = METHODOLOGY_DOC.strip("\n").split("\n")
+    i = 0
+    while i < len(lines):
+        chunk = lines[i:i + lines_per_page]
+        fig = plt.figure(figsize=(8.27, 11.69))
+        fig.text(0.055, 0.97, "\n".join(chunk), fontsize=fontsize,
+                 family="monospace", va="top")
+        pdf.savefig(fig)
+        plt.close(fig)
+        i += lines_per_page
+
+
+def make_pdf(data, loop_hz, path, label, methodology=False):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -318,6 +454,8 @@ def make_pdf(data, loop_hz, path, label):
         summary.append(f"  {ln}")
 
     with PdfPages(path) as pdf:
+        if methodology:
+            _methodology_pages(pdf, plt)
         # --- Page 1: title, methodology, summary, verdict (text only) ---
         fig = plt.figure(figsize=(8.27, 11.69))  # A4 portrait
         fig.text(0.06, 0.965, "Cross-machine latency report",
@@ -380,7 +518,7 @@ def make_pdf(data, loop_hz, path, label):
     return path
 
 
-def make_pdf_compare(da, la, db, lb, loop_hz, path):
+def make_pdf_compare(da, la, db, lb, loop_hz, path, methodology=False):
     """Two-run comparison PDF (e.g. baseline vs loaded, or BEST_EFFORT vs
     RELIABLE). la/lb are short labels for run A and run B."""
     try:
@@ -432,6 +570,8 @@ def make_pdf_compare(da, la, db, lb, loop_hz, path):
         lines.append("  -> Both runs stay within one control period; healthy.")
 
     with PdfPages(path) as pdf:
+        if methodology:
+            _methodology_pages(pdf, plt)
         # Page 1: methodology + comparison table + interpretation.
         fig = plt.figure(figsize=(8.27, 11.69))
         fig.text(0.06, 0.965, "Latency comparison report",
@@ -510,6 +650,9 @@ def main():
                         "filename; defaults to <csv>.pdf / compare_<A>_vs_<B>.pdf.")
     p.add_argument("--plots", action="store_true",
                    help="Also write standalone PNG plots (needs matplotlib).")
+    p.add_argument("--methodology", action="store_true",
+                   help="Prepend the full methodology write-up as front pages "
+                        "of the PDF (for a self-contained handout).")
     p.add_argument("--compare", default=None,
                    help="A second CSV to compare against (A/B runs).")
     p.add_argument("--outdir", default=None,
@@ -575,13 +718,14 @@ def main():
             name = (f"compare_{la}_vs_{lb}.pdf"
                     if args.pdf == "__auto__" else args.pdf)
             result = make_pdf_compare(data, la, d2, lb, args.loop_hz,
-                                      in_outdir(name))
+                                      in_outdir(name), methodology=args.methodology)
             if result:
                 print(f"\nComparison PDF written to: {result}")
         else:
             name = (os.path.basename(os.path.splitext(args.csv)[0]) + ".pdf"
                     if args.pdf == "__auto__" else args.pdf)
-            result = make_pdf(data, args.loop_hz, in_outdir(name), label)
+            result = make_pdf(data, args.loop_hz, in_outdir(name), label,
+                              methodology=args.methodology)
             if result:
                 print(f"\nPDF report written to: {result}")
 

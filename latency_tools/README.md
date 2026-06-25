@@ -146,6 +146,24 @@ python3 latency_tools/latency_report.py loaded.csv --compare baseline.csv --loop
 `--pdf` becomes a comparison PDF automatically when `--compare` is given. Run A
 is the first CSV, run B is the `--compare` CSV.
 
+### Self-contained presentation handout (`--methodology`)
+
+Add `--methodology` to prepend the full methodology write-up (Method A
+explanation, every parameter, and the control-delay consequences) as front
+pages of the PDF, so the file is a complete handout: methodology + your real
+plots + verdict.
+
+```bash
+# single run, full handout
+python3 latency_tools/latency_report.py loaded.csv --loop-hz 100 --pdf --methodology
+# baseline-vs-loaded comparison handout
+python3 latency_tools/latency_report.py loaded.csv --compare baseline.csv --loop-hz 100 --pdf --methodology
+```
+
+The same write-up also lives as a standalone Markdown document,
+[`latency_tools/METHODOLOGY.md`](METHODOLOGY.md), for reading or converting with
+pandoc.
+
 ---
 
 ## Method B — Header timestamps on the real topics (needs synced clocks)
@@ -216,6 +234,7 @@ topics.
 | diagnostics | `latency_tools/check_network.sh` (no build) | `./latency_tools/check_network.sh <peer_ip>` |
 | report generator | `latency_tools/latency_report.py` (no build) | `python3 latency_tools/latency_report.py run.csv --loop-hz 100` |
 | output folder | `latency_tools/results/` | all CSV copies + PDFs/PNGs land here (override with `--outdir`) |
+| methodology doc | `latency_tools/METHODOLOGY.md` | presentation write-up; also embeddable in the PDF via `--methodology` |
 
 No-deploy alternative to the responder: `ros2 run topic_tools relay
 /latency/ping /latency/pong`.
