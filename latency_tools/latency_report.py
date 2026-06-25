@@ -276,140 +276,338 @@ METHODOLOGY = (
 )
 
 
-# Full presentation-ready methodology, rendered as front pages of the PDF when
-# --methodology is given. Lines are pre-wrapped (~92 cols) for monospace A4.
-METHODOLOGY_DOC = r"""CROSS-MACHINE COMMUNICATION LATENCY - METHODOLOGY & INTERPRETATION
+# Presentation-ready methodology as a structured document. Each block is a
+# (kind, payload) tuple rendered by FlowDoc with proper typography (styled
+# headings, wrapped paragraphs, bullet lists, formula blocks and real tables).
+PALETTE = {
+    "band": "#1f3b63", "rule": "#1f3b63", "head": "#1f3b63",
+    "hdr_bg": "#1f3b63", "row_bg": "#eef2f7", "code_bg": "#f2f2f2",
+    "muted": "#555555",
+}
 
-Evaluation of the communication delay between the arm teleoperation
-(triago_teleop_arms, in a Docker container) and the QP controller (on the real
-robot), which share a single CycloneDDS domain.
+METHODOLOGY_BLOCKS = [
+    ("title", "Cross-machine communication latency"),
+    ("subtitle", "Methodology & interpretation - teleoperation (Docker) vs "
+                 "QP controller (robot)"),
+    ("p", "Evaluation of the communication delay between the arm teleoperation "
+          "(triago_teleop_arms, running in a Docker container) and the QP "
+          "controller (running on the real robot), which share a single "
+          "CycloneDDS domain."),
 
-================================================================================
-PART 1 - METHODOLOGY (Method A: round-trip / NTP four-timestamp)
-================================================================================
+    ("h1", "Part 1 - Methodology (Method A: round-trip / four-timestamp)"),
+    ("h2", "Setup"),
+    ("p", "Two small dedicated nodes are added: a probe (Docker) publishes "
+          "timestamped messages on /latency/ping, and an echo/responder (robot) "
+          "re-publishes them on /latency/pong. A message therefore travels "
+          "Docker -> robot -> Docker, and four timestamps are captured:"),
+    ("table",
+     ["Symbol", "Event", "Clock"],
+     [["t0", "ping sent", "Docker"],
+      ["t1", "ping received", "Robot"],
+      ["t2", "pong sent", "Robot"],
+      ["t3", "pong received", "Docker"]],
+     [0.18, 0.52, 0.30]),
+    ("h2", "Formulas"),
+    ("code",
+     ["round_trip   = (t3 - t0) - (t2 - t1)        # robot processing removed",
+      "one_way     ~= round_trip / 2               # assumes a symmetric path",
+      "clock_offset = ((t1 - t0) + (t2 - t3)) / 2  # robot clock - Docker clock"]),
+    ("h2", "Why this method"),
+    ("p", "A naive one-way measurement (arrival on robot minus send on Docker) "
+          "mixes two different clocks: if they disagree by X ms the result is "
+          "wrong by X ms, and can even be negative. Method A derives every "
+          "quantity from a SINGLE machine's clock (t0,t3 on Docker; t1,t2 on the "
+          "robot, used only as same-machine differences). Therefore no clock "
+          "synchronisation (NTP/PTP) is required to obtain a valid latency "
+          "number - a major advantage on a deployed robot."),
+    ("h2", "Limitations (stated honestly)"),
+    ("bullet", "It measures a dedicated path, not the literal control topics. "
+               "It is a representative proxy (same machines, DDS, network, "
+               "domain), made representative by matching QoS (RELIABLE), message "
+               "size (~400 B) and rate (100 Hz)."),
+    ("bullet", "It injects a small amount of traffic (observer effect): "
+               "~40 KB/s plus minor CPU - negligible vs link capacity, but "
+               "non-zero."),
+    ("bullet", "One-way assumes a symmetric path; round-trip and offset do not."),
+    ("bullet", "Run idle (baseline) and with the full system running (loaded) "
+               "to reflect realistic contention."),
+    ("p", "The actual control topics can be measured directly with "
+          "'ros2 topic delay' (both /qp_debug/ee_real and /qp/target_state/* "
+          "carry a stamped header), but that needs synchronised clocks; "
+          "Method A's measured offset quantifies the bias of such a reading."),
 
-SETUP
-  Two machines share a CycloneDDS domain: the robot (QP controller) and the
-  Docker container (triago_teleop_arms). Two small dedicated nodes are added:
-    - a PROBE (Docker) publishing timestamped messages on /latency/ping;
-    - an ECHO/responder (robot) re-publishing them on /latency/pong.
-  A message travels Docker -> robot -> Docker, and four timestamps are taken:
-    t0 = ping sent     (Docker clock)
-    t1 = ping received (robot clock)
-    t2 = pong sent     (robot clock)
-    t3 = pong received (Docker clock)
+    ("h1", "Part 2 - Parameters reported and plotted"),
+    ("h2", "Core measured quantities"),
+    ("table",
+     ["Parameter", "Meaning"],
+     [["one-way latency", "publish-to-receive delay between the two machines"],
+      ["round-trip delay", "full Docker->robot->Docker time (~2x one-way); the "
+                           "delay seen by any closed loop"],
+      ["clock offset", "difference between the two machine clocks"],
+      ["packet loss", "fraction of pings with no reply (sequence-number gaps)"]],
+     [0.26, 0.74]),
+    ("h2", "Latency statistics (the distribution)"),
+    ("table",
+     ["Statistic", "How to read it"],
+     [["min", "best case - floor set by the raw network/DDS"],
+      ["mean", "average - typical case, but sensitive to spikes"],
+      ["median (p50)", "middle value - typical case, robust to spikes"],
+      ["p95 / p99 / p99.9", "95/99/99.9% of messages are faster - the TAIL"],
+      ["max", "single worst message - worst disturbance the controller sees"],
+      ["jitter (std-dev)", "spread / variability - MOST important for control"]],
+     [0.26, 0.74]),
+    ("p", "If the mean is much larger than the median, the distribution is "
+          "skewed by spikes; the high percentiles and the max quantify those "
+          "spikes, which is exactly what perturbs a control loop."),
+    ("h2", "Plots"),
+    ("table",
+     ["Plot", "What to look for"],
+     [["histogram", "tight single peak = good; long right tail = spikes"],
+      ["latency over time", "are spikes one-off or periodic?"],
+      ["CDF", "read any percentile directly (p95/p99 marked)"],
+      ["clock offset over time", "stable = good; a slope = clock drift"],
+      ["bar chart (compare)", "mean/p99/max/jitter, baseline vs loaded"]],
+     [0.30, 0.70]),
 
-FORMULAS
-    round_trip   = (t3 - t0) - (t2 - t1)        # robot processing removed
-    one_way     ~= round_trip / 2               # assumes a symmetric path
-    clock_offset = ((t1 - t0) + (t2 - t3)) / 2  # robot clock - Docker clock
+    ("h1", "Part 3 - Consequences of delay (teleop in Docker <-> QP on robot)"),
+    ("p", "Data flow (the loop crosses the network twice): Docker -> robot, "
+          "triago_teleop_arms publishes QpTarget (desired end-effector pose) on "
+          "/qp/target_state/*; robot -> Docker, the QP controller publishes "
+          "QpState (real state) on /qp_debug/ee_real (visualisation and any "
+          "force feedback)."),
+    ("bullet", "Command lag (Docker -> robot): the robot feels sluggish / less "
+               "responsive; the operator over-corrects, which can induce "
+               "oscillation."),
+    ("bullet", "Stale feedback (robot -> Docker): the operator (or a feedback "
+               "algorithm) sees old state - critical if a haptic / force loop "
+               "is present (haption_force_manager)."),
+    ("bullet", "Closed-loop instability (key for bilateral teleop): delay inside "
+               "a feedback loop adds phase lag; beyond a threshold it reduces "
+               "the stability margin and can cause oscillation or instability. "
+               "Higher gains tolerate less delay - hence passivity / "
+               "wave-variable methods in haptic teleoperation."),
+    ("bullet", "Jitter is worse than constant delay: controllers assume a fixed "
+               "sample interval; jitter breaks it - bursty setpoints, noisier "
+               "velocity estimates, jerky motion. A constant delay is easy to "
+               "compensate, a random one is not."),
+    ("bullet", "Spikes and safety (QP + CBF): safety constraints assume CURRENT "
+               "state. A spike (e.g. ~46 ms ~= 4-5 cycles at 100 Hz) makes the "
+               "safety filter act on stale state, and a delayed-then-resumed "
+               "target creates a position jump -> large velocity/accel command "
+               "-> jerk, limit/constraint violation, or abrupt CBF intervention."),
+    ("bullet", "Packet loss x QoS: RELIABLE retransmits a lost packet -> "
+               "head-of-line blocking -> latency spikes under load; BEST_EFFORT "
+               "drops it -> a stale setpoint is held until the next arrives. A "
+               "trade-off, now quantifiable."),
+    ("h2", "Tying it to the measurements"),
+    ("p", "A typical ~1 ms latency is negligible for a 10 ms control cycle, so "
+          "the steady-state loop is fine. Jitter of ~2 ms and a max of ~46 ms "
+          "under load are the presentable concern: occasional spikes of several "
+          "control cycles that cause transient tracking errors, jerk, and (with "
+          "a networked haptic loop) degraded stability. The mitigation space - "
+          "QoS tuning, CPU/scheduling/real-time priority, Docker host-networking "
+          "- can now be measured change-by-change."),
+]
 
-WHY THIS METHOD
-  A naive one-way measurement (arrival_on_robot - send_on_Docker) mixes two
-  different clocks: if they disagree by X ms, the result is wrong by X ms and
-  can even be negative. Method A derives every quantity from a SINGLE machine's
-  clock (t0,t3 on Docker; t1,t2 on the robot, used only as same-machine
-  differences). Therefore NO clock synchronisation (NTP/PTP) is required to get
-  a valid latency number - a major advantage on a deployed robot.
-
-LIMITATIONS (stated honestly)
-  1. It measures a DEDICATED path, not the literal control topics. It is a
-     representative proxy (same machines, DDS, network, domain), made
-     representative by matching QoS (RELIABLE), size (~400 B) and rate (100 Hz).
-  2. It injects a small amount of traffic (observer effect): ~40 KB/s + minor
-     CPU - negligible vs link capacity, but non-zero.
-  3. One-way assumes a symmetric path; round-trip and offset do not.
-  4. Run idle (baseline) AND with the full system running (loaded) to reflect
-     realistic contention.
-  The actual control topics can be measured with 'ros2 topic delay' (both
-  /qp_debug/ee_real and /qp/target_state/* carry a stamped header), but that
-  needs synced clocks; Method A's offset quantifies the bias of such a reading.
-
-================================================================================
-PART 2 - PARAMETERS REPORTED AND PLOTTED
-================================================================================
-
-CORE MEASURED QUANTITIES
-  one-way latency  : publish-to-receive delay between the two machines.
-  round-trip delay : full Docker->robot->Docker time (~2x one-way); the delay
-                     seen by any closed loop.
-  clock offset     : difference between the two machine clocks.
-  packet loss      : fraction of pings with no reply (sequence-number gaps).
-
-LATENCY STATISTICS (the distribution)
-  min        : best case - floor set by raw network/DDS.
-  mean       : average - typical case, but sensitive to spikes.
-  median p50 : middle value - typical case, robust to spikes.
-  p95/p99/p99.9 : 95/99/99.9% of messages are faster - the TAIL.
-  max        : single worst message - worst disturbance the controller sees.
-  jitter (std-dev) : spread/variability - MOST important for control.
-  If mean >> median the distribution is skewed by spikes; the high percentiles
-  and max quantify those spikes, which is what perturbs a control loop.
-
-PLOTS
-  Histogram          : how often each latency occurs; long right tail = spikes.
-  Latency over time  : are spikes one-off or periodic?
-  CDF                : read any percentile directly (p95/p99 marked).
-  Clock offset/time  : stable = good; sloping = drift.
-  Bar chart (compare): mean/p99/max/jitter, baseline vs loaded.
-
-================================================================================
-PART 3 - CONSEQUENCES OF DELAY (teleop in Docker <-> QP controller on robot)
-================================================================================
-
-Data flow (the loop crosses the network twice):
-  Docker -> robot : triago_teleop_arms publishes QpTarget (desired EE pose) on
-                    /qp/target_state/*.
-  robot -> Docker : QP controller publishes QpState (real state) on
-                    /qp_debug/ee_real (visualisation + any force feedback).
-
-1. COMMAND LAG (Docker -> robot): the robot feels sluggish/less responsive;
-   the operator over-corrects, which can induce oscillation.
-
-2. STALE FEEDBACK (robot -> Docker): the operator/feedback sees old state.
-   Critical if a haptic/force loop is present (haption_force_manager).
-
-3. CLOSED-LOOP INSTABILITY (key for bilateral teleop): delay inside a feedback
-   loop adds phase lag; beyond a threshold it reduces the stability margin and
-   can cause oscillation or instability. Higher gains tolerate less delay -
-   hence passivity / wave-variable methods in haptic teleoperation.
-
-4. JITTER IS WORSE THAN CONSTANT DELAY: controllers assume a fixed sample
-   interval; jitter breaks it - bursty setpoints, noisier velocity estimates,
-   jerky motion. A constant delay is easy to compensate, a random one is not.
-
-5. SPIKES AND SAFETY (QP + CBF): safety constraints assume CURRENT state. A
-   spike (e.g. ~46 ms ~= 4-5 cycles at 100 Hz) makes the safety filter act on
-   stale state (degrading the guarantee), and a delayed-then-resumed target
-   creates a position jump -> large velocity/accel command -> jerk, limit or
-   constraint violation, or abrupt CBF intervention.
-
-6. PACKET LOSS x QoS: RELIABLE retransmits a lost packet -> head-of-line
-   blocking -> latency spikes under load. BEST_EFFORT drops it -> a stale
-   setpoint is held until the next arrives. A trade-off, now quantifiable.
-
-TYING IT TO THE MEASUREMENTS
-  Typical ~1 ms latency -> negligible for a 10 ms control cycle; steady state is
-  fine. Jitter ~2 ms and max ~46 ms under load -> the presentable concern:
-  occasional spikes of several control cycles that cause transient tracking
-  errors, jerk, and (with a networked haptic loop) degraded stability.
-  Mitigation - QoS tuning, CPU/scheduling/real-time priority, Docker
-  host-networking - can now be measured change-by-change.
-"""
+PAGE_W, PAGE_H = 8.27, 11.69  # A4 portrait, inches
 
 
-def _methodology_pages(pdf, plt, lines_per_page=58, fontsize=7.6):
-    """Render METHODOLOGY_DOC across one or more A4 portrait text pages."""
-    lines = METHODOLOGY_DOC.strip("\n").split("\n")
-    i = 0
-    while i < len(lines):
-        chunk = lines[i:i + lines_per_page]
-        fig = plt.figure(figsize=(8.27, 11.69))
-        fig.text(0.055, 0.97, "\n".join(chunk), fontsize=fontsize,
-                 family="monospace", va="top")
-        pdf.savefig(fig)
-        plt.close(fig)
-        i += lines_per_page
+class FlowDoc:
+    """Minimal flowing-layout engine that renders styled blocks onto one or
+    more A4 PDF pages (headings, paragraphs, bullets, code, tables)."""
+
+    LEFT, RIGHT, TOP, BOTTOM = 0.07, 0.93, 0.95, 0.055
+
+    def __init__(self, pdf, plt):
+        self.pdf, self.plt = pdf, plt
+        self.fig = self.ax = None
+        self.y = 0.0
+        self._new_page()
+
+    def _new_page(self):
+        if self.fig is not None:
+            self.pdf.savefig(self.fig)
+            self.plt.close(self.fig)
+        self.fig = self.plt.figure(figsize=(PAGE_W, PAGE_H))
+        self.ax = self.fig.add_axes([0, 0, 1, 1])
+        self.ax.set_xlim(0, 1)
+        self.ax.set_ylim(0, 1)
+        self.ax.axis("off")
+        self.y = self.TOP
+
+    def close(self):
+        if self.fig is not None:
+            self.pdf.savefig(self.fig)
+            self.plt.close(self.fig)
+            self.fig = None
+
+    @staticmethod
+    def _line_h(fs, spacing=1.5):
+        return fs / 72.0 / PAGE_H * spacing
+
+    def _wrap(self, text, fs, width_frac):
+        import textwrap
+        content_in = width_frac * PAGE_W
+        char_w = 0.50 * fs / 72.0          # avg proportional char width (in)
+        maxchars = max(8, int(content_in / char_w))
+        return textwrap.wrap(text, maxchars) or [""]
+
+    def _ensure(self, h):
+        if self.y - h < self.BOTTOM:
+            self._new_page()
+
+    # --- block renderers -------------------------------------------------
+    def title(self, text):
+        fs = 17
+        self._ensure(self._line_h(fs, 1.8))
+        self.ax.text(self.LEFT, self.y, text, fontsize=fs, weight="bold",
+                     color=PALETTE["head"], va="top")
+        self.y -= self._line_h(fs, 1.9)
+
+    def subtitle(self, text):
+        fs = 10.5
+        for ln in self._wrap(text, fs, self.RIGHT - self.LEFT):
+            self._ensure(self._line_h(fs))
+            self.ax.text(self.LEFT, self.y, ln, fontsize=fs,
+                         color=PALETTE["muted"], va="top")
+            self.y -= self._line_h(fs)
+        self.y -= self._line_h(fs, 0.8)
+
+    def h1(self, text):
+        fs = 12
+        band_h = self._line_h(fs, 2.0)
+        self.y -= self._line_h(fs, 0.8)
+        self._ensure(band_h + self._line_h(fs, 0.6))
+        from matplotlib.patches import Rectangle
+        self.ax.add_patch(Rectangle(
+            (self.LEFT, self.y - band_h), self.RIGHT - self.LEFT, band_h,
+            facecolor=PALETTE["band"], edgecolor="none"))
+        self.ax.text(self.LEFT + 0.012, self.y - band_h / 2.0, text,
+                     fontsize=fs, weight="bold", color="white", va="center")
+        self.y -= band_h + self._line_h(fs, 0.5)
+
+    def h2(self, text):
+        fs = 11
+        self.y -= self._line_h(fs, 0.5)
+        self._ensure(self._line_h(fs, 1.6))
+        self.ax.text(self.LEFT, self.y, text, fontsize=fs, weight="bold",
+                     color=PALETTE["head"], va="top")
+        self.y -= self._line_h(fs, 1.15)
+        self.ax.plot([self.LEFT, self.RIGHT], [self.y, self.y],
+                     color=PALETTE["rule"], linewidth=0.7)
+        self.y -= self._line_h(fs, 0.5)
+
+    def paragraph(self, text):
+        fs = 9.5
+        for ln in self._wrap(text, fs, self.RIGHT - self.LEFT):
+            self._ensure(self._line_h(fs))
+            self.ax.text(self.LEFT, self.y, ln, fontsize=fs, va="top")
+            self.y -= self._line_h(fs)
+        self.y -= self._line_h(fs, 0.6)
+
+    def bullet(self, text):
+        fs = 9.5
+        indent = 0.025
+        lines = self._wrap(text, fs, self.RIGHT - self.LEFT - indent)
+        for i, ln in enumerate(lines):
+            self._ensure(self._line_h(fs))
+            if i == 0:
+                self.ax.text(self.LEFT, self.y, "\u2022", fontsize=fs,
+                             color=PALETTE["head"], va="top", weight="bold")
+            self.ax.text(self.LEFT + indent, self.y, ln, fontsize=fs, va="top")
+            self.y -= self._line_h(fs)
+        self.y -= self._line_h(fs, 0.4)
+
+    def code(self, lines):
+        fs = 8.5
+        lh = self._line_h(fs, 1.45)
+        block_h = lh * len(lines) + lh * 0.6
+        self._ensure(block_h)
+        from matplotlib.patches import Rectangle
+        top = self.y
+        self.ax.add_patch(Rectangle(
+            (self.LEFT, top - block_h), self.RIGHT - self.LEFT, block_h,
+            facecolor=PALETTE["code_bg"], edgecolor="#dddddd", linewidth=0.6))
+        yy = top - lh * 0.6
+        for ln in lines:
+            self.ax.text(self.LEFT + 0.012, yy, ln, fontsize=fs,
+                         family="monospace", va="top")
+            yy -= lh
+        self.y = top - block_h - self._line_h(fs, 0.6)
+
+    def table(self, headers, rows, widths):
+        fs = 8.8
+        lh = self._line_h(fs, 1.35)
+        from matplotlib.patches import Rectangle
+        xs, x = [], self.LEFT
+        for w in widths:
+            xs.append(x)
+            x += w * (self.RIGHT - self.LEFT)
+
+        def cell_lines(row):
+            wrapped = []
+            for txt, w in zip(row, widths):
+                col_w = w * (self.RIGHT - self.LEFT) - 0.016
+                wrapped.append(self._wrap(txt, fs, col_w))
+            return wrapped
+
+        def row_height(wrapped):
+            return max(len(c) for c in wrapped) * lh + lh * 0.5
+
+        # Header.
+        hdr_wrapped = cell_lines(headers)
+        hh = row_height(hdr_wrapped)
+        self._ensure(hh)
+        top = self.y
+        self.ax.add_patch(Rectangle(
+            (self.LEFT, top - hh), self.RIGHT - self.LEFT, hh,
+            facecolor=PALETTE["hdr_bg"], edgecolor="none"))
+        for ci, cell in enumerate(hdr_wrapped):
+            yy = top - lh * 0.5
+            for ln in cell:
+                self.ax.text(xs[ci] + 0.012, yy, ln, fontsize=fs, weight="bold",
+                             color="white", va="top")
+                yy -= lh
+        self.y = top - hh
+
+        # Data rows (zebra striping).
+        for ri, row in enumerate(rows):
+            wrapped = cell_lines(row)
+            rh = row_height(wrapped)
+            self._ensure(rh)
+            top = self.y
+            if ri % 2 == 0:
+                self.ax.add_patch(Rectangle(
+                    (self.LEFT, top - rh), self.RIGHT - self.LEFT, rh,
+                    facecolor=PALETTE["row_bg"], edgecolor="none"))
+            for ci, cell in enumerate(wrapped):
+                yy = top - lh * 0.5
+                for ln in cell:
+                    self.ax.text(xs[ci] + 0.012, yy, ln, fontsize=fs, va="top")
+                    yy -= lh
+            self.y = top - rh
+        self.y -= self._line_h(fs, 0.8)
+
+    # --- driver ----------------------------------------------------------
+    def render(self, blocks):
+        dispatch = {
+            "title": self.title, "subtitle": self.subtitle,
+            "h1": self.h1, "h2": self.h2, "p": self.paragraph,
+            "bullet": self.bullet, "code": self.code,
+        }
+        for block in blocks:
+            kind = block[0]
+            if kind == "table":
+                self.table(block[1], block[2], block[3])
+            else:
+                dispatch[kind](block[1])
+
+
+def _methodology_pages(pdf, plt):
+    """Render the methodology as styled, formatted A4 pages (not plain text)."""
+    doc = FlowDoc(pdf, plt)
+    doc.render(METHODOLOGY_BLOCKS)
+    doc.close()
 
 
 def make_pdf(data, loop_hz, path, label, methodology=False):
