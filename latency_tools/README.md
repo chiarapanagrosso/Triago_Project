@@ -129,11 +129,22 @@ latency/jitter to one control period (`--loop-hz`). With `--out` it writes a
 Markdown report; with `--pdf` it writes a shareable two-page PDF (methodology +
 summary + verdict on page 1, histogram / time-series / CDF / clock-offset plots
 on page 2); with `--plots` it writes standalone PNGs. The PDF and PNG outputs
-need matplotlib (`pip install matplotlib`). To A/B two QoS settings:
+need matplotlib (`pip install matplotlib`).
+
+**All produced files (copies of the input CSVs and every report) are collected
+into one folder: `latency_tools/results/` by default** (override with
+`--outdir`). So after a run, that folder holds the CSVs and the PDF together.
+
+To A/B two runs (e.g. baseline vs loaded, or BEST_EFFORT vs RELIABLE) and get a
+**comparison PDF** (overlaid histogram / time-series / CDF / bar charts plus a
+plain-language interpretation):
 
 ```bash
-python3 latency_tools/latency_report.py reliable.csv --compare best_effort.csv --loop-hz 100
+python3 latency_tools/latency_report.py loaded.csv --compare baseline.csv --loop-hz 100 --pdf
 ```
+
+`--pdf` becomes a comparison PDF automatically when `--compare` is given. Run A
+is the first CSV, run B is the `--compare` CSV.
 
 ---
 
@@ -204,6 +215,7 @@ topics.
 | probe | `triago_teleop_arms/scripts/latency_probe.py` (docker) | `ros2 run triago_teleop_arms latency_probe.py` |
 | diagnostics | `latency_tools/check_network.sh` (no build) | `./latency_tools/check_network.sh <peer_ip>` |
 | report generator | `latency_tools/latency_report.py` (no build) | `python3 latency_tools/latency_report.py run.csv --loop-hz 100` |
+| output folder | `latency_tools/results/` | all CSV copies + PDFs/PNGs land here (override with `--outdir`) |
 
 No-deploy alternative to the responder: `ros2 run topic_tools relay
 /latency/ping /latency/pong`.

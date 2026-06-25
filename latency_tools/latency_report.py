@@ -18,14 +18,20 @@ What it produces (no third-party deps required):
   * a PDF report with embedded plots + a methodology section (--pdf report.pdf),
   * optional standalone PNG plots if matplotlib is present (--plots).
 
-Compare two runs (e.g. BEST_EFFORT vs RELIABLE):
-    python3 latency_tools/latency_report.py reliable.csv --compare best_effort.csv
+Compare two runs (e.g. baseline vs loaded, or BEST_EFFORT vs RELIABLE):
+    python3 latency_tools/latency_report.py loaded.csv --compare baseline.csv --pdf
+
+With --compare, --pdf produces a single comparison PDF (overlaid plots + a
+plain-language interpretation). All produced files (copies of the input CSVs
+and the reports) are collected into one folder, 'latency_tools/results/' by
+default (override with --outdir).
 """
 
 import argparse
 import csv
 import math
 import os
+import shutil
 import statistics
 
 
@@ -374,33 +380,176 @@ def make_pdf(data, loop_hz, path, label):
     return path
 
 
+def make_pdf_compare(da, la, db, lb, loop_hz, path):
+    """Two-run comparison PDF (e.g. baseline vs loaded, or BEST_EFFORT vs
+    RELIABLE). la/lb are short labels for run A and run B."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+    except ImportError:
+        print("  (matplotlib not installed - cannot build comparison PDF)")
+        return None
+
+    owa, owb = summarize(da["one_way"]), summarize(db["one_way"])
+    lossa, lossb = loss_stats(da["seq"]), loss_stats(db["seq"])
+
+    def cmp_line(metric):
+        a, b = owa[metric], owb[metric]
+        ratio = (b / a) if a else float("inf")
+        return f"  {metric:<10}{a:>14.3f}{b:>14.3f}{ratio:>12.2f}x"
+
+    lines = ["COMPARISON SUMMARY (one-way latency, milliseconds)",
+             "",
+             f"  {'metric':<10}{la[:14]:>14}{lb[:14]:>14}{'B/A':>12}",
+             "  " + "-" * 48]
+    for m in ("min", "mean", "median", "p95", "p99", "max", "jitter"):
+        lines.append(cmp_line(m))
+    lines.append("")
+    la_loss = f"{lossa['loss_pct']:.2f}%" if lossa else "n/a"
+    lb_loss = f"{lossb['loss_pct']:.2f}%" if lossb else "n/a"
+    lines.append(f"  packet loss   A={la_loss}   B={lb_loss}")
+    lines.append("")
+    # Plain-language interpretation of the difference.
+    lines.append("INTERPRETATION")
+    lines.append("")
+    mean_x = (owb["mean"] / owa["mean"]) if owa["mean"] else float("inf")
+    jit_x = (owb["jitter"] / owa["jitter"]) if owa["jitter"] else float("inf")
+    period = 1000.0 / loop_hz
+    lines.append(f"  Typical (mean) latency changed {mean_x:.1f}x: "
+                 f"{owa['mean']:.3f} -> {owb['mean']:.3f} ms.")
+    lines.append(f"  Jitter (variability) changed {jit_x:.1f}x: "
+                 f"{owa['jitter']:.3f} -> {owb['jitter']:.3f} ms.")
+    lines.append(f"  Worst-case latency: {owa['max']:.3f} -> {owb['max']:.3f} ms "
+                 f"(= {owb['max']/period:.1f} control periods at {loop_hz:.0f} Hz).")
+    if owb["max"] > period:
+        lines.append("  -> Run B has spikes exceeding one control period. The")
+        lines.append("     average is fine; the TAIL (max/jitter) is the concern.")
+        lines.append("     Likely CPU/scheduling contention under load, not the")
+        lines.append("     raw network. Inspect the time-series for periodicity.")
+    else:
+        lines.append("  -> Both runs stay within one control period; healthy.")
+
+    with PdfPages(path) as pdf:
+        # Page 1: methodology + comparison table + interpretation.
+        fig = plt.figure(figsize=(8.27, 11.69))
+        fig.text(0.06, 0.965, "Latency comparison report",
+                 fontsize=18, weight="bold")
+        fig.text(0.06, 0.945, f"A = {la}    B = {lb}", fontsize=9,
+                 color="#555555")
+        fig.text(0.06, 0.90, METHODOLOGY, fontsize=8.5, family="monospace",
+                 va="top")
+        fig.text(0.06, 0.42, "\n".join(lines), fontsize=9, family="monospace",
+                 va="top")
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        # Page 2: overlaid plots.
+        fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))
+        fig.suptitle("Comparison plots", fontsize=14, weight="bold")
+        ca, cb = "#3b7dd8", "#d8643b"
+
+        ax = axes[0][0]
+        ax.hist(da["one_way"], bins=40, alpha=0.6, color=ca, label=la)
+        ax.hist(db["one_way"], bins=40, alpha=0.6, color=cb, label=lb)
+        ax.set_title("Latency distribution")
+        ax.set_xlabel("one-way latency (ms)")
+        ax.set_ylabel("count")
+        ax.legend(fontsize=8)
+
+        ax = axes[0][1]
+        ax.plot(da["ts"], da["one_way"], linewidth=0.5, color=ca, label=la)
+        ax.plot(db["ts"], db["one_way"], linewidth=0.5, color=cb, label=lb)
+        ax.set_title("Latency over time")
+        ax.set_xlabel("time since start (s)")
+        ax.set_ylabel("one-way latency (ms)")
+        ax.legend(fontsize=8)
+
+        ax = axes[1][0]
+        for d, c, lab in ((da, ca, la), (db, cb, lb)):
+            s = sorted(d["one_way"])
+            cdf = [100.0 * (i + 1) / len(s) for i in range(len(s))]
+            ax.plot(s, cdf, color=c, label=lab)
+        ax.set_title("Latency CDF")
+        ax.set_xlabel("one-way latency (ms)")
+        ax.set_ylabel("percentile (%)")
+        ax.legend(fontsize=8)
+
+        ax = axes[1][1]
+        metrics = ["mean", "p99", "max", "jitter"]
+        xa = range(len(metrics))
+        xb = [x + 0.38 for x in xa]
+        ax.bar(list(xa), [owa[m] for m in metrics], width=0.38, color=ca, label=la)
+        ax.bar(xb, [owb[m] for m in metrics], width=0.38, color=cb, label=lb)
+        ax.set_xticks([x + 0.19 for x in xa])
+        ax.set_xticklabels(metrics)
+        ax.set_title("Key metrics (ms)")
+        ax.set_ylabel("ms")
+        ax.legend(fontsize=8)
+
+        fig.tight_layout(rect=[0, 0, 1, 0.96])
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        d = pdf.infodict()
+        d["Title"] = f"Latency comparison - {la} vs {lb}"
+        d["Subject"] = "ROS 2 QP-controller <-> teleop round-trip latency comparison"
+    return path
+
+
 def main():
     p = argparse.ArgumentParser(description="Report generator for latency_probe CSV.")
     p.add_argument("csv", help="CSV produced by 'latency_probe --csv ...'")
     p.add_argument("--loop-hz", type=float, default=100.0,
                    help="Control loop rate, for the verdict (default 100).")
-    p.add_argument("--out", default=None, help="Write a Markdown report here.")
+    p.add_argument("--out", default=None, help="Write a Markdown report (filename).")
     p.add_argument("--pdf", nargs="?", const="__auto__", default=None,
-                   help="Write a PDF report (plots + methodology). "
-                        "Optionally give a path; defaults to <csv>.pdf.")
+                   help="Write a PDF report (plots + methodology). With "
+                        "--compare this becomes a comparison PDF. Optional "
+                        "filename; defaults to <csv>.pdf / compare_<A>_vs_<B>.pdf.")
     p.add_argument("--plots", action="store_true",
                    help="Also write standalone PNG plots (needs matplotlib).")
     p.add_argument("--compare", default=None,
-                   help="A second CSV to compare against (A/B QoS runs).")
+                   help="A second CSV to compare against (A/B runs).")
+    p.add_argument("--outdir", default=None,
+                   help="Folder for all produced files (csv copies + reports). "
+                        "Defaults to 'results/' inside the latency_tools folder.")
     args = p.parse_args()
+
+    # All produced files go into a dedicated folder. Default: latency_tools/results.
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    outdir = args.outdir or os.path.join(script_dir, "results")
+    os.makedirs(outdir, exist_ok=True)
+
+    def in_outdir(name):
+        """Resolve a filename into outdir (absolute paths are respected)."""
+        if os.path.isabs(name):
+            return name
+        return os.path.join(outdir, os.path.basename(name))
+
+    def collect_csv(src):
+        """Copy an input CSV into outdir so inputs+outputs live together."""
+        dst = os.path.join(outdir, os.path.basename(src))
+        if os.path.abspath(src) != os.path.abspath(dst):
+            shutil.copy2(src, dst)
+        return dst
 
     data = read_csv(args.csv)
     if not data["one_way"]:
         print("No samples in CSV.")
         return
     label = os.path.basename(args.csv)
+    collect_csv(args.csv)
     txt, ow, rtt, offs, loss = text_report(
         data, args.loop_hz, f"LATENCY REPORT - {label}")
     print(txt)
 
+    d2 = ow2 = label2 = None
     if args.compare:
         d2 = read_csv(args.compare)
         label2 = os.path.basename(args.compare)
+        collect_csv(args.compare)
         txt2, ow2, *_ = text_report(
             d2, args.loop_hz, f"LATENCY REPORT - {label2}")
         print("\n" + txt2)
@@ -413,21 +562,35 @@ def main():
         print("=" * 66)
 
     if args.out:
-        with open(args.out, "w") as f:
+        out_path = in_outdir(args.out)
+        with open(out_path, "w") as f:
             f.write(markdown_report(data, args.loop_hz, f"Latency report - {label}"))
-        print(f"\nMarkdown report written to: {args.out}")
+        print(f"\nMarkdown report written to: {out_path}")
 
     if args.pdf:
-        pdf_path = (os.path.splitext(args.csv)[0] + ".pdf"
+        if args.compare:
+            # Comparison PDF (run A = first csv, run B = --compare csv).
+            la = os.path.splitext(label)[0]
+            lb = os.path.splitext(label2)[0]
+            name = (f"compare_{la}_vs_{lb}.pdf"
                     if args.pdf == "__auto__" else args.pdf)
-        result = make_pdf(data, args.loop_hz, pdf_path, label)
-        if result:
-            print(f"\nPDF report written to: {result}")
+            result = make_pdf_compare(data, la, d2, lb, args.loop_hz,
+                                      in_outdir(name))
+            if result:
+                print(f"\nComparison PDF written to: {result}")
+        else:
+            name = (os.path.basename(os.path.splitext(args.csv)[0]) + ".pdf"
+                    if args.pdf == "__auto__" else args.pdf)
+            result = make_pdf(data, args.loop_hz, in_outdir(name), label)
+            if result:
+                print(f"\nPDF report written to: {result}")
 
     if args.plots:
-        prefix = os.path.splitext(args.csv)[0]
+        prefix = os.path.join(outdir, os.path.basename(os.path.splitext(args.csv)[0]))
         for fn in make_plots(data, prefix):
             print(f"  plot: {fn}")
+
+    print(f"\nAll outputs are in: {outdir}")
 
 
 if __name__ == "__main__":
