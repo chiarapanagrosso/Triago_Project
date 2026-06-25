@@ -26,6 +26,7 @@ from launch.substitutions import (
 )
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -36,6 +37,8 @@ def generate_launch_description():
         qp_controller_params = yaml.safe_load(config_file)['qp_controller_node']['ros__parameters']
     grasp_translation = [str(value) for value in qp_controller_params['grasp_translation']]
     grasp_rpy = [str(value) for value in qp_controller_params['grasp_rpy']]
+    camera_mount_translation = [str(value) for value in qp_controller_params['camera_mount_translation']]
+    camera_mount_quaternion = [str(value) for value in qp_controller_params['camera_mount_quaternion_xyzw']]
 
 
     use_vision_arg = DeclareLaunchArgument(
@@ -43,8 +46,35 @@ def generate_launch_description():
         default_value='false'
     )
 
+    camera_name_arg = DeclareLaunchArgument(
+        'camera_name',
+        default_value=qp_controller_params['camera_name_prefix'],
+        description='RealSense camera_name used by realsense_camera_cfg/rgbd.launch.py.'
+    )
+
     use_vision = LaunchConfiguration('use_vision')
+    camera_name = LaunchConfiguration('camera_name')
+    camera_link_name = ParameterValue([camera_name, '_link'], value_type=str)
+    camera_optical_frame_name = ParameterValue([camera_name, '_color_optical_frame'], value_type=str)
+    camera_image_topic = ParameterValue(['/', camera_name, '/color/image_raw'], value_type=str)
+    camera_info_topic = ParameterValue(['/', camera_name, '/color/camera_info'], value_type=str)
     # 1. Define visualizer nodes
+    realsense_camera = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution([
+                FindPackageShare('realsense_camera_cfg'),
+                'launch',
+                'rgbd.launch.py'
+            ])
+        ]),
+        launch_arguments=[
+            ('camera_name', camera_name),
+            ('depth_module.profile', '640,480,30'),
+            ('rgb_camera.profile', '640,480,30'),
+        ],
+        condition=IfCondition(use_vision)
+    )
+
     rviz_config_path = PathJoinSubstitution([
         FindPackageShare('triago_qp_controller'),
         'rviz',
@@ -65,9 +95,11 @@ def generate_launch_description():
         name='vision_visualizer_node',
         output='screen',
         parameters=[{
-            'camera_link_name': qp_controller_params['camera_link_name'],
-            'camera_name_prefix': qp_controller_params['camera_name_prefix'],
-            'camera_optical_frame_name': qp_controller_params['camera_optical_frame_name'],
+            'camera_link_name': camera_link_name,
+            'camera_name_prefix': ParameterValue(camera_name, value_type=str),
+            'camera_image_topic': camera_image_topic,
+            'camera_info_topic': camera_info_topic,
+            'camera_optical_frame_name': camera_optical_frame_name,
             'optical_translation': qp_controller_params['optical_translation'],
             'optical_rpy': qp_controller_params['optical_rpy'],
             'left_ee_frame_name': qp_controller_params['left_ee_frame_name'],
@@ -99,6 +131,19 @@ def generate_launch_description():
         ]
     )
 
+    static_tf_camera = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='static_tf_head_camera',
+        arguments=[
+            *camera_mount_translation,
+            *camera_mount_quaternion,
+            qp_controller_params['camera_mount_parent_frame'],
+            [camera_name, '_link']
+        ],
+        condition=IfCondition(use_vision)
+    )
+
     # 2. Define custom controller nodes for the Real Hardware
     cbf_node = Node(
         package='triago_cbf_constructor',
@@ -118,7 +163,10 @@ def generate_launch_description():
             qp_controller_config_path,
             {
                 'use_sim_time': False,
-                'use_vision': use_vision
+                'use_vision': use_vision,
+                'camera_link_name': camera_link_name,
+                'camera_name_prefix': ParameterValue(camera_name, value_type=str),
+                'camera_optical_frame_name': camera_optical_frame_name
             }
         ] # Explicitly False for real hardware
     )
@@ -274,6 +322,7 @@ def generate_launch_description():
         LogInfo(msg="All hardware controllers verified/switched. Launching visualization and control nodes..."),
         static_tf_left,
         static_tf_right,
+        static_tf_camera,
         rviz_visual,
         image_visualizer_node,
         cbf_node,
@@ -337,6 +386,8 @@ def generate_launch_description():
 
     # Assemble LaunchDescription
     ld.add_action(use_vision_arg)
+    ld.add_action(camera_name_arg)
+    ld.add_action(realsense_camera)
     ld.add_action(tsid_checker)
     ld.add_action(launch_tsid_process)
     ld.add_action(switch_setup)
