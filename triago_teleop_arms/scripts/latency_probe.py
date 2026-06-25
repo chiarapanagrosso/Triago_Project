@@ -5,9 +5,9 @@ This node is part of the ``triago_teleop_arms`` package so it is built and
 deployed to the Docker container by the normal build flow (no loose files
 needed). After deployment, run it in Docker with:
 
-    ros2 run triago_teleop_arms latency_probe --rate 100 --count 1000
+    ros2 run triago_teleop_arms latency_probe.py --rate 100 --count 1000
     # mirror the control topics' QoS / size to be representative:
-    ros2 run triago_teleop_arms latency_probe --rate 100 \
+    ros2 run triago_teleop_arms latency_probe.py --rate 100 \
         --reliability reliable --payload-bytes 400
 
 The robot side must run a responder, either:
@@ -82,6 +82,8 @@ class LatencyProbe(Node):
         self.rtts = []        # round-trip delay, ms (processing removed if echo)
         self.one_ways = []    # one-way latency, ms
         self.offsets = []     # clock offset, ms (robot - probe), echo mode only
+        self.samples = []     # per-ping rows: (seq, send_time_s, one_way, rtt, offset)
+        self.t_start_ns = None  # clock ns of first send, for relative timestamps
         self.pad = "pad=" + ("x" * max(0, args.payload_bytes))
         self.done_sending_at = None  # clock ns when last ping was sent
         self.drain_s = 1.0           # wait this long for in-flight replies
@@ -104,6 +106,9 @@ class LatencyProbe(Node):
                 self.report_and_exit()
             return
         msg = Header()
+        now_ns = self.get_clock().now().nanoseconds
+        if self.t_start_ns is None:
+            self.t_start_ns = now_ns
         msg.stamp = self.get_clock().now().to_msg()  # t0
         msg.frame_id = f"seq={self.seq};{self.pad}"
         self.pub.publish(msg)
@@ -113,12 +118,19 @@ class LatencyProbe(Node):
     def on_pong(self, msg: Header):
         t3 = self.get_clock().now().nanoseconds
         t0 = msg.stamp.sec * 1_000_000_000 + msg.stamp.nanosec
+        seq = -1
         t1 = t2 = None
         for part in msg.frame_id.split(";"):
-            if part.startswith("t1="):
+            if part.startswith("seq="):
+                try:
+                    seq = int(part[4:])
+                except ValueError:
+                    pass
+            elif part.startswith("t1="):
                 t1 = int(part[3:])
             elif part.startswith("t2="):
                 t2 = int(part[3:])
+        offset = None
         if t1 is not None and t2 is not None:
             # Full NTP mode (latency_echo on the robot): remote processing
             # time (t2 - t1) is removed, and the clock offset is recoverable.
@@ -134,12 +146,41 @@ class LatencyProbe(Node):
         one_way = round_trip / 2.0
         self.rtts.append(round_trip * NS_TO_MS)
         self.one_ways.append(one_way * NS_TO_MS)
+        send_rel_s = (t0 - self.t_start_ns) * 1e-9 if self.t_start_ns else 0.0
+        self.samples.append((
+            seq,
+            send_rel_s,
+            one_way * NS_TO_MS,
+            round_trip * NS_TO_MS,
+            (offset * NS_TO_MS) if offset is not None else None,
+        ))
         self.recv += 1
 
     def report_and_exit(self):
         self.timer.cancel()
         self.print_report()
+        self.write_csv()
         rclpy.shutdown()
+
+    def write_csv(self):
+        path = getattr(self.args, "csv", None)
+        if not path:
+            return
+        try:
+            import csv as _csv
+            with open(path, "w", newline="") as f:
+                w = _csv.writer(f)
+                w.writerow(["seq", "send_time_s", "one_way_ms",
+                            "round_trip_ms", "offset_ms"])
+                for seq, ts, ow, rtt, off in sorted(self.samples):
+                    w.writerow([seq, f"{ts:.6f}", f"{ow:.6f}",
+                                f"{rtt:.6f}", "" if off is None else f"{off:.6f}"])
+            print(f"  Per-sample data written to: {path}")
+            print(f"  Generate a full report with:")
+            print(f"    python3 latency_tools/latency_report.py {path} "
+                  f"--loop-hz {self.args.rate:.0f}\n")
+        except OSError as e:
+            print(f"  WARNING: could not write CSV to {path}: {e}")
 
     def print_report(self):
         n = len(self.one_ways)
@@ -203,6 +244,11 @@ def parse_args(argv):
         default=0,
         help="Pad each message to mimic QpState/QpTarget size (~300-450 B).",
     )
+    p.add_argument(
+        "--csv",
+        default=None,
+        help="Write per-ping samples to this CSV for latency_report.py.",
+    )
     # Ignore ROS args injected by `ros2 run` (e.g. --ros-args ...).
     args, _ = p.parse_known_args(argv)
     return args
@@ -216,6 +262,7 @@ def main(argv=None):
         rclpy.spin(node)
     except KeyboardInterrupt:
         node.print_report()
+        node.write_csv()
     finally:
         if rclpy.ok():
             node.destroy_node()
