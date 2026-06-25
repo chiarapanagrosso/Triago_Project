@@ -1,5 +1,8 @@
 qp_controller_node:
   ros__parameters:
+    camera_mount_parent_frame: arm_head_tool_link
+    camera_mount_translation: [0.0, 0.0, 0.0]
+    camera_mount_quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
     camera_link_name: camera_head_camera_rgbd_link
     camera_name_prefix: camera_head_camera_rgbd
     camera_optical_frame_name: camera_optical_frame

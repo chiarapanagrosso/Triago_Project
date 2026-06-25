@@ -1,10 +1,13 @@
 qp_controller_node:
   ros__parameters:
-    camera_link_name: camera_head_camera_rgbd_link
-    camera_name_prefix: camera_head_camera_rgbd
-    camera_optical_frame_name: camera_optical_frame
-    optical_translation: [0.0, 0.0, 0.0]
-    optical_rpy: [-1.570, 0.0, -1.570]
+    camera_mount_parent_frame: arm_head_tool_link
+    camera_mount_translation: [-0.056783, 0.034171, 0.011676]
+    camera_mount_quaternion_xyzw: [0.00914972, -0.71833972, 0.00987883, 0.69556217]
+    camera_link_name: head_arm_rgbd_link
+    camera_name_prefix: head_arm_rgbd
+    camera_optical_frame_name: head_arm_rgbd_color_optical_frame
+    optical_translation: [-0.00027742719976231456, -0.059044983237981796, 0.000024471828510286286]
+    optical_rpy: [-1.5681004151971367, -0.005271472097304614, -1.5699123822369643]
 
     left_gripper_base_link_name: gripper_left_base_link
     left_ee_frame_name: gripper_left_grasping_link

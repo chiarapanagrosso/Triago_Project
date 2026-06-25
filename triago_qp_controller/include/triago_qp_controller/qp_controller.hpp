@@ -24,6 +24,7 @@
 #include <urdf/model.h>
 #include <chrono>
 #include <Eigen/Dense>
+#include <Eigen/Geometry>
 #include <Eigen/SVD>
 
 namespace triago_qp_controller {
@@ -62,6 +63,7 @@ private:
                                  Eigen::MatrixXd& A_vis_out, double& b_vis_out);
 
     void injectFrame(const std::string &parent_link_name, const std::string &new_frame_name, const Eigen::Vector3d& translation, const Eigen::Vector3d& rpy);
+    void injectFrameWithRotation(const std::string &parent_link_name, const std::string &new_frame_name, const Eigen::Vector3d& translation, const Eigen::Matrix3d& rotation);
                                  
     // ============================================================================
     // ROS SUBSCRIPTIONS & PUBLISHERS

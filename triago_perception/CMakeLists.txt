@@ -55,4 +55,12 @@ install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
 
+# Install Python diagnostic plotters
+install(PROGRAMS
+  scripts/perception_diagnostics_plotter.py
+  scripts/target_pose_stability_plotter.py
+  scripts/perception_groundtruth_plotter.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ament_package()

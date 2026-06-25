@@ -30,6 +30,9 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<std::string>("left_ee_frame_name", "gripper_left_grasping_link");
     this->declare_parameter<std::string>("right_gripper_base_link_name", "gripper_right_base_link");
     this->declare_parameter<std::string>("right_ee_frame_name", "gripper_right_grasping_link");
+    this->declare_parameter<std::string>("camera_mount_parent_frame", "arm_head_tool_link");
+    this->declare_parameter<std::vector<double>>("camera_mount_translation", {0.0, 0.0, 0.0});
+    this->declare_parameter<std::vector<double>>("camera_mount_quaternion_xyzw", {0.0, 0.0, 0.0, 1.0});
     this->declare_parameter<std::string>("camera_link_name", "camera_head_camera_rgbd_link");
     this->declare_parameter<std::string>("camera_name_prefix", "camera_head_camera_rgbd");
     this->declare_parameter<std::string>("camera_optical_frame_name", "camera_optical_frame");
@@ -49,6 +52,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     std::string right_gripper_base_link_name = this->get_parameter("right_gripper_base_link_name").as_string();
     std::string right_ee_frame_name = this->get_parameter("right_ee_frame_name").as_string();
 
+    const std::string camera_mount_parent_frame = this->get_parameter("camera_mount_parent_frame").as_string();
     const std::string camera_link_name = this->get_parameter("camera_link_name").as_string();
     std::string camera_name_prefix = this->get_parameter("camera_name_prefix").as_string();
     while (!camera_name_prefix.empty() && camera_name_prefix.front() == '/') {
@@ -66,6 +70,20 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         }
         return Eigen::Vector3d(values[0], values[1], values[2]);
     };
+    auto toQuaternion = [this](const std::string& parameter_name) {
+        const auto values = this->get_parameter(parameter_name).as_double_array();
+        if (values.size() != 4) {
+            throw std::runtime_error(parameter_name + " must contain exactly 4 values.");
+        }
+        Eigen::Quaterniond q(values[3], values[0], values[1], values[2]);
+        if (q.norm() < 1e-9) {
+            throw std::runtime_error(parameter_name + " must not be a zero quaternion.");
+        }
+        q.normalize();
+        return q;
+    };
+    const Eigen::Vector3d camera_mount_translation = toVector3d("camera_mount_translation");
+    const Eigen::Quaterniond camera_mount_quaternion = toQuaternion("camera_mount_quaternion_xyzw");
     const Eigen::Vector3d optical_translation = toVector3d("optical_translation");
     const Eigen::Vector3d optical_rpy = toVector3d("optical_rpy");
     const Eigen::Vector3d grasp_translation = toVector3d("grasp_translation");
@@ -101,6 +119,14 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
 
     // --- INJECT CUSTOM OPTICAL FRAME ---
     if (use_vision_) {
+        if (!model_.existFrame(camera_link_name)) {
+            injectFrameWithRotation(
+                camera_mount_parent_frame,
+                camera_link_name,
+                camera_mount_translation,
+                camera_mount_quaternion.toRotationMatrix()
+            );
+        }
         if (!model_.existFrame(camera_optical_frame_name)) {
             injectFrame(camera_link_name, camera_optical_frame_name, optical_translation, optical_rpy);
         }
@@ -1467,13 +1493,17 @@ void QPControllerNode::robotDescriptionCallback(std::shared_ptr<std_msgs::msg::S
 } 
 
 void QPControllerNode::injectFrame(const std::string &parent_link_name, const std::string &new_frame_name, const Eigen::Vector3d& translation, const Eigen::Vector3d& rpy) {
+    Eigen::Matrix3d rotation = (Eigen::AngleAxisd(rpy.z(), Eigen::Vector3d::UnitZ()) *
+                                    Eigen::AngleAxisd(rpy.y(), Eigen::Vector3d::UnitY()) *
+                                    Eigen::AngleAxisd(rpy.x(), Eigen::Vector3d::UnitX())).toRotationMatrix();
+
+    injectFrameWithRotation(parent_link_name, new_frame_name, translation, rotation);
+}
+
+void QPControllerNode::injectFrameWithRotation(const std::string &parent_link_name, const std::string &new_frame_name, const Eigen::Vector3d& translation, const Eigen::Matrix3d& rotation) {
     if (model_.existFrame(parent_link_name)) {
         pinocchio::FrameIndex parent_frame_id = model_.getFrameId(parent_link_name);
         const pinocchio::Frame& parent_frame = model_.frames[parent_frame_id];
-
-        Eigen::Matrix3d rotation = (Eigen::AngleAxisd(rpy.z(), Eigen::Vector3d::UnitZ()) *
-                                        Eigen::AngleAxisd(rpy.y(), Eigen::Vector3d::UnitY()) *
-                                        Eigen::AngleAxisd(rpy.x(), Eigen::Vector3d::UnitX())).toRotationMatrix();
 
         pinocchio::SE3 placement_grasp_wrt_parent(rotation, translation);
         pinocchio::SE3 placement_grasp_wrt_joint = parent_frame.placement * placement_grasp_wrt_parent;
@@ -1487,8 +1517,8 @@ void QPControllerNode::injectFrame(const std::string &parent_link_name, const st
         ));
         RCLCPP_INFO(this->get_logger(), "Successfully injected '%s' into Pinocchio model.", new_frame_name.c_str());
     } else {
-        RCLCPP_FATAL(this->get_logger(), "CRITICAL: Parent frame '%s' not found! Cannot inject grasping frame.", parent_link_name.c_str());
-        throw std::runtime_error("Missing parent frame for gripper injection.");
+        RCLCPP_FATAL(this->get_logger(), "CRITICAL: Parent frame '%s' not found! Cannot inject '%s'.", parent_link_name.c_str(), new_frame_name.c_str());
+        throw std::runtime_error("Missing parent frame for frame injection.");
     }
 
 }

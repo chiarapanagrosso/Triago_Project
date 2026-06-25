@@ -30,6 +30,8 @@ class VisionVisualizerNode(Node):
         
         self.declare_parameter('camera_link_name', 'camera_head_camera_rgbd_link')
         self.declare_parameter('camera_name_prefix', 'camera_head_camera_rgbd')
+        self.declare_parameter('camera_image_topic', '')
+        self.declare_parameter('camera_info_topic', '')
         self.declare_parameter('camera_optical_frame_name', 'camera_optical_frame')
         self.declare_parameter('optical_translation', [0.0, 0.0, 0.0])
         self.declare_parameter('optical_rpy', [-1.570, 0.0, -1.570])
@@ -48,8 +50,12 @@ class VisionVisualizerNode(Node):
         )
         self.left_ee_link = self.get_parameter('left_ee_frame_name').value
         self.right_ee_link = self.get_parameter('right_ee_frame_name').value
-        camera_info_topic = f'/{camera_name_prefix}/color/camera_info'
-        camera_image_topic = f'/{camera_name_prefix}/color/image_raw'
+        camera_info_topic = self.get_parameter('camera_info_topic').value
+        camera_image_topic = self.get_parameter('camera_image_topic').value
+        if not camera_info_topic:
+            camera_info_topic = f'/{camera_name_prefix}/color/camera_info'
+        if not camera_image_topic:
+            camera_image_topic = f'/{camera_name_prefix}/color/image_raw'
 
         # 4. ROS Comms
         self.cv_image_pub = self.create_publisher(Image, '/triago/vision_debug_image', 10)
