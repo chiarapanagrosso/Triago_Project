@@ -118,14 +118,18 @@ ros2 run triago_teleop_arms latency_probe.py --count 2000 --csv run.csv
 # anywhere with python3: build the report
 python3 latency_tools/latency_report.py run.csv --loop-hz 100
 python3 latency_tools/latency_report.py run.csv --loop-hz 100 --out report.md --plots
+# a shareable PDF with plots + a methodology section (needs matplotlib):
+python3 latency_tools/latency_report.py run.csv --loop-hz 100 --pdf report.pdf
 ```
 
 `latency_report.py` prints summary stats (min/mean/median/p95/p99/p99.9/max/
 jitter) for one-way, round-trip and clock offset, an ASCII histogram, a
 packet-loss count, and a **control-loop verdict** that compares the worst-case
 latency/jitter to one control period (`--loop-hz`). With `--out` it writes a
-Markdown report; with `--plots` it writes histogram / time-series / CDF PNGs
-(needs matplotlib). To A/B two QoS settings:
+Markdown report; with `--pdf` it writes a shareable two-page PDF (methodology +
+summary + verdict on page 1, histogram / time-series / CDF / clock-offset plots
+on page 2); with `--plots` it writes standalone PNGs. The PDF and PNG outputs
+need matplotlib (`pip install matplotlib`). To A/B two QoS settings:
 
 ```bash
 python3 latency_tools/latency_report.py reliable.csv --compare best_effort.csv --loop-hz 100
