@@ -22,7 +22,7 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py
 ```
 
 These entry points select their TargetManager configuration automatically:
-`teleop_arms_robot.launch.py` uses `haption.yaml`;
+`teleop_arms_robot.launch.py` uses `robot.yaml`;
 `teleop_arms_sim.launch.py` uses `grasp_sim.yaml`.  Both retain the exact
 launch arguments and default values of `teleop_arms.launch.py`, including an
 optional `config:=...` override.
@@ -61,11 +61,11 @@ The shipped files are deliberately small and editable:
 
 | File | Purpose |
 | --- | --- |
-| `config/haption.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers, safety, and joystick tuning. |
+| `config/robot.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers (incremental contact-stopped closure), safety, and joystick tuning. |
 | `config/grasp_sim.yaml` | Standalone simulation TargetManager profile: all normal teleoperation settings plus the Gazebo grasp module and object registry. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
 
-Pass exactly one TargetManager profile with `config:=...`: use `haption.yaml`
+Pass exactly one TargetManager profile with `config:=...`: use `robot.yaml`
 on hardware and `grasp_sim.yaml` in the Gazebo grasp simulation.  `joypad.yaml`
 is separate only because it configures the `joy_node`, not TargetManager.
 For example:
