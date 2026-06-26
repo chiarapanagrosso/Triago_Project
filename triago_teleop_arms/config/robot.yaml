@@ -68,7 +68,11 @@
     # The finger must move at least this far before a no-progress stall counts
     # (tolerates the actuator's startup dead-time).
     grippers.real.startup_progress_m: 0.004
-    grippers.real.startup_timeout_s: 2.0
+    # If the finger still has not started after this long while pushing, treat it
+    # as blocked from the start. MUST be larger than the actuator's startup
+    # delay: this gripper was observed to take ~3 s to begin moving, so 6 s
+    # leaves margin. Raise it further if you still see premature latching.
+    grippers.real.startup_timeout_s: 6.0
     # Once moving, contact = it advances less than stall_min_measured_progress
     # over stall_window (the finger has effectively stopped).
     grippers.real.stall_window_s: 0.4
