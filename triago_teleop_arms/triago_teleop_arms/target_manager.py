@@ -96,7 +96,7 @@ class TargetManager(Node):
             'grippers.left.closed_position': 0.045,
             'grippers.right.closed_position': 0.045,
             'grippers.command_duration_s': 1.0,
-            # --- Real-hardware (effort-limited incremental) gripper logic. ---
+            # --- Real-hardware grasping (incremental, contact-stopped). ------
             # Disabled by default; enable only on the physical robot.  When on,
             # open/close requests are handled by RealGripperController instead
             # of the Gazebo link-attacher grasp module.
@@ -105,21 +105,31 @@ class TargetManager(Node):
             # 'latched' : one close request closes until contact/closed limit
             #             (toggle devices such as the Haption gripper button).
             'grippers.real.close_mode': 'hold',
-            'grippers.real.joint_states_topic': '/joint_states',
+            # Contact signal used to stop closing:
+            # 'stall'  : position following error (TIAGo has no effort on
+            #            /joint_states, so this is the default);
+            # 'effort' : |effort| from controller_state feedback, if exposed;
+            # 'auto'   : effort when available, else stall.
+            'grippers.real.contact_mode': 'stall',
+            # Per-controller state topic (control_msgs/JointTrajectoryControllerState)
+            # that reports the measured finger position (and effort if available).
+            'grippers.left.controller_state_topic': 'gripper_left_controller/controller_state',
+            'grippers.right.controller_state_topic': 'gripper_right_controller/controller_state',
             'grippers.real.status_topic': 'gripper_grasp/status',
             'grippers.real.close_speed_mps': 0.02,
             'grippers.real.min_position_m': 0.0,
             'grippers.real.point_time_s': 0.2,
             'grippers.real.hold_timeout_s': 0.25,
-            # Effort magnitude (in the joint-state effort units) above which the
-            # closing joint is considered to be pressing on a rigid object.
+            # How far past the contact point to keep pushing, to hold grip force.
+            'grippers.real.hold_margin_m': 0.003,
+            # TUNE ON HARDWARE: following-error magnitude (m) that marks contact
+            # in 'stall' mode. Set above the free-motion tracking error, below
+            # what would over-stress the drive.
+            'grippers.real.stall_position_error_m': 0.004,
+            # Used only in 'effort'/'auto' mode if controller_state exposes effort.
             'grippers.real.contact_effort': 5.0,
             'grippers.real.contact_debounce_s': 0.08,
             'grippers.real.contact_grace_s': 0.25,
-            # Optional override: joint whose effort signals contact (empty uses
-            # the commanded finger joint above).
-            'grippers.left.effort_joint_name': '',
-            'grippers.right.effort_joint_name': '',
             'grasp_module.enabled': False,
             'grasp_module.robot_model': 'triago',
             'grasp_module.model_states_topic': '/model_states',
