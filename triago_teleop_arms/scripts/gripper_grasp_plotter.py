@@ -3,20 +3,23 @@
 gripper_grasp_plotter.py - Live dashboard for the real-hardware gripper grasp.
 
 Subscribes to ``/gripper_grasp/status`` published by RealGripperController and
-visualises, per arm, what the incremental effort-/stall-based closure is doing.
-It is the tuning companion for the real grasp: you watch the commanded vs.
-measured finger position and the contact signal to pick good thresholds.
+shows, per arm, what the incremental contact-stopped closure is doing AND which
+condition would (or did) trigger a grasp:
 
-The status message is a std_msgs/Float64MultiArray with:
-    data = [state, commanded, measured, following_error, effort,
-            stall_threshold, effort_threshold, side]
-    state : 0 OPEN, 1 CLOSING, 2 HOLDING, 3 GRASPED, 4 CLOSED
-    side  : 0 left, 1 right
+  * BLOCKED / following-error path  -> trips when the following error
+    |commanded - measured| rises ABOVE its threshold while the finger has not
+    started moving (object blocking from the very start).
+  * STALL / no-progress path        -> trips when the finger, after it started
+    moving, advances LESS than the progress floor over the stall window
+    (it pressed on something and stopped).
 
-PLOTS (2 rows = left/right arm, 2 cols):
-    col 0  commanded vs measured finger position [joint units]
-    col 1  contact signal: following error vs the stall threshold
-           (and effort vs its threshold when the robot exposes effort)
+The status message (std_msgs/Float64MultiArray) carries:
+    data = [state, commanded, measured, following_error,
+            following_error_threshold, finger_progress, progress_floor,
+            has_moved, trigger_reason, side]
+    state         : 0 OPEN, 1 CLOSING, 2 HOLDING, 3 GRASPED, 4 CLOSED
+    trigger_reason: 0 none, 1 STALL, 2 BLOCKED(error), 3 EFFORT
+    side          : 0 left, 1 right
 
 RUN:  ros2 run triago_teleop_arms gripper_grasp_plotter.py
       python3 gripper_grasp_plotter.py
@@ -42,6 +45,8 @@ MAXLEN = 4000
 STATE_NAME = {0: "OPEN", 1: "CLOSING", 2: "HOLDING", 3: "GRASPED", 4: "CLOSED"}
 STATE_COLOR = {0: "tab:gray", 1: "tab:orange", 2: "gold",
                3: "tab:green", 4: "tab:red"}
+REASON_NAME = {0: "", 1: "STALL", 2: "ERROR", 3: "EFFORT"}
+REASON_COLOR = {1: "tab:blue", 2: "tab:red", 3: "tab:purple"}
 
 
 class GripperGraspPlotter(Node):
@@ -50,13 +55,10 @@ class GripperGraspPlotter(Node):
         self.lock = threading.Lock()
         self.t0 = time.monotonic()
 
-        # Per-side ring buffers.
-        self.data = {
-            side: {k: deque(maxlen=MAXLEN)
-                   for k in ("t", "commanded", "measured", "error",
-                             "effort", "stall_thr", "effort_thr", "state")}
-            for side in ("left", "right")
-        }
+        keys = ("t", "commanded", "measured", "error", "error_thr",
+                "progress", "progress_floor", "has_moved", "state", "reason")
+        self.data = {side: {k: deque(maxlen=MAXLEN) for k in keys}
+                     for side in ("left", "right")}
         self.create_subscription(Float64MultiArray, TOPIC, self._cb, 10)
         self.get_logger().info(f"Gripper grasp plotter listening on {TOPIC}.")
 
@@ -64,20 +66,21 @@ class GripperGraspPlotter(Node):
         return time.monotonic() - self.t0
 
     def _cb(self, msg: Float64MultiArray):
-        if len(msg.data) < 8:
+        if len(msg.data) < 10:
             return
-        side = "right" if msg.data[7] >= 0.5 else "left"
-        t = self.now()
+        side = "right" if msg.data[9] >= 0.5 else "left"
         d = self.data[side]
         with self.lock:
-            d["t"].append(t)
+            d["t"].append(self.now())
             d["state"].append(msg.data[0])
             d["commanded"].append(msg.data[1])
             d["measured"].append(msg.data[2])
             d["error"].append(msg.data[3])
-            d["effort"].append(msg.data[4])
-            d["stall_thr"].append(msg.data[5])
-            d["effort_thr"].append(msg.data[6])
+            d["error_thr"].append(msg.data[4])
+            d["progress"].append(msg.data[5])
+            d["progress_floor"].append(msg.data[6])
+            d["has_moved"].append(msg.data[7])
+            d["reason"].append(msg.data[8])
 
     def snapshot(self):
         with self.lock:
@@ -94,14 +97,17 @@ def main():
     node = GripperGraspPlotter()
     threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
 
-    fig, axs = plt.subplots(2, 2, figsize=(13, 8), sharex=True)
+    fig, axs = plt.subplots(2, 2, figsize=(14, 8), sharex=True)
     fig.canvas.manager.set_window_title("TRIAGo - Gripper Grasp Status")
 
     lines = {}
+    sig2_axes = {}        # twin axes for the finger-progress signal
     state_text = {}
     for row, side in enumerate(("left", "right")):
         ax_pos = axs[row, 0]
         ax_sig = axs[row, 1]
+
+        # --- Position panel -------------------------------------------------
         ax_pos.set_title(f"{side} finger position")
         ax_pos.set_ylabel("joint units")
         ax_pos.grid(True, linestyle="--", alpha=0.5)
@@ -110,18 +116,30 @@ def main():
         ax_pos.legend(loc="upper left", fontsize=8)
         state_text[side] = ax_pos.text(
             0.98, 0.95, "", transform=ax_pos.transAxes, ha="right", va="top",
-            fontsize=11, fontweight="bold",
-            bbox=dict(boxstyle="round", fc="white", ec="gray", alpha=0.8))
+            fontsize=12, fontweight="bold",
+            bbox=dict(boxstyle="round", fc="white", ec="gray", alpha=0.85))
 
-        ax_sig.set_title(f"{side} contact signal")
-        ax_sig.set_ylabel("following error")
+        # --- Contact-signal panel: the TWO trigger conditions ---------------
+        # Left axis: following error (BLOCKED trips when it goes ABOVE thr).
+        ax_sig.set_title(f"{side} contact conditions")
+        ax_sig.set_ylabel("following error [joint units]", color="tab:red")
+        ax_sig.tick_params(axis="y", labelcolor="tab:red")
         ax_sig.grid(True, linestyle="--", alpha=0.5)
-        lines[(side, "error")], = ax_sig.plot([], [], color="tab:purple", label="following error")
-        lines[(side, "stall_thr")], = ax_sig.plot(
-            [], [], color="tab:red", linestyle="--", label="stall threshold")
-        lines[(side, "effort")], = ax_sig.plot(
-            [], [], color="tab:orange", label="effort (if any)")
-        ax_sig.legend(loc="upper left", fontsize=8)
+        lines[(side, "error")], = ax_sig.plot([], [], color="tab:red", label="following error")
+        lines[(side, "error_thr")], = ax_sig.plot(
+            [], [], color="tab:red", linestyle="--", label="error thr (BLOCKED if above)")
+        ax_sig.legend(loc="upper left", fontsize=7)
+
+        # Right axis: finger progress over the window (STALL trips when it goes
+        # BELOW the floor, once the finger has started moving).
+        ax_sig2 = ax_sig.twinx()
+        sig2_axes[side] = ax_sig2
+        ax_sig2.set_ylabel("finger progress / window [joint units]", color="tab:blue")
+        ax_sig2.tick_params(axis="y", labelcolor="tab:blue")
+        lines[(side, "progress")], = ax_sig2.plot([], [], color="tab:blue", label="finger progress")
+        lines[(side, "progress_floor")], = ax_sig2.plot(
+            [], [], color="tab:blue", linestyle="--", label="progress floor (STALL if below)")
+        ax_sig2.legend(loc="upper right", fontsize=7)
 
     axs[1, 0].set_xlabel("time [s]")
     axs[1, 1].set_xlabel("time [s]")
@@ -138,15 +156,13 @@ def main():
             lines[(side, "commanded")].set_data(t, d["commanded"])
             lines[(side, "measured")].set_data(t, d["measured"])
             lines[(side, "error")].set_data(t, d["error"])
-            lines[(side, "stall_thr")].set_data(t, d["stall_thr"])
-            # Effort only if the robot actually reports it (else all-NaN).
-            if _finite(d["effort"]):
-                lines[(side, "effort")].set_data(t, d["effort"])
-            else:
-                lines[(side, "effort")].set_data([], [])
+            lines[(side, "error_thr")].set_data(t, d["error_thr"])
+            lines[(side, "progress")].set_data(t, d["progress"])
+            lines[(side, "progress_floor")].set_data(t, d["progress_floor"])
 
             ax_pos = axs[row, 0]
             ax_sig = axs[row, 1]
+            ax_sig2 = sig2_axes[side]
             ax_pos.set_xlim(lo, now_t + 1)
             ax_sig.set_xlim(lo, now_t + 1)
 
@@ -155,16 +171,25 @@ def main():
                 lo_v, hi_v = min(pos_vals), max(pos_vals)
                 pad = max((hi_v - lo_v) * 0.1, 0.02)
                 ax_pos.set_ylim(lo_v - pad, hi_v + pad)
-            sig_vals = _finite(d["error"]) + _finite(d["stall_thr"]) + _finite(d["effort"])
-            if sig_vals:
-                hi_v = max(sig_vals)
-                ax_sig.set_ylim(-0.05 * hi_v if hi_v > 0 else -0.01, hi_v * 1.2 + 1e-6)
 
-            # Current state badge.
+            err_vals = _finite(d["error"]) + _finite(d["error_thr"])
+            if err_vals:
+                ax_sig.set_ylim(0.0, max(err_vals) * 1.2 + 1e-6)
+            prog_vals = _finite(d["progress"]) + _finite(d["progress_floor"])
+            if prog_vals:
+                ax_sig2.set_ylim(min(0.0, min(prog_vals)), max(prog_vals) * 1.2 + 1e-6)
+
+            # State + trigger-reason badge.
             if d["state"]:
                 code = int(round(d["state"][-1]))
-                state_text[side].set_text(STATE_NAME.get(code, "?"))
-                state_text[side].set_color(STATE_COLOR.get(code, "black"))
+                label = STATE_NAME.get(code, "?")
+                color = STATE_COLOR.get(code, "black")
+                reason = int(round(d["reason"][-1])) if d["reason"] else 0
+                if code == 3 and reason in REASON_NAME and REASON_NAME[reason]:
+                    label = f"GRASPED via {REASON_NAME[reason]}"
+                    color = REASON_COLOR.get(reason, color)
+                state_text[side].set_text(label)
+                state_text[side].set_color(color)
 
         return []
 

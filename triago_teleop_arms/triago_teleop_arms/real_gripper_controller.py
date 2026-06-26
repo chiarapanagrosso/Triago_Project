@@ -54,6 +54,13 @@ class RealGripperController:
 
     _STATE_CODE = {OPEN: 0.0, CLOSING: 1.0, HOLDING: 2.0, GRASPED: 3.0, CLOSED: 4.0}
 
+    # Why a grasp was latched (reported in the status so the plotter can show
+    # whether it was the following-error/blocked path or the stall path).
+    REASON_NONE = 0
+    REASON_STALL = 1      # finger moved, then stopped advancing (no-progress)
+    REASON_BLOCKED = 2    # finger never started; command pinned ahead of it
+    REASON_EFFORT = 3     # joint effort exceeded the threshold (if exposed)
+
     def __init__(self, manager):
         self.manager = manager
         self.enabled = bool(manager.param('grippers.real.enabled'))
@@ -100,6 +107,7 @@ class RealGripperController:
         self.close_start_time = {'left': 0.0, 'right': 0.0}
         self.close_start_position = {'left': 0.0, 'right': 0.0}
         self.contact_since = {'left': None, 'right': None}
+        self.trigger_reason = {'left': self.REASON_NONE, 'right': self.REASON_NONE}
         self.pos_history = {'left': deque(), 'right': deque()}
 
         # Latest controller_state feedback per arm.
@@ -167,6 +175,7 @@ class RealGripperController:
             self.close_start_time[arm] = now
             self.close_start_position[arm] = self.commanded[arm]
             self.contact_since[arm] = None
+            self.trigger_reason[arm] = self.REASON_NONE
             self.pos_history[arm].clear()
             self.state[arm] = self.CLOSING
             self.manager.get_logger().info(f'[{source}] {arm} gripper closing.')
@@ -175,6 +184,7 @@ class RealGripperController:
     def _open(self, arm: str) -> None:
         self.state[arm] = self.OPEN
         self.contact_since[arm] = None
+        self.trigger_reason[arm] = self.REASON_NONE
         self.pos_history[arm].clear()
         self.commanded[arm] = self.open_position[arm]
         self.manager._command_gripper_position(
@@ -203,11 +213,12 @@ class RealGripperController:
 
         # Contact detection after a short grace period, with debounce.
         if (now - self.close_start_time[arm]) >= self.contact_grace:
-            if self._contact_detected(arm, now):
+            reason = self._contact_reason(arm, now)
+            if reason != self.REASON_NONE:
                 if self.contact_since[arm] is None:
                     self.contact_since[arm] = now
                 elif (now - self.contact_since[arm]) >= self.contact_debounce:
-                    self._latch_grasp(arm)
+                    self._latch_grasp(arm, reason)
                     return
             else:
                 self.contact_since[arm] = None
@@ -235,49 +246,62 @@ class RealGripperController:
 
         self.manager._command_gripper_position(arm, target, self.point_time)
 
-    def _contact_detected(self, arm: str, now: float) -> bool:
-        """True when the closing fingers are pressing on something."""
+    def _contact_reason(self, arm: str, now: float) -> int:
+        """Why (if at all) the fingers are pressing on something.
+
+        Returns one of REASON_NONE / REASON_EFFORT / REASON_STALL /
+        REASON_BLOCKED so callers (and the status/plotter) can tell which
+        condition triggered.
+        """
         # Effort, if this robot happens to expose it.
         effort = self.measured_effort[arm]
         if self.contact_mode in ('effort', 'auto') and effort is not None:
             if self.contact_mode == 'effort':
-                return abs(effort) >= self.contact_effort
+                return self.REASON_EFFORT if abs(effort) >= self.contact_effort else self.REASON_NONE
             if abs(effort) >= self.contact_effort:
-                return True
+                return self.REASON_EFFORT
 
         measured = self.measured_position[arm]
         if measured is None:
             self._warn_missing_feedback(arm)
-            return False
+            return self.REASON_NONE
 
         direction = self._closing_direction(arm)
         moved = direction * (measured - self.close_start_position[arm])
         has_moved = moved >= self.startup_progress
 
         if has_moved:
-            # The finger was moving; contact = it stops advancing over the
-            # window even though we keep commanding it closed. Because the
-            # command is paced to the finger, "measured stopped" is the reliable
-            # contact signal and it is not fooled by startup lag.
-            old = self._sample_window_ago(arm, now, self.stall_window)
-            if old is not None:
-                measured_progress = direction * (measured - old[1])
-                if measured_progress < self.stall_min_measured_progress:
-                    return True
-            return False
+            # STALL: the finger was moving, then stops advancing over the window
+            # even though we keep commanding it closed. Because the command is
+            # paced to the finger, "measured stopped" is the reliable contact
+            # signal and it is not fooled by startup lag.
+            progress = self._measured_progress(arm, now)
+            if progress is not None and progress < self.stall_min_measured_progress:
+                return self.REASON_STALL
+            return self.REASON_NONE
 
-        # Finger has not started moving yet. Only declare contact if it is still
-        # stuck after startup_timeout AND we are clearly pushing (the command is
-        # pinned ahead of the measured position) -> object blocking from the
-        # very start. This tolerates slow actuator startup without false stalls.
+        # BLOCKED from the start: the finger never started moving. Only declare
+        # contact if it is still stuck after startup_timeout AND we are clearly
+        # pushing (the command is pinned ahead of the measured position). This
+        # tolerates slow actuator startup without false stalls.
         if (now - self.close_start_time[arm]) >= self.startup_timeout:
             if abs(self.commanded[arm] - measured) >= self.stall_error:
-                return True
-        return False
+                return self.REASON_BLOCKED
+        return self.REASON_NONE
 
-    def _latch_grasp(self, arm: str) -> None:
+    def _measured_progress(self, arm: str, now: float):
+        """Finger travel (closing direction) over the last stall_window."""
+        old = self._sample_window_ago(arm, now, self.stall_window)
         measured = self.measured_position[arm]
-        signal = self._signal_value(arm)
+        if old is None or measured is None:
+            return None
+        return self._closing_direction(arm) * (measured - old[1])
+
+    _REASON_NAME = {0: 'none', 1: 'stall', 2: 'blocked', 3: 'effort'}
+
+    def _latch_grasp(self, arm: str, reason: int) -> None:
+        measured = self.measured_position[arm]
+        self.trigger_reason[arm] = reason
         # Push a small margin past the contact point to keep grip force.
         if measured is not None:
             lower, upper = self._limits(arm)
@@ -286,8 +310,9 @@ class RealGripperController:
         self.state[arm] = self.GRASPED
         self.manager._command_gripper_position(arm, self.commanded[arm], self.point_time)
         self.manager.get_logger().info(
-            '%s gripper grasp detected (%s, signal=%.5f) at position %.4f; '
-            'closure latched.' % (arm, self.contact_mode, signal, self.commanded[arm]))
+            '%s gripper grasp detected by %s condition at position %.4f; '
+            'closure latched.'
+            % (arm, self._REASON_NAME.get(reason, '?'), self.commanded[arm]))
 
     # --- Geometry helpers ----------------------------------------------------
     def _closing_direction(self, arm: str) -> float:
@@ -319,16 +344,6 @@ class RealGripperController:
         measured = self.measured_position[arm]
         return measured if measured is not None else self.commanded[arm]
 
-    def _signal_value(self, arm: str) -> float:
-        if self.contact_mode in ('effort', 'auto') and self.measured_effort[arm] is not None:
-            return abs(self.measured_effort[arm])
-        if self.following_error[arm] is not None:
-            return self.following_error[arm]
-        measured = self.measured_position[arm]
-        if measured is None:
-            return float('nan')
-        return abs(self.commanded[arm] - measured)
-
     def _warn_missing_feedback(self, arm: str) -> None:
         if not self._feedback_warned[arm]:
             self.manager.get_logger().warn(
@@ -338,22 +353,31 @@ class RealGripperController:
             self._feedback_warned[arm] = True
 
     def _publish_status(self, arm: str) -> None:
+        now = self.manager.now_seconds()
         measured = self.measured_position[arm]
-        effort = self.measured_effort[arm]
-        error = self.following_error[arm]
-        if error is None and measured is not None:
-            error = abs(self.commanded[arm] - measured)
+        following_error = (abs(self.commanded[arm] - measured)
+                           if measured is not None else float('nan'))
+        progress = self._measured_progress(arm, now)
+        if measured is not None:
+            direction = self._closing_direction(arm)
+            has_moved = direction * (measured - self.close_start_position[arm]) >= self.startup_progress
+        else:
+            has_moved = False
         message = Float64MultiArray()
-        # [state, commanded, measured, following_error, effort, stall_threshold,
-        #  effort_threshold, side]
+        # [0 state, 1 commanded, 2 measured, 3 following_error,
+        #  4 following_error_threshold (blocked trips ABOVE this),
+        #  5 finger_progress (over stall_window), 6 progress_floor (stall trips
+        #  BELOW this once moving), 7 has_moved, 8 trigger_reason, 9 side]
         message.data = [
             self._STATE_CODE[self.state[arm]],
             float(self.commanded[arm]),
             float(measured) if measured is not None else float('nan'),
-            float(error) if error is not None else float('nan'),
-            float(effort) if effort is not None else float('nan'),
+            float(following_error),
             float(self.stall_error),
-            float(self.contact_effort),
+            float(progress) if progress is not None else float('nan'),
+            float(self.stall_min_measured_progress),
+            1.0 if has_moved else 0.0,
+            float(self.trigger_reason[arm]),
             1.0 if arm == 'right' else 0.0,
         ]
         self.status_pub.publish(message)
