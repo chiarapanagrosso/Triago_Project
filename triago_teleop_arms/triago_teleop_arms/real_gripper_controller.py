@@ -70,9 +70,11 @@ class RealGripperController:
         # Contact detection.
         self.stall_error = float(manager.param('grippers.real.stall_position_error_m'))
         self.stall_window = float(manager.param('grippers.real.stall_window_s'))
-        self.stall_progress_ratio = float(manager.param('grippers.real.stall_progress_ratio'))
-        self.stall_min_command_progress = float(
-            manager.param('grippers.real.stall_min_command_progress_m'))
+        self.stall_min_measured_progress = float(
+            manager.param('grippers.real.stall_min_measured_progress_m'))
+        self.max_command_lead = float(manager.param('grippers.real.max_command_lead_m'))
+        self.startup_progress = float(manager.param('grippers.real.startup_progress_m'))
+        self.startup_timeout = float(manager.param('grippers.real.startup_timeout_s'))
         self.contact_effort = float(manager.param('grippers.real.contact_effort'))
         self.contact_debounce = float(manager.param('grippers.real.contact_debounce_s'))
         self.contact_grace = float(manager.param('grippers.real.contact_grace_s'))
@@ -96,6 +98,7 @@ class RealGripperController:
                           'right': self.open_position['right']}
         self.last_close_request = {'left': -1e9, 'right': -1e9}
         self.close_start_time = {'left': 0.0, 'right': 0.0}
+        self.close_start_position = {'left': 0.0, 'right': 0.0}
         self.contact_since = {'left': None, 'right': None}
         self.pos_history = {'left': deque(), 'right': deque()}
 
@@ -162,6 +165,7 @@ class RealGripperController:
             # step does not jump.
             self.commanded[arm] = self._current_position(arm)
             self.close_start_time[arm] = now
+            self.close_start_position[arm] = self.commanded[arm]
             self.contact_since[arm] = None
             self.pos_history[arm].clear()
             self.state[arm] = self.CLOSING
@@ -208,10 +212,17 @@ class RealGripperController:
             else:
                 self.contact_since[arm] = None
 
-        # No contact yet: take one incremental step towards the closed limit.
+        # No contact yet: step towards the closed limit, but never let the
+        # command run more than max_command_lead ahead of the *measured* finger.
+        # This paces the command to the actual (possibly slow) finger so it
+        # can't race away during startup, and bounds the holding force.
         direction = self._closing_direction(arm)
         lower, upper = self._limits(arm)
         target = self.commanded[arm] + direction * self.close_speed * self.manager.dt
+        measured = self.measured_position[arm]
+        if measured is not None:
+            lead_cap = measured + direction * self.max_command_lead
+            target = min(target, lead_cap) if direction > 0.0 else max(target, lead_cap)
         target = max(lower, min(upper, target))
         self.commanded[arm] = target
 
@@ -239,24 +250,28 @@ class RealGripperController:
             self._warn_missing_feedback(arm)
             return False
 
-        # 1) Following error: command outruns the measured position on contact.
-        error = self.following_error[arm]
-        if error is None:
-            error = abs(self.commanded[arm] - measured)
-        if error >= self.stall_error:
-            return True
+        direction = self._closing_direction(arm)
+        moved = direction * (measured - self.close_start_position[arm])
+        has_moved = moved >= self.startup_progress
 
-        # 2) No-progress: we keep commanding the fingers closed but the measured
-        #    position barely follows. Judged RELATIVE to the commanded motion so
-        #    it is independent of closing speed: contact when, over the window,
-        #    the measured travel is a small fraction of the commanded travel.
-        old = self._sample_window_ago(arm, now, self.stall_window)
-        if old is not None:
-            direction = self._closing_direction(arm)
-            commanded_progress = direction * (self.commanded[arm] - old[2])
-            measured_progress = direction * (measured - old[1])
-            if (commanded_progress >= self.stall_min_command_progress and
-                    measured_progress < self.stall_progress_ratio * commanded_progress):
+        if has_moved:
+            # The finger was moving; contact = it stops advancing over the
+            # window even though we keep commanding it closed. Because the
+            # command is paced to the finger, "measured stopped" is the reliable
+            # contact signal and it is not fooled by startup lag.
+            old = self._sample_window_ago(arm, now, self.stall_window)
+            if old is not None:
+                measured_progress = direction * (measured - old[1])
+                if measured_progress < self.stall_min_measured_progress:
+                    return True
+            return False
+
+        # Finger has not started moving yet. Only declare contact if it is still
+        # stuck after startup_timeout AND we are clearly pushing (the command is
+        # pinned ahead of the measured position) -> object blocking from the
+        # very start. This tolerates slow actuator startup without false stalls.
+        if (now - self.close_start_time[arm]) >= self.startup_timeout:
+            if abs(self.commanded[arm] - measured) >= self.stall_error:
                 return True
         return False
 
