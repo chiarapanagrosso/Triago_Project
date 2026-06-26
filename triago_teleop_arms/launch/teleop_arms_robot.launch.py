@@ -20,6 +20,13 @@ def generate_launch_description():
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
     ])
+    # Derive the gripper close behaviour from the input device so it always
+    # matches it: keyboard/joypad stream 'close' while the button is held ->
+    # 'hold' (incremental closure while pressed); the Haption (and rviz) use a
+    # click/toggle button -> 'latched' (one press closes until contact).
+    close_mode = PythonExpression([
+        "'hold' if '", strategy, "' in ['keyboard', 'joypad'] else 'latched'"
+    ])
 
     return LaunchDescription([
         DeclareLaunchArgument('strategy', default_value='rviz',
@@ -45,7 +52,8 @@ def generate_launch_description():
         Node(
             package='triago_teleop_arms', executable='target_manager', name='target_manager',
             output='screen', emulate_tty=True,
-            parameters=[LaunchConfiguration('config'), {'strategy': strategy}],
+            parameters=[LaunchConfiguration('config'),
+                        {'strategy': strategy, 'grippers.real.close_mode': close_mode}],
         ),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
