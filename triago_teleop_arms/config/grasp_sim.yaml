@@ -1,8 +1,9 @@
 /**:
   ros__parameters:
-    # Complete TargetManager simulation profile.  Pass this one file through
-    # teleop_arms.launch.py's `config` argument; the launch-time `strategy`
-    # argument may still override the default below.
+    # Complete TargetManager simulation profile, loaded automatically by
+    # teleop_arms_sim.launch.py (it can also be passed via the `config`
+    # argument); the launch-time `strategy` argument may still override the
+    # default below.
     strategy: haption_clutch
 
     control.rate_hz: 100.0
