@@ -62,7 +62,7 @@ class RealGripperController:
         self.close_mode = str(manager.param('grippers.real.close_mode')).lower()
         self.contact_mode = str(manager.param('grippers.real.contact_mode')).lower()
         self.close_speed = float(manager.param('grippers.real.close_speed_mps'))
-        self.min_position = float(manager.param('grippers.real.min_position_m'))
+        self.closed_position = float(manager.param('grippers.real.closed_position_m'))
         self.point_time = float(manager.param('grippers.real.point_time_s'))
         self.hold_timeout = float(manager.param('grippers.real.hold_timeout_s'))
         self.hold_margin = float(manager.param('grippers.real.hold_margin_m'))
@@ -270,11 +270,11 @@ class RealGripperController:
     # --- Geometry helpers ----------------------------------------------------
     def _closing_direction(self, arm: str) -> float:
         """-1 if closing decreases the joint value, +1 if it increases it."""
-        return -1.0 if self.min_position < self.open_position[arm] else 1.0
+        return -1.0 if self.closed_position < self.open_position[arm] else 1.0
 
     def _limits(self, arm: str):
-        lower = min(self.min_position, self.open_position[arm])
-        upper = max(self.min_position, self.open_position[arm])
+        lower = min(self.closed_position, self.open_position[arm])
+        upper = max(self.closed_position, self.open_position[arm])
         return lower, upper
 
     def _record_position(self, arm: str, now: float) -> None:
