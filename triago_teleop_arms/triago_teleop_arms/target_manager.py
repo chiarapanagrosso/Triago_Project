@@ -117,7 +117,11 @@ class TargetManager(Node):
             'grippers.right.controller_state_topic': 'gripper_right_controller/controller_state',
             'grippers.real.status_topic': 'gripper_grasp/status',
             'grippers.real.close_speed_mps': 0.02,
-            'grippers.real.min_position_m': 0.0,
+            # Fully-closed joint value / closing clamp. NOTE: on the real robot
+            # the gripper convention may be inverted vs sim (e.g. open~0.0,
+            # closed~0.8), so this can be LARGER than open_position; the closing
+            # direction is inferred from open_position vs this value.
+            'grippers.real.closed_position_m': 0.0,
             'grippers.real.point_time_s': 0.2,
             'grippers.real.hold_timeout_s': 0.25,
             # How far past the contact point to keep pushing, to hold grip force.
