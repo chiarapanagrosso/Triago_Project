@@ -59,14 +59,20 @@
     # gripper_grasp/status (commanded vs measured vs following_error) on air vs
     # an object and set this above the free-motion error, below what stresses
     # the drive.
-    grippers.real.stall_position_error_m: 0.01
-    # No-progress safety, RELATIVE to commanded motion (speed-independent):
-    # contact when, over stall_window, the fingers were commanded to move at
-    # least stall_min_command_progress_m but moved less than
-    # stall_progress_ratio of that (e.g. < 25% -> stalled on something).
-    grippers.real.stall_window_s: 0.3
-    grippers.real.stall_progress_ratio: 0.25
-    grippers.real.stall_min_command_progress_m: 0.004
+    # Object blocking from the very start: following error (joint units) the
+    # pinned command must exceed while the finger never moves.
+    grippers.real.stall_position_error_m: 0.02
+    # The command never leads the measured finger by more than this, so it can't
+    # race ahead of a slow finger and falsely look "stalled".
+    grippers.real.max_command_lead_m: 0.03
+    # The finger must move at least this far before a no-progress stall counts
+    # (tolerates the actuator's startup dead-time).
+    grippers.real.startup_progress_m: 0.004
+    grippers.real.startup_timeout_s: 2.0
+    # Once moving, contact = it advances less than stall_min_measured_progress
+    # over stall_window (the finger has effectively stopped).
+    grippers.real.stall_window_s: 0.4
+    grippers.real.stall_min_measured_progress_m: 0.001
     grippers.real.contact_debounce_s: 0.08
     grippers.real.contact_grace_s: 0.25
     grippers.real.contact_effort: 5.0
