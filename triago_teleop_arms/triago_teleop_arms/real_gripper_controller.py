@@ -70,7 +70,9 @@ class RealGripperController:
         # Contact detection.
         self.stall_error = float(manager.param('grippers.real.stall_position_error_m'))
         self.stall_window = float(manager.param('grippers.real.stall_window_s'))
-        self.stall_min_progress = float(manager.param('grippers.real.stall_min_progress_m'))
+        self.stall_progress_ratio = float(manager.param('grippers.real.stall_progress_ratio'))
+        self.stall_min_command_progress = float(
+            manager.param('grippers.real.stall_min_command_progress_m'))
         self.contact_effort = float(manager.param('grippers.real.contact_effort'))
         self.contact_debounce = float(manager.param('grippers.real.contact_debounce_s'))
         self.contact_grace = float(manager.param('grippers.real.contact_grace_s'))
@@ -244,12 +246,17 @@ class RealGripperController:
         if error >= self.stall_error:
             return True
 
-        # 2) No-progress: fingers stop advancing towards closed while we keep
-        #    commanding them to close (gain-independent hard-stall detection).
-        old = self._position_window_ago(arm, now, self.stall_window)
+        # 2) No-progress: we keep commanding the fingers closed but the measured
+        #    position barely follows. Judged RELATIVE to the commanded motion so
+        #    it is independent of closing speed: contact when, over the window,
+        #    the measured travel is a small fraction of the commanded travel.
+        old = self._sample_window_ago(arm, now, self.stall_window)
         if old is not None:
-            progress = self._closing_direction(arm) * (measured - old)
-            if progress < self.stall_min_progress:
+            direction = self._closing_direction(arm)
+            commanded_progress = direction * (self.commanded[arm] - old[2])
+            measured_progress = direction * (measured - old[1])
+            if (commanded_progress >= self.stall_min_command_progress and
+                    measured_progress < self.stall_progress_ratio * commanded_progress):
                 return True
         return False
 
@@ -282,15 +289,15 @@ class RealGripperController:
         if measured is None:
             return
         history = self.pos_history[arm]
-        history.append((now, measured))
+        history.append((now, measured, self.commanded[arm]))
         while history and (now - history[0][0]) > (self.stall_window * 2.0):
             history.popleft()
 
-    def _position_window_ago(self, arm: str, now: float, window: float):
-        """Oldest measured position at least ``window`` seconds in the past."""
-        for t, value in self.pos_history[arm]:
-            if (now - t) >= window:
-                return value
+    def _sample_window_ago(self, arm: str, now: float, window: float):
+        """Oldest (t, measured, commanded) sample at least ``window`` s old."""
+        for sample in self.pos_history[arm]:
+            if (now - sample[0]) >= window:
+                return sample
         return None
 
     def _current_position(self, arm: str) -> float:
