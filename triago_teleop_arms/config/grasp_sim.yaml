@@ -42,7 +42,7 @@
                                   -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
 
     # Haption strategy settings.  These are included here so the simulation
-    # profile does not need haption.yaml as a second TargetManager parameter
+    # profile does not need robot.yaml as a second TargetManager parameter
     # file.  They also apply when `strategy:=joypad` is selected, harmlessly.
     haption.velocity_topic: virtuose/velocity
     haption.pose_topic: virtuose/pose

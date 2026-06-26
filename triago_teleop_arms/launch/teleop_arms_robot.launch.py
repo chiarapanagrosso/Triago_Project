@@ -12,7 +12,7 @@ import os
 def generate_launch_description():
     share = get_package_share_directory('triago_teleop_arms')
     haption_interface_share = get_package_share_directory('haption_interface')
-    config_default = os.path.join(share, 'config', 'haption.yaml')
+    config_default = os.path.join(share, 'config', 'robot.yaml')
     joy_default = os.path.join(share, 'config', 'joypad.yaml')
     strategy = LaunchConfiguration('strategy')
     feedback = LaunchConfiguration('feedback')
