@@ -22,16 +22,21 @@
     grippers.right.closed_position: 0.0
     grippers.command_duration_s: 1.0
 
-    # --- Real-hardware grasping (effort-limited incremental closure) ---------
-    # On the physical robot there are no end-effector force sensors, so the
-    # grippers are closed step-by-step and stopped using the closing joint's
-    # effort.  This replaces the Gazebo link-attacher path (do NOT enable both).
+    # --- Real-hardware grasping (incremental, contact-stopped) ---------------
+    # On the physical robot there are no end-effector force sensors AND the
+    # TIAGo gripper does not publish effort on /joint_states, so closing is
+    # stopped by detecting a stall: while the fingers keep being commanded
+    # closed, the measured position (from controller_state) can no longer
+    # follow once they press on a rigid object. This replaces the Gazebo
+    # link-attacher path (do NOT enable both).
     grippers.real.enabled: true
     # Haption's gripper button toggles open/close, so one 'close' click should
-    # keep closing until contact.  Use 'hold' instead for joypad/keyboard, where
-    # closing should track how long the button is physically held.
+    # keep closing until contact. Use 'hold' instead for joypad/keyboard.
     grippers.real.close_mode: latched
-    grippers.real.joint_states_topic: /joint_states
+    # TIAGo exposes no effort -> use the stall (position following error) signal.
+    grippers.real.contact_mode: stall
+    grippers.left.controller_state_topic: gripper_left_controller/controller_state
+    grippers.right.controller_state_topic: gripper_right_controller/controller_state
     grippers.real.status_topic: gripper_grasp/status
     # Closure speed in finger-joint units per second (joint goes open->closed,
     # i.e. 0.08 -> 0.0 here).
@@ -39,18 +44,14 @@
     grippers.real.min_position_m: 0.0
     grippers.real.point_time_s: 0.2
     grippers.real.hold_timeout_s: 0.25
-    # TUNE ON HARDWARE: effort magnitude (same units as /joint_states effort)
-    # that the closing joint must exceed to be considered in contact.  Set it
-    # above the effort seen while the fingers close freely, below what would
-    # damage the object.  Watch gripper_grasp/status while closing on air vs an
-    # object to pick the value.
-    grippers.real.contact_effort: 5.0
+    grippers.real.hold_margin_m: 0.003
+    # TUNE ON HARDWARE: following-error (m) that marks contact. Watch
+    # gripper_grasp/status (commanded vs measured) while closing on air vs an
+    # object; set it above the free-motion error, below what stresses the drive.
+    grippers.real.stall_position_error_m: 0.004
     grippers.real.contact_debounce_s: 0.08
     grippers.real.contact_grace_s: 0.25
-    # Optional: read effort from a different joint than the commanded one
-    # (leave empty to use grippers.<side>.joint_name).
-    grippers.left.effort_joint_name: ''
-    grippers.right.effort_joint_name: ''
+    grippers.real.contact_effort: 5.0
 
     safety.target_policy: disabled  # disabled or hold
     safety.max_position_error_m: 0.10
