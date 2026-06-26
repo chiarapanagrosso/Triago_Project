@@ -12,32 +12,31 @@ Instead this controller implements a model-free closure:
   one small step per control tick, so closing tracks how long the button is
   pressed rather than jumping to a hard-coded width.
 * Closure is stopped without a force sensor by detecting *contact*.  On the real
-  TIAGo the gripper joint does NOT publish effort on ``/joint_states`` (the
-  joint_state_broadcaster only fills interfaces the hardware exports, and the
-  position-controlled fingers have no torque sensor).  What the robot *does*
-  expose is the controller state topic
+  TIAGo the gripper joint does NOT publish effort on ``/joint_states`` nor in the
+  controller state (the position-controlled fingers have no torque sensor).
+  What the controller state topic
   ``/gripper_<side>_controller/controller_state``
-  (``control_msgs/JointTrajectoryControllerState``), which reports the measured
-  finger position.  We therefore use a **stall** signal: while closing, the
-  commanded position keeps advancing but, once the fingers press on a rigid
-  object, the measured position can no longer follow, so the following error
-  ``|commanded - measured|`` grows.  When that error stays above a threshold we
-  declare the grasp and latch the closure (optionally pushing a small margin
-  further to keep grip force).
+  (``control_msgs/JointTrajectoryControllerState``) DOES provide is the measured
+  finger position (``feedback.positions``) and the position following error
+  (``error.positions``).  We use those for a **stall** signal: while closing, the
+  command keeps advancing but, once the fingers press on a rigid object, the
+  measured position can no longer follow.  That shows up two ways, either of
+  which declares contact:
+    1. the following error ``|reference - feedback|`` rises above a threshold;
+    2. the measured position stops progressing towards closed even though we
+       keep commanding it (a true stall).
+  On contact we latch the closure (optionally a small margin further to keep
+  grip force).
 
 ``contact_mode`` selects the stop signal:
-    * ``stall``  - position following error (works on TIAGo; the default).
-    * ``effort`` - magnitude of the joint effort reported in controller_state
-                   feedback, for robots that expose it.
-    * ``auto``   - use effort when the feedback provides it, else fall back to
-                   stall.
-
-Only :class:`TargetManager` publishes finger trajectories, so this class never
-touches a command publisher directly: it asks the manager to command a finger
-position.
+    * ``stall``  - following error and/or no-progress (works on TIAGo; default).
+    * ``effort`` - magnitude of the joint effort, for robots that expose it.
+    * ``auto``   - effort when the feedback provides it, else stall.
 """
 
 from __future__ import annotations
+
+from collections import deque
 
 from control_msgs.msg import JointTrajectoryControllerState
 from std_msgs.msg import Float64MultiArray
@@ -70,6 +69,8 @@ class RealGripperController:
 
         # Contact detection.
         self.stall_error = float(manager.param('grippers.real.stall_position_error_m'))
+        self.stall_window = float(manager.param('grippers.real.stall_window_s'))
+        self.stall_min_progress = float(manager.param('grippers.real.stall_min_progress_m'))
         self.contact_effort = float(manager.param('grippers.real.contact_effort'))
         self.contact_debounce = float(manager.param('grippers.real.contact_debounce_s'))
         self.contact_grace = float(manager.param('grippers.real.contact_grace_s'))
@@ -94,9 +95,11 @@ class RealGripperController:
         self.last_close_request = {'left': -1e9, 'right': -1e9}
         self.close_start_time = {'left': 0.0, 'right': 0.0}
         self.contact_since = {'left': None, 'right': None}
+        self.pos_history = {'left': deque(), 'right': deque()}
 
         # Latest controller_state feedback per arm.
         self.measured_position = {'left': None, 'right': None}
+        self.following_error = {'left': None, 'right': None}
         self.measured_effort = {'left': None, 'right': None}
         self._feedback_warned = {'left': False, 'right': False}
 
@@ -121,21 +124,20 @@ class RealGripperController:
 
     # --- ROS input -----------------------------------------------------------
     def _controller_state_cb(self, msg: JointTrajectoryControllerState, side: str) -> None:
-        # control_msgs renamed desired/actual -> reference/feedback across
-        # distros; support both so this works on Humble and newer.
-        point = getattr(msg, 'feedback', None)
-        if point is None or len(point.positions) == 0:
-            point = getattr(msg, 'actual', None)
-        if point is None:
-            return
         try:
             idx = list(msg.joint_names).index(self.joint_name[side])
         except ValueError:
             return
-        if idx < len(point.positions):
-            self.measured_position[side] = float(point.positions[idx])
-        if idx < len(point.effort):
-            self.measured_effort[side] = float(point.effort[idx])
+        # control_msgs renamed desired/actual -> reference/feedback across
+        # distros; support both so this works on Humble and newer.
+        feedback = getattr(msg, 'feedback', None) or getattr(msg, 'actual', None)
+        if feedback is not None and idx < len(feedback.positions):
+            self.measured_position[side] = float(feedback.positions[idx])
+        if feedback is not None and idx < len(feedback.effort):
+            self.measured_effort[side] = float(feedback.effort[idx])
+        error = getattr(msg, 'error', None)
+        if error is not None and idx < len(error.positions):
+            self.following_error[side] = abs(float(error.positions[idx]))
 
     # --- Operator requests ---------------------------------------------------
     def request(self, arm: str, command: str, source: str = 'unknown') -> bool:
@@ -159,6 +161,7 @@ class RealGripperController:
             self.commanded[arm] = self._current_position(arm)
             self.close_start_time[arm] = now
             self.contact_since[arm] = None
+            self.pos_history[arm].clear()
             self.state[arm] = self.CLOSING
             self.manager.get_logger().info(f'[{source}] {arm} gripper closing.')
         return True
@@ -166,6 +169,7 @@ class RealGripperController:
     def _open(self, arm: str) -> None:
         self.state[arm] = self.OPEN
         self.contact_since[arm] = None
+        self.pos_history[arm].clear()
         self.commanded[arm] = self.open_position[arm]
         self.manager._command_gripper_position(
             arm, self.open_position[arm],
@@ -183,6 +187,7 @@ class RealGripperController:
 
     def _step_closing(self, arm: str) -> None:
         now = self.manager.now_seconds()
+        self._record_position(arm, now)
 
         # In hold mode, closing only continues while the button is freshly held.
         if self.close_mode == 'hold' and (
@@ -192,8 +197,7 @@ class RealGripperController:
 
         # Contact detection after a short grace period, with debounce.
         if (now - self.close_start_time[arm]) >= self.contact_grace:
-            in_contact = self._contact_detected(arm)
-            if in_contact:
+            if self._contact_detected(arm, now):
                 if self.contact_since[arm] is None:
                     self.contact_since[arm] = now
                 elif (now - self.contact_since[arm]) >= self.contact_debounce:
@@ -203,9 +207,8 @@ class RealGripperController:
                 self.contact_since[arm] = None
 
         # No contact yet: take one incremental step towards the closed limit.
-        direction = -1.0 if self.min_position < self.open_position[arm] else 1.0
-        lower = min(self.min_position, self.open_position[arm])
-        upper = max(self.min_position, self.open_position[arm])
+        direction = self._closing_direction(arm)
+        lower, upper = self._limits(arm)
         target = self.commanded[arm] + direction * self.close_speed * self.manager.dt
         target = max(lower, min(upper, target))
         self.commanded[arm] = target
@@ -214,52 +217,91 @@ class RealGripperController:
         if abs(target - closed_limit) <= 1e-6:
             self.state[arm] = self.CLOSED
             self.manager.get_logger().info(
-                '%s gripper reached the closed limit (%.4f m) without detecting '
+                '%s gripper reached the closed limit (%.4f) without detecting '
                 'contact.' % (arm, target))
 
         self.manager._command_gripper_position(arm, target, self.point_time)
 
-    def _contact_detected(self, arm: str) -> bool:
+    def _contact_detected(self, arm: str, now: float) -> bool:
         """True when the closing fingers are pressing on something."""
+        # Effort, if this robot happens to expose it.
         effort = self.measured_effort[arm]
         if self.contact_mode in ('effort', 'auto') and effort is not None:
-            if self.contact_mode == 'effort' or abs(effort) >= self.contact_effort:
+            if self.contact_mode == 'effort':
                 return abs(effort) >= self.contact_effort
+            if abs(effort) >= self.contact_effort:
+                return True
 
-        # Stall: the measured position can no longer follow the command.
         measured = self.measured_position[arm]
         if measured is None:
             self._warn_missing_feedback(arm)
             return False
-        following_error = abs(self.commanded[arm] - measured)
-        return following_error >= self.stall_error
+
+        # 1) Following error: command outruns the measured position on contact.
+        error = self.following_error[arm]
+        if error is None:
+            error = abs(self.commanded[arm] - measured)
+        if error >= self.stall_error:
+            return True
+
+        # 2) No-progress: fingers stop advancing towards closed while we keep
+        #    commanding them to close (gain-independent hard-stall detection).
+        old = self._position_window_ago(arm, now, self.stall_window)
+        if old is not None:
+            progress = self._closing_direction(arm) * (measured - old)
+            if progress < self.stall_min_progress:
+                return True
+        return False
 
     def _latch_grasp(self, arm: str) -> None:
         measured = self.measured_position[arm]
         signal = self._signal_value(arm)
-        # Push a small margin past the contact point to keep grip force, then
-        # hold there.
+        # Push a small margin past the contact point to keep grip force.
         if measured is not None:
-            direction = -1.0 if self.min_position < self.open_position[arm] else 1.0
-            lower = min(self.min_position, self.open_position[arm])
-            upper = max(self.min_position, self.open_position[arm])
-            self.commanded[arm] = max(
-                lower, min(upper, measured + direction * self.hold_margin))
+            lower, upper = self._limits(arm)
+            target = measured + self._closing_direction(arm) * self.hold_margin
+            self.commanded[arm] = max(lower, min(upper, target))
         self.state[arm] = self.GRASPED
         self.manager._command_gripper_position(arm, self.commanded[arm], self.point_time)
         self.manager.get_logger().info(
-            '%s gripper grasp detected (%s signal=%.4f) at position %.4f m; '
+            '%s gripper grasp detected (%s, signal=%.5f) at position %.4f; '
             'closure latched.' % (arm, self.contact_mode, signal, self.commanded[arm]))
 
-    # --- Helpers -------------------------------------------------------------
+    # --- Geometry helpers ----------------------------------------------------
+    def _closing_direction(self, arm: str) -> float:
+        """-1 if closing decreases the joint value, +1 if it increases it."""
+        return -1.0 if self.min_position < self.open_position[arm] else 1.0
+
+    def _limits(self, arm: str):
+        lower = min(self.min_position, self.open_position[arm])
+        upper = max(self.min_position, self.open_position[arm])
+        return lower, upper
+
+    def _record_position(self, arm: str, now: float) -> None:
+        measured = self.measured_position[arm]
+        if measured is None:
+            return
+        history = self.pos_history[arm]
+        history.append((now, measured))
+        while history and (now - history[0][0]) > (self.stall_window * 2.0):
+            history.popleft()
+
+    def _position_window_ago(self, arm: str, now: float, window: float):
+        """Oldest measured position at least ``window`` seconds in the past."""
+        for t, value in self.pos_history[arm]:
+            if (now - t) >= window:
+                return value
+        return None
+
     def _current_position(self, arm: str) -> float:
         measured = self.measured_position[arm]
         return measured if measured is not None else self.commanded[arm]
 
     def _signal_value(self, arm: str) -> float:
-        """The contact signal currently driving the decision, for logging."""
         if self.contact_mode in ('effort', 'auto') and self.measured_effort[arm] is not None:
             return abs(self.measured_effort[arm])
+        if self.following_error[arm] is not None:
+            return self.following_error[arm]
         measured = self.measured_position[arm]
         if measured is None:
             return float('nan')
@@ -276,8 +318,9 @@ class RealGripperController:
     def _publish_status(self, arm: str) -> None:
         measured = self.measured_position[arm]
         effort = self.measured_effort[arm]
-        following_error = (abs(self.commanded[arm] - measured)
-                           if measured is not None else float('nan'))
+        error = self.following_error[arm]
+        if error is None and measured is not None:
+            error = abs(self.commanded[arm] - measured)
         message = Float64MultiArray()
         # [state, commanded, measured, following_error, effort, stall_threshold,
         #  effort_threshold, side]
@@ -285,7 +328,7 @@ class RealGripperController:
             self._STATE_CODE[self.state[arm]],
             float(self.commanded[arm]),
             float(measured) if measured is not None else float('nan'),
-            float(following_error),
+            float(error) if error is not None else float('nan'),
             float(effort) if effort is not None else float('nan'),
             float(self.stall_error),
             float(self.contact_effort),

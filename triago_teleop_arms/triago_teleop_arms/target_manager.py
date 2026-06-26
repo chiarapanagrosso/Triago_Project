@@ -122,10 +122,17 @@ class TargetManager(Node):
             'grippers.real.hold_timeout_s': 0.25,
             # How far past the contact point to keep pushing, to hold grip force.
             'grippers.real.hold_margin_m': 0.003,
-            # TUNE ON HARDWARE: following-error magnitude (m) that marks contact
-            # in 'stall' mode. Set above the free-motion tracking error, below
-            # what would over-stress the drive.
+            # TUNE ON HARDWARE: following-error magnitude (joint units) that
+            # marks contact in 'stall' mode. Set above the free-motion tracking
+            # error, below what would over-stress the drive.
             'grippers.real.stall_position_error_m': 0.004,
+            # No-progress stall safety: if the measured position advances less
+            # than stall_min_progress over stall_window while still being
+            # commanded closed, treat it as a hard stall (contact). This is
+            # gain-independent and catches contact even if the error threshold
+            # above is set too high.
+            'grippers.real.stall_window_s': 0.3,
+            'grippers.real.stall_min_progress_m': 0.0008,
             # Used only in 'effort'/'auto' mode if controller_state exposes effort.
             'grippers.real.contact_effort': 5.0,
             'grippers.real.contact_debounce_s': 0.08,
