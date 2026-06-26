@@ -22,6 +22,36 @@
     grippers.right.closed_position: 0.0
     grippers.command_duration_s: 1.0
 
+    # --- Real-hardware grasping (effort-limited incremental closure) ---------
+    # On the physical robot there are no end-effector force sensors, so the
+    # grippers are closed step-by-step and stopped using the closing joint's
+    # effort.  This replaces the Gazebo link-attacher path (do NOT enable both).
+    grippers.real.enabled: true
+    # Haption's gripper button toggles open/close, so one 'close' click should
+    # keep closing until contact.  Use 'hold' instead for joypad/keyboard, where
+    # closing should track how long the button is physically held.
+    grippers.real.close_mode: latched
+    grippers.real.joint_states_topic: /joint_states
+    grippers.real.status_topic: gripper_grasp/status
+    # Closure speed in finger-joint units per second (joint goes open->closed,
+    # i.e. 0.08 -> 0.0 here).
+    grippers.real.close_speed_mps: 0.02
+    grippers.real.min_position_m: 0.0
+    grippers.real.point_time_s: 0.2
+    grippers.real.hold_timeout_s: 0.25
+    # TUNE ON HARDWARE: effort magnitude (same units as /joint_states effort)
+    # that the closing joint must exceed to be considered in contact.  Set it
+    # above the effort seen while the fingers close freely, below what would
+    # damage the object.  Watch gripper_grasp/status while closing on air vs an
+    # object to pick the value.
+    grippers.real.contact_effort: 5.0
+    grippers.real.contact_debounce_s: 0.08
+    grippers.real.contact_grace_s: 0.25
+    # Optional: read effort from a different joint than the commanded one
+    # (leave empty to use grippers.<side>.joint_name).
+    grippers.left.effort_joint_name: ''
+    grippers.right.effort_joint_name: ''
+
     safety.target_policy: disabled  # disabled or hold
     safety.max_position_error_m: 0.10
     safety.max_orientation_error_rad: 0.15
