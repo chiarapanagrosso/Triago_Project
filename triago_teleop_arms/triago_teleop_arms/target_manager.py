@@ -9,6 +9,7 @@ from triago_qp_msgs.msg import QpState, QpTarget
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .grasp_module_manager import GraspModuleManager
+from .real_gripper_controller import RealGripperController
 from .strategies import HaptionStrategyFactory
 from .strategies.joypad_strategy import JoypadStrategy
 from .strategies.keyboard_strategy import KeyboardStrategy
@@ -72,6 +73,7 @@ class TargetManager(Node):
         self.target_publishing_enabled = True
         self.traj_duration_right = self.traj_duration_left = self.traj_duration
         self.grasp_module = GraspModuleManager(self)
+        self.real_gripper = RealGripperController(self)
         self.timer = self.create_timer(self.dt, self.control_loop)
 
     def _declare_parameters(self):
@@ -94,6 +96,30 @@ class TargetManager(Node):
             'grippers.left.closed_position': 0.045,
             'grippers.right.closed_position': 0.045,
             'grippers.command_duration_s': 1.0,
+            # --- Real-hardware (effort-limited incremental) gripper logic. ---
+            # Disabled by default; enable only on the physical robot.  When on,
+            # open/close requests are handled by RealGripperController instead
+            # of the Gazebo link-attacher grasp module.
+            'grippers.real.enabled': False,
+            # 'hold'    : close while the button is held (joypad/keyboard);
+            # 'latched' : one close request closes until contact/closed limit
+            #             (toggle devices such as the Haption gripper button).
+            'grippers.real.close_mode': 'hold',
+            'grippers.real.joint_states_topic': '/joint_states',
+            'grippers.real.status_topic': 'gripper_grasp/status',
+            'grippers.real.close_speed_mps': 0.02,
+            'grippers.real.min_position_m': 0.0,
+            'grippers.real.point_time_s': 0.2,
+            'grippers.real.hold_timeout_s': 0.25,
+            # Effort magnitude (in the joint-state effort units) above which the
+            # closing joint is considered to be pressing on a rigid object.
+            'grippers.real.contact_effort': 5.0,
+            'grippers.real.contact_debounce_s': 0.08,
+            'grippers.real.contact_grace_s': 0.25,
+            # Optional override: joint whose effort signals contact (empty uses
+            # the commanded finger joint above).
+            'grippers.left.effort_joint_name': '',
+            'grippers.right.effort_joint_name': '',
             'grasp_module.enabled': False,
             'grasp_module.robot_model': 'triago',
             'grasp_module.model_states_topic': '/model_states',
@@ -320,6 +346,9 @@ class TargetManager(Node):
         return result
 
     def control_loop(self):
+        # The real-hardware gripper closure runs independently of QP targeting
+        # so it keeps working even while target publishing is suppressed.
+        self.real_gripper.update()
         if not self.is_initialized or not self.target_publishing_enabled:
             return
         now = self.now_seconds()
@@ -334,21 +363,39 @@ class TargetManager(Node):
 
     def request_gripper(self, side, action, source='unknown'):
         """Submit a generic open/close intent from any input peripheral."""
+        # On real hardware the effort-limited incremental controller owns the
+        # grippers; in simulation the Gazebo link-attacher grasp module does.
+        if self.real_gripper.enabled:
+            return self.real_gripper.request(side, action, source)
         return self.grasp_module.request_gripper(side, action, source)
+
+    def _command_gripper_position(self, side, position, duration_s):
+        """Publish a low-level finger trajectory to an arbitrary joint position.
+
+        This is the single point through which any gripper setpoint reaches the
+        controller; both the discrete open/close helper and the real-hardware
+        incremental controller route their commands here.
+        """
+        if side not in ('left', 'right'):
+            self.get_logger().error(f"Invalid gripper side: {side}.")
+            return
+        msg, point = JointTrajectory(), JointTrajectoryPoint()
+        msg.joint_names = [self.param(f'grippers.{side}.joint_name')]
+        point.positions = [float(position)]
+        duration = float(duration_s)
+        point.time_from_start = Duration(sec=int(duration), nanosec=int((duration % 1.0) * 1e9))
+        msg.points = [point]
+        (self.pub_gripper_left if side == 'left' else self.pub_gripper_right).publish(msg)
 
     def _command_gripper_fingers(self, side, action):
         """Publish a low-level finger trajectory; only the grasp module calls this."""
         if side not in ('left', 'right') or action not in ('open', 'close'):
             self.get_logger().error(f"Invalid gripper command: {side}/{action}.")
             return
-        msg, point = JointTrajectory(), JointTrajectoryPoint()
-        msg.joint_names = [self.param(f'grippers.{side}.joint_name')]
         position_name = 'open_position' if action == 'open' else 'closed_position'
-        point.positions = [float(self.param(f'grippers.{side}.{position_name}'))]
-        duration = float(self.param('grippers.command_duration_s'))
-        point.time_from_start = Duration(sec=int(duration), nanosec=int((duration % 1.0) * 1e9))
-        msg.points = [point]
-        (self.pub_gripper_left if side == 'left' else self.pub_gripper_right).publish(msg)
+        self._command_gripper_position(
+            side, self.param(f'grippers.{side}.{position_name}'),
+            self.param('grippers.command_duration_s'))
 
 
 def main(args=None):
