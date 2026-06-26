@@ -36,9 +36,8 @@
     # error (controller_state error.positions) rises. This replaces the Gazebo
     # link-attacher path (do NOT enable both).
     grippers.real.enabled: true
-    # Haption's gripper button toggles open/close, so one 'close' click should
-    # keep closing until contact. Use 'hold' instead for joypad/keyboard.
-    grippers.real.close_mode: latched
+    # close_mode is set by the launch file from the 'strategy' arg so it always
+    # matches the input device (keyboard/joypad -> hold, haption/rviz -> latched).
     # TIAGo exposes no effort -> use the stall (position) signal.
     grippers.real.contact_mode: stall
     grippers.left.controller_state_topic: gripper_left_controller/controller_state
