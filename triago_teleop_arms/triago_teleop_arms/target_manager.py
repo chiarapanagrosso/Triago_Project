@@ -126,20 +126,25 @@ class TargetManager(Node):
             'grippers.real.hold_timeout_s': 0.25,
             # How far past the contact point to keep pushing, to hold grip force.
             'grippers.real.hold_margin_m': 0.003,
-            # TUNE ON HARDWARE: following-error magnitude (joint units) that
-            # marks contact in 'stall' mode. Set above the free-motion tracking
-            # error, below what would over-stress the drive.
-            'grippers.real.stall_position_error_m': 0.004,
-            # No-progress stall safety, judged RELATIVE to the commanded
-            # motion so it is independent of closing speed: contact when, over
-            # stall_window, the fingers were commanded to move at least
-            # stall_min_command_progress_m but actually moved less than
-            # stall_progress_ratio of that. Catches contact even if the
-            # following-error threshold above is set too high, without false
-            # triggers when closing is simply slow.
-            'grippers.real.stall_window_s': 0.3,
-            'grippers.real.stall_progress_ratio': 0.25,
-            'grippers.real.stall_min_command_progress_m': 0.004,
+            # TUNE ON HARDWARE: following-error magnitude (joint units) used only
+            # to detect an object blocking from the very start (finger never
+            # moves while the command stays pinned this far ahead of it).
+            'grippers.real.stall_position_error_m': 0.02,
+            # The command is never allowed to lead the measured finger position
+            # by more than this (paces the command to a possibly slow finger and
+            # bounds the holding force).
+            'grippers.real.max_command_lead_m': 0.03,
+            # The finger must travel at least this far from the close-start
+            # position before a no-progress stall can be declared (tolerates
+            # actuator startup dead-time so it does not false-trigger).
+            'grippers.real.startup_progress_m': 0.004,
+            # If the finger still has not started after this long while pushing,
+            # treat it as blocked from the start.
+            'grippers.real.startup_timeout_s': 2.0,
+            # Once moving, contact = the finger advances less than this over
+            # stall_window (i.e. it has effectively stopped).
+            'grippers.real.stall_window_s': 0.4,
+            'grippers.real.stall_min_measured_progress_m': 0.001,
             # Used only in 'effort'/'auto' mode if controller_state exposes effort.
             'grippers.real.contact_effort': 5.0,
             'grippers.real.contact_debounce_s': 0.08,
