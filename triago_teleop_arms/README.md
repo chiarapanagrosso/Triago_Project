@@ -9,7 +9,15 @@ Haption is the primary supported device and the default launch profile.
 
 ## Start teleoperation
 
-Build and source the workspace, then start Haption clutch teleoperation:
+`triago_teleop_arms` ships **two explicit entry points** — pick the one that
+matches where you are running:
+
+| Launch file | Use it for |
+| --- | --- |
+| `teleop_arms_robot.launch.py` | the **real hardware** (loads `robot.yaml`) |
+| `teleop_arms_sim.launch.py` | the **Gazebo grasp simulation** (loads `grasp_sim.yaml`) |
+
+Build and source the workspace, then start teleoperation on the real robot:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py
@@ -21,11 +29,12 @@ For the Gazebo grasp simulation, use its dedicated entry point instead:
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py
 ```
 
-These entry points select their TargetManager configuration automatically:
-`teleop_arms_robot.launch.py` uses `haption.yaml`;
-`teleop_arms_sim.launch.py` uses `grasp_sim.yaml`.  Both retain the exact
-launch arguments and default values of `teleop_arms.launch.py`, including an
-optional `config:=...` override.
+Each entry point selects its TargetManager configuration automatically
+(`teleop_arms_robot.launch.py` → `robot.yaml`, `teleop_arms_sim.launch.py` →
+`grasp_sim.yaml`) and exposes the same launch arguments (`strategy`, `config`,
+`feedback`, `start_haption_server`, ...), including an optional `config:=...`
+override. The gripper `close_mode` is derived from `strategy` so it always
+matches the device (keyboard/joypad → hold, Haption/RViz → latched).
 
 The launch also loads `haption_interface/config/virtuose_config.yaml`. Override
 it with `virtuose_config:=/path/to/your.yaml` when needed.
@@ -34,20 +43,22 @@ The launch argument always selects the strategy; if it is omitted, the default
 is `haption_clutch`. Select another Haption behaviour explicitly with:
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms.launch.py strategy:=haption_clutch
-ros2 launch triago_teleop_arms teleop_arms.launch.py strategy:=haption_joystick
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=haption_clutch
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=haption_joystick
 ```
 
-The Haption server is started automatically when `strategy` is one of
-`haption_direct`, `haption_clutch`, or `haption_joystick`. It is not exposed as
-a separate launch argument.
+If a Haption server is already running, do not start a second server:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py start_haption_server:=false
+```
 
 Other inputs remain available:
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms.launch.py strategy:=rviz
-ros2 launch triago_teleop_arms teleop_arms.launch.py strategy:=joypad
-ros2 launch triago_teleop_arms teleop_arms.launch.py strategy:=keyboard
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=rviz
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=joypad
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=keyboard
 ```
 
 The keyboard strategy needs a terminal. Launch it in a terminal which accepts
@@ -59,17 +70,18 @@ The shipped files are deliberately small and editable:
 
 | File | Purpose |
 | --- | --- |
-| `config/haption.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers, safety, and joystick tuning. |
+| `config/robot.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers (incremental contact-stopped closure), safety, and joystick tuning. |
 | `config/grasp_sim.yaml` | Standalone simulation TargetManager profile: all normal teleoperation settings plus the Gazebo grasp module and object registry. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
 
-Pass exactly one TargetManager profile with `config:=...`: use `haption.yaml`
-on hardware and `grasp_sim.yaml` in the Gazebo grasp simulation.  `joypad.yaml`
+Each launcher already selects the right TargetManager profile, so you normally
+don't pass `config:=...` at all: `teleop_arms_robot.launch.py` loads `robot.yaml`
+and `teleop_arms_sim.launch.py` loads `grasp_sim.yaml`. `joypad.yaml`
 is separate only because it configures the `joy_node`, not TargetManager.
-For example:
+You can still override the profile explicitly if needed, for example:
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms.launch.py \
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
   strategy:=haption_clutch \
   config:=$PWD/src/triago_teleop_arms/config/grasp_sim.yaml
 ```
@@ -118,7 +130,7 @@ Feedback is disabled by default. For a Haption direct or clutch session, select
 one feedback type with the `feedback` launch argument:
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms.launch.py \
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
   strategy:=haption_clutch feedback:=pose_error
 ```
 

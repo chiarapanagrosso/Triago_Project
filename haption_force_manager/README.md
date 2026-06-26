@@ -2,10 +2,12 @@
 
 `haption_force_manager` owns haptic-force policy. It combines joystick
 centering, optional feedback, and released-deadman hold into one final wrench
-for the Virtuose bridge. It is normally started by `triago_teleop_arms`:
+for the Virtuose bridge. It is normally started by `triago_teleop_arms`
+(use `teleop_arms_robot.launch.py` on the real robot, or
+`teleop_arms_sim.launch.py` in the Gazebo simulation):
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms.launch.py \
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
   strategy:=haption_clutch feedback:=pose_error
 ```
 

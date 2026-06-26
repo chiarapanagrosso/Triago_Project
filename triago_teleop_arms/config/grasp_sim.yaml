@@ -1,8 +1,9 @@
 /**:
   ros__parameters:
-    # Complete TargetManager simulation profile.  Pass this one file through
-    # teleop_arms.launch.py's `config` argument; the launch-time `strategy`
-    # argument may still override the default below.
+    # Complete TargetManager simulation profile, loaded automatically by
+    # teleop_arms_sim.launch.py (it can also be passed via the `config`
+    # argument); the launch-time `strategy` argument may still override the
+    # default below.
     strategy: haption_clutch
 
     control.rate_hz: 100.0
@@ -26,6 +27,10 @@
     grippers.right.closed_position: 0.045
     grippers.command_duration_s: 1.0
 
+    # Simulation uses the Gazebo link-attacher grasp module below, not the
+    # real-hardware effort-limited controller.  Keep this disabled here.
+    grippers.real.enabled: false
+
     safety.target_policy: disabled  # disabled or hold
     safety.max_position_error_m: 0.10
     safety.max_orientation_error_rad: 0.15
@@ -38,7 +43,7 @@
                                   -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
 
     # Haption strategy settings.  These are included here so the simulation
-    # profile does not need haption.yaml as a second TargetManager parameter
+    # profile does not need robot.yaml as a second TargetManager parameter
     # file.  They also apply when `strategy:=joypad` is selected, harmlessly.
     haption.velocity_topic: virtuose/velocity
     haption.pose_topic: virtuose/pose

@@ -16,11 +16,54 @@
     grippers.right.command_topic: gripper_right_controller/joint_trajectory
     grippers.left.joint_name: gripper_left_finger_joint
     grippers.right.joint_name: gripper_right_finger_joint
-    grippers.left.open_position: 0.08
-    grippers.right.open_position: 0.08
-    grippers.left.closed_position: 0.0
-    grippers.right.closed_position: 0.0
+    # CALIBRATED on the real robot (gripper_*_finger_joint):
+    #   fully OPEN  -> ~0.0
+    #   fully CLOSED -> ~0.803
+    # i.e. closing INCREASES the joint value (inverted vs simulation). The
+    # closing direction is inferred from open_position vs closed_position_m.
+    grippers.left.open_position: 0.0
+    grippers.right.open_position: 0.0
+    grippers.left.closed_position: 0.803
+    grippers.right.closed_position: 0.803
     grippers.command_duration_s: 1.0
+
+    # --- Real-hardware grasping (incremental, contact-stopped) ---------------
+    # On the physical robot there are no end-effector force sensors AND the
+    # TIAGo gripper publishes no effort (controller_state effort is empty), so
+    # closing is stopped by detecting a stall: while the fingers keep being
+    # commanded closed, the measured position (controller_state feedback) can no
+    # longer follow once they press on a rigid object, and/or the following
+    # error (controller_state error.positions) rises. This replaces the Gazebo
+    # link-attacher path (do NOT enable both).
+    grippers.real.enabled: true
+    # close_mode is set by the launch file from the 'strategy' arg so it always
+    # matches the input device (keyboard/joypad -> hold, haption/rviz -> latched).
+    # TIAGo exposes no effort -> use the stall (position) signal.
+    grippers.real.contact_mode: stall
+    grippers.left.controller_state_topic: gripper_left_controller/controller_state
+    grippers.right.controller_state_topic: gripper_right_controller/controller_state
+    grippers.real.status_topic: gripper_grasp/status
+    # Closure speed in finger-joint units per second. Full travel here is ~0.8,
+    # so 0.1/s gives ~8 s to fully close; raise once stall stopping is trusted.
+    grippers.real.close_speed_mps: 0.1
+    # Fully-closed joint value (the LARGER number on this robot, see above).
+    grippers.real.closed_position_m: 0.803
+    grippers.real.point_time_s: 0.2
+    grippers.real.hold_timeout_s: 0.25
+    grippers.real.hold_margin_m: 0.005
+    # TUNE ON HARDWARE: following-error (joint units) that marks contact. At
+    # rest the error is ~0.0005; during free closing it grows with speed. Watch
+    # gripper_grasp/status (commanded vs measured vs following_error) on air vs
+    # an object and set this above the free-motion error, below what stresses
+    # the drive.
+    grippers.real.stall_position_error_m: 0.01
+    # No-progress safety: contact if the fingers advance less than
+    # stall_min_progress over stall_window while still commanded closed.
+    grippers.real.stall_window_s: 0.3
+    grippers.real.stall_min_progress_m: 0.002
+    grippers.real.contact_debounce_s: 0.08
+    grippers.real.contact_grace_s: 0.25
+    grippers.real.contact_effort: 5.0
 
     safety.target_policy: disabled  # disabled or hold
     safety.max_position_error_m: 0.10

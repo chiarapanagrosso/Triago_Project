@@ -54,13 +54,20 @@ def _maybe_start_haption_server(context, *args, **kwargs):
 def generate_launch_description():
     share = get_package_share_directory('triago_teleop_arms')
     haption_interface_share = get_package_share_directory('haption_interface')
-    config_default = os.path.join(share, 'config', 'haption.yaml')
+    config_default = os.path.join(share, 'config', 'robot.yaml')
     joy_default = os.path.join(share, 'config', 'joypad.yaml')
     strategy = LaunchConfiguration('strategy')
     feedback = LaunchConfiguration('feedback')
     feedback_config = LaunchConfiguration('feedback_config')
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
+    ])
+    # Derive the gripper close behaviour from the input device so it always
+    # matches it: keyboard/joypad stream 'close' while the button is held ->
+    # 'hold' (incremental closure while pressed); the Haption (and rviz) use a
+    # click/toggle button -> 'latched' (one press closes until contact).
+    close_mode = PythonExpression([
+        "'hold' if '", strategy, "' in ['keyboard', 'joypad'] else 'latched'"
     ])
 
     return LaunchDescription([
@@ -85,7 +92,8 @@ def generate_launch_description():
         Node(
             package='triago_teleop_arms', executable='target_manager', name='target_manager',
             output='screen', emulate_tty=True,
-            parameters=[LaunchConfiguration('config'), {'strategy': strategy}],
+            parameters=[LaunchConfiguration('config'),
+                        {'strategy': strategy, 'grippers.real.close_mode': close_mode}],
         ),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
