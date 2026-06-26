@@ -43,17 +43,22 @@
     grippers.left.controller_state_topic: gripper_left_controller/controller_state
     grippers.right.controller_state_topic: gripper_right_controller/controller_state
     grippers.real.status_topic: gripper_grasp/status
-    # Closure speed in finger-joint units per second. Full travel here is ~0.8,
-    # so 0.1/s gives ~8 s to fully close; raise once stall stopping is trusted.
-    grippers.real.close_speed_mps: 0.1
+    # Closure speed in finger-joint units per second. Kept SLOW so the commanded
+    # reference rises gently and the position controller can track it smoothly
+    # (no jumps/spikes). It only has to close until contact, so a slow ramp is
+    # fine. Raise gradually if closing feels too sluggish.
+    grippers.real.close_speed_mps: 0.02
     # Fully-closed joint value (the LARGER number on this robot, see above).
     grippers.real.closed_position_m: 0.803
-    # Lookahead for each streamed trajectory point. Keep this small (a few
-    # control periods): too large throttles the real closing speed far below
-    # close_speed_mps and makes the fingers crawl.
+    # Lookahead for each streamed trajectory point. Small keeps the lag (and
+    # following error) tiny: steady-state lag ~= close_speed * point_time.
     grippers.real.point_time_s: 0.05
     grippers.real.hold_timeout_s: 0.25
     grippers.real.hold_margin_m: 0.005
+    # Max the command may lead the measured finger. Small -> the reference stays
+    # just ahead of the finger and rises smoothly with it (no spike on press),
+    # while still providing a gentle, bounded push.
+    grippers.real.max_command_lead_m: 0.02
     # TUNE ON HARDWARE: following-error (joint units) that marks contact. At
     # rest the error is ~0.0005; during free closing it grows with speed. Watch
     # gripper_grasp/status (commanded vs measured vs following_error) on air vs
@@ -62,9 +67,6 @@
     # Object blocking from the very start: following error (joint units) the
     # pinned command must exceed while the finger never moves.
     grippers.real.stall_position_error_m: 0.02
-    # The command never leads the measured finger by more than this, so it can't
-    # race ahead of a slow finger and falsely look "stalled".
-    grippers.real.max_command_lead_m: 0.03
     # The finger must move at least this far before a no-progress stall counts
     # (tolerates the actuator's startup dead-time).
     grippers.real.startup_progress_m: 0.004
