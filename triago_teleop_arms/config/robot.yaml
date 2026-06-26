@@ -48,7 +48,10 @@
     grippers.real.close_speed_mps: 0.1
     # Fully-closed joint value (the LARGER number on this robot, see above).
     grippers.real.closed_position_m: 0.803
-    grippers.real.point_time_s: 0.2
+    # Lookahead for each streamed trajectory point. Keep this small (a few
+    # control periods): too large throttles the real closing speed far below
+    # close_speed_mps and makes the fingers crawl.
+    grippers.real.point_time_s: 0.05
     grippers.real.hold_timeout_s: 0.25
     grippers.real.hold_margin_m: 0.005
     # TUNE ON HARDWARE: following-error (joint units) that marks contact. At
@@ -57,10 +60,13 @@
     # an object and set this above the free-motion error, below what stresses
     # the drive.
     grippers.real.stall_position_error_m: 0.01
-    # No-progress safety: contact if the fingers advance less than
-    # stall_min_progress over stall_window while still commanded closed.
+    # No-progress safety, RELATIVE to commanded motion (speed-independent):
+    # contact when, over stall_window, the fingers were commanded to move at
+    # least stall_min_command_progress_m but moved less than
+    # stall_progress_ratio of that (e.g. < 25% -> stalled on something).
     grippers.real.stall_window_s: 0.3
-    grippers.real.stall_min_progress_m: 0.002
+    grippers.real.stall_progress_ratio: 0.25
+    grippers.real.stall_min_command_progress_m: 0.004
     grippers.real.contact_debounce_s: 0.08
     grippers.real.contact_grace_s: 0.25
     grippers.real.contact_effort: 5.0

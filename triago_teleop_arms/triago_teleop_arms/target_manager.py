@@ -130,13 +130,16 @@ class TargetManager(Node):
             # marks contact in 'stall' mode. Set above the free-motion tracking
             # error, below what would over-stress the drive.
             'grippers.real.stall_position_error_m': 0.004,
-            # No-progress stall safety: if the measured position advances less
-            # than stall_min_progress over stall_window while still being
-            # commanded closed, treat it as a hard stall (contact). This is
-            # gain-independent and catches contact even if the error threshold
-            # above is set too high.
+            # No-progress stall safety, judged RELATIVE to the commanded
+            # motion so it is independent of closing speed: contact when, over
+            # stall_window, the fingers were commanded to move at least
+            # stall_min_command_progress_m but actually moved less than
+            # stall_progress_ratio of that. Catches contact even if the
+            # following-error threshold above is set too high, without false
+            # triggers when closing is simply slow.
             'grippers.real.stall_window_s': 0.3,
-            'grippers.real.stall_min_progress_m': 0.0008,
+            'grippers.real.stall_progress_ratio': 0.25,
+            'grippers.real.stall_min_command_progress_m': 0.004,
             # Used only in 'effort'/'auto' mode if controller_state exposes effort.
             'grippers.real.contact_effort': 5.0,
             'grippers.real.contact_debounce_s': 0.08,
