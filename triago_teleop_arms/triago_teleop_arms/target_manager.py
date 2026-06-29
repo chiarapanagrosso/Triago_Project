@@ -122,7 +122,12 @@ class TargetManager(Node):
             # closed~0.8), so this can be LARGER than open_position; the closing
             # direction is inferred from open_position vs this value.
             'grippers.real.closed_position_m': 0.0,
-            'grippers.real.point_time_s': 0.2,
+            'grippers.real.point_time_s': 0.25,
+            # Publish the gripper goal at most this often. The controller
+            # restarts its trajectory on every message, so publishing at the
+            # 100 Hz loop rate preempts it and the finger never moves; a few Hz
+            # lets it execute. point_time_s should be >= this for smooth motion.
+            'grippers.real.command_publish_interval_s': 0.2,
             'grippers.real.hold_timeout_s': 0.25,
             # How far past the contact point to keep pushing, to hold grip force.
             'grippers.real.hold_margin_m': 0.003,
