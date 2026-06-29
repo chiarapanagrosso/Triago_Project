@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""
+validate_bimanual_prodmp.py
+
+ProDMP Validation Protocol for the Bimanual Coordinated Assembly task.
+================================================================================
+
+This standalone script validates the existing ``ProDMPExtractor`` package against
+the requirements of the Shared Autonomy architecture BEFORE it is wired into the
+real-time QP controller. It performs the three steps of the validation protocol:
+
+1. LOAD   : Load a subset of demonstration trajectories (>= 5) of the bimanual
+            task. Each demonstration records the Cartesian position of BOTH
+            end-effectors (left = receptacle holder, right = inserter). If no
+            CSV demonstrations are found on disk, a physically plausible synthetic
+            dataset is generated and written to disk so the load path is always
+            exercised and the script is fully reproducible.
+
+2. TRAIN  : Train the ProDMP offline, INDEPENDENTLY for each arm, using the
+            project's own ``ProDMPExtractor`` (DBA mean -> mu_w, raw demos ->
+            Sigma_w in weight space).
+
+3. EVALUATE: Verify that, for BOTH end-effectors, we can recover in Cartesian
+            space:
+              * the mean trajectory          mu_t            (N, 3)
+              * the mean velocity            mu_dot_t        (N, 3)
+              * the time-varying covariance  Sigma_t         (N, 3, 3)
+              * the time-varying velocity covariance Sigma_dot_t (N, 3, 3)
+            The position/velocity covariances are propagated from the learned
+            weight covariance Sigma_w through the (nonlinear) DMP integrator using
+            Monte-Carlo sampling. Sigma_dot_t and mu_dot_t are precisely the
+            predicted velocity distribution N(mu_dot_t, Sigma_dot_t) consumed by
+            the SharedAutonomyArbitrator agreement (Kalman) module.
+
+The script asserts the mathematical validity of every produced quantity (correct
+shapes, symmetry and positive semi-definiteness of every covariance slice) and
+writes a per-arm ``.npz`` model plus optional diagnostic figures.
+
+Usage
+-----
+    python3 validate_bimanual_prodmp.py                 # default run
+    python3 validate_bimanual_prodmp.py --plot          # also render figures
+    python3 validate_bimanual_prodmp.py --regenerate    # force new demo data
+    python3 validate_bimanual_prodmp.py --data-dir /path/to/demos
+
+Exit code is 0 only if all validation checks pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import glob
+import os
+import sys
+from dataclasses import dataclass, field
+from typing import Dict, List, Tuple
+
+import numpy as np
+
+# --------------------------------------------------------------------------- #
+# Import the project's ProDMP extractor.
+# We add ONLY the inner module directory to sys.path so that we import
+# ``prodmp_extractor`` directly. This avoids importing ROS-dependent siblings
+# (e.g. prodmp_visualizer imports rclpy at module scope).
+# --------------------------------------------------------------------------- #
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PKG_MODULE_DIR = os.path.normpath(os.path.join(_THIS_DIR, "..", "prodmp_processing"))
+if _PKG_MODULE_DIR not in sys.path:
+    sys.path.insert(0, _PKG_MODULE_DIR)
+
+try:
+    from prodmp_extractor import ProDMPExtractor  # type: ignore
+except Exception as exc:  # pragma: no cover - defensive import guard
+    raise ImportError(
+        f"Could not import ProDMPExtractor from {_PKG_MODULE_DIR}: {exc}"
+    ) from exc
+
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+ARMS: Tuple[str, str] = ("left", "right")
+CSV_HEADER: List[str] = ["time", "left_x", "left_y", "left_z", "right_x", "right_y", "right_z"]
+
+
+@dataclass
+class ProDMPConfig:
+    """ProDMP hyper-parameters, kept consistent with config/prodmp_params.yaml."""
+
+    alpha_z: float = 25.0          # spring constant of the canonical system
+    alpha_s: float = 5.0           # phase decay constant
+    num_basis: int = 30            # RBF count (30 is robust with few demos)
+    overlap: float = 1.0           # basis_width
+    dt: float = 0.01               # nominal control timestep
+    solver: str = "ridge"          # regression solver used by the extractor
+    mc_samples: int = 200          # Monte-Carlo samples for covariance propagation
+
+    @property
+    def beta_z(self) -> float:
+        return self.alpha_z / 4.0  # critical damping
+
+
+@dataclass
+class ArmModel:
+    """Container for a single arm's trained ProDMP and its evaluated statistics."""
+
+    arm: str
+    mu_w: np.ndarray                       # (3, num_basis)
+    sigma_w: np.ndarray                    # (3, num_basis, num_basis)
+    barycenter: np.ndarray                 # (N_bary, 3)
+    tau_avg: float
+    y0_nom: np.ndarray                     # (3,)
+    g_nom: np.ndarray                      # (3,)
+    # Evaluated Cartesian-space statistics (filled by evaluate_cartesian_statistics)
+    time: np.ndarray = field(default=None)         # (N,)
+    mu_t: np.ndarray = field(default=None)         # (N, 3)
+    mu_dot_t: np.ndarray = field(default=None)     # (N, 3)
+    sigma_t: np.ndarray = field(default=None)      # (N, 3, 3)
+    sigma_dot_t: np.ndarray = field(default=None)  # (N, 3, 3)
+
+
+# --------------------------------------------------------------------------- #
+# 1. DATA: synthetic generation + CSV IO
+# --------------------------------------------------------------------------- #
+def generate_bimanual_dataset(
+    num_demos: int = 6,
+    dt: float = 0.01,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, np.ndarray]], List[float]]:
+    """Generate physically plausible demonstrations of a bimanual assembly task.
+
+    Scenario: a peg-in-hole / insertion task on a table.
+      * LEFT arm  -> holds and stabilises the receptacle at a target pose. It
+                     performs a short approach to the hold pose then stays put
+                     (low spatial variance, the autonomous-policy arm).
+      * RIGHT arm -> performs the insertion approach toward the receptacle with
+                     human-like variability and intermediate via-points (higher
+                     variance, the shared-autonomy arm).
+
+    Both arms share the same per-demonstration duration ``tau`` because they are
+    recorded simultaneously.
+
+    Returns
+    -------
+    demos : list of dict
+        Each dict has keys 'time' (N,), 'left' (N, 3), 'right' (N, 3).
+    taus : list of float
+        Per-demonstration duration.
+    """
+    rng = np.random.default_rng(seed)
+
+    # Nominal task geometry (metres, base frame).
+    left_start = np.array([0.45, 0.25, 0.95])
+    left_hold = np.array([0.55, 0.10, 0.90])    # receptacle hold pose
+    right_start = np.array([0.45, -0.30, 1.05])
+    right_goal = np.array([0.56, 0.09, 0.91])   # insertion point just above hold
+
+    demos: List[Dict[str, np.ndarray]] = []
+    taus: List[float] = []
+
+    for _ in range(num_demos):
+        tau_k = float(max(3.5, rng.normal(5.0, 0.6)))
+        taus.append(tau_k)
+        n_steps = int(tau_k / dt)
+        t = np.linspace(0.0, tau_k, n_steps)
+        phase = t / tau_k  # normalised 0 -> 1
+
+        # ---- LEFT arm: smooth approach (first 30%) then hold with small jitter.
+        left_goal_k = left_hold + rng.normal(0.0, 0.004, 3)
+        approach = np.clip(phase / 0.3, 0.0, 1.0)
+        smooth = 0.5 * (1.0 - np.cos(np.pi * approach))  # minimum-jerk-like ramp
+        left = left_start[None, :] + smooth[:, None] * (left_goal_k - left_start)[None, :]
+        left += rng.normal(0.0, 0.0015, left.shape)  # sensor / hold jitter
+
+        # ---- RIGHT arm: insertion with random intermediate via-points.
+        right_goal_k = right_goal + rng.normal(0.0, 0.006, 3)
+        direction = right_goal_k - right_start
+        # Build an orthonormal frame to inject lateral via-point variability.
+        n = direction / (np.linalg.norm(direction) + 1e-9)
+        ref = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(n, ref)) > 0.95:
+            ref = np.array([0.0, 1.0, 0.0])
+        o1 = np.cross(n, ref); o1 /= np.linalg.norm(o1)
+        o2 = np.cross(n, o1)
+
+        n_via = rng.integers(2, 4)
+        s_via = np.sort(rng.uniform(0.25, 0.8, n_via))
+        s_knots = np.concatenate(([0.0], s_via, [1.0]))
+        p_knots = np.zeros((len(s_knots), 3))
+        p_knots[0] = right_start
+        p_knots[-1] = right_goal_k
+        for i, s in enumerate(s_via):
+            lateral = rng.normal(0.0, 0.02) * o1 + rng.normal(0.0, 0.02) * o2
+            p_knots[i + 1] = right_start + s * direction + lateral
+
+        # Cubic interpolation of the via-points over the normalised phase.
+        from scipy.interpolate import CubicSpline
+
+        right = CubicSpline(s_knots, p_knots, bc_type="clamped")(phase)
+        right += rng.normal(0.0, 0.0015, right.shape)
+
+        demos.append({"time": t, "left": left, "right": right})
+
+    return demos, taus
+
+
+def write_demo_csvs(demos: List[Dict[str, np.ndarray]], demo_dir: str) -> List[str]:
+    """Persist demonstrations as CSV files (one per demonstration)."""
+    os.makedirs(demo_dir, exist_ok=True)
+    paths: List[str] = []
+    for idx, demo in enumerate(demos):
+        path = os.path.join(demo_dir, f"bimanual_demo_{idx:02d}.csv")
+        with open(path, "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(CSV_HEADER)
+            t, left, right = demo["time"], demo["left"], demo["right"]
+            for k in range(len(t)):
+                writer.writerow(
+                    [f"{t[k]:.6f}"]
+                    + [f"{v:.6f}" for v in left[k]]
+                    + [f"{v:.6f}" for v in right[k]]
+                )
+        paths.append(path)
+    return paths
+
+
+def load_demo_csvs(demo_dir: str) -> Tuple[List[Dict[str, np.ndarray]], List[float]]:
+    """Load all bimanual demonstration CSV files from a directory."""
+    paths = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
+    demos: List[Dict[str, np.ndarray]] = []
+    taus: List[float] = []
+    for path in paths:
+        rows = np.genfromtxt(path, delimiter=",", names=True)
+        if rows.size == 0:
+            continue
+        t = np.atleast_1d(rows["time"]).astype(float)
+        left = np.column_stack([rows["left_x"], rows["left_y"], rows["left_z"]]).astype(float)
+        right = np.column_stack([rows["right_x"], rows["right_y"], rows["right_z"]]).astype(float)
+        demos.append({"time": t, "left": left, "right": right})
+        taus.append(float(t[-1]))
+    return demos, taus
+
+
+# --------------------------------------------------------------------------- #
+# 2. TRAIN: run the project's extractor for one arm
+# --------------------------------------------------------------------------- #
+def train_arm(
+    arm: str,
+    demos: List[Dict[str, np.ndarray]],
+    taus: List[float],
+    cfg: ProDMPConfig,
+) -> ArmModel:
+    """Train a ProDMP for a single arm using the project's ProDMPExtractor."""
+    dataset: List[Tuple[np.ndarray, np.ndarray]] = [(d["time"], d[arm]) for d in demos]
+
+    extractor = ProDMPExtractor(
+        alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt, solver=cfg.solver
+    )
+
+    cleaned = extractor.preprocess_dataset(dataset)
+    barycenter, tau_avg = extractor.run_dba(cleaned, taus, max_iter=20, epsilon=1e-5)
+    mu_w, _, _, _ = extractor.extract_mean_weight_dba(
+        barycenter, tau_avg, cfg.num_basis, cfg.overlap
+    )
+    sigma_w, _ = extractor.extract_covariance_raw_data(
+        cleaned, taus, barycenter, mu_w, cfg.num_basis, cfg.overlap
+    )
+
+    return ArmModel(
+        arm=arm,
+        mu_w=mu_w,
+        sigma_w=sigma_w,
+        barycenter=barycenter,
+        tau_avg=float(tau_avg),
+        y0_nom=barycenter[0, :].copy(),
+        g_nom=barycenter[-1, :].copy(),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 3. EVALUATE: propagate weight-space statistics to Cartesian space
+# --------------------------------------------------------------------------- #
+def _rbf_vector(s_val: float, cfg: ProDMPConfig) -> np.ndarray:
+    """Normalised RBF activation vector at phase ``s`` (matches the extractor)."""
+    t_norm = np.linspace(0.0, 1.0, cfg.num_basis)
+    c = np.exp(-cfg.alpha_s * t_norm)
+    diffs = np.abs(np.diff(c))
+    sigma = np.append(diffs, diffs[-1]) * cfg.overlap
+    psi = np.exp(-0.5 * ((s_val - c) / (sigma + 1e-8)) ** 2)
+    return psi / (np.sum(psi) + 1e-12)
+
+
+def _integrate_dmp(
+    weights: np.ndarray,
+    y0: np.ndarray,
+    goal: np.ndarray,
+    tau: float,
+    cfg: ProDMPConfig,
+    n_steps: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Integrate the DMP transformation system (matches prodmp_visualizer).
+
+    Spatial scaling/rotation is identity here because the model is evaluated at
+    its nominal start/goal (validation context). Returns (time, position, velocity).
+    """
+    dt = cfg.dt
+    y = y0.astype(float).copy()
+    ydot = np.zeros(3)
+    pos = np.zeros((n_steps, 3))
+    vel = np.zeros((n_steps, 3))
+    time = np.zeros(n_steps)
+
+    for i in range(n_steps):
+        pos[i] = y
+        vel[i] = ydot
+        t = i * dt
+        time[i] = t
+        s = np.exp(-(cfg.alpha_s / tau) * t)
+        phi_s = _rbf_vector(s, cfg)
+        f_canonical = weights @ phi_s  # (3,)
+        yddot = (cfg.alpha_z * (cfg.beta_z * (goal - y) - tau * ydot) + f_canonical) / (tau ** 2)
+        ydot = ydot + yddot * dt
+        y = y + ydot * dt
+
+    return time, pos, vel
+
+
+def _sample_weights(mu_w: np.ndarray, sigma_w: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Draw one weight sample per Cartesian dimension from N(mu_w, Sigma_w)."""
+    sample = np.zeros_like(mu_w)
+    for dim in range(mu_w.shape[0]):
+        cov = 0.5 * (sigma_w[dim] + sigma_w[dim].T)               # symmetrise
+        cov = cov + np.eye(cov.shape[0]) * 1e-9                   # regularise
+        sample[dim] = rng.multivariate_normal(mu_w[dim], cov)
+    return sample
+
+
+def evaluate_cartesian_statistics(model: ArmModel, cfg: ProDMPConfig, seed: int = 7) -> ArmModel:
+    """Compute mu_t, mu_dot_t and the time-varying covariances Sigma_t / Sigma_dot_t.
+
+    The mean is obtained by integrating the nominal (mean) weights. The covariance
+    is propagated through the nonlinear DMP integrator via Monte-Carlo sampling of
+    the learned weight distribution N(mu_w, Sigma_w).
+    """
+    settling = 1.0
+    n_steps = int((model.tau_avg + settling) / cfg.dt) + 1
+
+    # Deterministic mean roll-out.
+    time, mu_t, mu_dot_t = _integrate_dmp(
+        model.mu_w, model.y0_nom, model.g_nom, model.tau_avg, cfg, n_steps
+    )
+
+    # Monte-Carlo roll-outs for covariance propagation.
+    rng = np.random.default_rng(seed)
+    pos_samples = np.zeros((cfg.mc_samples, n_steps, 3))
+    vel_samples = np.zeros((cfg.mc_samples, n_steps, 3))
+    for k in range(cfg.mc_samples):
+        w_k = _sample_weights(model.mu_w, model.sigma_w, rng)
+        _, pos_k, vel_k = _integrate_dmp(
+            w_k, model.y0_nom, model.g_nom, model.tau_avg, cfg, n_steps
+        )
+        pos_samples[k] = pos_k
+        vel_samples[k] = vel_k
+
+    sigma_t = np.zeros((n_steps, 3, 3))
+    sigma_dot_t = np.zeros((n_steps, 3, 3))
+    for i in range(n_steps):
+        # rowvar=False -> each row is an observation (sample), columns are x/y/z.
+        sigma_t[i] = np.cov(pos_samples[:, i, :], rowvar=False)
+        sigma_dot_t[i] = np.cov(vel_samples[:, i, :], rowvar=False)
+
+    model.time = time
+    model.mu_t = mu_t
+    model.mu_dot_t = mu_dot_t
+    model.sigma_t = sigma_t
+    model.sigma_dot_t = sigma_dot_t
+    return model
+
+
+# --------------------------------------------------------------------------- #
+# Validation checks
+# --------------------------------------------------------------------------- #
+def _is_symmetric_psd(matrix: np.ndarray, tol: float = 1e-6) -> bool:
+    if not np.allclose(matrix, matrix.T, atol=1e-8):
+        return False
+    eigenvalues = np.linalg.eigvalsh(0.5 * (matrix + matrix.T))
+    return bool(np.min(eigenvalues) >= -tol)
+
+
+def validate_model(model: ArmModel, cfg: ProDMPConfig) -> List[str]:
+    """Return a list of human-readable failure messages (empty == all good)."""
+    failures: List[str] = []
+    nb = cfg.num_basis
+    N = len(model.time)
+
+    def check(condition: bool, message: str) -> None:
+        if not condition:
+            failures.append(f"[{model.arm}] {message}")
+
+    # Weight-space shapes.
+    check(model.mu_w.shape == (3, nb), f"mu_w shape {model.mu_w.shape} != (3, {nb})")
+    check(model.sigma_w.shape == (3, nb, nb),
+          f"sigma_w shape {model.sigma_w.shape} != (3, {nb}, {nb})")
+
+    # Weight covariance must be symmetric PSD per dimension.
+    for dim in range(3):
+        check(_is_symmetric_psd(model.sigma_w[dim]),
+              f"sigma_w[{dim}] is not symmetric positive semi-definite")
+
+    # Cartesian mean shapes.
+    check(model.mu_t.shape == (N, 3), f"mu_t shape {model.mu_t.shape} != ({N}, 3)")
+    check(model.mu_dot_t.shape == (N, 3), f"mu_dot_t shape {model.mu_dot_t.shape} != ({N}, 3)")
+    check(np.all(np.isfinite(model.mu_t)), "mu_t contains non-finite values")
+    check(np.all(np.isfinite(model.mu_dot_t)), "mu_dot_t contains non-finite values")
+
+    # Time-varying covariance shapes + PSD for every slice.
+    check(model.sigma_t.shape == (N, 3, 3), f"sigma_t shape {model.sigma_t.shape} != ({N}, 3, 3)")
+    check(model.sigma_dot_t.shape == (N, 3, 3),
+          f"sigma_dot_t shape {model.sigma_dot_t.shape} != ({N}, 3, 3)")
+    psd_pos = all(_is_symmetric_psd(model.sigma_t[i]) for i in range(N))
+    psd_vel = all(_is_symmetric_psd(model.sigma_dot_t[i]) for i in range(N))
+    check(psd_pos, "at least one Sigma_t slice is not symmetric PSD")
+    check(psd_vel, "at least one Sigma_dot_t slice is not symmetric PSD")
+
+    # The mean trajectory must actually reach the demonstrated goal.
+    goal_error = float(np.linalg.norm(model.mu_t[-1] - model.g_nom))
+    check(goal_error < 0.05, f"mean trajectory end is {goal_error*1000:.1f} mm from goal (>50 mm)")
+
+    return failures
+
+
+# --------------------------------------------------------------------------- #
+# Reporting + IO
+# --------------------------------------------------------------------------- #
+def summarise_model(model: ArmModel) -> None:
+    """Print a concise numeric summary for one arm."""
+    mean_pos_std = np.sqrt(np.maximum(np.trace(model.sigma_t, axis1=1, axis2=2), 0.0))
+    mean_vel_std = np.sqrt(np.maximum(np.trace(model.sigma_dot_t, axis1=1, axis2=2), 0.0))
+    print(f"  Arm '{model.arm}':")
+    print(f"    tau_avg                 : {model.tau_avg:.3f} s")
+    print(f"    start (y0)              : {np.round(model.y0_nom, 4).tolist()}")
+    print(f"    goal  (g)               : {np.round(model.g_nom, 4).tolist()}")
+    print(f"    mu_t                    : shape {model.mu_t.shape}")
+    print(f"    Sigma_t                 : shape {model.sigma_t.shape}")
+    print(f"    max position 1-sigma    : {np.max(mean_pos_std)*1000:.2f} mm")
+    print(f"    max velocity 1-sigma    : {np.max(mean_vel_std)*1000:.2f} mm/s")
+    print(f"    goal-reaching error     : {np.linalg.norm(model.mu_t[-1]-model.g_nom)*1000:.2f} mm")
+
+
+def save_model(model: ArmModel, out_dir: str) -> str:
+    """Persist the trained model and evaluated Cartesian statistics to .npz."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}.npz")
+    np.savez_compressed(
+        path,
+        arm=model.arm,
+        mu_w=model.mu_w,
+        sigma_w=model.sigma_w,
+        barycenter=model.barycenter,
+        tau_avg=model.tau_avg,
+        y0_nom=model.y0_nom,
+        g_nom=model.g_nom,
+        time=model.time,
+        mu_t=model.mu_t,
+        mu_dot_t=model.mu_dot_t,
+        sigma_t=model.sigma_t,
+        sigma_dot_t=model.sigma_dot_t,
+    )
+    return path
+
+
+def plot_models(models: Dict[str, ArmModel], out_dir: str) -> List[str]:
+    """Render diagnostic figures (mean trajectory + 2-sigma tube) per arm."""
+    import matplotlib
+    matplotlib.use("Agg")  # headless rendering
+    import matplotlib.pyplot as plt
+
+    saved: List[str] = []
+    axis_labels = ["X", "Y", "Z"]
+    for arm, model in models.items():
+        fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
+        fig.suptitle(f"ProDMP validation - '{arm}' end-effector: mean trajectory and 2-sigma tube")
+        for dim in range(3):
+            std = np.sqrt(np.maximum(model.sigma_t[:, dim, dim], 0.0))
+            axs[dim].plot(model.time, model.mu_t[:, dim], color="red", lw=2, label=r"$\mu_t$")
+            axs[dim].fill_between(
+                model.time,
+                model.mu_t[:, dim] - 2 * std,
+                model.mu_t[:, dim] + 2 * std,
+                color="blue", alpha=0.2, label=r"$\pm 2\sigma$",
+            )
+            axs[dim].set_ylabel(f"{axis_labels[dim]} [m]")
+            axs[dim].grid(True, alpha=0.3)
+            if dim == 0:
+                axs[dim].legend(loc="best")
+        axs[2].set_xlabel("Time [s]")
+        fig.tight_layout(rect=(0, 0, 1, 0.97))
+        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_validation.png")
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        saved.append(path)
+    return saved
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def main(argv: List[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate the ProDMP package for the bimanual task.")
+    parser.add_argument("--data-dir", default=os.path.join(_THIS_DIR, "..", "data"),
+                        help="Directory that holds (or will hold) the demo CSVs and outputs.")
+    parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
+    parser.add_argument("--num-basis", type=int, default=30, help="Number of RBF basis functions.")
+    parser.add_argument("--mc-samples", type=int, default=200, help="Monte-Carlo samples for covariance.")
+    parser.add_argument("--regenerate", action="store_true", help="Force regeneration of synthetic demos.")
+    parser.add_argument("--plot", action="store_true", help="Render and save diagnostic figures.")
+    args = parser.parse_args(argv)
+
+    data_dir = os.path.abspath(args.data_dir)
+    demo_dir = os.path.join(data_dir, "bimanual_demos")
+    out_dir = os.path.join(data_dir, "validation_output")
+    cfg = ProDMPConfig(num_basis=args.num_basis, mc_samples=args.mc_samples)
+
+    print("=" * 78)
+    print("ProDMP BIMANUAL VALIDATION PROTOCOL")
+    print("=" * 78)
+
+    # --- Step 1: LOAD (generate synthetic demos if needed) -----------------
+    print("\n[1/3] Loading demonstration trajectories...")
+    existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
+    if args.regenerate or len(existing) < 5:
+        reason = "regeneration requested" if args.regenerate else f"only {len(existing)} CSV(s) found"
+        print(f"      Generating {args.num_demos} synthetic demos ({reason})...")
+        demos, taus = generate_bimanual_dataset(num_demos=args.num_demos, dt=cfg.dt)
+        written = write_demo_csvs(demos, demo_dir)
+        print(f"      Wrote {len(written)} CSV files to {demo_dir}")
+
+    demos, taus = load_demo_csvs(demo_dir)
+    print(f"      Loaded {len(demos)} demonstrations from {demo_dir}")
+    if len(demos) < 5:
+        print(f"ERROR: validation requires at least 5 demonstrations, found {len(demos)}.")
+        return 1
+    for arm in ARMS:
+        lengths = {d[arm].shape for d in demos}
+        print(f"      Arm '{arm}': {len(demos)} trajectories, sample shapes {sorted(lengths)}")
+
+    # --- Step 2: TRAIN (per arm) -------------------------------------------
+    print("\n[2/3] Training ProDMP offline (independently per arm)...")
+    models: Dict[str, ArmModel] = {}
+    for arm in ARMS:
+        print(f"      --- Training arm '{arm}' ---")
+        models[arm] = train_arm(arm, demos, taus, cfg)
+
+    # --- Step 3: EVALUATE ---------------------------------------------------
+    print("\n[3/3] Evaluating Cartesian mean trajectory and time-varying covariance...")
+    all_failures: List[str] = []
+    for arm in ARMS:
+        models[arm] = evaluate_cartesian_statistics(models[arm], cfg)
+        all_failures.extend(validate_model(models[arm], cfg))
+
+    print("\n" + "-" * 78)
+    print("VALIDATION SUMMARY")
+    print("-" * 78)
+    for arm in ARMS:
+        summarise_model(models[arm])
+
+    # Persist trained models.
+    print("\nSaving validated models:")
+    for arm in ARMS:
+        print(f"      {save_model(models[arm], out_dir)}")
+
+    # Optional plots.
+    if args.plot:
+        print("\nRendering diagnostic figures:")
+        for path in plot_models(models, out_dir):
+            print(f"      {path}")
+
+    # Verdict.
+    print("\n" + "=" * 78)
+    if all_failures:
+        print("RESULT: FAILED")
+        for failure in all_failures:
+            print(f"  - {failure}")
+        print("=" * 78)
+        return 1
+    print("RESULT: PASSED - the ProDMP package correctly outputs mu_t and Sigma_t")
+    print("        (position and velocity) in Cartesian space for both end-effectors.")
+    print("=" * 78)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
