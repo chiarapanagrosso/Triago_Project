@@ -42,6 +42,16 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
                 : Node("cbf_constructor_node"), solver_converged_(false), dt_(dt), N_(num_samples), gen_(std::random_device{}()){
     // 1. Subscribe to /robot_description topic and retrieve URDF. Subscribe to /joint_states
     RCLCPP_INFO(this->get_logger(), "Initializing ROS 2 node. Waiting for URDF...");
+
+    // --- Safety parameters (tunable at runtime; conservative defaults) ---
+    alpha_             = this->declare_parameter<double>("cbf_alpha", alpha_);
+    safety_margin_     = this->declare_parameter<double>("cbf_safety_margin", safety_margin_);
+    detection_horizon_ = this->declare_parameter<double>("cbf_detection_horizon", detection_horizon_);
+    k_brake_           = this->declare_parameter<double>("cbf_k_brake", k_brake_);
+    RCLCPP_INFO(this->get_logger(),
+        "[CBF] Safety params: alpha=%.3f, safety_margin=%.3f m, detection_horizon=%.3f m, k_brake=%.3f s",
+        alpha_, safety_margin_, detection_horizon_, k_brake_);
+
     
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
         "/robot_description",
@@ -1753,7 +1763,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     std::vector<ActivePair> active_pairs;
     double h_curr_min = 1e9; 
     int pair_indx_min_ = -1;
-    double detection_horizon = 0.10; 
+    double detection_horizon = detection_horizon_; 
 
     // --- 2. UPDATE KINEMATICS & DISTANCES ---
     pinocchio::forwardKinematics(model_, data_, q_local);
@@ -1854,7 +1864,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         
         // 3. Orizzonte predittivo (Lookahead time in secondi). 
         // 0.2 significa "Vedi dove sarà il robot tra 200 millisecondi".
-        double k_brake = 0.5; //0.8
+        double k_brake = k_brake_; //tunable ROS param (was hardcoded 0.5)
         
         // 4. Margine totale = Margine Base (1.5cm) + Spazio di Frenata
         double dynamic_margin_i = safety_margin_ + (k_brake * approach_velocity);
