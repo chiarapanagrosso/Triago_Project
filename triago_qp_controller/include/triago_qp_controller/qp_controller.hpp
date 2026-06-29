@@ -171,6 +171,25 @@ private:
     
     double gamma_param_ = 0.0; // Jankovic gamma function parameter
 
+    // ============================================================================
+    // CLF GAMMA FUNCTION CONFIGURATION
+    // ----------------------------------------------------------------------------
+    // The CLF constraint enforces  V_dot - delta + gamma(V) <= 0  (i.e. V_dot <= delta - gamma(V)).
+    // Instead of a plain constant rate (gamma(V) = k * V), an atan-based class-K
+    // function can be used:  gamma(V) = k_gamma1 * atan(k_gamma2 * V).
+    // This bounds the demanded convergence rate (gamma -> k_gamma1 * pi/2 as V grows),
+    // avoiding the "explosion" of the requested decrease far from the target while
+    // still keeping a tunable slope k_gamma1*k_gamma2 near the origin.
+    // The function type is fixed at solver-build time; gains are tunable via params.
+    // ============================================================================
+    std::string clf_gamma_type_ = "constant"; // "constant" or "atan"
+    double clf_k_gamma_pos_  = 10.0; // constant mode: linear rate for position CLF
+    double clf_k_gamma_rot_  = 8.0;  // constant mode: linear rate for rotation CLF
+    double clf_k_gamma1_pos_ = 10.0; // atan mode: outer gain (rate ceiling = k1*pi/2) - position
+    double clf_k_gamma2_pos_ = 1.0;  // atan mode: inner gain (controls near-origin slope) - position
+    double clf_k_gamma1_rot_ = 8.0;  // atan mode: outer gain (rate ceiling = k1*pi/2) - rotation
+    double clf_k_gamma2_rot_ = 1.0;  // atan mode: inner gain (controls near-origin slope) - rotation
+
     casadi::Function manip_grad_func_;
 
     // Integral Error States (12 DoF total: Pos/Rot for Left/Right)

@@ -42,3 +42,31 @@ qp_controller_node:
       - arm_right_5_joint
       - arm_right_6_joint
       - arm_right_7_joint
+
+
+    # ------------------------------------------------------------------
+    # CLF gamma function (rate term of the CLF constraint V_dot <= delta - gamma(V))
+    #   clf_gamma_type: "constant" -> gamma(V) = k_gamma  * V
+    #                   "atan"     -> gamma(V) = k_gamma1 * atan(k_gamma2 * V)
+    #
+    # The atan form bounds the demanded convergence rate (gamma -> k_gamma1 * pi/2
+    # as V grows), which avoids the "explosion" of the requested decrease far from
+    # the target and helps reduce oscillations, while the near-origin slope is
+    # k_gamma1 * k_gamma2 (set this >= the old constant rate for faster final approach).
+    #
+    # NOTE on scale: the per-component error is saturated (tanh, eps_err = 0.05), so
+    # V = 0.5*||e||^2 stays small. To actually enter the saturating region of atan,
+    # k_gamma2 must be large enough that k_gamma2 * V reaches ~1. Increase k_gamma2
+    # to make the saturation kick in sooner.
+    # ------------------------------------------------------------------
+    clf_gamma_type: "constant"   # "constant" or "atan"
+
+    # constant-mode gains (linear rate); these reproduce the original behaviour
+    clf_k_gamma_pos: 10.0
+    clf_k_gamma_rot: 8.0
+
+    # atan-mode gains (used only when clf_gamma_type == "atan")
+    clf_k_gamma1_pos: 10.0   # outer gain (rate ceiling = k1 * pi/2)
+    clf_k_gamma2_pos: 1.0    # inner gain (near-origin slope = k1 * k2)
+    clf_k_gamma1_rot: 8.0
+    clf_k_gamma2_rot: 1.0
