@@ -76,3 +76,11 @@ qp_controller_node:
     clf_k_gamma2_pos: 1.0    # inner gain (near-origin slope = k1 * k2)
     clf_k_gamma1_rot: 8.0
     clf_k_gamma2_rot: 1.0
+
+
+    # --- Hard CBF safety gate ---
+    # If the QP solution violates the (hard) CBF constraints by more than the
+    # tolerance, the controller brakes (zero velocity) instead of publishing an
+    # unsafe command. Keep enabled in any obstacle scenario.
+    cbf_safety_gate: true
+    cbf_violation_tol: 0.001

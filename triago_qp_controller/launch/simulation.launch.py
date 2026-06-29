@@ -143,7 +143,14 @@ def generate_launch_description():
         executable='test1_cbf', 
         name='cbf_constructor_node',
         output='screen',
-        parameters=[{'use_sim_time': True}]
+        parameters=[{
+            'use_sim_time': True,
+            # --- CBF safety knobs (raised for safety; tune & re-validate on the obstacle test) ---
+            'cbf_alpha': 0.5,              # class-K gain (lower = more conservative approach)
+            'cbf_safety_margin': 0.03,     # hard standoff from contact [m]
+            'cbf_detection_horizon': 0.20, # start braking this far out [m] (was 0.10)
+            'cbf_k_brake': 0.5,            # predictive braking lookahead [s]
+        }]
     )
 
     qp_node = Node(
