@@ -92,6 +92,7 @@ class TriagoExperimentLogger(Node):
         self.create_subscription(Float64, '/qp_debug/freq_qp', self.freq_qp_callback, qos_profile)
         self.create_subscription(Float64, '/triago/freq_cbf', self.freq_cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/clf_lambdas', self.clf_lambdas_callback, qos_profile)
+        self.create_subscription(Float64MultiArray, '/qp_debug/clf_gamma', self.clf_gamma_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/manip_info', self.manip_callback, qos_profile)
 
         self.get_logger().info(f'Static Plotter Ready. Waiting for Target to record...')
@@ -148,6 +149,9 @@ class TriagoExperimentLogger(Node):
             'time_freq_qp': [], 'freq_qp': [],
             'time_freq_cbf': [], 'freq_cbf': [],
             'time_clf_lambdas': [], 'lambda_l': [],'lambda_r': [],
+            'time_clf_gamma': [],
+            'gamma_l_pos': [], 'gamma_l_rot': [], 'gamma_r_pos': [], 'gamma_r_rot': [],
+            'rate_l_pos': [], 'rate_l_rot': [], 'rate_r_pos': [], 'rate_r_rot': [],
             'time_manip': [],'w_l': [],'w_r': []
         }
         self.prev_q = {j: None for j in self.all_joints}
@@ -429,6 +433,22 @@ class TriagoExperimentLogger(Node):
         self.data['time_clf_lambdas'].append(self.get_time())
         self.data['lambda_l'].append(msg.data[0])
         self.data['lambda_r'].append(msg.data[1])
+
+    def clf_gamma_callback(self, msg):
+        # Layout: [gamma_pos_l, gamma_rot_l, gamma_pos_r, gamma_rot_r,
+        #          rate_pos_l,  rate_rot_l,  rate_pos_r,  rate_rot_r]
+        if not self.is_recording: return
+        if len(msg.data) < 8: return
+        self.mark_record_activity()
+        self.data['time_clf_gamma'].append(self.get_time())
+        self.data['gamma_l_pos'].append(msg.data[0])
+        self.data['gamma_l_rot'].append(msg.data[1])
+        self.data['gamma_r_pos'].append(msg.data[2])
+        self.data['gamma_r_rot'].append(msg.data[3])
+        self.data['rate_l_pos'].append(msg.data[4])
+        self.data['rate_l_rot'].append(msg.data[5])
+        self.data['rate_r_pos'].append(msg.data[6])
+        self.data['rate_r_rot'].append(msg.data[7])
 
     def manip_callback(self, msg):
         if not self.is_recording: return
@@ -842,6 +862,41 @@ class TriagoExperimentLogger(Node):
         fig8.subplots_adjust(hspace=0.3, wspace=0.2)
 
         # =======================================================
+        # WINDOW 9: CLF GAMMA FUNCTION (TUNING MONITOR)
+        # =======================================================
+        fig9, axs9 = plt.subplots(2, 1, figsize=(9, 8), sharex=True)
+        fig9.suptitle('CLF Gamma Function $\\gamma(V)$ - Tuning Monitor', fontsize=14)
+
+        for ax in axs9:
+            ax.grid(True, which='both', linestyle='--', alpha=0.5)
+            ax.set_xlim(0, plot_duration)
+            if self.trajectory_duration > 0:
+                ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
+
+        t_g = self.data['time_clf_gamma']
+
+        # Top: gamma(V) value used by the CLF rate term
+        axs9[0].plot(t_g, self.data['gamma_l_pos'], 'b-',  label=r'$\gamma_{Left,Pos}$')
+        axs9[0].plot(t_g, self.data['gamma_l_rot'], 'b--', label=r'$\gamma_{Left,Rot}$')
+        axs9[0].plot(t_g, self.data['gamma_r_pos'], 'r-',  label=r'$\gamma_{Right,Pos}$')
+        axs9[0].plot(t_g, self.data['gamma_r_rot'], 'r--', label=r'$\gamma_{Right,Rot}$')
+        axs9[0].set_ylabel(r'$\gamma(V)$')
+        axs9[0].set_title('CLF rate term (demanded Lyapunov decrease)', fontsize=10)
+        axs9[0].legend(loc='upper right', fontsize='small')
+
+        # Bottom: effective rate gamma/V ("lambda-equivalent")
+        axs9[1].plot(t_g, self.data['rate_l_pos'], 'b-',  label=r'$\gamma/V_{Left,Pos}$')
+        axs9[1].plot(t_g, self.data['rate_l_rot'], 'b--', label=r'$\gamma/V_{Left,Rot}$')
+        axs9[1].plot(t_g, self.data['rate_r_pos'], 'r-',  label=r'$\gamma/V_{Right,Pos}$')
+        axs9[1].plot(t_g, self.data['rate_r_rot'], 'r--', label=r'$\gamma/V_{Right,Rot}$')
+        axs9[1].set_ylabel(r'Effective rate $\gamma/V$ [1/s]')
+        axs9[1].set_xlabel('Time [s]')
+        axs9[1].set_title('Effective decay rate ($\\lambda$-equivalent): flat top = atan saturating', fontsize=10)
+        axs9[1].legend(loc='upper right', fontsize='small')
+
+        fig9.subplots_adjust(hspace=0.3)
+
+        # =======================================================
         # AUTO-SAVING LOGIC
         # =======================================================
         save_dir = os.path.expanduser('~/exchange/plot_results')
@@ -863,6 +918,7 @@ class TriagoExperimentLogger(Node):
         fig6.savefig(os.path.join(exp_dir, 'fig6_manip_clf.pdf'), format='pdf', bbox_inches='tight')
         fig7.savefig(os.path.join(exp_dir, 'fig7_tracking_errors.pdf'), format='pdf', bbox_inches='tight')
         fig8.savefig(os.path.join(exp_dir, 'fig8_task_velocities.pdf'), format='pdf', bbox_inches='tight')
+        fig9.savefig(os.path.join(exp_dir, 'fig9_clf_gamma.pdf'), format='pdf', bbox_inches='tight')
         
         self.get_logger().info('All plots saved successfully!')
         plt.show()
