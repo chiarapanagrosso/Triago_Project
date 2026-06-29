@@ -55,6 +55,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<double>("clf_k_gamma2_pos", 1.0);
     this->declare_parameter<double>("clf_k_gamma1_rot", 8.0);
     this->declare_parameter<double>("clf_k_gamma2_rot", 1.0);
+    this->declare_parameter<double>("eps_err", 0.05);
 
 
 
@@ -112,6 +113,11 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     clf_k_gamma2_pos_ = this->get_parameter("clf_k_gamma2_pos").as_double();
     clf_k_gamma1_rot_ = this->get_parameter("clf_k_gamma1_rot").as_double();
     clf_k_gamma2_rot_ = this->get_parameter("clf_k_gamma2_rot").as_double();
+    eps_err_          = this->get_parameter("eps_err").as_double();
+    if (eps_err_ <= 0.0) {
+        RCLCPP_WARN(this->get_logger(), "eps_err must be > 0; got %.4f. Falling back to 0.05.", eps_err_);
+        eps_err_ = 0.05;
+    }
 
     if (clf_gamma_type_ != "constant" && clf_gamma_type_ != "atan") {
         RCLCPP_WARN(this->get_logger(),
@@ -281,6 +287,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
 
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_scalar", 10);
     lambda_clf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/clf_lambdas", 10);
+    clf_gamma_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/clf_gamma", 10);
     manip_info_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/manip_info", 10);
     real_state_pub_ = this->create_publisher<triago_qp_msgs::msg::QpState>("/qp_debug/ee_real", 10);
     lagrange_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_cbf_multipliers", 10);
@@ -733,7 +740,7 @@ void QPControllerNode::controlLoop() {
     // ERROR SATURATION (Hyperbolic Tangent)
     // Smoothly caps the error to prevent the CLF from demanding unachievable speeds
     // ==============================================================================
-    double eps_err = 0.05; // Saturation threshold 0.05
+    double eps_err = eps_err_; // Saturation threshold (ROS param 'eps_err')
 
     for (int i = 0; i < current_error.size(); ++i) {
         // if(std::abs(error_vec(i)) > eps_err) 
@@ -1247,6 +1254,37 @@ void QPControllerNode::controlLoop() {
             lambda_msg.data.push_back(lambda_pos_right);
             lambda_msg.data.push_back(lambda_rot_right);
             lambda_clf_pub_->publish(lambda_msg);
+
+            // --- CLF gamma(V) live monitor ---
+            // Layout: [gamma_pos_l, gamma_rot_l, gamma_pos_r, gamma_rot_r,
+            //          rate_pos_l,  rate_rot_l,  rate_pos_r,  rate_rot_r]
+            // gamma_* = value the CLF rate term currently uses; rate_* = gamma/V, the
+            // effective exponential decay rate ("lambda-equivalent"). V uses the same
+            // (saturated) error the solver sees, so this mirrors the active constraint.
+            double V_pl = 0.5 * current_error.segment(0, 3).squaredNorm();
+            double V_rl = 0.5 * current_error.segment(3, 3).squaredNorm();
+            double V_pr = 0.5 * current_error.segment(6, 3).squaredNorm();
+            double V_rr = 0.5 * current_error.segment(9, 3).squaredNorm();
+
+            double g_pl = computeGammaValue(V_pl, lambda_pos_left,  clf_k_gamma2_pos_);
+            double g_rl = computeGammaValue(V_rl, lambda_rot_left,  clf_k_gamma2_rot_);
+            double g_pr = computeGammaValue(V_pr, lambda_pos_right, clf_k_gamma2_pos_);
+            double g_rr = computeGammaValue(V_rr, lambda_rot_right, clf_k_gamma2_rot_);
+
+            auto eff_rate = [&](double g, double V, double k1, double k2) {
+                if (V > 1e-9) return g / V;                          // gamma/V
+                return (clf_gamma_type_ == "atan") ? k1 * k2 : k1;   // near-origin limit
+            };
+
+            std_msgs::msg::Float64MultiArray gamma_msg;
+            gamma_msg.data = {
+                g_pl, g_rl, g_pr, g_rr,
+                eff_rate(g_pl, V_pl, lambda_pos_left,  clf_k_gamma2_pos_),
+                eff_rate(g_rl, V_rl, lambda_rot_left,  clf_k_gamma2_rot_),
+                eff_rate(g_pr, V_pr, lambda_pos_right, clf_k_gamma2_pos_),
+                eff_rate(g_rr, V_rr, lambda_rot_right, clf_k_gamma2_rot_)
+            };
+            clf_gamma_pub_->publish(gamma_msg);
             
             std_msgs::msg::Float64MultiArray manipulability_msg;
             manipulability_msg.data.push_back(w_left);
@@ -1386,6 +1424,13 @@ Eigen::Vector3d QPControllerNode::computeOrientationError(const Eigen::Matrix3d&
     Eigen::Matrix3d R_err = R_des * R_curr.transpose();
     Eigen::Matrix3d skew_err = R_err - R_err.transpose();
     return 0.5 * vee(skew_err);
+}
+
+double QPControllerNode::computeGammaValue(double V, double k1, double k2) const {
+    if (clf_gamma_type_ == "atan") {
+        return k1 * std::atan(k2 * V);
+    }
+    return k1 * V; // constant (linear) rate
 }
 
 void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id, const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red, Eigen::MatrixXd& A_vis_out, double& b_vis_out) 

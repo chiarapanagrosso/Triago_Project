@@ -58,6 +58,10 @@ private:
     Eigen::Vector3d vee(const Eigen::Matrix3d& S);
     Eigen::Matrix3d skew(const Eigen::Vector3d& v);
     Eigen::Vector3d computeOrientationError(const Eigen::Matrix3d& R_des, const Eigen::Matrix3d& R_curr);
+
+    // Evaluates the CLF rate term gamma(V) exactly as the solver does (constant vs atan),
+    // so it can be published for live monitoring. k1 = outer gain, k2 = inner (atan) gain.
+    double computeGammaValue(double V, double k1, double k2) const;
     void computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id, 
                                  const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red, 
                                  Eigen::MatrixXd& A_vis_out, double& b_vis_out);
@@ -90,6 +94,7 @@ private:
     rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr ref_state_pub_;
     rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr real_state_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lambda_clf_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr clf_gamma_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr manip_info_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_cbf_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_joints_pub_;
@@ -189,6 +194,11 @@ private:
     double clf_k_gamma2_pos_ = 1.0;  // atan mode: inner gain (controls near-origin slope) - position
     double clf_k_gamma1_rot_ = 8.0;  // atan mode: outer gain (rate ceiling = k1*pi/2) - rotation
     double clf_k_gamma2_rot_ = 1.0;  // atan mode: inner gain (controls near-origin slope) - rotation
+
+    // Per-component error saturation threshold (tanh). Bounds the error fed to the
+    // CLF (and hence V = 0.5*||e||^2). Smaller -> stronger clamp on V. Exposed so the
+    // tanh saturation and the atan gamma can be balanced without recompiling.
+    double eps_err_ = 0.05;
 
     casadi::Function manip_grad_func_;
 
