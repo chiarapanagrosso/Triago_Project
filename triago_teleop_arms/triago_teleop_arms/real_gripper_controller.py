@@ -71,6 +71,7 @@ class RealGripperController:
         self.close_speed = float(manager.param('grippers.real.close_speed_mps'))
         self.closed_position = float(manager.param('grippers.real.closed_position_m'))
         self.point_time = float(manager.param('grippers.real.point_time_s'))
+        self.publish_interval = float(manager.param('grippers.real.command_publish_interval_s'))
         self.hold_timeout = float(manager.param('grippers.real.hold_timeout_s'))
         self.hold_margin = float(manager.param('grippers.real.hold_margin_m'))
 
@@ -106,6 +107,7 @@ class RealGripperController:
         self.last_close_request = {'left': -1e9, 'right': -1e9}
         self.close_start_time = {'left': 0.0, 'right': 0.0}
         self.close_start_position = {'left': 0.0, 'right': 0.0}
+        self.last_publish_time = {'left': -1e9, 'right': -1e9}
         self.contact_since = {'left': None, 'right': None}
         self.trigger_reason = {'left': self.REASON_NONE, 'right': self.REASON_NONE}
         self.pos_history = {'left': deque(), 'right': deque()}
@@ -174,6 +176,7 @@ class RealGripperController:
             self.commanded[arm] = self._current_position(arm)
             self.close_start_time[arm] = now
             self.close_start_position[arm] = self.commanded[arm]
+            self.last_publish_time[arm] = -1e9
             self.contact_since[arm] = None
             self.trigger_reason[arm] = self.REASON_NONE
             self.pos_history[arm].clear()
@@ -244,7 +247,14 @@ class RealGripperController:
                 '%s gripper reached the closed limit (%.4f) without detecting '
                 'contact.' % (arm, target))
 
-        self.manager._command_gripper_position(arm, target, self.point_time)
+        # Publish the goal SPARSELY (a few Hz), not every control tick. This
+        # gripper controller restarts its trajectory on every received message,
+        # so streaming at the 100 Hz loop rate continuously preempts it and the
+        # finger never moves until the stream stops. Publishing every
+        # command_publish_interval_s lets the controller actually execute.
+        if (now - self.last_publish_time[arm]) >= self.publish_interval:
+            self.manager._command_gripper_position(arm, target, self.point_time)
+            self.last_publish_time[arm] = now
 
     def _contact_reason(self, arm: str, now: float) -> int:
         """Why (if at all) the fingers are pressing on something.

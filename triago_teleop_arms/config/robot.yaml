@@ -50,9 +50,15 @@
     grippers.real.close_speed_mps: 0.002
     # Fully-closed joint value (the LARGER number on this robot, see above).
     grippers.real.closed_position_m: 0.803
-    # Lookahead for each streamed trajectory point. Small keeps the lag (and
-    # following error) tiny: steady-state lag ~= close_speed * point_time.
-    grippers.real.point_time_s: 0.05
+    # Lookahead for each streamed trajectory point. Set >= the publish interval
+    # below so the controller is always interpolating toward the next goal
+    # (smooth motion) rather than reaching it and holding.
+    grippers.real.point_time_s: 0.25
+    # Publish the gripper goal at most this often (NOT every 100 Hz loop tick).
+    # This controller restarts its trajectory on every received message, so
+    # streaming at the loop rate continuously preempts it and the finger does
+    # not move until the stream stops. A few Hz lets the controller execute.
+    grippers.real.command_publish_interval_s: 0.2
     grippers.real.hold_timeout_s: 0.25
     grippers.real.hold_margin_m: 0.005
     # Max the command may lead the measured finger. Small -> the reference stays

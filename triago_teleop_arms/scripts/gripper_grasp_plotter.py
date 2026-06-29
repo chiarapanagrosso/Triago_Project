@@ -54,6 +54,8 @@ class GripperGraspPlotter(Node):
         super().__init__("gripper_grasp_plotter")
         self.lock = threading.Lock()
         self.t0 = time.monotonic()
+        self._announced = False
+        self._warned_short = False
 
         keys = ("t", "commanded", "measured", "error", "error_thr",
                 "progress", "progress_floor", "has_moved", "state", "reason")
@@ -66,7 +68,17 @@ class GripperGraspPlotter(Node):
         return time.monotonic() - self.t0
 
     def _cb(self, msg: Float64MultiArray):
-        if len(msg.data) < 10:
+        n = len(msg.data)
+        if not self._announced:
+            self._announced = True
+            self.get_logger().info(f"Receiving {TOPIC} with {n} fields.")
+        if n < 10:
+            if not self._warned_short:
+                self._warned_short = True
+                self.get_logger().warn(
+                    f"{TOPIC} has {n} fields (<10): the running target_manager is "
+                    "an older build. Rebuild and RESTART it to get the full "
+                    "diagnostic status, otherwise the plots stay empty.")
             return
         side = "right" if msg.data[9] >= 0.5 else "left"
         d = self.data[side]
