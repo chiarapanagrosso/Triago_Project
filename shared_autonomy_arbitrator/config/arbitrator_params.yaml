@@ -1,0 +1,38 @@
+shared_autonomy_arbitrator:
+  ros__parameters:
+    # --- Topics ---
+    arbitrator.human_twist_topic: "haption/twist_cmd"
+    arbitrator.prodmp_target_topic: "prodmp/target_state/right"
+    arbitrator.prodmp_velocity_covariance_topic: "prodmp/velocity_covariance/right"
+    arbitrator.active_arm_topic: "virtuose/active_arm"
+    arbitrator.command_topic: "qp/target_state/right"
+    arbitrator.alpha_topic: "arbitrator/alpha"
+
+    # --- Behaviour ---
+    # Arm controlled by this arbitrator instance. The Virtuose controls one arm at
+    # a time; run a second instance (remapped) for the other arm if needed.
+    arbitrator.arm: "right"
+    # Mid-frequency arbitration rate, decoupled from the high-frequency QP loop.
+    arbitrator.rate_hz: 200.0
+    # Human input older than this is treated as "no human" -> pure ProDMP autonomy.
+    arbitrator.human_input_timeout_s: 0.2
+    # ProDMP holds orientation constant; by default the human keeps angular authority.
+    arbitrator.blend_angular: false
+    # Fallback covariance values used when no/partial covariance is received.
+    arbitrator.default_linear_covariance: 0.05
+    arbitrator.default_angular_covariance: 1.0
+
+    # --- Agreement / confidence tuning ---
+    # Confidence scaling (kappa) on the squared Mahalanobis distance. Higher ->
+    # the system hands control back to the human sooner as it diverges.
+    arbitrator.scaling_factor: 1.0
+    # Ridge added to the covariance diagonal before inversion (numerical stability).
+    arbitrator.covariance_regularization: 1.0e-6
+    # Authority saturation. alpha_max < 1.0 guarantees minimum human residual authority.
+    arbitrator.alpha_min: 0.0
+    arbitrator.alpha_max: 1.0
+
+    # --- Temporal smoothing (Evaluation Module: scalar Kalman filter) ---
+    arbitrator.enable_smoothing: true
+    arbitrator.kalman_process_variance: 0.05
+    arbitrator.kalman_measurement_variance: 0.25
