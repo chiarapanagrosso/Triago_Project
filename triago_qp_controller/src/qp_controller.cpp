@@ -743,44 +743,9 @@ void QPControllerNode::controlLoop() {
     double eps_err = eps_err_; // Saturation threshold (ROS param 'eps_err')
 
     for (int i = 0; i < current_error.size(); ++i) {
-        // if(std::abs(error_vec(i)) > eps_err) 
-            current_error(i) = std::tanh(error_vec(i) / eps_err) * eps_err;
-        // else 
-        //     current_error(i) = eps_err;
-        
+            current_error(i) = std::tanh(error_vec(i) / eps_err) * eps_err;        
     }
 
-    // // ==============================================================================
-    // // INTEGRAL ACTION & QP-AWARE ANTI-WINDUP
-    // // ==============================================================================
-    //     bool cbf_is_active = false;
-
-    //     // 1. Check if any CBF was active in the last iteration
-    //     if (!prev_lam_g_.empty() && prev_lam_g_.size() >= MAX_CBF_CONSTRAINTS) {
-    //         for (int i = 0; i < MAX_CBF_CONSTRAINTS; ++i) {
-    //             if (std::abs(prev_lam_g_[i]) > 1e-3) {
-    //                 cbf_is_active = true;
-    //                 break;
-    //             }
-    //         }
-    //     }
-
-    //     // 2. Conditional Integration: Only integrate if no hard safety constraints are active
-    //     if (!cbf_is_active) {
-    //          // Integrate raw error
-    //          e_int_ += current_error * dt_loop;
-    //     }
-
-    //     // 3. Hard Saturation (Safety Cap)
-    //     for (int i = 0; i < 12; ++i) {
-    //         bool is_rot = (i >= 3 && i < 6) || (i >= 9 && i < 12);
-    //         double cap = is_rot ? MAX_E_INT_ROT : MAX_E_INT_POS;
-            
-    //         if (e_int_(i) > cap) e_int_(i) = cap;
-    //         if (e_int_(i) < -cap) e_int_(i) = -cap;
-    //     }
-
-    // // ==============================================================================
 
     J_left_full_.setZero();
     pinocchio::getFrameJacobian(model_, data_, ee_left_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_left_full_); 
