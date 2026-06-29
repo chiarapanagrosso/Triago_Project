@@ -47,7 +47,7 @@
     # reference rises gently and the position controller can track it smoothly
     # (no jumps/spikes). It only has to close until contact, so a slow ramp is
     # fine. Raise gradually if closing feels too sluggish.
-    grippers.real.close_speed_mps: 0.002
+    grippers.real.close_speed_mps: 0.02
     # Fully-closed joint value (the LARGER number on this robot, see above).
     grippers.real.closed_position_m: 0.803
     # Lookahead for each streamed trajectory point. Set >= the publish interval
