@@ -200,8 +200,17 @@ private:
     // --- Parameters ---
     double dt_;
     int N_;
-    double alpha_ = 0.5; //alpha_ = 0.5
-    double safety_margin_ = 0.01;
+    // --- CBF safety parameters (exposed as ROS params; see constructor) ---
+    // alpha_            : class-K gain. Allowed approach rate = alpha*(h - margin).
+    // safety_margin_    : hard standoff distance kept from contact [m].
+    // detection_horizon_: distance at which a pair starts generating a constraint [m].
+    //                     Beyond this the arm is UNCONSTRAINED, so it must be large
+    //                     enough to brake from the max approach speed.
+    // k_brake_          : predictive lookahead [s]; margin grows with approach speed.
+    double alpha_ = 0.5;                 // tunable
+    double safety_margin_ = 0.03;        // raised from 0.01 (1cm -> 3cm standoff)
+    double detection_horizon_ = 0.20;    // raised from 0.10 (10cm -> 20cm braking room)
+    double k_brake_ = 0.5;               // predictive braking lookahead [s]
     
     // --- Random Number Generator ---
     std::mt19937 gen_;

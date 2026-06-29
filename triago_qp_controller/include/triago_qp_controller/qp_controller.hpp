@@ -200,6 +200,14 @@ private:
     // tanh saturation and the atan gamma can be balanced without recompiling.
     double eps_err_ = 0.05;
 
+    // --- Hard CBF safety gate ---
+    // The QP should satisfy the (hard) CBF constraints H*u <= d, but a "solver
+    // inaccurate" status or numerical issue can produce an unsafe command. When the
+    // gate is enabled, any solution that violates the CBF by more than cbf_violation_tol_
+    // triggers an emergency brake (zero velocity) instead of being published.
+    bool cbf_safety_gate_ = true;
+    double cbf_violation_tol_ = 1e-3;
+
     casadi::Function manip_grad_func_;
 
     // Integral Error States (12 DoF total: Pos/Rot for Left/Right)
