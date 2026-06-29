@@ -57,6 +57,10 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<double>("clf_k_gamma2_rot", 1.0);
     this->declare_parameter<double>("eps_err", 0.05);
 
+    // --- Hard CBF safety gate ---
+    this->declare_parameter<bool>("cbf_safety_gate", true);
+    this->declare_parameter<double>("cbf_violation_tol", 1e-3);
+
 
 
     std::string left_gripper_base_link_name = this->get_parameter("left_gripper_base_link_name").as_string();
@@ -118,6 +122,11 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         RCLCPP_WARN(this->get_logger(), "eps_err must be > 0; got %.4f. Falling back to 0.05.", eps_err_);
         eps_err_ = 0.05;
     }
+
+    cbf_safety_gate_   = this->get_parameter("cbf_safety_gate").as_bool();
+    cbf_violation_tol_ = this->get_parameter("cbf_violation_tol").as_double();
+    RCLCPP_INFO(this->get_logger(), "CBF safety gate: %s (tol = %.4f)",
+                cbf_safety_gate_ ? "ENABLED" : "DISABLED", cbf_violation_tol_);
 
     if (clf_gamma_type_ != "constant" && clf_gamma_type_ != "atan") {
         RCLCPP_WARN(this->get_logger(),
@@ -1029,6 +1038,35 @@ void QPControllerNode::controlLoop() {
             prev_lam_x_.clear();
             // Do NOT update u_prev_cmd_
             return;
+        }
+
+        // ==============================================================================
+        // HARD SAFETY GATE: never publish a command that violates the CBF constraints.
+        // Even though the QP encodes H*u <= d as a hard constraint, a "solver inaccurate"
+        // return or a numerical issue can yield a command that breaches the barrier.
+        // In that case we brake (zero velocity) rather than execute an unsafe command.
+        // Uses the SAME H_padded/d_padded snapshot that was sent to the solver this tick.
+        // ==============================================================================
+        if (cbf_safety_gate_ && current_cbf_rows > 0) {
+            Eigen::VectorXd cbf_eval = H_padded.topRows(current_cbf_rows) * u_cmd;
+            double max_violation = (cbf_eval - d_padded.head(current_cbf_rows)).maxCoeff();
+            if (max_violation > cbf_violation_tol_) {
+                RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+                    "SAFETY GATE: QP solution violates CBF by %.4f (tol %.4f). Emergency brake.",
+                    max_violation, cbf_violation_tol_);
+                std_msgs::msg::Float64MultiArray stop_head, stop_left, stop_right;
+                stop_head.data.assign(head_arm_indices_v_.size(), 0.0);
+                stop_left.data.assign(left_arm_indices_v_.size(), 0.0);
+                stop_right.data.assign(right_arm_indices_v_.size(), 0.0);
+                cmd_pub_head->publish(stop_head);
+                cmd_pub_left->publish(stop_left);
+                cmd_pub_right->publish(stop_right);
+                u_prev_cmd_.setZero();
+                prev_x_opt_.clear();
+                prev_lam_g_.clear();
+                prev_lam_x_.clear();
+                return;
+            }
         }
 
         for(int i=0; i < (int)head_arm_indices_v_.size(); ++i) cmd_msg_head.data.push_back(u_cmd(i));
