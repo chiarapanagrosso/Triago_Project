@@ -13,6 +13,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
         (os.path.join('share', package_name, 'data'), glob('data/*.npz')),
+        (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -26,6 +27,7 @@ setup(
             'extractor_node = prodmp_processing.extractor_node:main',
             'prodmp_reference_generator = prodmp_processing.prodmp_reference_generator:main',
             'prodmp_visualizer = prodmp_processing.prodmp_visualizer:main',
+            'data_recorder_node = prodmp_processing.data_recorder_node:main',
         ],
     },
 )

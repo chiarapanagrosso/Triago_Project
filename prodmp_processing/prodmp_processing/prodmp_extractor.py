@@ -21,6 +21,13 @@ from scipy.interpolate import CubicSpline, UnivariateSpline
 from scipy.signal import savgol_filter, butter, filtfilt
 from typing import List, Tuple, Dict
 
+# Single source of truth for the ProDMP math (basis, encoding, scaling, rollout).
+# Works both as an installed package module and when run standalone.
+try:
+    from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, compute_rotation_matrix
+except ImportError:  # pragma: no cover - standalone execution fallback
+    from prodmp_core import ProDMP, ProDMPConfig, compute_rotation_matrix
+
 
 def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: float = 1.5):
     """
@@ -48,7 +55,7 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
     return padded_dataset, padded_taus
 
 class ProDMPExtractor:
-    def __init__(self, alpha_z: float = 25.0, alpha_s: float = 1.0, dt: float = 0.01, solver: str = 'ridge'):
+    def __init__(self, alpha_z: float = 25.0, alpha_s: float = 5.0, dt: float = 0.01, solver: str = 'ridge'):
         """
         Initializes the Extractor with DMP dynamic parameters.
         
@@ -63,7 +70,10 @@ class ProDMPExtractor:
         self.alpha_s = alpha_s
         self.dt = dt
         self.solver = solver
-        self.method = 'taper'  
+        # Forcing-term shaping. With the phase-multiplier basis (paper Eq. 8) the
+        # forcing naturally vanishes as s -> 0, so the previous cosine 'taper' hack
+        # is no longer required. Set to 'taper' only for legacy behaviour.
+        self.method = 'none'
 
     @staticmethod
     def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
@@ -335,20 +345,16 @@ class ProDMPExtractor:
         ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter, smoothing=0.005)
         
         f_avg = self._compute_inverse_dynamics(barycenter, ydot_avg, yddot_avg, tau_avg, s_phase, self.method)
-        
-        # FIX: Apply Canonical Magnitude Scaling to match the individual weights!
-        y0_nom = barycenter[0, :]
-        g_nom = barycenter[-1, :]
-        gamma_nom = np.linalg.norm(g_nom - y0_nom) + 1e-5
-        
-        f_canonical_avg = f_avg / gamma_nom
-        
-        psi, phi = self.compute_rbf_matrix(s_phase, num_basis, overlap_factor)
-        if self.solver == 'lwr':
-            mu_w = self._lwr_regression(f_canonical_avg, psi)
-        elif self.solver == 'ridge':
-            mu_w = self._ridge_regression(f_canonical_avg, phi)
-        
+
+        # PAPER CONVENTION (Cai & Liu 2023): the mean weights mu_w encode the NOMINAL
+        # forcing term f_d DIRECTLY. Spatial generalisation (gamma, R) is applied only
+        # at rollout time, never folded into the weights. The previous division by
+        # gamma_nom double-normalised against the runtime scaling and is removed.
+        core = ProDMP(ProDMPConfig(alpha_z=self.alpha_z, alpha_s=self.alpha_s,
+                                   num_basis=num_basis, basis_width=overlap_factor,
+                                   dt=self.dt))
+        mu_w = core.fit_weights(f_avg, s_phase, solver=self.solver)
+
         return mu_w, s_phase, f_avg, t_nom
 
     def extract_covariance_raw_data(self, cleaned_dataset: List[Tuple[np.ndarray, np.ndarray]], taus: List[float], barycenter: np.ndarray, mu_w: np.ndarray, num_basis: int, overlap_factor: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -360,13 +366,18 @@ class ProDMPExtractor:
         M = len(cleaned_dataset)
         D = 3
         all_raw_weights = np.zeros((M, D, num_basis))
-        
+
+        # Single shared basis (identical to the mean path and to the runtime).
+        core = ProDMP(ProDMPConfig(alpha_z=self.alpha_z, alpha_s=self.alpha_s,
+                                   num_basis=num_basis, basis_width=overlap_factor,
+                                   dt=self.dt))
+
         # Define Nominal Frame for spatial invariance mapping
         y0_nom = barycenter[0, :]
         g_nom = barycenter[-1, :]
         dir_nom = g_nom - y0_nom
-        gamma_nom = np.linalg.norm(dir_nom) + 1e-5
-        n_nom = dir_nom / gamma_nom
+        norm_nom = np.linalg.norm(dir_nom) + 1e-9
+        n_nom = dir_nom / norm_nom
 
         for i, (t_raw, y_raw) in enumerate(cleaned_dataset):
             tau_m = taus[i]
@@ -378,27 +389,22 @@ class ProDMPExtractor:
             ydot_raw, yddot_raw = self._compute_derivatives(t_raw, y_raw, smoothing=1e-4)
             f_raw = self._compute_inverse_dynamics(y_raw, ydot_raw, yddot_raw, tau_m, s_m, self.method)
             
-            # Spatial Invariance Projection: Rotate raw force to nominal DBA frame
+            # Spatial Invariance Projection: express this demo's forcing term in the
+            # NOMINAL frame by undoing its own scaling/rotation (paper Eq. 5/6):
+            #   f_d_i = (1 / gamma_i) R_i^T f_i,   gamma_i = ||dir_i|| / ||dir_nom||
+            #   R_i rotates n_nom ONTO n_i, so R_i^T maps the demo back to nominal.
             y0_i = y_raw[0, :]
             g_i = y_raw[-1, :]
             dir_i = g_i - y0_i
-            gamma_i = np.linalg.norm(dir_i) + 1e-5
-            n_i = dir_i / gamma_i
-            
-            R_i = self.compute_rotation_matrix(n_nom, n_i)
-            
-            f_canonical = np.zeros_like(f_raw)
-            for step in range(len(f_raw)):
-                f_canonical[step] = (1.0 / gamma_i) * np.dot(R_i.T, f_raw[step])
-                
-            # Extract weights matching the phase s_m
-            
-            psi_m, phi_m = self.compute_rbf_matrix(s_m, num_basis, overlap_factor)
-            if self.solver == 'lwr':
-                w_m = self._lwr_regression(f_canonical, psi_m)
-            elif self.solver == 'ridge':
-                w_m = self._ridge_regression(f_canonical, phi_m)
-          
+            norm_i = np.linalg.norm(dir_i) + 1e-9
+            n_i = dir_i / norm_i
+            gamma_i = norm_i / norm_nom                      # RATIO relative to nominal
+            R_i = compute_rotation_matrix(n_nom, n_i)        # rotates n_nom -> n_i
+
+            f_canonical = ((1.0 / gamma_i) * (R_i.T @ f_raw.T)).T   # (N, 3) in nominal frame
+
+            # Extract weights using the SAME basis as the mean path.
+            w_m = core.fit_weights(f_canonical, s_m, solver=self.solver)
             all_raw_weights[i] = w_m
 
         # Compute Covariance Sigma_w mathematically linked to the DBA mean
@@ -495,6 +501,40 @@ def generate_human_like_dataset(num_demos=6, start_pt=np.array([0., 0., 0.]), go
     return trajectories, tau_list
 
 
+def load_demonstrations_from_csv(directory: str, arm: str = None) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float]]:
+    """Load recorded demonstrations (written by data_recorder_node) for training.
+
+    Reads every ``*.csv`` file in ``directory`` (optionally filtered to those whose
+    name contains ``demo_<arm>_``) and returns the dataset in the format expected by
+    the extractor: a list of (time[N], position[N,3]) tuples plus the per-demo
+    durations. The CSV columns are
+        time, pos_x, pos_y, pos_z, quat_x, quat_y, quat_z, quat_w, vel_x, vel_y, vel_z
+    but only time and position are needed for the (position-space) ProDMP.
+
+    Args:
+        directory: folder containing the recorded CSV files.
+        arm: if given ('left'/'right'/'head'), only files named 'demo_<arm>_*.csv'
+             are loaded, so the two arms are trained from their separate recordings.
+    """
+    import glob as _glob
+
+    pattern = os.path.join(directory, f"demo_{arm}_*.csv" if arm else "*.csv")
+    paths = sorted(_glob.glob(pattern))
+    dataset: List[Tuple[np.ndarray, np.ndarray]] = []
+    taus: List[float] = []
+    for path in paths:
+        rows = np.genfromtxt(path, delimiter=',', names=True)
+        if rows.size == 0:
+            continue
+        t = np.atleast_1d(rows['time']).astype(float)
+        y = np.column_stack([rows['pos_x'], rows['pos_y'], rows['pos_z']]).astype(float)
+        if len(t) < 5:
+            continue
+        dataset.append((t, y))
+        taus.append(float(t[-1]))
+    return dataset, taus
+
+
 # ==========================================
 # MAIN EXECUTION 
 # ==========================================
@@ -512,10 +552,10 @@ if __name__ == "__main__":
     barycenter, tau_avg = extractor.run_dba(cleaned_dataset, taus, max_iter=20, epsilon=1e-5)
     
     print("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
-    mu_w, s_phase_nom, f_avg, t_nom = extractor.extract_mean_weight_dba(barycenter, tau_avg, NUM_BASIS)
+    mu_w, s_phase_nom, f_avg, t_nom = extractor.extract_mean_weight_dba(barycenter, tau_avg, NUM_BASIS, 1.0)
     
     print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
-    sigma_w, raw_weights = extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, NUM_BASIS)
+    sigma_w, raw_weights = extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, NUM_BASIS, 1.0)
 
     print("\n6. Saving final ProDMP Statistical Model for ROS2...")
     nominal_pts = (barycenter[0, :], barycenter[-1, :])
