@@ -30,6 +30,11 @@
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>image_transport</exec_depend>
 
+  <!-- YOLOE zero-shot backend (optional). Install via: pip install ultralytics
+       Not available as a rosdep key, so it is documented here rather than
+       declared as a hard dependency. -->
+  <!-- <exec_depend>python3-ultralytics-pip</exec_depend> -->
+
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
 

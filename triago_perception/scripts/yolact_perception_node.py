@@ -215,6 +215,148 @@ class YolactDetector:
 
 
 # ---------------------------------------------------------------------------
+# YOLOE Zero-Shot Inference Wrapper (text-promptable, no training required)
+# ---------------------------------------------------------------------------
+
+class YoloeDetector:
+    """
+    Wrapper for YOLOE open-vocabulary instance segmentation.
+
+    YOLOE is a zero-shot, text-promptable segmentation model: instead of
+    training on a labeled dataset, you simply provide a list of object names
+    (in plain English) and the model detects/segments those objects directly.
+
+    This is ideal for quickly experimenting with a new set of tabletop objects.
+    Specify as many object types as you expect on the table via `prompts`.
+
+    Example prompts:
+        ["cardboard box", "plastic envelope", "valve", "bottle", "mug"]
+
+    Requires the `ultralytics` package:
+        pip install ultralytics
+
+    Note: Zero-shot accuracy is generally lower than a fine-tuned model.
+    For production reliability, consider fine-tuning (see README).
+    """
+
+    def __init__(self, model_name: str, prompts: List[str],
+                 confidence_threshold: float = 0.25,
+                 use_gpu: bool = True):
+        # Strip empty/whitespace prompts defensively
+        self.prompts = [p.strip() for p in prompts if p and p.strip()]
+        self.confidence_threshold = confidence_threshold
+        self.use_gpu = use_gpu
+        self.model_name = model_name
+        self.model_loaded = False
+        self._load_error = None
+
+        self._load_model()
+
+    @property
+    def class_names(self) -> List[str]:
+        """The active text prompts double as the class-name list."""
+        return self.prompts
+
+    def _load_model(self):
+        """Load the YOLOE model and register the text prompts as classes."""
+        if not self.prompts:
+            self.model_loaded = False
+            self._load_error = (
+                'No prompts provided. Set yoloe_prompts to a non-empty list '
+                'of object names (e.g. ["cardboard box", "valve"]).')
+            return
+
+        try:
+            from ultralytics import YOLOE
+
+            self.model = YOLOE(self.model_name)
+
+            # Register the text prompts as the detection vocabulary.
+            # This is what makes the model "see" exactly the objects we name.
+            self.model.set_classes(
+                self.prompts, self.model.get_text_pe(self.prompts))
+
+            # Select compute device (GPU if requested and available)
+            self.device = 'cuda' if self.use_gpu else 'cpu'
+            try:
+                self.model.to(self.device)
+            except Exception:
+                # Fall back to CPU if GPU placement fails
+                self.device = 'cpu'
+
+            self.model_loaded = True
+        except Exception as e:
+            self.model_loaded = False
+            self._load_error = str(e)
+
+    def detect(self, rgb_image: np.ndarray) -> List[DetectedObject]:
+        """
+        Run YOLOE inference on an RGB image.
+
+        Args:
+            rgb_image: Input image (H x W x 3), BGR format.
+
+        Returns:
+            List of DetectedObject with masks and 2D bounding boxes.
+        """
+        if not self.model_loaded:
+            return []
+
+        h, w = rgb_image.shape[:2]
+
+        try:
+            results = self.model.predict(
+                rgb_image,
+                conf=self.confidence_threshold,
+                verbose=False,
+                device=self.device,
+            )
+        except Exception:
+            return []
+
+        if not results:
+            return []
+
+        res = results[0]
+        # No masks/boxes means nothing matched the prompts this frame
+        if res.masks is None or res.boxes is None:
+            return []
+
+        masks_np = res.masks.data.cpu().numpy()       # (N, mh, mw)
+        cls = res.boxes.cls.cpu().numpy().astype(int)  # (N,)
+        conf = res.boxes.conf.cpu().numpy()            # (N,)
+        xyxy = res.boxes.xyxy.cpu().numpy()            # (N, 4)
+
+        detections = []
+        for i in range(len(cls)):
+            if conf[i] < self.confidence_threshold:
+                continue
+
+            class_id = int(cls[i])
+            if class_id >= len(self.prompts):
+                continue
+
+            # Resize mask to original image dimensions if needed
+            mask_i = masks_np[i]
+            if mask_i.shape[:2] != (h, w):
+                mask_i = cv2.resize(
+                    mask_i, (w, h), interpolation=cv2.INTER_LINEAR)
+            binary_mask = (mask_i > 0.5).astype(np.uint8)
+
+            x1, y1, x2, y2 = xyxy[i].astype(int)
+
+            detections.append(DetectedObject(
+                class_name=self.prompts[class_id],
+                class_id=class_id,
+                confidence=float(conf[i]),
+                mask=binary_mask,
+                bbox_2d=(int(x1), int(y1), int(x2), int(y2))
+            ))
+
+        return detections
+
+
+# ---------------------------------------------------------------------------
 # Fallback: Color-based segmentation (when YOLACT model is unavailable)
 # ---------------------------------------------------------------------------
 
@@ -612,10 +754,10 @@ class YolactPerceptionNode(Node):
         # Processing timer (controlled rate)
         self.timer = self.create_timer(
             1.0 / self.processing_rate, self._process_frame)
-        
+
         self.get_logger().info(
-            f'YOLACT Perception Node initialized. '
-            f'Detector: {"YOLACT (ONNX)" if isinstance(self.detector, YolactDetector) else "Color Segmentation (fallback)"}. '
+            f'Perception node initialized. '
+            f'Detector: {type(self.detector).__name__}. '
             f'Rate: {self.processing_rate} Hz. '
             f'Target frame: {self.target_frame}'
         )
@@ -623,12 +765,30 @@ class YolactPerceptionNode(Node):
 
     def _declare_parameters(self):
         """Declare all ROS2 parameters."""
-        # Model parameters
+        # Detector backend selection: 'auto' | 'yolact' | 'yoloe' | 'color'
+        #   'auto'   -> yoloe if backend set, else yolact if model_path set,
+        #               else color fallback
+        #   'yolact' -> custom-trained YOLACT ONNX model (needs model_path)
+        #   'yoloe'  -> zero-shot text-promptable detection (needs yoloe_prompts)
+        #   'color'  -> HSV color segmentation fallback (no model)
+        self.declare_parameter('detector_backend', 'auto')
+
+        # Model parameters (YOLACT)
         self.declare_parameter('model_path', '')
         self.declare_parameter('use_gpu', True)
         self.declare_parameter('confidence_threshold', 0.5)
         self.declare_parameter('nms_threshold', 0.5)
-        
+
+        # YOLOE zero-shot parameters
+        # The model file (auto-downloaded by ultralytics on first use).
+        self.declare_parameter('yoloe_model', 'yoloe-11s-seg.pt')
+        # The list of object types expected on the table, in plain English.
+        # Add as many as you like - each becomes a detectable class.
+        self.declare_parameter('yoloe_prompts',
+            ['cardboard box', 'plastic envelope', 'valve'])
+        # YOLOE often works better with a lower confidence threshold than YOLACT.
+        self.declare_parameter('yoloe_confidence_threshold', 0.25)
+
         # Object classes
         self.declare_parameter('class_names', ['target_object', 'obstacle'])
         self.declare_parameter('target_class_names', ['target_object'])
@@ -660,12 +820,18 @@ class YolactPerceptionNode(Node):
 
     def _load_parameters(self):
         """Load parameter values."""
+        self.detector_backend = self.get_parameter('detector_backend').value
         self.model_path = self.get_parameter('model_path').value
         self.use_gpu = self.get_parameter('use_gpu').value
         self.confidence_threshold = self.get_parameter(
             'confidence_threshold').value
         self.nms_threshold = self.get_parameter('nms_threshold').value
-        
+
+        self.yoloe_model = self.get_parameter('yoloe_model').value
+        self.yoloe_prompts = self.get_parameter('yoloe_prompts').value
+        self.yoloe_confidence_threshold = self.get_parameter(
+            'yoloe_confidence_threshold').value
+
         self.class_names = self.get_parameter('class_names').value
         self.target_class_names = self.get_parameter(
             'target_class_names').value
@@ -698,27 +864,75 @@ class YolactPerceptionNode(Node):
 
 
     def _init_detector(self):
-        """Initialize the object detector (YOLACT or fallback)."""
-        if self.model_path and self.model_path != '':
-            self.detector = YolactDetector(
-                model_path=self.model_path,
-                class_names=self.class_names,
-                confidence_threshold=self.confidence_threshold,
-                nms_threshold=self.nms_threshold,
-                use_gpu=self.use_gpu
-            )
-            if self.detector.model_loaded:
-                self.get_logger().info(
-                    f'YOLACT model loaded from: {self.model_path}')
+        """
+        Initialize the object detector based on the selected backend.
+
+        Backends:
+          'yoloe'  -> zero-shot text-promptable segmentation
+          'yolact' -> custom-trained YOLACT ONNX model
+          'color'  -> HSV color segmentation fallback
+          'auto'   -> pick yolact if model_path is set, else color
+        """
+        backend = (self.detector_backend or 'auto').lower()
+
+        if backend == 'yoloe':
+            self._init_yoloe()
+        elif backend == 'yolact':
+            self._init_yolact()
+        elif backend == 'color':
+            self.detector = ColorSegmentationDetector(self.class_names)
+            self.get_logger().info('Using color segmentation backend.')
+        else:  # 'auto'
+            if self.model_path and self.model_path != '':
+                self._init_yolact()
             else:
-                self.get_logger().warn(
-                    f'Failed to load YOLACT model: '
-                    f'{self.detector._load_error}. '
-                    f'Falling back to color segmentation.')
                 self.detector = ColorSegmentationDetector(self.class_names)
-        else:
+                self.get_logger().info(
+                    'No model_path specified. '
+                    'Using color segmentation fallback.')
+
+        # Keep target classes meaningful for the active backend.
+        # For YOLOE, the prompts ARE the class names.
+        if isinstance(self.detector, YoloeDetector):
+            self.class_names = self.detector.class_names
+
+    def _init_yoloe(self):
+        """Initialize the YOLOE zero-shot detector."""
+        self.detector = YoloeDetector(
+            model_name=self.yoloe_model,
+            prompts=self.yoloe_prompts,
+            confidence_threshold=self.yoloe_confidence_threshold,
+            use_gpu=self.use_gpu,
+        )
+        if self.detector.model_loaded:
             self.get_logger().info(
-                'No model_path specified. Using color segmentation fallback.')
+                f'YOLOE zero-shot detector loaded '
+                f'(model: {self.yoloe_model}). '
+                f'Detecting object types: {self.detector.class_names}')
+        else:
+            self.get_logger().warn(
+                f'Failed to load YOLOE: {self.detector._load_error}. '
+                f'Falling back to color segmentation. '
+                f'(Hint: `pip install ultralytics`)')
+            self.detector = ColorSegmentationDetector(self.class_names)
+
+    def _init_yolact(self):
+        """Initialize the custom-trained YOLACT detector."""
+        self.detector = YolactDetector(
+            model_path=self.model_path,
+            class_names=self.class_names,
+            confidence_threshold=self.confidence_threshold,
+            nms_threshold=self.nms_threshold,
+            use_gpu=self.use_gpu
+        )
+        if self.detector.model_loaded:
+            self.get_logger().info(
+                f'YOLACT model loaded from: {self.model_path}')
+        else:
+            self.get_logger().warn(
+                f'Failed to load YOLACT model: '
+                f'{self.detector._load_error}. '
+                f'Falling back to color segmentation.')
             self.detector = ColorSegmentationDetector(self.class_names)
 
     # ------------------------------------------------------------------

@@ -17,6 +17,60 @@ with instance segmentation using **YOLACT**, enabling:
 - **Same downstream interface**: Publishes to the same topics consumed by the CBF
   and QP controller
 
+## Detector Backends
+
+The node supports three interchangeable detection backends, selected via the
+`detector_backend` parameter. The 3D pipeline (depth fusion, upper-face
+isolation, OBB, tracking, publishing) is identical regardless of backend.
+
+| Backend | Training needed? | Setup time | Accuracy | Use when |
+|---------|------------------|------------|----------|----------|
+| `yoloe` | **No** (zero-shot) | Minutes | Moderate | Quick experiments, prototyping |
+| `yolact` | Yes (~100 imgs/class) | A day+ | High | Final production system |
+| `color` | No | Instant | Low | Pipeline testing / no model |
+
+### YOLOE Zero-Shot (recommended starting point)
+
+YOLOE is an open-vocabulary segmentation model: you simply **name the objects
+you expect on the table** in plain English, and it detects them without any
+training or dataset labeling.
+
+Configure your objects in `config/yolact_perception.yaml`:
+
+```yaml
+detector_backend: 'yoloe'
+
+yoloe_prompts:
+  - 'cardboard box'
+  - 'plastic envelope'
+  - 'valve'
+  - 'bottle'        # add as many object types as you like
+
+target_class_names:
+  - 'cardboard box' # which of the above is the manipulation target
+```
+
+Every entry in `yoloe_prompts` becomes a detectable class. Anything listed in
+`target_class_names` is treated as a manipulation target (publishes a target
+pose); everything else is treated as an obstacle for the CBF safety layer.
+
+Install the dependency and launch:
+
+```bash
+pip install ultralytics
+
+ros2 launch triago_perception yolact_perception.launch.py \
+    detector_backend:=yoloe
+```
+
+The YOLOE model weights download automatically on first run. Choose the model
+size in the config (`yoloe_model`): `yoloe-11s-seg.pt` (fast, CPU-friendly) up
+to `yoloe-11l-seg.pt` (most accurate, needs GPU).
+
+> Note: zero-shot accuracy is generally lower than a fine-tuned model. If YOLOE
+> isn't reliable enough for your objects, switch to the `yolact` backend (or a
+> fine-tuned YOLO model) using the training workflow below.
+
 ## Architecture
 
 ```

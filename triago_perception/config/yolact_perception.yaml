@@ -10,7 +10,45 @@ yolact_perception_node:
   ros__parameters:
 
     # =========================================================================
-    # MODEL CONFIGURATION
+    # DETECTOR BACKEND SELECTION
+    # =========================================================================
+    # Which detector to use for object segmentation:
+    #   'auto'   -> YOLACT if model_path is set, otherwise color fallback
+    #   'yoloe'  -> Zero-shot text-promptable detection (NO training needed!)
+    #   'yolact' -> Custom-trained YOLACT ONNX model (needs model_path)
+    #   'color'  -> Simple HSV color segmentation (no model, dev/testing only)
+    #
+    # To try the zero-shot path, set this to 'yoloe' and list your objects
+    # under 'yoloe_prompts' below.
+    detector_backend: 'yoloe'
+
+    # =========================================================================
+    # YOLOE ZERO-SHOT CONFIGURATION  (used when detector_backend == 'yoloe')
+    # =========================================================================
+    # The YOLOE model file. Downloaded automatically on first run by ultralytics.
+    # Options (smaller = faster, larger = more accurate):
+    #   'yoloe-11s-seg.pt'  (small, fastest - good for onboard CPU)
+    #   'yoloe-11m-seg.pt'  (medium)
+    #   'yoloe-11l-seg.pt'  (large, most accurate - needs GPU)
+    yoloe_model: 'yoloe-11s-seg.pt'
+
+    # The list of object types you expect on the table, in plain English.
+    # Add as many as you want - EACH ENTRY becomes a detectable object class.
+    # Be specific and descriptive for best zero-shot results.
+    yoloe_prompts:
+      - 'cardboard box'
+      - 'plastic envelope'
+      - 'valve'
+      # - 'bottle'
+      # - 'mug'
+      # - 'screwdriver'
+
+    # Confidence threshold for YOLOE detections (0.0 - 1.0).
+    # YOLOE usually works better with a lower threshold than YOLACT.
+    yoloe_confidence_threshold: 0.25
+
+    # =========================================================================
+    # YOLACT MODEL CONFIGURATION  (used when detector_backend == 'yolact')
     # =========================================================================
     # Path to the YOLACT ONNX model file.
     # If empty or file not found, the node falls back to color segmentation.
@@ -21,7 +59,7 @@ yolact_perception_node:
     # machines (e.g., Intel NUC without discrete GPU).
     use_gpu: true
 
-    # Minimum confidence score for a detection to be accepted (0.0 - 1.0).
+    # Minimum confidence score for a YOLACT detection to be accepted (0.0 - 1.0).
     confidence_threshold: 0.5
 
     # Non-Maximum Suppression IoU threshold. Overlapping detections with
@@ -29,18 +67,23 @@ yolact_perception_node:
     nms_threshold: 0.5
 
     # =========================================================================
-    # OBJECT CLASSES
+    # OBJECT CLASSES  (used by YOLACT / color backends)
     # =========================================================================
-    # List of class names the model is trained to detect.
-    # Order must match the model's output class indices.
+    # NOTE: For the 'yoloe' backend, the class names come from 'yoloe_prompts'
+    # above - this 'class_names' list is ignored in that mode.
     class_names:
       - 'target_object'
       - 'obstacle'
 
     # Which classes are considered "targets" (for ProDMP attractor pose).
     # Objects not in this list are treated as obstacles for CBF avoidance.
+    #
+    # IMPORTANT for YOLOE: entries here must match the exact strings used in
+    # 'yoloe_prompts'. For example, to make the box the manipulation target:
+    #   target_class_names: ['cardboard box']
+    # Any detected object NOT listed here is treated as an obstacle.
     target_class_names:
-      - 'target_object'
+      - 'cardboard box'
 
     # =========================================================================
     # ROS TOPIC CONFIGURATION

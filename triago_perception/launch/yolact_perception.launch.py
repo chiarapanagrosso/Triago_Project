@@ -41,10 +41,16 @@ def generate_launch_description():
         description='Path to YOLACT ONNX model. Empty = color fallback.'
     )
 
+    backend_arg = DeclareLaunchArgument(
+        'detector_backend',
+        default_value='yoloe',
+        description="Detector backend: 'auto' | 'yoloe' | 'yolact' | 'color'"
+    )
+
     use_gpu_arg = DeclareLaunchArgument(
         'use_gpu',
         default_value='true',
-        description='Use GPU for YOLACT inference (requires CUDA)'
+        description='Use GPU for inference (requires CUDA)'
     )
 
     # Config file path
@@ -79,6 +85,7 @@ def generate_launch_description():
             {
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
                 'model_path': LaunchConfiguration('model_path'),
+                'detector_backend': LaunchConfiguration('detector_backend'),
                 'use_gpu': LaunchConfiguration('use_gpu'),
             }
         ]
@@ -87,6 +94,7 @@ def generate_launch_description():
     return LaunchDescription([
         use_sim_time_arg,
         model_path_arg,
+        backend_arg,
         use_gpu_arg,
         tf_bridge_node,
         yolact_node,
