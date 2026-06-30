@@ -71,6 +71,37 @@ to `yoloe-11l-seg.pt` (most accurate, needs GPU).
 > isn't reliable enough for your objects, switch to the `yolact` backend (or a
 > fine-tuned YOLO model) using the training workflow below.
 
+### Testing YOLOE on a saved image (before using the robot)
+
+Use the standalone tester to verify detection and tune your prompts offline -
+no ROS, no robot required. Just a saved image from the camera.
+
+```bash
+pip install ultralytics opencv-python numpy
+
+# Run detection on a saved image
+python3 scripts/test_yoloe_image.py --image table.jpg \
+    --prompts "cardboard box" "plastic envelope" "valve"
+```
+
+It prints what it found (with confidence scores) and writes an annotated image
+(`table_yoloe.jpg`) showing the masks and boxes. Iterate on the prompt wording
+and `--conf` threshold until detection is reliable, then copy the working
+prompts into `yoloe_prompts` in the config.
+
+Useful options:
+
+```bash
+# Lower the confidence threshold to catch more objects
+python3 scripts/test_yoloe_image.py -i table.jpg -p "valve" --conf 0.15
+
+# Use a larger (more accurate) model
+python3 scripts/test_yoloe_image.py -i table.jpg -p "box" -m yoloe-11l-seg.pt
+
+# Run on CPU (no GPU available)
+python3 scripts/test_yoloe_image.py -i table.jpg -p "mug" --device cpu
+```
+
 ## Architecture
 
 ```

@@ -66,6 +66,7 @@ install(PROGRAMS
 # Install YOLACT perception node (Python)
 install(PROGRAMS
   scripts/yolact_perception_node.py
+  scripts/test_yoloe_image.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
