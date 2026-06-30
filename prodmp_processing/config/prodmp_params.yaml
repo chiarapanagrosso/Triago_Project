@@ -12,7 +12,30 @@ prodmp_offline_extractor:
     <<: *shared_params
     solver: "ridge"
     num_mc_samples: 100
+    # Arm to train and folder with its recorded demonstrations. Left and right
+    # arms are recorded and trained SEPARATELY. The trained model is saved as
+    # "<output_filename>_<arm>.npz". If demo_dir is empty, "<data_dir>/demos" is used.
+    arm: "left"
+    demo_dir: ""
 
 prodmp_reference_generator:
   ros__parameters:
     <<: *shared_params
+    # Arm this generator drives; loads "<output_filename>_<arm>.npz" and publishes
+    # on /qp/target_state/<arm>.
+    arm: "left"
+    # Reproduce the trained nominal goal by default. Set use_nominal_goal:false and
+    # provide goal:[x,y,z] (e.g. from perception) to generalise to a new target.
+    use_nominal_goal: true
+    goal: [0.0, 0.0, 0.0]
+    temporal_scaling_with_gamma: false
+    settle_time: 1.0
+
+prodmp_data_recorder:
+  ros__parameters:
+    # Record ONE arm at a time (run a separate instance for left and right).
+    arm: "left"
+    output_dir: "/tmp/prodmp_demos"
+    state_topic: "/qp_debug/ee_real"
+    auto_stop_duration: 0.0   # > 0 auto-stops a take after N seconds (0 = manual)
+    start_immediately: false

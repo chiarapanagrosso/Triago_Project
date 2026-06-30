@@ -71,9 +71,10 @@ if _PKG_MODULE_DIR not in sys.path:
 
 try:
     from prodmp_extractor import ProDMPExtractor  # type: ignore
+    from prodmp_core import ProDMP as _CoreProDMP, ProDMPConfig as _CoreConfig  # type: ignore
 except Exception as exc:  # pragma: no cover - defensive import guard
     raise ImportError(
-        f"Could not import ProDMPExtractor from {_PKG_MODULE_DIR}: {exc}"
+        f"Could not import ProDMP modules from {_PKG_MODULE_DIR}: {exc}"
     ) from exc
 
 
@@ -282,13 +283,11 @@ def train_arm(
 # 3. EVALUATE: propagate weight-space statistics to Cartesian space
 # --------------------------------------------------------------------------- #
 def _rbf_vector(s_val: float, cfg: ProDMPConfig) -> np.ndarray:
-    """Normalised RBF activation vector at phase ``s`` (matches the extractor)."""
-    t_norm = np.linspace(0.0, 1.0, cfg.num_basis)
-    c = np.exp(-cfg.alpha_s * t_norm)
-    diffs = np.abs(np.diff(c))
-    sigma = np.append(diffs, diffs[-1]) * cfg.overlap
-    psi = np.exp(-0.5 * ((s_val - c) / (sigma + 1e-8)) ** 2)
-    return psi / (np.sum(psi) + 1e-12)
+    """Deprecated: kept only for backward compatibility. The basis now lives in
+    prodmp_core (single source of truth) and includes the phase multiplier."""
+    core = _CoreProDMP(_CoreConfig(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s,
+                                   num_basis=cfg.num_basis, basis_width=cfg.overlap, dt=cfg.dt))
+    return core.basis(np.array([s_val]))[0]
 
 
 def _integrate_dmp(
@@ -299,31 +298,14 @@ def _integrate_dmp(
     cfg: ProDMPConfig,
     n_steps: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Integrate the DMP transformation system (matches prodmp_visualizer).
-
-    Spatial scaling/rotation is identity here because the model is evaluated at
-    its nominal start/goal (validation context). Returns (time, position, velocity).
+    """Roll out the DMP using the shared prodmp_core (the SAME math used by the
+    extractor and the real-time reference generator). Evaluated at the nominal
+    frame (gamma = 1, R = I), which is the correct context for validating the
+    learned model itself.
     """
-    dt = cfg.dt
-    y = y0.astype(float).copy()
-    ydot = np.zeros(3)
-    pos = np.zeros((n_steps, 3))
-    vel = np.zeros((n_steps, 3))
-    time = np.zeros(n_steps)
-
-    for i in range(n_steps):
-        pos[i] = y
-        vel[i] = ydot
-        t = i * dt
-        time[i] = t
-        s = np.exp(-(cfg.alpha_s / tau) * t)
-        phi_s = _rbf_vector(s, cfg)
-        f_canonical = weights @ phi_s  # (3,)
-        yddot = (cfg.alpha_z * (cfg.beta_z * (goal - y) - tau * ydot) + f_canonical) / (tau ** 2)
-        ydot = ydot + yddot * dt
-        y = y + ydot * dt
-
-    return time, pos, vel
+    core = _CoreProDMP(_CoreConfig(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s,
+                                   num_basis=cfg.num_basis, basis_width=cfg.overlap, dt=cfg.dt))
+    return core.rollout(weights, tau, y0, goal, y0_d=y0, g_d=goal, n_steps=n_steps)
 
 
 def _sample_weights(mu_w: np.ndarray, sigma_w: np.ndarray, rng: np.random.Generator) -> np.ndarray:

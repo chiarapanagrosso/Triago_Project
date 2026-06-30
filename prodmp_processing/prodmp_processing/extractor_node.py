@@ -7,7 +7,8 @@ import os
 import yaml 
 
 # Import your custom module
-from prodmp_processing.prodmp_extractor import ProDMPExtractor, generate_human_like_dataset
+from prodmp_processing.prodmp_extractor import (
+    ProDMPExtractor, generate_human_like_dataset, load_demonstrations_from_csv)
 from ament_index_python.packages import get_package_share_directory
 
 
@@ -42,6 +43,10 @@ class OfflineExtractorNode(Node):
         self.declare_parameter('dt', default_params.get('dt', 0.01))
         self.declare_parameter('num_basis', default_params.get('num_basis', 30))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
+        # Arm to train ('left'/'right'/'head') and folder holding recorded demos.
+        # Left and right arms are recorded and trained SEPARATELY.
+        self.declare_parameter('arm', default_params.get('arm', 'left'))
+        self.declare_parameter('demo_dir', default_params.get('demo_dir', ''))
         
         # 4. Fetch the final values
         self.data_dir = self.get_parameter('data_dir').get_parameter_value().string_value
@@ -52,6 +57,8 @@ class OfflineExtractorNode(Node):
         self.dt_val = self.get_parameter('dt').get_parameter_value().double_value
         self.NUM_BASIS = self.get_parameter('num_basis').get_parameter_value().integer_value
         self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
+        self.arm = self.get_parameter('arm').get_parameter_value().string_value
+        self.demo_dir = self.get_parameter('demo_dir').get_parameter_value().string_value
         # overlap_factor = self.get_parameter('basis_width').get_parameter_value().double_value
 
         # Ensure data directory exists
@@ -68,9 +75,19 @@ class OfflineExtractorNode(Node):
         Orchestrates the formal ProDMP extraction pipeline.
         """
         try:
-            self.get_logger().info('Loading/Generating dataset...')
-            # In a real scenario, you would load ROS bags here. Using synthetic for now.
-            dataset, taus = generate_human_like_dataset(num_demos=6, start_pt=np.array([0.,0.,0.]), goal_pt=np.array([1.0,1.0,1.0]))
+            # Prefer real recorded demonstrations for the configured arm; fall back
+            # to the synthetic generator only if too few real takes are available.
+            demo_dir = self.demo_dir if self.demo_dir else os.path.join(self.data_dir, 'demos')
+            dataset, taus = load_demonstrations_from_csv(demo_dir, arm=self.arm)
+            if len(dataset) >= 3:
+                self.get_logger().info(
+                    f"Loaded {len(dataset)} recorded '{self.arm}' demonstrations from {demo_dir}.")
+            else:
+                self.get_logger().warn(
+                    f"Found only {len(dataset)} recorded demos in {demo_dir}; "
+                    "falling back to the synthetic generator.")
+                dataset, taus = generate_human_like_dataset(
+                    num_demos=6, start_pt=np.array([0., 0., 0.]), goal_pt=np.array([1.0, 1.0, 1.0]))
             
             self.get_logger().info('Applying spatial filtering (Savitzky-Golay)...')
             cleaned_dataset = self.extractor.preprocess_dataset(dataset)
@@ -83,7 +100,7 @@ class OfflineExtractorNode(Node):
     
             print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
             sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
-            save_path = os.path.join(self.data_dir, self.filename_val)
+            save_path = os.path.join(self.data_dir, f"{self.filename_val}_{self.arm}")
             
             self.get_logger().info('Saving data to .npz format...')
             nominal_pts = (barycenter[0, :], barycenter[-1, :])
