@@ -63,4 +63,15 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+# Install YOLACT perception node (Python)
+install(PROGRAMS
+  scripts/yolact_perception_node.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+# Install config directory
+install(DIRECTORY config
+  DESTINATION share/${PROJECT_NAME}
+)
+
 ament_package()
