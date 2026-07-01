@@ -360,16 +360,6 @@ def evaluate_cartesian_statistics(model: ArmModel, cfg: ProDMPConfig, seed: int 
         sigma_t[i] = np.cov(pos_samples[:, i, :], rowvar=False)
         sigma_dot_t[i] = np.cov(vel_samples[:, i, :], rowvar=False)
 
-    # After the movement ends (t > tau) the phase is ~0 and the forcing has
-    # vanished, so the Monte-Carlo samples merely relax onto the shared goal. That
-    # relaxation makes the empirical variance briefly grow again ("reopen") before
-    # decaying, which is a numerical transient, not task variability. Freeze the
-    # covariance at its end-of-motion value through the settle window so the tube
-    # never grows after the movement is over.
-    tau_idx = min(int(model.tau_avg / cfg.dt), n_steps - 1)
-    sigma_t[tau_idx + 1:] = sigma_t[tau_idx]
-    sigma_dot_t[tau_idx + 1:] = sigma_dot_t[tau_idx]
-
     model.time = time
     model.mu_t = mu_t
     model.mu_dot_t = mu_dot_t
@@ -659,10 +649,6 @@ def main(argv: List[str] | None = None) -> int:
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
     parser.add_argument("--num-basis", type=int, default=30, help="Number of RBF basis functions.")
-    parser.add_argument("--alpha-z", type=float, default=25.0,
-                        help="Transformation-system gain (stiffness). Higher attenuates the "
-                             "forcing-fit residual (e ~ 4*delta_f/alpha_z^2), improving mu_t vs "
-                             "barycenter, at the cost of a stiffer/less compliant reference.")
     parser.add_argument("--alpha-s", type=float, default=4.0,
                         help="Phase decay rate. Lower improves shape fidelity (mu_t vs barycenter) "
                              "but needs more settle for the goal to converge (~4.0 is balanced).")
@@ -686,8 +672,7 @@ def main(argv: List[str] | None = None) -> int:
     out_dir = os.path.join(data_dir, "validation_output")
     cfg = ProDMPConfig(num_basis=args.num_basis, mc_samples=args.mc_samples,
                        n_jobs=args.jobs, dtw_window=args.dtw_window,
-                       alpha_z=args.alpha_z, alpha_s=args.alpha_s,
-                       overlap=args.basis_width, settle=args.settle)
+                       alpha_s=args.alpha_s, overlap=args.basis_width, settle=args.settle)
 
     print("=" * 78)
     print("ProDMP BIMANUAL VALIDATION PROTOCOL")
