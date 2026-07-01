@@ -1,6 +1,6 @@
 shared_prodmp_params: &shared_params
   alpha_z: 25.0
-  alpha_s: 5.0
+  alpha_s: 4.0   # phase decay: balances shape fidelity (mu_t vs barycenter) vs goal convergence
   num_basis: 50 
   basis_width: 1.0
   dt: 0.01
@@ -34,7 +34,7 @@ prodmp_reference_generator:
     use_nominal_goal: true
     goal: [0.0, 0.0, 0.0]
     temporal_scaling_with_gamma: false
-    settle_time: 1.0
+    settle_time: 2.0
 
 prodmp_data_recorder:
   ros__parameters:

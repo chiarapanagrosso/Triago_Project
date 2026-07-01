@@ -109,7 +109,7 @@ class ProDMPReferenceGenerator(Node):
         # the trained duration so the nominal task is reproduced exactly.
         self.declare_parameter('temporal_scaling_with_gamma', False)
         # Seconds to keep integrating after tau so the attractor settles on the goal.
-        self.declare_parameter('settle_time', 1.0)
+        self.declare_parameter('settle_time', 2.0)
 
         gp = self.get_parameter
         self.data_dir = gp('data_dir').get_parameter_value().string_value
