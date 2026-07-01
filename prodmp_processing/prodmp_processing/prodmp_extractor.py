@@ -28,6 +28,85 @@ try:
 except ImportError:  # pragma: no cover - standalone execution fallback
     from prodmp_core import ProDMP, ProDMPConfig, compute_rotation_matrix
 
+# Optional accelerators for the (expensive) DBA/DTW step. Both degrade gracefully:
+# if not installed, the code falls back to a pure-Python DTW and serial execution.
+#   pip install dtaidistance joblib
+try:
+    from dtaidistance import dtw as _dtai_dtw, dtw_ndim as _dtai_dtw_ndim
+    _HAVE_DTAIDISTANCE = True
+except Exception:  # pragma: no cover
+    _HAVE_DTAIDISTANCE = False
+
+try:
+    from joblib import Parallel, delayed
+    _HAVE_JOBLIB = True
+except Exception:  # pragma: no cover
+    _HAVE_JOBLIB = False
+
+
+def _dtw_warping_path_python(traj_a: np.ndarray, traj_b: np.ndarray, dtw_window: int = None):
+    """Pure-Python multivariate DTW returning the warping path [(i_a, j_b), ...].
+
+    Fallback used only when dtaidistance is not available. Supports an optional
+    Sakoe-Chiba band (dtw_window) to bound the warping and reduce cost.
+    """
+    n, m = len(traj_a), len(traj_b)
+    D = np.full((n + 1, m + 1), np.inf)
+    D[0, 0] = 0.0
+    tb = np.zeros((n + 1, m + 1), dtype=np.int8)
+    for i in range(1, n + 1):
+        j_lo, j_hi = 1, m
+        if dtw_window:
+            j_lo = max(1, i - int(dtw_window))
+            j_hi = min(m, i + int(dtw_window))
+        for j in range(j_lo, j_hi + 1):
+            dist = float(np.linalg.norm(traj_a[i - 1] - traj_b[j - 1]))
+            c_diag, c_up, c_left = D[i - 1, j - 1], D[i - 1, j], D[i, j - 1]
+            if c_diag <= c_up and c_diag <= c_left:
+                D[i, j] = dist + c_diag; tb[i, j] = 0
+            elif c_up <= c_left:
+                D[i, j] = dist + c_up; tb[i, j] = 1
+            else:
+                D[i, j] = dist + c_left; tb[i, j] = 2
+    path = []
+    i, j = n, m
+    while i > 0 and j > 0:
+        path.append((i - 1, j - 1))
+        step = tb[i, j]
+        if step == 0:
+            i, j = i - 1, j - 1
+        elif step == 1:
+            i -= 1
+        else:
+            j -= 1
+    return path[::-1]
+
+
+def compute_warping_path(traj_a: np.ndarray, traj_b: np.ndarray, dtw_window: int = None):
+    """Return the DTW warping path [(i_a, j_b), ...] mapping traj_a onto traj_b.
+
+    Uses dtaidistance's C-accelerated multivariate DTW when available (orders of
+    magnitude faster than the Python DP), otherwise the pure-Python fallback.
+    Module-level (not a bound method) so it is cheap to ship to joblib workers.
+    """
+    if _HAVE_DTAIDISTANCE:
+        a = np.ascontiguousarray(traj_a, dtype=np.double)
+        b = np.ascontiguousarray(traj_b, dtype=np.double)
+        # inner_dist='euclidean' matches the pure-Python L2 fallback (dtaidistance
+        # otherwise defaults to squared euclidean, which yields a different warp).
+        kwargs = {"inner_dist": "euclidean"}
+        if dtw_window:
+            kwargs["window"] = int(dtw_window)
+        try:
+            _, paths = _dtai_dtw_ndim.warping_paths_fast(a, b, **kwargs)
+            return _dtai_dtw.best_path(paths)
+        except Exception:
+            try:
+                return _dtai_dtw_ndim.warping_path(a, b, **kwargs)
+            except Exception:
+                pass
+    return _dtw_warping_path_python(traj_a, traj_b, dtw_window)
+
 
 def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: float = 1.5):
     """
@@ -135,31 +214,9 @@ class ProDMPExtractor:
 
     # --- DBA SECTION ---
     def _compute_dtw(self, traj_a: np.ndarray, traj_b: np.ndarray) -> Tuple[float, List[Tuple[int, int]]]:
-        n, m = len(traj_a), len(traj_b)
-        D = np.full((n + 1, m + 1), np.inf)
-        D[0, 0] = 0
-        tb = np.zeros((n + 1, m + 1), dtype=int)
-        
-        for i in range(1, n + 1):
-            for j in range(1, m + 1):
-                dist = np.linalg.norm(traj_a[i-1] - traj_b[j-1])
-                costs = [D[i-1, j-1], D[i-1, j], D[i, j-1]]
-                best = np.argmin(costs)
-                D[i, j] = dist + costs[best]
-                tb[i, j] = best
-                
-        path = []
-        i, j = n, m
-        while i > 0 and j > 0:
-            path.append((i - 1, j - 1))
-            step = tb[i, j]
-            if step == 0:
-                i, j = i-1, j-1
-            elif step == 1:
-                i -= 1
-            else:
-                j -= 1
-        return D[n, m], path[::-1]
+        """Backward-compatible wrapper. The distance is unused by DBA, so it
+        returns 0.0 alongside the warping path from ``compute_warping_path``."""
+        return 0.0, compute_warping_path(traj_a, traj_b)
 
     def _update_barycenter(self, current_avg: np.ndarray, dataset: List[Tuple[np.ndarray, np.ndarray]], paths: List[List[Tuple[int, int]]]) -> np.ndarray:
         new_avg = np.zeros_like(current_avg)
@@ -174,7 +231,19 @@ class ProDMPExtractor:
                 new_avg[j] /= counts[j]
         return new_avg
 
-    def run_dba(self, dataset: List[Tuple[np.ndarray, np.ndarray]], taus: List[float], max_iter: int = 20, epsilon: float = 1e-5) -> Tuple[np.ndarray, np.ndarray]:
+    def run_dba(self, dataset: List[Tuple[np.ndarray, np.ndarray]], taus: List[float],
+                max_iter: int = 20, epsilon: float = 1e-5,
+                dtw_window: int = None, n_jobs: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+        """DTW Barycenter Averaging.
+
+        Args:
+            dtw_window: optional Sakoe-Chiba band (in samples) bounding the warp.
+                None = unconstrained. A band both speeds up DTW and rejects
+                pathological warps.
+            n_jobs: number of parallel workers for the per-demo DTW (requires
+                joblib). 1 = serial; -1 = all cores. The DTW of each demo against
+                the current barycenter is independent, so this scales near-linearly.
+        """
         tau_avg = np.mean(taus)
         closest_idx = int(np.argmin(np.abs(np.array(taus) - tau_avg)))
         barycenter = dataset[closest_idx][1].copy()
@@ -184,14 +253,22 @@ class ProDMPExtractor:
         if window_length % 2 == 0: 
             window_length += 1
         window_length = max(5, window_length)
-        
+
+        demos = [traj[1] for traj in dataset]
+        use_parallel = _HAVE_JOBLIB and n_jobs != 1 and len(demos) > 1
+        backend = "dtaidistance (C)" if _HAVE_DTAIDISTANCE else "pure-Python"
+        extra = f", parallel n_jobs={n_jobs}" if use_parallel else ""
+        print(f"[DBA] DTW backend: {backend}{extra}"
+              + ("" if _HAVE_DTAIDISTANCE else "  (pip install dtaidistance for a large speedup)"))
+
         for i in range(max_iter):
             old_barycenter = barycenter.copy()
-            paths = []
-            for traj in dataset:
-                _, path = self._compute_dtw(traj[1], barycenter)
-                paths.append(path)
-                
+            if use_parallel:
+                paths = Parallel(n_jobs=n_jobs, prefer="processes")(
+                    delayed(compute_warping_path)(d, barycenter, dtw_window) for d in demos)
+            else:
+                paths = [compute_warping_path(d, barycenter, dtw_window) for d in demos]
+
             barycenter = self._update_barycenter(old_barycenter, dataset, paths)
             barycenter = savgol_filter(barycenter, window_length=window_length, polyorder=3, axis=0)
             

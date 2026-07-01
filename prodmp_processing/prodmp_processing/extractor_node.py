@@ -47,6 +47,10 @@ class OfflineExtractorNode(Node):
         # Left and right arms are recorded and trained SEPARATELY.
         self.declare_parameter('arm', default_params.get('arm', 'left'))
         self.declare_parameter('demo_dir', default_params.get('demo_dir', ''))
+        # DBA acceleration: parallel workers (needs joblib; -1 = all cores) and an
+        # optional Sakoe-Chiba band in samples (0 = unconstrained).
+        self.declare_parameter('n_jobs', default_params.get('n_jobs', 1))
+        self.declare_parameter('dtw_window', default_params.get('dtw_window', 0))
         
         # 4. Fetch the final values
         self.data_dir = self.get_parameter('data_dir').get_parameter_value().string_value
@@ -59,6 +63,8 @@ class OfflineExtractorNode(Node):
         self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
         self.arm = self.get_parameter('arm').get_parameter_value().string_value
         self.demo_dir = self.get_parameter('demo_dir').get_parameter_value().string_value
+        self.n_jobs = self.get_parameter('n_jobs').get_parameter_value().integer_value
+        self.dtw_window = self.get_parameter('dtw_window').get_parameter_value().integer_value
         # overlap_factor = self.get_parameter('basis_width').get_parameter_value().double_value
 
         # Ensure data directory exists
@@ -93,7 +99,9 @@ class OfflineExtractorNode(Node):
             cleaned_dataset = self.extractor.preprocess_dataset(dataset)
             
             self.get_logger().info('Running Dynamic Time Warping (DTW) & DBA...')
-            barycenter, tau_avg = self.extractor.run_dba(cleaned_dataset, taus, max_iter=20, epsilon=1e-5)
+            barycenter, tau_avg = self.extractor.run_dba(
+                cleaned_dataset, taus, max_iter=20, epsilon=1e-5,
+                dtw_window=(self.dtw_window or None), n_jobs=self.n_jobs)
             
             self.get_logger().info("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
             mu_w, s_phase_nom, f_avg, t_nom = self.extractor.extract_mean_weight_dba(barycenter, tau_avg, self.NUM_BASIS, self.overlap)
