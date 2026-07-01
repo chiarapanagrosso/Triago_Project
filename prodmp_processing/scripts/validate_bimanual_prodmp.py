@@ -91,7 +91,14 @@ class ProDMPConfig:
 
     alpha_z: float = 25.0          # spring constant of the canonical system
     alpha_s: float = 4.0           # phase decay: 4.0 balances shape fidelity vs goal convergence
-    num_basis: int = 30            # RBF count (30 is robust with few demos)
+    num_basis: int = 15            # RBF count. With alpha_s=4 the RBF centers are close
+                                    # together, so the basis Gram matrix Psi^T Psi becomes
+                                    # ill-conditioned once num_basis grows much past ~15-20
+                                    # (adjacent kernels become near-collinear). An
+                                    # ill-conditioned ridge fit produces large, alternating-
+                                    # sign weights ("checkerboard" Sigma_w, ringing in mu_f)
+                                    # that do NOT improve reproduction - they make it worse.
+                                    # Prefer fewer, well-separated basis functions over more.
     overlap: float = 1.0           # basis_width
     dt: float = 0.01               # nominal control timestep
     settle: float = 2.0            # extra seconds integrated past tau so the goal converges
@@ -248,6 +255,30 @@ def load_demo_csvs(demo_dir: str) -> Tuple[List[Dict[str, np.ndarray]], List[flo
 # --------------------------------------------------------------------------- #
 # 2. TRAIN: run the project's extractor for one arm
 # --------------------------------------------------------------------------- #
+def _warn_if_ill_conditioned(arm: str, s_phase: np.ndarray, cfg: ProDMPConfig,
+                             cond_threshold: float = 1e5) -> None:
+    """Warn when the RBF basis Gram matrix Psi^T Psi is ill-conditioned.
+
+    With alpha_s fixed, growing num_basis packs the RBF centers closer together;
+    past a point adjacent kernels become nearly collinear and the ridge fit (with
+    a small, fixed regularizer) starts producing large, alternating-sign weights
+    that fit noise in the near-null directions of the Gram matrix rather than the
+    real forcing shape. This shows up as a "checkerboard" Sigma_w and visible
+    ringing in the reconstructed mean forcing mu_f - and, counter-intuitively,
+    WORSE reproduction of the DBA barycenter than fewer basis functions. This is
+    a diagnostic warning only; the fit still proceeds.
+    """
+    core = _make_core(cfg)
+    Psi = core.basis(s_phase)
+    cond = np.linalg.cond(Psi.T @ Psi)
+    if cond > cond_threshold:
+        print(f"      WARNING [{arm}]: basis Gram matrix is ill-conditioned "
+              f"(cond={cond:.2e} > {cond_threshold:.0e}) with num_basis={cfg.num_basis}, "
+              f"alpha_s={cfg.alpha_s}. This can cause ringing in mu_f / a checkerboard "
+              f"Sigma_w and DEGRADE reproduction. Try reducing --num-basis (e.g. 12-20) "
+              f"and/or increasing --basis-width.")
+
+
 def train_arm(
     arm: str,
     demos: List[Dict[str, np.ndarray]],
@@ -272,6 +303,9 @@ def train_arm(
     sigma_w, raw_weights = extractor.extract_covariance_raw_data(
         cleaned, taus, barycenter, mu_w, cfg.num_basis, cfg.overlap
     )
+
+    if cfg.solver == "ridge":
+        _warn_if_ill_conditioned(arm, s_phase, cfg)
 
     return ArmModel(
         arm=arm,
@@ -648,7 +682,11 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=os.path.join(_THIS_DIR, "..", "data"),
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
-    parser.add_argument("--num-basis", type=int, default=30, help="Number of RBF basis functions.")
+    parser.add_argument("--num-basis", type=int, default=15,
+                        help="Number of RBF basis functions. More is not always better: with "
+                             "alpha_s~4 the centers are close together, so too many basis "
+                             "functions makes the ridge fit ill-conditioned (ringing / "
+                             "checkerboard Sigma_w, worse reproduction). ~12-20 is a good range.")
     parser.add_argument("--alpha-s", type=float, default=4.0,
                         help="Phase decay rate. Lower improves shape fidelity (mu_t vs barycenter) "
                              "but needs more settle for the goal to converge (~4.0 is balanced).")
