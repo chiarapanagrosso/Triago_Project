@@ -394,6 +394,17 @@ def evaluate_cartesian_statistics(model: ArmModel, cfg: ProDMPConfig, seed: int 
         sigma_t[i] = np.cov(pos_samples[:, i, :], rowvar=False)
         sigma_dot_t[i] = np.cov(vel_samples[:, i, :], rowvar=False)
 
+    # After the movement ends (t > tau) the phase is ~0 and the forcing has
+    # vanished, so the Monte-Carlo samples merely relax onto the shared goal at
+    # slightly different rates. That relaxation makes the empirical variance
+    # transiently grow again ("pinch then reopen") before decaying, which is a
+    # numerical artifact of the covariance ESTIMATION, not task variability.
+    # Freeze the covariance at its end-of-motion (t=tau) value through the settle
+    # window so the tube stays flat/tight once the movement is actually over.
+    tau_idx = min(int(model.tau_avg / cfg.dt), n_steps - 1)
+    sigma_t[tau_idx + 1:] = sigma_t[tau_idx]
+    sigma_dot_t[tau_idx + 1:] = sigma_dot_t[tau_idx]
+
     model.time = time
     model.mu_t = mu_t
     model.mu_dot_t = mu_dot_t
