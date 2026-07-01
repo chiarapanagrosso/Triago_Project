@@ -1,7 +1,14 @@
 shared_prodmp_params: &shared_params
   alpha_z: 25.0
   alpha_s: 4.0   # phase decay: balances shape fidelity (mu_t vs barycenter) vs goal convergence
-  num_basis: 50 
+  # With alpha_s~4 the RBF centers sit close together, so the ridge-regression basis
+  # Gram matrix becomes ill-conditioned once num_basis grows much past ~15-20
+  # (adjacent kernels near-collinear). That produces large, alternating-sign weights
+  # that fit noise rather than the demonstrated shape - visible as ringing in the
+  # reconstructed forcing term and a checkerboard weight covariance, and it makes
+  # reproduction of the DBA barycenter WORSE, not better. Prefer fewer, well-
+  # separated basis functions; ~15 is a good default (see validate_bimanual_prodmp.py).
+  num_basis: 15
   basis_width: 1.0
   dt: 0.01
   data_dir: "/home/user/exchange/ros2_ws/src/prodmp_processing/data"
