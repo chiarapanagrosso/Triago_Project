@@ -119,6 +119,10 @@ class ArmModel:
     mu_dot_t: np.ndarray = field(default=None)     # (N, 3)
     sigma_t: np.ndarray = field(default=None)      # (N, 3, 3)
     sigma_dot_t: np.ndarray = field(default=None)  # (N, 3, 3)
+    # Data retained for diagnostic plots
+    raw_weights: np.ndarray = field(default=None)      # (M, 3, num_basis)
+    s_phase: np.ndarray = field(default=None)          # (N_bary,) nominal phase
+    raw_trajectories: List[np.ndarray] = field(default=None)  # list of (Ni, 3)
 
 
 # --------------------------------------------------------------------------- #
@@ -261,10 +265,10 @@ def train_arm(
 
     cleaned = extractor.preprocess_dataset(dataset)
     barycenter, tau_avg = extractor.run_dba(cleaned, taus, max_iter=20, epsilon=1e-5)
-    mu_w, _, _, _ = extractor.extract_mean_weight_dba(
+    mu_w, s_phase, _, _ = extractor.extract_mean_weight_dba(
         barycenter, tau_avg, cfg.num_basis, cfg.overlap
     )
-    sigma_w, _ = extractor.extract_covariance_raw_data(
+    sigma_w, raw_weights = extractor.extract_covariance_raw_data(
         cleaned, taus, barycenter, mu_w, cfg.num_basis, cfg.overlap
     )
 
@@ -276,6 +280,9 @@ def train_arm(
         tau_avg=float(tau_avg),
         y0_nom=barycenter[0, :].copy(),
         g_nom=barycenter[-1, :].copy(),
+        raw_weights=raw_weights,
+        s_phase=s_phase,
+        raw_trajectories=[y.copy() for (_, y) in cleaned],
     )
 
 
@@ -452,36 +459,183 @@ def save_model(model: ArmModel, out_dir: str) -> str:
     return path
 
 
-def plot_models(models: Dict[str, ArmModel], out_dir: str) -> List[str]:
-    """Render diagnostic figures (mean trajectory + 2-sigma tube) per arm."""
+def _make_core(cfg: ProDMPConfig) -> "_CoreProDMP":
+    return _CoreProDMP(_CoreConfig(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s,
+                                   num_basis=cfg.num_basis, basis_width=cfg.overlap, dt=cfg.dt))
+
+
+def _reconstruct_forcing(model: ArmModel, cfg: ProDMPConfig):
+    """Reconstruct the forcing term mean, per-demo terms and phase-dependent sigma.
+
+    Uses the SAME phase-multiplied basis as the core (single source of truth).
+    Returns (s_phase, mu_f[N,3], f_m[M,N,3], sigma_f[N,3]).
+    """
+    core = _make_core(cfg)
+    Psi = core.basis(model.s_phase)                       # (N, K) with phase multiplier
+    mu_f = Psi @ model.mu_w.T                             # (N, 3)
+    M = model.raw_weights.shape[0]
+    f_m = np.stack([Psi @ model.raw_weights[m].T for m in range(M)], axis=0)  # (M, N, 3)
+    sigma_f = np.zeros((len(model.s_phase), 3))
+    for dim in range(3):
+        var = np.einsum("nk,kl,nl->n", Psi, model.sigma_w[dim], Psi)   # diag(Psi Sw Psi^T)
+        sigma_f[:, dim] = np.sqrt(np.clip(var, 0.0, None))
+    return model.s_phase, mu_f, f_m, sigma_f
+
+
+def _plot_forcing_validation(plt, model: ArmModel, cfg: ProDMPConfig, out_dir: str) -> str:
+    """Forcing-term reconstruction with the 2-sigma confidence tube vs phase.
+
+    Equivalent to prodmp_validator.py but for the corrected (phase-multiplied) basis.
+    """
+    s_phase, mu_f, f_m, sigma_f = _reconstruct_forcing(model, cfg)
+    fig, axs = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
+    fig.suptitle(f"Forcing-term validation - '{model.arm}' arm: mean, demos and 2-sigma tube")
+    labels = ["X", "Y", "Z"]
+    M = f_m.shape[0]
+    for dim in range(3):
+        for m in range(M):
+            axs[dim].plot(s_phase, f_m[m, :, dim], color="gray", alpha=0.4,
+                          label="individual demos" if m == 0 else "")
+        axs[dim].plot(s_phase, mu_f[:, dim], color="red", lw=2, label=r"mean $\mu_f$")
+        axs[dim].fill_between(s_phase, mu_f[:, dim] - 2 * sigma_f[:, dim],
+                              mu_f[:, dim] + 2 * sigma_f[:, dim],
+                              color="blue", alpha=0.2, label=r"$\pm 2\sigma$")
+        axs[dim].set_ylabel(f"forcing {labels[dim]}")
+        axs[dim].grid(True, alpha=0.3)
+        axs[dim].invert_xaxis()  # phase decays 1 (start) -> 0 (goal)
+        if dim == 0:
+            axs[dim].legend(loc="best")
+    axs[2].set_xlabel(r"phase $s$  (1 = start, 0 = goal)")
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_forcing.png")
+    fig.savefig(path, dpi=120)
+    return path
+
+
+def _plot_covariance_heatmaps(plt, model: ArmModel, out_dir: str) -> str:
+    """Weight covariance Sigma_w heatmaps per axis (as in prodmp_analyzer.py)."""
+    fig, axs = plt.subplots(1, 3, figsize=(16, 5.5))
+    fig.suptitle(rf"Weight covariance $\Sigma_w$ - '{model.arm}' arm", fontsize=14)
+    labels = ["X", "Y", "Z"]
+    vmin, vmax = float(np.min(model.sigma_w)), float(np.max(model.sigma_w))
+    im = None
+    for dim in range(3):
+        im = axs[dim].imshow(model.sigma_w[dim], cmap="viridis", origin="upper",
+                             aspect="auto", vmin=vmin, vmax=vmax)
+        axs[dim].set_title(rf"$\Sigma_w$ [{labels[dim]}]")
+        axs[dim].set_xlabel("basis index j")
+        if dim == 0:
+            axs[dim].set_ylabel("basis index i")
+    fig.tight_layout(rect=(0, 0, 0.9, 0.95))
+    cbar_ax = fig.add_axes([0.92, 0.15, 0.015, 0.7])
+    fig.colorbar(im, cax=cbar_ax, label="variance")
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_covariance.png")
+    fig.savefig(path, dpi=120)
+    return path
+
+
+def _plot_time_tube(plt, model: ArmModel, kind: str, out_dir: str) -> str:
+    """Time-domain mean +/- 2-sigma tube for position ('pos') or velocity ('vel')."""
+    if kind == "pos":
+        mean, cov, unit, title = model.mu_t, model.sigma_t, "m", "position"
+    else:
+        mean, cov, unit, title = model.mu_dot_t, model.sigma_dot_t, "m/s", "velocity"
+    fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
+    fig.suptitle(f"ProDMP {title} - '{model.arm}' arm: mean and 2-sigma tube")
+    labels = ["X", "Y", "Z"]
+    # For the position plot, overlay the DBA barycenter and the raw demos.
+    if kind == "pos":
+        bary_t = np.linspace(0.0, model.tau_avg, model.barycenter.shape[0])
+    for dim in range(3):
+        std = np.sqrt(np.maximum(cov[:, dim, dim], 0.0))
+        if kind == "pos":
+            for j, y in enumerate(model.raw_trajectories):
+                axs[dim].plot(np.linspace(0.0, model.tau_avg, len(y)), y[:, dim],
+                              color="gray", alpha=0.35, lw=0.8,
+                              label="demos (time-normalised)" if j == 0 else "")
+            axs[dim].plot(bary_t, model.barycenter[:, dim], color="green", lw=1.5,
+                          ls="--", label="DBA barycenter")
+        axs[dim].plot(model.time, mean[:, dim], color="red", lw=2, label=r"$\mu_t$")
+        axs[dim].fill_between(model.time, mean[:, dim] - 2 * std, mean[:, dim] + 2 * std,
+                              color="blue", alpha=0.2, label=r"$\pm 2\sigma$")
+        axs[dim].set_ylabel(f"{labels[dim]} [{unit}]")
+        axs[dim].grid(True, alpha=0.3)
+        if dim == 0:
+            axs[dim].legend(loc="best", fontsize=8)
+    axs[2].set_xlabel("time [s]")
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_tube_{kind}.png")
+    fig.savefig(path, dpi=120)
+    return path
+
+
+def _plot_spatial_3d(plt, model: ArmModel, out_dir: str) -> str:
+    """3D spatial view: raw demos, DBA barycenter and the rolled-out mean trajectory."""
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401 (registers 3d projection)
+    fig = plt.figure(figsize=(9, 8))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.set_title(f"3D spatial geometry - '{model.arm}' arm")
+    for j, y in enumerate(model.raw_trajectories):
+        ax.plot(y[:, 0], y[:, 1], y[:, 2], color="gray", alpha=0.5,
+                label="raw demos" if j == 0 else "")
+    ax.plot(model.barycenter[:, 0], model.barycenter[:, 1], model.barycenter[:, 2],
+            color="green", lw=2.5, ls="--", label="DBA barycenter")
+    ax.plot(model.mu_t[:, 0], model.mu_t[:, 1], model.mu_t[:, 2],
+            color="red", lw=2, label=r"rolled-out $\mu_t$")
+    ax.scatter(*model.y0_nom, color="blue", s=80, label=r"start $y_0$")
+    ax.scatter(*model.g_nom, color="purple", s=80, label=r"goal $g$")
+    ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
+    ax.legend(loc="best", fontsize=8)
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_spatial3d.png")
+    fig.savefig(path, dpi=120)
+    return path
+
+
+def _plot_bimanual_3d(plt, models: Dict[str, ArmModel], out_dir: str) -> str:
+    """Combined 3D view of BOTH arms (the bimanual coordinated-assembly picture)."""
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    colors = {"left": ("tab:green", "darkgreen"), "right": ("tab:orange", "saddlebrown")}
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.set_title("Bimanual coordinated assembly - both arms")
+    for arm, model in models.items():
+        c_demo, c_mean = colors.get(arm, ("gray", "black"))
+        for j, y in enumerate(model.raw_trajectories):
+            ax.plot(y[:, 0], y[:, 1], y[:, 2], color=c_demo, alpha=0.25, lw=0.8,
+                    label=f"{arm} demos" if j == 0 else "")
+        ax.plot(model.mu_t[:, 0], model.mu_t[:, 1], model.mu_t[:, 2],
+                color=c_mean, lw=2.5, label=fr"{arm} $\mu_t$")
+        ax.scatter(*model.g_nom, color=c_mean, s=90, marker="*")
+    ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
+    ax.legend(loc="best", fontsize=8)
+    path = os.path.join(out_dir, "prodmp_bimanual_combined_3d.png")
+    fig.savefig(path, dpi=120)
+    return path
+
+
+def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ProDMPConfig,
+                show: bool = False) -> List[str]:
+    """Render the full diagnostic-plot suite for both arms and save PNGs."""
     import matplotlib
-    matplotlib.use("Agg")  # headless rendering
+    if not show:
+        matplotlib.use("Agg")  # headless rendering
     import matplotlib.pyplot as plt
 
+    os.makedirs(out_dir, exist_ok=True)
     saved: List[str] = []
-    axis_labels = ["X", "Y", "Z"]
-    for arm, model in models.items():
-        fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
-        fig.suptitle(f"ProDMP validation - '{arm}' end-effector: mean trajectory and 2-sigma tube")
-        for dim in range(3):
-            std = np.sqrt(np.maximum(model.sigma_t[:, dim, dim], 0.0))
-            axs[dim].plot(model.time, model.mu_t[:, dim], color="red", lw=2, label=r"$\mu_t$")
-            axs[dim].fill_between(
-                model.time,
-                model.mu_t[:, dim] - 2 * std,
-                model.mu_t[:, dim] + 2 * std,
-                color="blue", alpha=0.2, label=r"$\pm 2\sigma$",
-            )
-            axs[dim].set_ylabel(f"{axis_labels[dim]} [m]")
-            axs[dim].grid(True, alpha=0.3)
-            if dim == 0:
-                axs[dim].legend(loc="best")
-        axs[2].set_xlabel("Time [s]")
-        fig.tight_layout(rect=(0, 0, 1, 0.97))
-        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_validation.png")
-        fig.savefig(path, dpi=120)
-        plt.close(fig)
-        saved.append(path)
+    for arm in sorted(models):
+        model = models[arm]
+        saved.append(_plot_forcing_validation(plt, model, cfg, out_dir))
+        saved.append(_plot_covariance_heatmaps(plt, model, out_dir))
+        saved.append(_plot_time_tube(plt, model, "pos", out_dir))
+        saved.append(_plot_time_tube(plt, model, "vel", out_dir))
+        saved.append(_plot_spatial_3d(plt, model, out_dir))
+    saved.append(_plot_bimanual_3d(plt, models, out_dir))
+
+    if show:
+        plt.show()
+    else:
+        plt.close("all")
     return saved
 
 
@@ -497,6 +651,8 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--mc-samples", type=int, default=200, help="Monte-Carlo samples for covariance.")
     parser.add_argument("--regenerate", action="store_true", help="Force regeneration of synthetic demos.")
     parser.add_argument("--plot", action="store_true", help="Render and save diagnostic figures.")
+    parser.add_argument("--show", action="store_true",
+                        help="Display the figures interactively (implies --plot).")
     args = parser.parse_args(argv)
 
     data_dir = os.path.abspath(args.data_dir)
@@ -553,9 +709,9 @@ def main(argv: List[str] | None = None) -> int:
         print(f"      {save_model(models[arm], out_dir)}")
 
     # Optional plots.
-    if args.plot:
+    if args.plot or args.show:
         print("\nRendering diagnostic figures:")
-        for path in plot_models(models, out_dir):
+        for path in plot_models(models, out_dir, cfg, show=args.show):
             print(f"      {path}")
 
     # Verdict.
