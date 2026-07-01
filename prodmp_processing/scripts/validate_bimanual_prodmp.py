@@ -90,10 +90,11 @@ class ProDMPConfig:
     """ProDMP hyper-parameters, kept consistent with config/prodmp_params.yaml."""
 
     alpha_z: float = 25.0          # spring constant of the canonical system
-    alpha_s: float = 5.0           # phase decay constant
+    alpha_s: float = 4.0           # phase decay: 4.0 balances shape fidelity vs goal convergence
     num_basis: int = 30            # RBF count (30 is robust with few demos)
     overlap: float = 1.0           # basis_width
     dt: float = 0.01               # nominal control timestep
+    settle: float = 2.0            # extra seconds integrated past tau so the goal converges
     solver: str = "ridge"          # regression solver used by the extractor
     mc_samples: int = 200          # Monte-Carlo samples for covariance propagation
     n_jobs: int = 1                # parallel workers for DBA/DTW (needs joblib; -1 = all cores)
@@ -180,10 +181,13 @@ def generate_bimanual_dataset(
         left = left_start[None, :] + smooth[:, None] * (left_goal_k - left_start)[None, :]
         left += rng.normal(0.0, 0.0015, left.shape)  # sensor / hold jitter
 
-        # ---- RIGHT arm: insertion with random intermediate via-points.
+        # ---- RIGHT arm: curved insertion reach with smooth, BOUNDED variability.
+        # A straight start->goal base plus low-frequency lateral "bumps" that vanish
+        # at both endpoints. (Cubic splines through randomly spaced via-points were
+        # prone to overshoot into large self-intersecting loops, especially as the
+        # number of demos grew, so we use smooth half-sine modes instead.)
         right_goal_k = right_goal + rng.normal(0.0, 0.006, 3)
         direction = right_goal_k - right_start
-        # Build an orthonormal frame to inject lateral via-point variability.
         n = direction / (np.linalg.norm(direction) + 1e-9)
         ref = np.array([0.0, 0.0, 1.0])
         if abs(np.dot(n, ref)) > 0.95:
@@ -191,20 +195,12 @@ def generate_bimanual_dataset(
         o1 = np.cross(n, ref); o1 /= np.linalg.norm(o1)
         o2 = np.cross(n, o1)
 
-        n_via = rng.integers(2, 4)
-        s_via = np.sort(rng.uniform(0.25, 0.8, n_via))
-        s_knots = np.concatenate(([0.0], s_via, [1.0]))
-        p_knots = np.zeros((len(s_knots), 3))
-        p_knots[0] = right_start
-        p_knots[-1] = right_goal_k
-        for i, s in enumerate(s_via):
-            lateral = rng.normal(0.0, 0.02) * o1 + rng.normal(0.0, 0.02) * o2
-            p_knots[i + 1] = right_start + s * direction + lateral
-
-        # Cubic interpolation of the via-points over the normalised phase.
-        from scipy.interpolate import CubicSpline
-
-        right = CubicSpline(s_knots, p_knots, bc_type="clamped")(phase)
+        base = right_start[None, :] + phase[:, None] * direction[None, :]
+        mode1 = np.sin(np.pi * phase)          # single hump, zero at phase 0 and 1
+        mode2 = np.sin(2.0 * np.pi * phase)    # S-shape, zero at phase 0 and 1
+        lat1 = rng.normal(0.0, 0.03) * mode1 + rng.normal(0.0, 0.015) * mode2
+        lat2 = rng.normal(0.0, 0.03) * mode1 + rng.normal(0.0, 0.015) * mode2
+        right = base + lat1[:, None] * o1[None, :] + lat2[:, None] * o2[None, :]
         right += rng.normal(0.0, 0.0015, right.shape)
 
         demos.append({"time": t, "left": left, "right": right})
@@ -337,7 +333,7 @@ def evaluate_cartesian_statistics(model: ArmModel, cfg: ProDMPConfig, seed: int 
     is propagated through the nonlinear DMP integrator via Monte-Carlo sampling of
     the learned weight distribution N(mu_w, Sigma_w).
     """
-    settling = 1.0
+    settling = cfg.settle
     n_steps = int((model.tau_avg + settling) / cfg.dt) + 1
 
     # Deterministic mean roll-out.
@@ -653,6 +649,13 @@ def main(argv: List[str] | None = None) -> int:
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
     parser.add_argument("--num-basis", type=int, default=30, help="Number of RBF basis functions.")
+    parser.add_argument("--alpha-s", type=float, default=4.0,
+                        help="Phase decay rate. Lower improves shape fidelity (mu_t vs barycenter) "
+                             "but needs more settle for the goal to converge (~4.0 is balanced).")
+    parser.add_argument("--basis-width", type=float, default=1.0,
+                        help="RBF overlap factor (kernel width scaling).")
+    parser.add_argument("--settle", type=float, default=2.0,
+                        help="Seconds integrated past tau so the attractor converges to the goal.")
     parser.add_argument("--mc-samples", type=int, default=200, help="Monte-Carlo samples for covariance.")
     parser.add_argument("--jobs", type=int, default=1,
                         help="Parallel workers for DBA/DTW (needs joblib; -1 = all cores).")
@@ -668,7 +671,8 @@ def main(argv: List[str] | None = None) -> int:
     demo_dir = os.path.join(data_dir, "bimanual_demos")
     out_dir = os.path.join(data_dir, "validation_output")
     cfg = ProDMPConfig(num_basis=args.num_basis, mc_samples=args.mc_samples,
-                       n_jobs=args.jobs, dtw_window=args.dtw_window)
+                       n_jobs=args.jobs, dtw_window=args.dtw_window,
+                       alpha_s=args.alpha_s, overlap=args.basis_width, settle=args.settle)
 
     print("=" * 78)
     print("ProDMP BIMANUAL VALIDATION PROTOCOL")
