@@ -300,25 +300,27 @@ class ProDMPExtractor:
         cutoff = min(5.0, fs / 3.0)     # Safely below Nyquist
         b, a = butter(N=2, Wn=cutoff, fs=fs, btype='low', analog=False)
 
+        # filtfilt needs the signal longer than the filter's padding length.
+        padlen = 3 * max(len(a), len(b))
+        can_filter = len(t) > padlen
+
         for dim in range(3):
             # 2. Extract raw velocity via Spline derivative
             spline = UnivariateSpline(t, y[:, dim], s=smoothing)
             raw_vel = spline.derivative(n=1)(t)
-            
-            # 3. Apply Zero-Phase filter to velocity to remove DBA micro-jitters
 
-            # filtered_vel = filtfilt(b, a, raw_vel)
-            filtered_vel = raw_vel 
+            # 3. Zero-phase low-pass the velocity to reject differentiation noise.
+            filtered_vel = filtfilt(b, a, raw_vel) if can_filter else raw_vel
             ydot[:, dim] = filtered_vel
-            
+
             # 4. Compute acceleration from the clean velocity profile
             vel_spline = UnivariateSpline(t, filtered_vel, s=smoothing)
             raw_acc = vel_spline.derivative(n=1)(t)
-            
-            # 5. Filter acceleration one last time for the forcing term formulation
-            yddot[:, dim] = raw_acc
-            # yddot[:, dim] = filtfilt(b, a, raw_acc)
-            
+
+            # 5. Zero-phase low-pass the acceleration; it enters the forcing term as
+            #    tau^2 * yddot, so unfiltered noise here dominates the learned variance.
+            yddot[:, dim] = filtfilt(b, a, raw_acc) if can_filter else raw_acc
+
         return ydot, yddot
 
     def _compute_inverse_dynamics(self, y: np.ndarray, ydot: np.ndarray, yddot: np.ndarray, tau: float, s_phase: np.ndarray, method: str = 'taper') -> np.ndarray:
@@ -418,8 +420,11 @@ class ProDMPExtractor:
         t_nom = np.linspace(0, tau_avg, N)
         s_phase = np.exp(-(self.alpha_s / tau_avg) * t_nom)
         
-        # FIX: Increased smoothing parameter specifically for the averaged barycenter
-        ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter, smoothing=0.005)
+        # Use the SAME derivative smoothing as the per-demo covariance path so the
+        # mean forcing term is directly comparable to the individual demo forcing
+        # terms. (Previously 0.005 here vs 1e-4 in the covariance path, which damped
+        # and misaligned the red mean relative to the gray demos.)
+        ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter, smoothing=1e-4)
         
         f_avg = self._compute_inverse_dynamics(barycenter, ydot_avg, yddot_avg, tau_avg, s_phase, self.method)
 
