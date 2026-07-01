@@ -17,6 +17,11 @@ prodmp_offline_extractor:
     # "<output_filename>_<arm>.npz". If demo_dir is empty, "<data_dir>/demos" is used.
     arm: "left"
     demo_dir: ""
+    # DBA acceleration (both optional, graceful fallback if the libs are absent):
+    #   n_jobs: parallel workers for the per-demo DTW (needs joblib; -1 = all cores)
+    #   dtw_window: Sakoe-Chiba band in samples (0 = unconstrained)
+    n_jobs: 1
+    dtw_window: 0
 
 prodmp_reference_generator:
   ros__parameters:

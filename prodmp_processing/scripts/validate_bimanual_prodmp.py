@@ -96,6 +96,8 @@ class ProDMPConfig:
     dt: float = 0.01               # nominal control timestep
     solver: str = "ridge"          # regression solver used by the extractor
     mc_samples: int = 200          # Monte-Carlo samples for covariance propagation
+    n_jobs: int = 1                # parallel workers for DBA/DTW (needs joblib; -1 = all cores)
+    dtw_window: int = 0            # Sakoe-Chiba band in samples (0 = unconstrained)
 
     @property
     def beta_z(self) -> float:
@@ -264,7 +266,10 @@ def train_arm(
     )
 
     cleaned = extractor.preprocess_dataset(dataset)
-    barycenter, tau_avg = extractor.run_dba(cleaned, taus, max_iter=20, epsilon=1e-5)
+    barycenter, tau_avg = extractor.run_dba(
+        cleaned, taus, max_iter=20, epsilon=1e-5,
+        dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs,
+    )
     mu_w, s_phase, _, _ = extractor.extract_mean_weight_dba(
         barycenter, tau_avg, cfg.num_basis, cfg.overlap
     )
@@ -649,6 +654,10 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
     parser.add_argument("--num-basis", type=int, default=30, help="Number of RBF basis functions.")
     parser.add_argument("--mc-samples", type=int, default=200, help="Monte-Carlo samples for covariance.")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="Parallel workers for DBA/DTW (needs joblib; -1 = all cores).")
+    parser.add_argument("--dtw-window", type=int, default=0,
+                        help="Sakoe-Chiba band in samples for DTW (0 = unconstrained).")
     parser.add_argument("--regenerate", action="store_true", help="Force regeneration of synthetic demos.")
     parser.add_argument("--plot", action="store_true", help="Render and save diagnostic figures.")
     parser.add_argument("--show", action="store_true",
@@ -658,7 +667,8 @@ def main(argv: List[str] | None = None) -> int:
     data_dir = os.path.abspath(args.data_dir)
     demo_dir = os.path.join(data_dir, "bimanual_demos")
     out_dir = os.path.join(data_dir, "validation_output")
-    cfg = ProDMPConfig(num_basis=args.num_basis, mc_samples=args.mc_samples)
+    cfg = ProDMPConfig(num_basis=args.num_basis, mc_samples=args.mc_samples,
+                       n_jobs=args.jobs, dtw_window=args.dtw_window)
 
     print("=" * 78)
     print("ProDMP BIMANUAL VALIDATION PROTOCOL")
