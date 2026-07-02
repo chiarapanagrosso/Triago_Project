@@ -13,7 +13,7 @@ def generate_launch_description():
     share = get_package_share_directory('haption_force_manager')
     return LaunchDescription([
         DeclareLaunchArgument('strategy', default_value='pose_error',
-                              description='qp_residual, pose_error, or workspace_boundaries'),
+                              description='qp_residual, pose_error, workspace_boundaries, or pulse_only'),
         DeclareLaunchArgument('config', default_value=os.path.join(share, 'config', 'haption_feedback.yaml')),
         Node(package='haption_force_manager', executable='haption_manager_node',
              name='haption_force_manager', output='screen',

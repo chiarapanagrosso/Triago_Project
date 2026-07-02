@@ -31,6 +31,25 @@
     feedback.workspace_boundaries.torque_gain: 1.0
     feedback.workspace_boundaries.lpf_alpha: 0.4
 
+    # Pulse overlay: a short damped-sinusoid vibration fired on a workspace
+    # boundary hit (WorkspaceBoundaryEvent). Disabled by default so the
+    # published wrench is identical to current behaviour. When enabled, the
+    # pulse is summed onto virtuose/external_force_cmd on top of the continuous
+    # feedback and bounded first by feedback.max_force_n (which must be >=
+    # feedback.pulse.max_force_n) and then by router.max_force_n. Use
+    # feedback:=pulse_only to get the vibration alone with no continuous feedback.
+    feedback.pulse.enabled: false
+    feedback.pulse.event_topic: teleop/workspace_boundary_event
+    feedback.pulse.amplitude_n: 3.0
+    feedback.pulse.intensity_gain_ns_per_m: 8.0
+    feedback.pulse.frequency_hz: 60.0
+    feedback.pulse.duration_s: 0.15
+    feedback.pulse.decay_tau_s: 0.05
+    feedback.pulse.direction_haption: [1.0, 0.0, 0.0]
+    feedback.pulse.min_retrigger_interval_s: 0.20
+    feedback.pulse.max_force_n: 6.0
+    feedback.pulse.require_active_arm_match: true
+
     # The router is the only publisher of virtuose/force_cmd. It combines the
     # joystick centering request, optional external feedback, and—in direct or
     # clutch mode—the released-deadman parking wrench.
