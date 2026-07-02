@@ -2,24 +2,24 @@ shared_prodmp_params: &shared_params
   # alpha_z/alpha_s/num_basis/basis_width below are sensible defaults for the
   # rotation-based ProDMP (Cai & Liu). Re-run scripts/tune_prodmp_params.py if the
   # demonstrated task / typical duration changes significantly.
-  alpha_z: 30.0
-  alpha_s: 2.5   # phase decay rate; sets the residual phase at the nominal end,
-                 # s(tau) = exp(-alpha_s) (~0.08 here). This is the key knob for the
+  alpha_z: 20.0
+  alpha_s: 2.0   # phase decay rate; sets the residual phase at the nominal end,
+                 # s(tau) = exp(-alpha_s) (~0.14 here). This is the key knob for the
                  # 'lwr' solver: the phase moves fastest near the start (|ds/dt| = (alpha_s/tau) s
                  # is largest at s=1), so a HIGH alpha_s leaves the early, high-phase kernels with
-                 # too few samples -> poor mean fit at the start of the motion. alpha_s ~= 2.0-2.5
+                 # too few samples -> poor mean fit at the start of the motion. alpha_s ~= 2.0
                  # spreads the samples so LWR recovers ridge-quality reproduction while keeping
-                 # s(tau) small enough (~8-14%) that the settle window stays reasonable (~10-14 s).
+                 # s(tau) small enough (~14%) that the settle window stays reasonable (~14-18 s).
                  # Do not raise much above 3 (starves the start) or drop below ~1.5 (forcing has
                  # not decayed by tau -> very long settle). settle_time is auto-derived from it.
   # With the well-conditioned RBF widths in prodmp_core (h_inv = K^1.5/(c*alpha_s*
-  # basis_width)) and covariance shrinkage (below), num_basis can be 40+ without the
-  # forcing-term ringing or a rank-deficient weight covariance. More basis functions
-  # give finer temporal detail and a better mean-trajectory fit (the reference ProDMP
-  # papers use many hundreds+); the covariance is kept well-conditioned by shrinkage,
-  # NOT by starving the basis. Larger basis_width => wider, more overlapping kernels.
-  num_basis: 40
-  basis_width: 1.0
+  # basis_width)) and covariance shrinkage (below), num_basis can be raised freely
+  # without ringing or a rank-deficient weight covariance. Cross-validated tuning
+  # (tune_prodmp_params.py) on multiple synthetic datasets finds that 15 kernels
+  # capture the smooth reaching trajectories optimally; more just adds ill-determined
+  # high-frequency weights. Re-tune on real data when available.
+  num_basis: 15
+  basis_width: 0.8
   # Weight-covariance regularisation. There are far fewer demonstrations (M) than
   # weights per axis (K=num_basis), so the raw sample covariance Sigma_w has rank
   # <= M-1 and is singular. Ledoit-Wolf-style shrinkage toward a scaled identity makes

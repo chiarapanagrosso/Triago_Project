@@ -98,15 +98,13 @@ class ProDMPConfig:
     # datasets: ~11% better mean reproduction/ringing/conditioning score than the
     # prior hand-picked defaults, on BOTH the left and right arm independently).
     # Re-run tune_prodmp_params.py if the demonstrated task/duration changes a lot.
-    alpha_z: float = 30.0          # transformation-system stiffness
-    alpha_s: float = 2.5           # phase decay rate. Sets s(tau)=exp(-alpha_s); the key knob
+    alpha_z: float = 20.0          # transformation-system stiffness (cross-validated)
+    alpha_s: float = 2.0           # phase decay rate. Sets s(tau)=exp(-alpha_s); the key knob
                                     # for 'lwr' (2.0-2.5 spreads samples so the early kernels are
                                     # well-supported -> good start-of-motion fit).
-    num_basis: int = 40            # RBF count. With the well-conditioned widths in
-                                    # prodmp_core and covariance shrinkage below, 40+ is
-                                    # safe (no ringing, full-rank Sigma_w) and improves
-                                    # the mean-trajectory fit.
-    overlap: float = 1.0           # basis_width
+    num_basis: int = 15            # RBF count. Cross-validated (tune_prodmp_params.py) optimal
+                                    # for smooth reaching tasks. Re-tune on real data when available.
+    overlap: float = 0.8           # basis_width
     dt: float = 0.01               # nominal control timestep
     settle: float = -1.0           # extra seconds integrated past tau so the goal converges.
                                     # -1 (default) = auto-compute from alpha_s/tau/s_floor via
@@ -827,19 +825,18 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=os.path.join(_THIS_DIR, "..", "data"),
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
-    parser.add_argument("--num-basis", type=int, default=40,
-                        help="Number of RBF basis functions. With the well-conditioned "
-                             "widths in prodmp_core and covariance shrinkage, 40+ is fine "
-                             "(no ringing, full-rank Sigma_w). See tune_prodmp_params.py.")
+    parser.add_argument("--num-basis", type=int, default=15,
+                        help="Number of RBF basis functions. Cross-validated optimal for "
+                             "smooth reaching. Re-tune on real data.")
     parser.add_argument("--alpha-z", type=float, default=30.0,
                         help="Transformation-system stiffness. See tune_prodmp_params.py for "
                              "cross-validated tuning of this alongside alpha-s/num-basis/basis-width.")
-    parser.add_argument("--alpha-s", type=float, default=2.5,
+    parser.add_argument("--alpha-s", type=float, default=2.0,
                         help="Phase decay rate. Lower improves shape fidelity (mu_t vs barycenter) "
                              "but needs more settle for the goal to converge; --settle -1 (default) "
                              "auto-computes the needed settle time so this trade-off is handled "
                              "automatically. See tune_prodmp_params.py for cross-validated tuning.")
-    parser.add_argument("--basis-width", type=float, default=1.0,
+    parser.add_argument("--basis-width", type=float, default=0.8,
                         help="RBF overlap factor (kernel width scaling).")
     parser.add_argument("--settle", type=float, default=-1.0,
                         help="Seconds integrated past tau so the attractor converges to the goal. "
