@@ -5,6 +5,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
 import os
 
@@ -17,6 +18,10 @@ def generate_launch_description():
     strategy = LaunchConfiguration('strategy')
     feedback = LaunchConfiguration('feedback')
     feedback_config = LaunchConfiguration('feedback_config')
+    # Optional CLI switches to turn the workspace clamp / boundary pulse on
+    # without editing YAML. Both default to 'false' so behaviour is unchanged.
+    pulse = LaunchConfiguration('pulse')
+    workspace = LaunchConfiguration('workspace')
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
     ])
@@ -42,18 +47,34 @@ def generate_launch_description():
             default_value=os.path.join(haption_interface_share, 'config', 'virtuose_config.yaml'),
             description='virtuose_server_node_config ROS parameter YAML file.'),
         DeclareLaunchArgument('feedback', default_value='none',
-                              description='Haption feedback: none, qp_residual, pose_error, or workspace_boundaries.'),
+                              description='Haption feedback: none, qp_residual, pose_error, workspace_boundaries, or pulse_only.'),
         DeclareLaunchArgument(
             'feedback_config',
             default_value=os.path.join(
                 get_package_share_directory('haption_force_manager'),
                 'config', 'haption_feedback.yaml'),
             description='Haption force-manager ROS parameter YAML file.'),
+        # Enable the one-shot workspace-boundary vibration pulse from the CLI
+        # (overrides feedback.pulse.enabled in feedback_config). Default 'false'
+        # keeps the YAML value (also false), so behaviour is unchanged.
+        DeclareLaunchArgument('pulse', default_value='false',
+                              description='If true, enable the workspace-boundary haptic pulse '
+                                          '(feedback.pulse.enabled) on haption_manager_node.'),
+        # Enable teleop reference clamping (workspace.enabled) from the CLI. The
+        # target_manager loads workspace.* from the config YAML; this overrides
+        # only the master switch. Default 'false' preserves current behaviour.
+        DeclareLaunchArgument('workspace', default_value='false',
+                              description='If true, enable teleop workspace reference clamping '
+                                          '(workspace.enabled) on target_manager.'),
         Node(
             package='triago_teleop_arms', executable='target_manager', name='target_manager',
             output='screen', emulate_tty=True,
+            # workspace.enabled overrides the config YAML so operators can turn on
+            # reference clamping from the CLI without editing YAML (default false).
             parameters=[LaunchConfiguration('config'),
-                        {'strategy': strategy, 'grippers.real.close_mode': close_mode}],
+                        {'strategy': strategy, 'grippers.real.close_mode': close_mode,
+                         'workspace.enabled': ParameterValue(
+                             PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool)}],
         ),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
@@ -74,7 +95,16 @@ def generate_launch_description():
         Node(
             package='haption_force_manager', executable='haption_manager_node',
             name='haption_force_manager', output='screen', emulate_tty=True,
-            parameters=[feedback_config, {'feedback.strategy': feedback}],
+            # feedback.strategy accepts 'pulse_only' too; the condition below runs
+            # the node for any feedback != 'none' (including pulse_only).
+            # The 'pulse' arg overrides feedback.pulse.enabled from the YAML so the
+            # boundary vibration can be enabled from the CLI (default false).
+            # NOTE: the event topic must match on both sides -- workspace.event.topic
+            # (teleop config) and feedback.pulse.event_topic (feedback config) both
+            # default to 'teleop/workspace_boundary_event', so no remap is needed.
+            parameters=[feedback_config, {'feedback.strategy': feedback},
+                        {'feedback.pulse.enabled': ParameterValue(
+                            PythonExpression(["'", pulse, "' == 'true'"]), value_type=bool)}],
             condition=IfCondition(PythonExpression([
                 is_haption, " and '", feedback, "' != 'none'"
             ])),

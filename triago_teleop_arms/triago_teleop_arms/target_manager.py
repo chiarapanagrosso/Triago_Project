@@ -5,7 +5,7 @@ import rclpy
 from builtin_interfaces.msg import Duration
 from rclpy.node import Node
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-from triago_qp_msgs.msg import QpState, QpTarget
+from triago_qp_msgs.msg import QpState, QpTarget, WorkspaceBoundaryEvent
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .grasp_module_manager import GraspModuleManager
@@ -14,6 +14,7 @@ from .strategies import HaptionStrategyFactory
 from .strategies.joypad_strategy import JoypadStrategy
 from .strategies.keyboard_strategy import KeyboardStrategy
 from .strategies.rviz_strategy import RVizStrategy
+from .workspace_limiter import WorkspaceLimiter, WorkspaceRegion
 
 
 class TargetManager(Node):
@@ -34,6 +35,8 @@ class TargetManager(Node):
         self.safety_policy = self.param('safety.target_policy')
         self.max_spring_dist = float(self.param('safety.max_position_error_m'))
         self.max_spring_angle = float(self.param('safety.max_orientation_error_rad'))
+
+        self._setup_workspace_limiters()
 
         self.pub_right = self.create_publisher(
             QpTarget, self.param('topics.qp_target_right'), 10)
@@ -193,9 +196,129 @@ class TargetManager(Node):
                 -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                 -0.003, -0.04, 0.0, 0.06, 0.01, 0.02,
             ],
+            # --- Teleop workspace limiting (Requirement 2). ------------------
+            # Master switch; false preserves the current unbounded behaviour.
+            'workspace.enabled': False,
+            # Frame the workspace is expressed in. MUST equal the QpTarget
+            # publication frame (visualization.frame_id); validated at startup.
+            'workspace.frame': 'base_footprint',
+            # Shoulder (arm_*_1_link) centres -- ESTIMATED from the TIAGo
+            # dual-arm mounting; calibrate via a TF lookup of arm_left_1_link /
+            # arm_right_1_link relative to base_footprint before hardware use.
+            'workspace.left.shoulder_xyz': [0.05, 0.20, 1.10],
+            'workspace.right.shoulder_xyz': [0.05, -0.20, 1.10],
+            # Reachable spherical shell per arm (m). reach_max kept below the
+            # ~0.87 m full extension to avoid the near-singular shell; reach_min
+            # keeps the end-effector off the torso.
+            'workspace.left.reach_min_m': 0.20,
+            'workspace.left.reach_max_m': 0.80,
+            'workspace.right.reach_min_m': 0.20,
+            'workspace.right.reach_max_m': 0.80,
+            # Generous trimming box per arm (front/side half-space, floor and
+            # overhead margins), expressed in workspace.frame.
+            'workspace.left.box_min': [-0.10, -0.10, 0.40],
+            'workspace.left.box_max': [0.85, 0.85, 1.70],
+            'workspace.right.box_min': [-0.10, -0.85, 0.40],
+            'workspace.right.box_max': [0.85, 0.10, 1.70],
+            # Rising-edge boundary-hit event emission.
+            'workspace.event.enabled': True,
+            'workspace.event.topic': 'teleop/workspace_boundary_event',
+            # Debounce (s) between events per arm.
+            'workspace.event.min_interval_s': 0.30,
+            # Minimum outward speed (m/s) for a clamp to count as a hit.
+            'workspace.event.enter_speed_threshold_mps': 0.005,
+            # The candidate must leave the boundary by this margin (m) to re-arm.
+            'workspace.event.hysteresis_m': 0.01,
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
+
+    def _setup_workspace_limiters(self):
+        """Build one :class:`WorkspaceLimiter` per arm from the workspace params.
+
+        When ``workspace.enabled`` is false this preserves the current behaviour
+        exactly: no limiters are constructed and clamping/event emission stay off.
+        When enabled, it validates that ``workspace.frame`` matches the QpTarget
+        publication frame (``visualization.frame_id``) and constructs a
+        :class:`WorkspaceRegion` (which validates the reach/box geometry) plus a
+        :class:`WorkspaceLimiter` for each arm. The limiters share the node clock
+        via :meth:`now_seconds` so the event debounce uses ROS time.
+        """
+        self.workspace_enabled = bool(self.param('workspace.enabled'))
+        self.workspace_event_enabled = bool(self.param('workspace.event.enabled'))
+        self.workspace_frame = self.param('workspace.frame')
+        self.workspace_limiters = {}
+        # Latest ClampResult per arm, stashed by the TELEOP integration so the
+        # boundary-event publisher (Task 5.2) can consume the rising-edge hit.
+        self._last_clamp = {}
+        # Boundary-hit event publisher (Requirement 4.1/4.2). Created only when
+        # both workspace limiting and event emission are enabled; left as None
+        # otherwise so that no publisher exists and no events can be sent
+        # (Requirement 4.5).
+        self.pub_boundary_event = None
+        if not self.workspace_enabled:
+            return
+
+        # Requirement 2.4: the workspace frame must equal the QpTarget frame.
+        if self.workspace_frame != self.base_frame:
+            raise ValueError(
+                "workspace.frame must equal the QpTarget publication frame "
+                f"(visualization.frame_id); got workspace.frame="
+                f"'{self.workspace_frame}' but visualization.frame_id="
+                f"'{self.base_frame}'.")
+
+        event_params = {
+            'enter_speed_threshold_mps': float(
+                self.param('workspace.event.enter_speed_threshold_mps')),
+            'min_interval_s': float(self.param('workspace.event.min_interval_s')),
+            'hysteresis_m': float(self.param('workspace.event.hysteresis_m')),
+        }
+
+        for arm in ('left', 'right'):
+            # WorkspaceRegion's constructor validates reach/box (Requirement 2.5);
+            # a misconfiguration raises ValueError and the node refuses to start.
+            region = WorkspaceRegion(
+                center=self.param(f'workspace.{arm}.shoulder_xyz'),
+                reach_min_m=float(self.param(f'workspace.{arm}.reach_min_m')),
+                reach_max_m=float(self.param(f'workspace.{arm}.reach_max_m')),
+                box_min=self.param(f'workspace.{arm}.box_min'),
+                box_max=self.param(f'workspace.{arm}.box_max'),
+            )
+            self.workspace_limiters[arm] = WorkspaceLimiter(
+                arm, region, event_params, clock=self.now_seconds)
+
+        # Requirement 4.1/4.2/4.5: only create the event publisher when event
+        # emission is enabled. When disabled, clamping still happens (the
+        # limiters above are built) but no publisher exists, so no
+        # WorkspaceBoundaryEvent can ever be published.
+        if self.workspace_event_enabled:
+            self.pub_boundary_event = self.create_publisher(
+                WorkspaceBoundaryEvent, self.param('workspace.event.topic'), 10)
+
+        self.get_logger().info(
+            f"Workspace limiting enabled in frame '{self.workspace_frame}' "
+            f"for arms: {sorted(self.workspace_limiters)}.")
+
+    def _publish_boundary_event(self, arm, result):
+        """Publish a :class:`WorkspaceBoundaryEvent` for a rising-edge contact.
+
+        Called from the TELEOP integration when ``result.boundary_hit`` is true.
+        The event carries which arm was clamped, the outward boundary normal, the
+        operator's outward speed (hit intensity) and the penetration distance,
+        stamped in ``workspace.frame`` (Requirement 4.2). Guarded by the caller so
+        it is never invoked when ``workspace.event.enabled`` is false and the
+        publisher was not created (Requirement 4.5).
+        """
+        msg = WorkspaceBoundaryEvent()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.workspace_frame
+        msg.arm = arm
+        normal = result.normal
+        msg.normal.x, msg.normal.y, msg.normal.z = (
+            float(normal[0]), float(normal[1]), float(normal[2]))
+        msg.outward_speed = float(result.outward_speed)
+        msg.penetration = float(result.penetration)
+        self.pub_boundary_event.publish(msg)
 
     def param(self, name):
         """Return a declared parameter value; strategies use this accessor."""
@@ -210,6 +333,15 @@ class TargetManager(Node):
             return
         self.p_curr_right, self.q_curr_right = self.p_real_right.copy(), self.q_real_right.copy()
         self.p_curr_left, self.q_curr_left = self.p_real_left.copy(), self.q_real_left.copy()
+        if self.workspace_enabled:
+            # Requirement 1.4: clamp the initial reference seed once so the
+            # reference starts inside the region even when the real EE pose lies
+            # outside it. Only the position is clamped; orientation is untouched.
+            for arm in ('left', 'right'):
+                limiter = self.workspace_limiters.get(arm)
+                if limiter is not None:
+                    setattr(self, f'p_curr_{arm}',
+                            limiter.seed(getattr(self, f'p_curr_{arm}')))
         self.v_curr_right = self.w_curr_right = np.zeros(3)
         self.v_curr_left = self.w_curr_left = np.zeros(3)
         self.is_initialized = True
@@ -330,7 +462,31 @@ class TargetManager(Node):
             if self.safety_policy == 'hold' and not safe:
                 self.set_teleop_velocity(arm, 0.0, 0.0, 0.0)
             else:
-                setattr(self, f'p_curr_{arm}', getattr(self, f'p_curr_{arm}') + getattr(self, f'v_curr_{arm}') * self.dt)
+                limiter = (self.workspace_limiters.get(arm)
+                           if self.workspace_enabled else None)
+                if limiter is not None:
+                    # Workspace clamp (position only, Requirements 1.1-1.3):
+                    # integrate the candidate, project it back into the arm's
+                    # reachable region, and publish the tangent (outward-normal-
+                    # removed) velocity so the reference stops cleanly at the
+                    # boundary (Requirement 3.3). The ClampResult is stashed so
+                    # Task 5.2 can publish a WorkspaceBoundaryEvent.
+                    v_curr = getattr(self, f'v_curr_{arm}')
+                    p_next = getattr(self, f'p_curr_{arm}') + v_curr * self.dt
+                    result = limiter.project(p_next, v_curr)
+                    setattr(self, f'p_curr_{arm}', result.position)
+                    setattr(self, f'v_curr_{arm}', result.velocity)
+                    self._last_clamp[arm] = result
+                    # Requirement 4.1/4.5: on the rising edge of a contact,
+                    # publish a WorkspaceBoundaryEvent -- but only when event
+                    # emission is enabled (the publisher is None otherwise, so
+                    # clamping still happens with no events published).
+                    if result.boundary_hit and self.pub_boundary_event is not None:
+                        self._publish_boundary_event(arm, result)
+                else:
+                    # Legacy unbounded integration (workspace disabled): behave
+                    # exactly as before (Requirement 2.3).
+                    setattr(self, f'p_curr_{arm}', getattr(self, f'p_curr_{arm}') + getattr(self, f'v_curr_{arm}') * self.dt)
                 setattr(self, f'q_curr_{arm}', self.integrate_angular_velocity(getattr(self, f'q_curr_{arm}'), getattr(self, f'w_curr_{arm}')))
             if arm == 'right':
                 self.stress_right = stress
