@@ -83,6 +83,7 @@ class DataRecorderNode(Node):
 
         # ---- Recording state ----
         self._recording = False
+        self._take_done = False         # True after one take completes (no auto-restart)
         self._csv_file = None
         self._csv_writer = None
         self._row_count = 0
@@ -110,8 +111,12 @@ class DataRecorderNode(Node):
 
     # ----------------------------------------------------------- triggers ---
     def target_callback(self, msg: QpTarget):
-        """Auto-start: begin a new take when QpTarget flows (teleop active)."""
-        if not self._recording:
+        """Auto-start: begin a take on the first QpTarget (teleop active).
+
+        Only triggers ONCE per node lifetime. To record another take, restart
+        the node (which also means restarting the simulation).
+        """
+        if not self._recording and not self._take_done:
             self._open_take()
 
     def buttons_callback(self, msg: Int8MultiArray):
@@ -171,6 +176,7 @@ class DataRecorderNode(Node):
                     pass
                 return 0
         self.get_logger().info(f"Recording stopped. Saved {rows} samples to {path}")
+        self._take_done = True
         return rows
 
     def state_callback(self, msg: QpState):
