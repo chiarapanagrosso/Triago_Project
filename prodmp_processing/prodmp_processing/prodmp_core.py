@@ -187,7 +187,8 @@ class ProDMP:
         return (tau ** 2) * yddot - K * (g - y) + D * tau * ydot
 
     def fit_weights(self, f_target: np.ndarray, s_phase: np.ndarray,
-                    solver: str = "lwr", reg: float = 1e-2) -> np.ndarray:
+                    solver: str = "lwr", reg: float = 1e-2,
+                    lwr_floor: float = 1e-3) -> np.ndarray:
         """Fit RBF weights so that basis(s) @ w.T reproduces ``f_target``.
 
         Args:
@@ -195,6 +196,11 @@ class ProDMP:
             s_phase:  canonical phase per sample, shape (N,).
             solver:   "lwr" (paper, per-kernel locally weighted regression) or
                       "ridge" (regularised least squares on the full basis).
+            reg:      ridge L2 penalty (solver='ridge').
+            lwr_floor: relative Tikhonov floor added to each kernel's LWR
+                      denominator (solver='lwr'). Without it, goal-side kernels -
+                      whose support samples all have s -> 0, so sum psi_i s^2 -> 0 -
+                      get wildly large, noisy weights that inflate the covariance.
         Returns:
             weights of shape (D, K).
         """
@@ -206,14 +212,15 @@ class ProDMP:
 
         if solver == "lwr":
             # Classic Ijspeert/Schaal LWR with the phase `s` as the regressor:
-            #   w_i = sum_k psi_i(s_k) s_k f_k / sum_k psi_i(s_k) s_k^2
+            #   w_i = sum_k psi_i(s_k) s_k f_k / (sum_k psi_i(s_k) s_k^2 + eps_i)
             psi = self.psi(s_phase)                                   # (N, K)
             s2 = s_phase ** 2
+            dens = psi.T @ s2                                         # (K,) per-kernel denom
+            eps = lwr_floor * (float(np.max(dens)) + 1e-12)          # relative floor
             for i in range(K):
                 num = psi[:, i] * s_phase                             # (N,)
-                den = float(np.sum(psi[:, i] * s2))
-                if den > 1e-9:
-                    weights[:, i] = (num @ f_target) / den
+                den = float(dens[i]) + eps
+                weights[:, i] = (num @ f_target) / den
         elif solver == "ridge":
             Psi = self.basis(s_phase)                                 # (N, K)
             gram = Psi.T @ Psi + reg * np.eye(K)

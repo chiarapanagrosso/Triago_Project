@@ -41,13 +41,17 @@ class OfflineExtractorNode(Node):
         # scripts/tune_prodmp_params.py / config/prodmp_params.yaml.
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 30.0))
         self.declare_parameter('alpha_s', default_params.get('alpha_s', 3.0))
-        self.declare_parameter('solver', default_params.get('solver', 'lwr'))  # regression solver (lwr recommended)
+        self.declare_parameter('solver', default_params.get('solver', 'ridge'))  # 'ridge' (better mean) or 'lwr'
         self.declare_parameter('dt', default_params.get('dt', 0.01))
-        # With the well-conditioned RBF widths in prodmp_core + the 'lwr' solver,
-        # num_basis can be 30+ without the ringing/checkerboard covariance that the
-        # old spacing-based widths + global 'ridge' produced (see config comments).
-        self.declare_parameter('num_basis', default_params.get('num_basis', 30))
+        # With the well-conditioned RBF widths in prodmp_core and covariance
+        # shrinkage (below), num_basis can be 40+ without ringing or a rank-deficient
+        # Sigma_w. More basis => finer temporal detail / better mean reproduction.
+        self.declare_parameter('num_basis', default_params.get('num_basis', 40))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
+        # Weight-covariance regularisation (M demos << K weights => raw sample cov is
+        # singular). Ledoit-Wolf-style shrinkage toward a scaled identity.
+        self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.1)))
+        self.declare_parameter('cov_floor', float(default_params.get('cov_floor', 1e-8)))
         # Arm to train ('left'/'right'/'head') and folder holding recorded demos.
         # Left and right arms are recorded and trained SEPARATELY.
         self.declare_parameter('arm', default_params.get('arm', 'left'))
@@ -66,6 +70,8 @@ class OfflineExtractorNode(Node):
         self.dt_val = self.get_parameter('dt').get_parameter_value().double_value
         self.NUM_BASIS = self.get_parameter('num_basis').get_parameter_value().integer_value
         self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
+        self.cov_shrinkage = self.get_parameter('cov_shrinkage').get_parameter_value().double_value
+        self.cov_floor = self.get_parameter('cov_floor').get_parameter_value().double_value
         self.arm = self.get_parameter('arm').get_parameter_value().string_value
         self.demo_dir = self.get_parameter('demo_dir').get_parameter_value().string_value
         self.n_jobs = self.get_parameter('n_jobs').get_parameter_value().integer_value
@@ -78,7 +84,9 @@ class OfflineExtractorNode(Node):
             self.get_logger().info(f"Created data directory: {self.data_dir}")
 
         # Instantiate the Extractor Class
-        self.extractor = ProDMPExtractor(alpha_z=self.alpha_val, alpha_s=self.alpha_s_val, dt=self.dt_val, solver=self.solver)
+        self.extractor = ProDMPExtractor(alpha_z=self.alpha_val, alpha_s=self.alpha_s_val, dt=self.dt_val,
+                                         solver=self.solver, cov_shrinkage=self.cov_shrinkage,
+                                         cov_floor=self.cov_floor)
         self.get_logger().info(f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, alpha_s={self.alpha_s_val}, solver={self.solver}")    
 
     def execute_extraction_pipeline(self):
