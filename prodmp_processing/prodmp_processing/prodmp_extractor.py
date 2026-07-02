@@ -134,8 +134,8 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
     return padded_dataset, padded_taus
 
 class ProDMPExtractor:
-    def __init__(self, alpha_z: float = 30.0, alpha_s: float = 3.0, dt: float = 0.01,
-                 solver: str = 'ridge', cov_shrinkage: float = 0.1,
+    def __init__(self, alpha_z: float = 30.0, alpha_s: float = 2.5, dt: float = 0.01,
+                 solver: str = 'lwr', cov_shrinkage: float = 0.1,
                  cov_floor: float = 1e-8):
         """
         Initializes the Extractor with DMP dynamic parameters.
@@ -144,13 +144,13 @@ class ProDMPExtractor:
             alpha_z (float): Spring constant for the canonical dynamical system.
             alpha_s (float): Phase decay constant.
             dt (float): Nominal control timestep.
-            solver (str): Regression solver for the forcing weights, 'ridge' or 'lwr'.
-                Default 'ridge' (regularised least squares on the full basis). With
-                the well-conditioned RBF widths in prodmp_core, ridge no longer rings,
-                and because it fits all kernels JOINTLY it reproduces the start of the
-                motion markedly better than 'lwr' (which fits each kernel only from its
-                local samples and starves the first, high-phase kernels near t=0 -
-                the cause of the poor early-phase mean trajectory).
+            solver (str): Regression solver for the forcing weights, 'lwr' or 'ridge'.
+                Default 'lwr' (locally weighted regression, as in the reference ProDMP
+                papers): each kernel weight is fit independently. Its only weakness is a
+                poor fit at the very start of the motion IF the phase decays too fast
+                (high alpha_s starves the early, high-phase kernels of samples); this is
+                solved by using alpha_s ~= 2.0-2.5 (see alpha_s), after which LWR matches
+                the joint 'ridge' fit. 'ridge' remains available as an alternative.
             cov_shrinkage (float): Ledoit-Wolf-style shrinkage rho in [0, 1] applied to
                 the weight covariance Sigma_w. Because there are far fewer demonstrations
                 (M) than weights per axis (K), the raw sample covariance has rank <= M-1

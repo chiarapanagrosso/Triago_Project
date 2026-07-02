@@ -40,8 +40,8 @@ class OfflineExtractorNode(Node):
         # Defaults below match the cross-validated selection in
         # scripts/tune_prodmp_params.py / config/prodmp_params.yaml.
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 30.0))
-        self.declare_parameter('alpha_s', default_params.get('alpha_s', 3.0))
-        self.declare_parameter('solver', default_params.get('solver', 'ridge'))  # 'ridge' (better mean) or 'lwr'
+        self.declare_parameter('alpha_s', default_params.get('alpha_s', 2.5))
+        self.declare_parameter('solver', default_params.get('solver', 'lwr'))  # 'lwr' (paper) or 'ridge'
         self.declare_parameter('dt', default_params.get('dt', 0.01))
         # With the well-conditioned RBF widths in prodmp_core and covariance
         # shrinkage (below), num_basis can be 40+ without ringing or a rank-deficient
