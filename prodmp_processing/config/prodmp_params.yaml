@@ -52,6 +52,11 @@ prodmp_reference_generator:
     # you need a shorter/longer settle for a specific reason.
     settle_time: -1.0
     s_floor: 1.0e-4
+    # --- Live RViz visualisation (topic /rviz/prodmp_reference_<arm>) ---
+    publish_rviz: true        # publish the MarkerArray (planned path, tube, target, trail)
+    rviz_rate_hz: 20.0        # MarkerArray publish rate (independent of the control rate)
+    rviz_tube_samples: 30     # number of translucent spheres drawn along the uncertainty tube
+    rviz_sigma_scale: 2.0     # tube radius in standard deviations (2.0 ~= 95% band)
 
 prodmp_data_recorder:
   ros__parameters:

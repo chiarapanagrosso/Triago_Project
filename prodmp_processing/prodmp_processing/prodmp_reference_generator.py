@@ -27,9 +27,12 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 
+from geometry_msgs.msg import Point
+from std_msgs.msg import ColorRGBA
 from triago_qp_msgs.msg import QpState, QpTarget
-from visualization_msgs.msg import Marker
+from visualization_msgs.msg import Marker, MarkerArray
 
 try:
     from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
@@ -70,6 +73,21 @@ class ProDMPReferenceGenerator(Node):
         target_topic = f"/qp/target_state/{self.arm}"
         self.target_pub = self.create_publisher(QpTarget, target_topic, 10)
         self.marker_pub = self.create_publisher(Marker, f"/rviz/prodmp_target_marker_{self.arm}", 1)
+
+        # Rich RViz visualisation (planned path, +/-2 sigma tube, start/goal, live
+        # target, travelled path) published as a latched MarkerArray so a late
+        # RViz still receives the static parts.
+        latched = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.rviz_pub = self.create_publisher(
+            MarkerArray, f"/rviz/prodmp_reference_{self.arm}", latched)
+        self._static_markers = []      # planned path, tube, start, goal (built at init)
+        self._travelled = []           # geometry_msgs/Point history of the live target
+        self._marker_tick = 0
+        # Per-arm colour so left/right are distinguishable in one RViz view.
+        self._rgb = {'left': (0.10, 0.55, 1.0),
+                     'right': (1.0, 0.45, 0.10)}.get(self.arm, (0.4, 0.9, 0.3))
+
         self.sub_ee = self.create_subscription(QpState, '/qp_debug/ee_real', self.ee_callback, 10)
 
         self.timer = self.create_timer(self.dt_val, self.timer_callback)
@@ -119,6 +137,11 @@ class ProDMPReferenceGenerator(Node):
         # regardless of alpha_s/tau, instead of relying on a fixed guess.
         self.declare_parameter('settle_time', float(default_params.get('settle_time', -1.0)))
         self.declare_parameter('s_floor', float(default_params.get('s_floor', 1e-4)))
+        # RViz visualisation controls.
+        self.declare_parameter('publish_rviz', True)
+        self.declare_parameter('rviz_rate_hz', 20.0)      # marker-array publish rate
+        self.declare_parameter('rviz_tube_samples', 30)   # spheres drawn along the tube
+        self.declare_parameter('rviz_sigma_scale', 2.0)   # tube radius in sigmas (2 -> ~95%)
 
         gp = self.get_parameter
         self.data_dir = gp('data_dir').get_parameter_value().string_value
@@ -134,6 +157,10 @@ class ProDMPReferenceGenerator(Node):
         self.temporal_scaling_with_gamma = gp('temporal_scaling_with_gamma').get_parameter_value().bool_value
         self.settle_time_param = gp('settle_time').get_parameter_value().double_value
         self.s_floor = gp('s_floor').get_parameter_value().double_value
+        self.publish_rviz = gp('publish_rviz').get_parameter_value().bool_value
+        self.rviz_rate_hz = gp('rviz_rate_hz').get_parameter_value().double_value
+        self.rviz_tube_samples = gp('rviz_tube_samples').get_parameter_value().integer_value
+        self.rviz_sigma_scale = gp('rviz_sigma_scale').get_parameter_value().double_value
         self.beta_z = self.alpha_z / 4.0
 
         if self.arm not in ('left', 'right', 'head'):
@@ -145,12 +172,14 @@ class ProDMPReferenceGenerator(Node):
             raise FileNotFoundError(f"Missing ProDMP weights file: {file_path}")
         data = np.load(file_path)
         self.mu_w = data['mu_w']
+        self.sigma_w = data['sigma_w'] if 'sigma_w' in data.files else None
         self.tau_avg = float(data['tau_avg'])     # use the trained duration directly
         self.y0_nom = data['y0_nom']
         self.g_nom = data['g_nom']
         self.get_logger().info(
             f"Loaded ProDMP model from {file_path}: tau_avg={self.tau_avg:.2f}s, "
-            f"start={np.round(self.y0_nom, 3)}, goal={np.round(self.g_nom, 3)}")
+            f"start={np.round(self.y0_nom, 3)}, goal={np.round(self.g_nom, 3)}"
+            f"{'' if self.sigma_w is not None else ' (no sigma_w -> no uncertainty tube)'}")
 
     # --------------------------------------------------------------- runtime ---
     def ee_callback(self, msg: QpState):
@@ -183,6 +212,9 @@ class ProDMPReferenceGenerator(Node):
         self.current_vel = np.zeros(3)
         self.t = 0.0
         self.initialized = True
+        if self.publish_rviz:
+            self._build_static_markers()
+            self._travelled = []
         self.get_logger().info(
             f"EE captured for arm '{self.arm}'. gamma={self.gamma:.3f}, goal={np.round(self.current_goal, 3)}, "
             f"tau={self.tau:.2f}s, settle_time={self.settle_time:.2f}s. Starting ProDMP execution.")
@@ -209,6 +241,14 @@ class ProDMPReferenceGenerator(Node):
 
         self.publish_target()
         self.publish_marker()
+        if self.publish_rviz:
+            self._travelled.append(Point(x=float(self.current_pos[0]),
+                                         y=float(self.current_pos[1]),
+                                         z=float(self.current_pos[2])))
+            period = max(1, int(round((1.0 / max(self.rviz_rate_hz, 1e-3)) / self.dt_val)))
+            self._marker_tick += 1
+            if self._marker_tick % period == 0:
+                self.publish_reference_markers()
 
     def publish_target(self):
         msg = QpTarget()
@@ -248,6 +288,101 @@ class ProDMPReferenceGenerator(Node):
         marker.color.g = 0.5
         marker.color.b = 1.0
         self.marker_pub.publish(marker)
+
+    # ------------------------------------------------------- RViz reference ---
+    def _marker(self, marker_id: int, mtype: int, scale, rgba) -> Marker:
+        """Create a Marker in the base frame with common fields filled in."""
+        m = Marker()
+        m.header.frame_id = "base_footprint"
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.ns = f"prodmp_{self.arm}"
+        m.id = int(marker_id)
+        m.type = mtype
+        m.action = Marker.ADD
+        m.pose.orientation.w = 1.0
+        sx, sy, sz = (scale, scale, scale) if np.isscalar(scale) else scale
+        m.scale.x, m.scale.y, m.scale.z = float(sx), float(sy), float(sz)
+        m.color = ColorRGBA(r=float(rgba[0]), g=float(rgba[1]),
+                            b=float(rgba[2]), a=float(rgba[3]))
+        return m
+
+    def _build_static_markers(self):
+        """Precompute planned mean path, +/-2 sigma tube and start/goal markers.
+
+        Built once when the motion is anchored to the measured start pose. The
+        planned path is the generalised mean rollout (applies gamma, R); the tube
+        radius uses the learned nominal covariance (rotation-invariant trace),
+        scaled by gamma to reflect the spatial generalisation.
+        """
+        self._static_markers = []
+        r, g, b = self._rgb
+        n_steps = int((self.tau + self.settle_time) / self.dt_val) + 1
+
+        # Generalised mean trajectory (correct shape via rotation + scaling).
+        _, pos_plan, _ = self.core.rollout(
+            self.mu_w, self.tau, self.start_pos, self.current_goal,
+            y0_d=self.y0_nom, g_d=self.g_nom, n_steps=n_steps)
+
+        # Planned path as a thin line strip (downsampled for RViz).
+        line = self._marker(0, Marker.LINE_STRIP, (0.006, 0.0, 0.0), (r, g, b, 0.9))
+        step = max(1, len(pos_plan) // 200)
+        line.points = [Point(x=float(p[0]), y=float(p[1]), z=float(p[2]))
+                       for p in pos_plan[::step]]
+        self._static_markers.append(line)
+
+        # Start (hollow-ish) and goal markers.
+        start = self._marker(1, Marker.SPHERE, 0.04, (1.0, 1.0, 1.0, 0.9))
+        start.pose.position = Point(x=float(self.start_pos[0]),
+                                    y=float(self.start_pos[1]),
+                                    z=float(self.start_pos[2]))
+        goal = self._marker(2, Marker.SPHERE, 0.06, (0.1, 0.9, 0.2, 0.95))
+        goal.pose.position = Point(x=float(self.current_goal[0]),
+                                   y=float(self.current_goal[1]),
+                                   z=float(self.current_goal[2]))
+        self._static_markers += [start, goal]
+
+        # +/-k sigma uncertainty tube: translucent spheres whose diameter tracks
+        # the learned position std along the motion.
+        if self.sigma_w is not None:
+            try:
+                _, _, sigma_t = self.core.trajectory_distribution(
+                    self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
+                    self.tau, n_steps=n_steps)
+                rms = np.sqrt(np.clip(np.einsum('nii->n', sigma_t) / 3.0, 0.0, None))
+                radius = self.rviz_sigma_scale * self.gamma * rms   # 2-sigma radius (m)
+                k = max(2, int(self.rviz_tube_samples))
+                idxs = np.linspace(0, len(pos_plan) - 1, k).astype(int)
+                for j, i in enumerate(idxs):
+                    d = float(max(2.0 * radius[i], 0.01))           # diameter, min for visibility
+                    sph = self._marker(10 + j, Marker.SPHERE, d, (r, g, b, 0.15))
+                    sph.pose.position = Point(x=float(pos_plan[i][0]),
+                                              y=float(pos_plan[i][1]),
+                                              z=float(pos_plan[i][2]))
+                    self._static_markers.append(sph)
+            except Exception as exc:                                # pragma: no cover
+                self.get_logger().warn(f"Could not build uncertainty tube: {exc}")
+
+    def publish_reference_markers(self):
+        """Publish the full MarkerArray: static parts + live target + travelled path."""
+        arr = MarkerArray()
+        now = self.get_clock().now().to_msg()
+        for m in self._static_markers:
+            m.header.stamp = now
+            arr.markers.append(m)
+
+        r, g, b = self._rgb
+        live = self._marker(3, Marker.SPHERE, 0.05, (r, g, b, 1.0))
+        live.pose.position = Point(x=float(self.current_pos[0]),
+                                   y=float(self.current_pos[1]),
+                                   z=float(self.current_pos[2]))
+        arr.markers.append(live)
+
+        if len(self._travelled) >= 2:
+            trail = self._marker(4, Marker.LINE_STRIP, (0.012, 0.0, 0.0), (1.0, 0.1, 0.6, 1.0))
+            trail.points = list(self._travelled)
+            arr.markers.append(trail)
+
+        self.rviz_pub.publish(arr)
 
 
 def main(args=None):
