@@ -134,7 +134,7 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
     return padded_dataset, padded_taus
 
 class ProDMPExtractor:
-    def __init__(self, alpha_z: float = 25.0, alpha_s: float = 4.0, dt: float = 0.01, solver: str = 'ridge'):
+    def __init__(self, alpha_z: float = 30.0, alpha_s: float = 3.0, dt: float = 0.01, solver: str = 'ridge'):
         """
         Initializes the Extractor with DMP dynamic parameters.
         

@@ -46,6 +46,27 @@ from typing import Optional, Tuple
 import numpy as np
 
 
+def required_settle_time(alpha_s: float, tau: float, s_floor: float = 1e-4) -> float:
+    """Extra time (beyond tau) needed so the canonical phase decays below ``s_floor``.
+
+    s(t) = exp(-(alpha_s/tau) * t)  =>  s(tau + T) = exp(-alpha_s) * exp(-(alpha_s/tau) * T)
+    Solve for the smallest T >= 0 such that s(tau + T) <= s_floor:
+        T = tau/alpha_s * ln( exp(-alpha_s) / s_floor )   (clamped to >= 0)
+
+    At t = tau the phase is exp(-alpha_s), not exactly 0 (e.g. ~0.018 for alpha_s=4),
+    so the forcing term - and therefore the position/velocity covariance driven by
+    the uncertain forcing weights - has not fully vanished yet. Because the basis
+    includes the explicit phase multiplier (Psi(s) = psi(s)*s/sum(psi)), waiting
+    until s <= s_floor drives the forcing-term variance below (s_floor)^2 relative
+    to its value at t=tau, which is what actually guarantees a tight goal-side
+    pinch of the covariance tube (see ProDMP.basis / Eq. 8). This is the principled
+    replacement for a hand-picked, dataset-independent "settle_time" constant.
+    """
+    if alpha_s <= 0.0 or s_floor <= 0.0 or s_floor >= np.exp(-alpha_s):
+        return 0.0
+    return max(0.0, (tau / alpha_s) * np.log(np.exp(-alpha_s) / s_floor))
+
+
 def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
     """Minimal-angle rotation matrix that rotates unit vector ``n_d`` onto ``n``.
 
