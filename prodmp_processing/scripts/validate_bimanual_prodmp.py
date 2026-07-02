@@ -100,15 +100,12 @@ class ProDMPConfig:
     # Re-run tune_prodmp_params.py if the demonstrated task/duration changes a lot.
     alpha_z: float = 30.0          # transformation-system stiffness
     alpha_s: float = 3.0           # phase decay rate (also sets RBF center spread)
-    num_basis: int = 12            # RBF count. With alpha_s~3-4 the RBF centers are close
-                                    # together, so the basis Gram matrix Psi^T Psi becomes
-                                    # ill-conditioned once num_basis grows much past ~15-20
-                                    # (adjacent kernels become near-collinear). An
-                                    # ill-conditioned ridge fit produces large, alternating-
-                                    # sign weights ("checkerboard" Sigma_w, ringing in mu_f)
-                                    # that do NOT improve reproduction - they make it worse.
-                                    # Prefer fewer, well-separated basis functions over more.
-    overlap: float = 0.8           # basis_width
+    num_basis: int = 30            # RBF count. With the well-conditioned widths in
+                                    # prodmp_core (h_inv = K^1.5/(c*alpha_s*basis_width))
+                                    # and the 'lwr' solver, 30+ basis functions no longer
+                                    # cause the ringing / checkerboard Sigma_w that the old
+                                    # spacing-based widths + global 'ridge' produced.
+    overlap: float = 1.0           # basis_width
     dt: float = 0.01               # nominal control timestep
     settle: float = -1.0           # extra seconds integrated past tau so the goal converges.
                                     # -1 (default) = auto-compute from alpha_s/tau/s_floor via
@@ -118,7 +115,7 @@ class ProDMPConfig:
                                     # rollout. A fixed hand-picked settle does NOT generalise
                                     # across datasets with different tau/alpha_s.
     s_floor: float = 1e-4          # target canonical-phase floor for the auto-settle formula
-    solver: str = "ridge"          # regression solver used by the extractor
+    solver: str = "lwr"            # regression solver used by the extractor
     mc_samples: int = 200          # Monte-Carlo samples for covariance propagation
     n_jobs: int = 1                # parallel workers for DBA/DTW (needs joblib; -1 = all cores)
     dtw_window: int = 0            # Sakoe-Chiba band in samples (0 = unconstrained)
@@ -824,11 +821,10 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=os.path.join(_THIS_DIR, "..", "data"),
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
-    parser.add_argument("--num-basis", type=int, default=12,
-                        help="Number of RBF basis functions. More is not always better: with "
-                             "alpha_s~3-4 the centers are close together, so too many basis "
-                             "functions makes the ridge fit ill-conditioned (ringing / "
-                             "checkerboard Sigma_w, worse reproduction). See tune_prodmp_params.py.")
+    parser.add_argument("--num-basis", type=int, default=30,
+                        help="Number of RBF basis functions. With the well-conditioned "
+                             "widths in prodmp_core and the 'lwr' solver, 30+ is fine "
+                             "(no ringing). See tune_prodmp_params.py.")
     parser.add_argument("--alpha-z", type=float, default=30.0,
                         help="Transformation-system stiffness. See tune_prodmp_params.py for "
                              "cross-validated tuning of this alongside alpha-s/num-basis/basis-width.")
@@ -837,7 +833,7 @@ def main(argv: List[str] | None = None) -> int:
                              "but needs more settle for the goal to converge; --settle -1 (default) "
                              "auto-computes the needed settle time so this trade-off is handled "
                              "automatically. See tune_prodmp_params.py for cross-validated tuning.")
-    parser.add_argument("--basis-width", type=float, default=0.8,
+    parser.add_argument("--basis-width", type=float, default=1.0,
                         help="RBF overlap factor (kernel width scaling).")
     parser.add_argument("--settle", type=float, default=-1.0,
                         help="Seconds integrated past tau so the attractor converges to the goal. "

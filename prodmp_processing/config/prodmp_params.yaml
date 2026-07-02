@@ -1,24 +1,20 @@
 shared_prodmp_params: &shared_params
-  # alpha_z/alpha_s/num_basis/basis_width below were selected by
-  # scripts/tune_prodmp_params.py: a cross-validated grid search over multiple
-  # independent demonstration datasets, confirmed to generalise on separate
-  # HOLDOUT datasets never used during the search (see that script's docstring).
-  # Re-run it if the demonstrated task/typical duration changes significantly.
+  # alpha_z/alpha_s/num_basis/basis_width below are sensible defaults for the
+  # rotation-based ProDMP (Cai & Liu). Re-run scripts/tune_prodmp_params.py if the
+  # demonstrated task / typical duration changes significantly.
   alpha_z: 30.0
   alpha_s: 3.0   # phase decay: lower improves shape fidelity (mu_t vs barycenter) but needs
                  # more settle time for the goal-side covariance to pinch; the reference
                  # generator's settle_time below (and required_settle_time() in
                  # prodmp_core.py) account for this - do not lower alpha_s without also
                  # increasing settle_time.
-  # With alpha_s~3-4 the RBF centers sit close together, so the ridge-regression basis
-  # Gram matrix becomes ill-conditioned once num_basis grows much past ~15-20
-  # (adjacent kernels near-collinear). That produces large, alternating-sign weights
-  # that fit noise rather than the demonstrated shape - visible as ringing in the
-  # reconstructed forcing term and a checkerboard weight covariance, and it makes
-  # reproduction of the DBA barycenter WORSE, not better. Prefer fewer, well-
-  # separated basis functions (see scripts/tune_prodmp_params.py).
-  num_basis: 12
-  basis_width: 0.8
+  # With the well-conditioned RBF widths in prodmp_core (h_inv = K^1.5/(c*alpha_s*
+  # basis_width)) and the 'lwr' solver, the basis is no longer ill-conditioned, so
+  # num_basis can be 30+ without the forcing-term ringing / checkerboard weight
+  # covariance that the old spacing-based widths + global 'ridge' produced. Larger
+  # basis_width => wider, more overlapping kernels.
+  num_basis: 30
+  basis_width: 1.0
   dt: 0.01
   data_dir: "/home/user/exchange/ros2_ws/src/prodmp_processing/data"
   output_filename: "prodmp_extracted_data"
@@ -26,7 +22,7 @@ shared_prodmp_params: &shared_params
 prodmp_offline_extractor:
   ros__parameters:
     <<: *shared_params
-    solver: "ridge"
+    solver: "lwr"   # locally weighted regression (paper-consistent, well-behaved)
     num_mc_samples: 100
     # Arm to train and folder with its recorded demonstrations. Left and right
     # arms are recorded and trained SEPARATELY. The trained model is saved as
