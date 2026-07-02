@@ -17,7 +17,7 @@ ROS2 real-time CBF/CLF QP controller.
 import os
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.interpolate import CubicSpline, UnivariateSpline
+from scipy.interpolate import CubicSpline, UnivariateSpline, PchipInterpolator
 from scipy.signal import savgol_filter, butter, filtfilt
 from typing import List, Tuple, Dict
 
@@ -134,15 +134,20 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
     return padded_dataset, padded_taus
 
 class ProDMPExtractor:
-    def __init__(self, alpha_z: float = 30.0, alpha_s: float = 3.0, dt: float = 0.01, solver: str = 'ridge'):
+    def __init__(self, alpha_z: float = 30.0, alpha_s: float = 3.0, dt: float = 0.01, solver: str = 'lwr'):
         """
         Initializes the Extractor with DMP dynamic parameters.
-        
+
         Args:
             alpha_z (float): Spring constant for the canonical dynamical system.
             alpha_s (float): Phase decay constant.
             dt (float): Nominal control timestep.
-            solver (str): The regression solver to use ('lwr' or 'ridge').
+            solver (str): The regression solver to use ('lwr' or 'ridge'). Default
+                'lwr' (locally weighted regression, paper-consistent): each kernel
+                weight is fit independently, so the fit stays well-behaved even with
+                many basis functions. Combined with the well-conditioned RBF widths
+                in prodmp_core, this removes the forcing-term ringing that global
+                'ridge' produced on the (near-collinear) exponential basis.
         """
         self.alpha_z = alpha_z
         self.beta_z = alpha_z / 4.0  # Critical damping condition
@@ -563,20 +568,35 @@ def generate_human_like_dataset(num_demos=6, start_pt=np.array([0., 0., 0.]), go
         tau_list.append(tau_k)
         num_steps = int(tau_k / dt)
         t = np.linspace(0, tau_k, num_steps)
-        
-        # Emulate human spatial variability (hesitations/sub-goals)
-        num_viapoints = np.random.randint(2, 5) 
-        s_viapoints = np.sort(np.random.uniform(0.2, 0.8, num_viapoints))
+
+        # Emulate human spatial variability (hesitations/sub-goals). Enforce a
+        # minimum gap between via-point phases: two nearly-coincident knots make
+        # an interpolating spline oscillate/overshoot violently.
+        num_viapoints = np.random.randint(2, 5)
+        s_viapoints = None
+        for _try in range(200):
+            cand = np.sort(np.random.uniform(0.2, 0.8, num_viapoints))
+            if num_viapoints < 2 or np.all(np.diff(cand) >= 0.1):
+                s_viapoints = cand
+                break
+        if s_viapoints is None:
+            s_viapoints = np.linspace(0.2, 0.8, num_viapoints)
         s_knots = np.concatenate(([0.0], s_viapoints, [1.0]))
-        
+
         p_knots = np.zeros((len(s_knots), 3))
         p_knots[0] = noisy_start_pt
         p_knots[-1] = noisy_goal_pt
-        
+
         for i, s in enumerate(s_viapoints):
             p_knots[i+1] = noisy_start_pt + s * direction + np.random.normal(0, 0.015) * ortho_1 + np.random.normal(0, 0.015) * ortho_2
-            
-        p_smooth = CubicSpline(s_knots, p_knots, bc_type='clamped')(t / tau_k)
+
+        # Shape-preserving PCHIP interpolation (per axis): unlike a natural/clamped
+        # cubic spline it NEVER overshoots the knot range, so a demonstration can
+        # never explode into a huge self-intersecting loop when via-points cluster.
+        u = t / tau_k
+        p_smooth = np.zeros((num_steps, 3))
+        for d in range(3):
+            p_smooth[:, d] = PchipInterpolator(s_knots, p_knots[:, d])(u)
         noise = np.random.normal(0.0, 0.001, size=(num_steps, 3))
         trajectories.append((t, p_smooth + noise))
         

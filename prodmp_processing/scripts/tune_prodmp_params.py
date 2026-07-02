@@ -95,7 +95,7 @@ ARMS: Tuple[str, str] = ("left", "right")
 # Default baseline candidate = the current defaults in validate_bimanual_prodmp.py
 # (selected by a previous run of this script; kept here so future re-tuning always
 # compares against the CURRENT best, not an outdated one).
-BASELINE = dict(alpha_z=30.0, alpha_s=3.0, num_basis=12, overlap=0.8)
+BASELINE = dict(alpha_z=30.0, alpha_s=3.0, num_basis=30, overlap=1.0)
 
 
 @dataclass(frozen=True)
@@ -161,7 +161,7 @@ def score_stage_a(cand: Candidate, prepared: PreparedArm, dt: float,
     Uses a SHORT rollout (no settle window) - no goal-reaching term here, that is
     added in stage B for the surviving top-K candidates only.
     """
-    ext = ProDMPExtractor(alpha_z=cand.alpha_z, alpha_s=cand.alpha_s, dt=dt, solver="ridge")
+    ext = ProDMPExtractor(alpha_z=cand.alpha_z, alpha_s=cand.alpha_s, dt=dt, solver="lwr")
     mu_w, s_phase, f_avg, t_nom = ext.extract_mean_weight_dba(
         prepared.barycenter, prepared.tau_avg, cand.num_basis, cand.overlap
     )
@@ -214,17 +214,17 @@ def build_grid(quick: bool, full: bool) -> List[Candidate]:
     if quick:
         alpha_z_vals = [25.0]
         alpha_s_vals = [3.5, 4.0, 4.5]
-        num_basis_vals = [10, 15]
+        num_basis_vals = [20, 30]
         overlap_vals = [1.0]
     elif full:
         alpha_z_vals = [15.0, 20.0, 25.0, 30.0, 40.0]
         alpha_s_vals = [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0]
-        num_basis_vals = [6, 8, 10, 12, 15, 18, 20, 25]
+        num_basis_vals = [10, 15, 20, 25, 30, 40, 50]
         overlap_vals = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0]
     else:
         alpha_z_vals = [20.0, 25.0, 30.0]
         alpha_s_vals = [3.0, 3.5, 4.0, 4.5, 5.0]
-        num_basis_vals = [8, 10, 12, 15, 18]
+        num_basis_vals = [15, 20, 25, 30, 40]
         overlap_vals = [0.8, 1.0, 1.2, 1.5]
 
     return [Candidate(az, as_, nb, ov) for az, as_, nb, ov in

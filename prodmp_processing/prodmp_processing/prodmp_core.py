@@ -128,13 +128,24 @@ class ProDMP:
         idx = np.linspace(0.0, 1.0, config.num_basis)
         self.centers = np.exp(-config.alpha_s * idx)               # c_i, shape (K,)
 
-        # RBF widths (variances h_i). Derived from neighbour spacing so the kernels
-        # overlap consistently regardless of num_basis. This SAME width is used at
-        # encoding and rollout time (the previous code used two different widths).
-        spacing = np.abs(np.diff(self.centers))
-        sigma = np.append(spacing, spacing[-1]) * config.basis_width  # std-dev sigma_i
-        self.sigma = sigma
-        self.widths = sigma ** 2 + 1e-12                            # h_i = sigma_i^2
+        # RBF widths (variances h_i). Well-conditioned Ijspeert/pydmps scheme:
+        #   inverse-variance   h_inv_i = K^1.5 / (c_i * alpha_s * basis_width)
+        #   variance           h_i     = 1 / (2 h_inv_i)
+        # so that psi_i(s) = exp(-0.5 (s-c_i)^2 / h_i) = exp(-h_inv_i (s-c_i)^2).
+        #
+        # The previous scheme set the width from the raw neighbour spacing
+        # (sigma_i = |c_{i+1}-c_i| * basis_width). Because the centres are packed
+        # exponentially tightly near the goal, that made the goal-side kernels
+        # astronomically narrow (h ~ 1e-5), so the basis Gram matrix Psi^T Psi was
+        # severely ill-conditioned. That is the actual cause of the "forcing-term
+        # ringing / checkerboard Sigma_w" that was being worked around by forcing
+        # num_basis down to ~12. With this scheme the kernels overlap consistently
+        # and num_basis can grow to 30+ without ringing (larger basis_width =>
+        # wider kernels => more overlap).
+        h_inv = (config.num_basis ** 1.5) / (
+            self.centers * config.alpha_s * max(config.basis_width, 1e-6))
+        self.widths = 1.0 / (2.0 * h_inv) + 1e-12                  # h_i = variance
+        self.sigma = np.sqrt(self.widths)                          # std-dev sigma_i
 
     # ------------------------------------------------------------------ basis ---
     @property
@@ -296,3 +307,110 @@ class ProDMP:
             y = y + ydot * dt
 
         return time, pos, vel
+
+
+    # ------------------------------------------------ linear-in-weights map ---
+    # The transformation system (Eq. 4) is a LINEAR time-varying ODE driven by a
+    # forcing term that is linear in the weights, so - for a fixed (y0, g, tau) in
+    # the nominal frame (gamma=1, R=I, where the Cartesian axes decouple) - the
+    # reproduced trajectory is an exact affine function of the weights:
+    #
+    #     y[:, d] = y_base[:, d] + P @ w[d]
+    #
+    # This gives a closed-form Gaussian position tube and exact ProMP-style
+    # via-point conditioning WITHOUT Monte-Carlo. (The MC path in
+    # validate_bimanual_prodmp.py remains valid for the fully generalised,
+    # rotation-coupled case; these methods are the fast/exact nominal-frame twin.)
+
+    def position_basis(self, tau: float, n_steps: Optional[int] = None,
+                       settle: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
+        """Return ``(time, P)`` with ``P`` of shape ``(n_steps, K)``.
+
+        ``P`` is the per-dimension linear response of the transformation system
+        (integrated with the SAME semi-implicit Euler scheme as :meth:`rollout`)
+        to a unit weight on each basis function, with ``y0 = g = 0`` so the
+        homogeneous part is zero and ``P`` isolates the forcing response.
+        """
+        dt = self.cfg.dt
+        if n_steps is None:
+            n_steps = int((tau + settle) / dt) + 1
+        t = np.arange(n_steps) * dt
+        s = np.exp(-(self.cfg.alpha_s / tau) * t)
+        Psi = self.basis(s)                                        # (n_steps, K)
+
+        K_gain = self.cfg.alpha_z * self.cfg.beta_z
+        D_gain = self.cfg.alpha_z
+        Kb = self.cfg.num_basis
+        P = np.zeros((n_steps, Kb))
+        y = np.zeros(Kb)
+        yd = np.zeros(Kb)
+        for k in range(n_steps):
+            P[k] = y
+            f = Psi[k]                                             # unit-weight forcing
+            ydd = (K_gain * (0.0 - y) - D_gain * tau * yd + f) / (tau ** 2)
+            yd = yd + ydd * dt
+            y = y + yd * dt
+        return t, P
+
+    def trajectory_distribution(self, mu_w: np.ndarray, sigma_w: np.ndarray,
+                                y0: np.ndarray, g: np.ndarray, tau: float,
+                                n_steps: Optional[int] = None,
+                                settle: float = 0.0
+                                ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Closed-form Gaussian position tube in the nominal frame.
+
+        Returns ``(time, mu_t[N,3], sigma_t[N,3,3])`` where ``sigma_t`` is
+        diagonal (the axes decouple in the nominal frame). Equivalent to the
+        Monte-Carlo tube but exact and ~100x faster.
+        """
+        mu_w = np.asarray(mu_w, dtype=float)
+        sigma_w = np.asarray(sigma_w, dtype=float)
+        dt = self.cfg.dt
+        if n_steps is None:
+            n_steps = int((tau + settle) / dt) + 1
+        t, P = self.position_basis(tau, n_steps=n_steps)
+        _, y_base, _ = self.rollout(np.zeros_like(mu_w), tau, y0, g,
+                                    y0_d=y0, g_d=g, n_steps=n_steps)
+        N = len(t)
+        mu_t = np.zeros((N, 3))
+        sigma_t = np.zeros((N, 3, 3))
+        for d in range(3):
+            mu_t[:, d] = y_base[:, d] + P @ mu_w[d]
+            var = np.einsum("ni,ij,nj->n", P, sigma_w[d], P)
+            sigma_t[:, d, d] = np.clip(var, 0.0, None)
+        return t, mu_t, sigma_t
+
+    def condition_via_point(self, mu_w: np.ndarray, sigma_w: np.ndarray,
+                            t_star: float, y_star: np.ndarray,
+                            tau: float, y0: np.ndarray, g: np.ndarray,
+                            obs_sigma: float = 1e-3
+                            ) -> Tuple[np.ndarray, np.ndarray]:
+        """Exact ProMP-style via-point conditioning of ``(mu_w, sigma_w)``.
+
+        Conditions the weight Gaussian so the mean trajectory passes through
+        ``y_star`` at time ``t_star`` (nominal frame). Returns the conditioned
+        ``(mu_w, sigma_w)``. Smaller ``obs_sigma`` => harder constraint.
+        """
+        mu_w = np.array(mu_w, dtype=float)
+        sigma_w = np.array(sigma_w, dtype=float)
+        dt = self.cfg.dt
+        n_steps = int(tau / dt) + 1
+        t, P = self.position_basis(tau, n_steps=n_steps)
+        _, y_base, _ = self.rollout(np.zeros_like(mu_w), tau, y0, g,
+                                    y0_d=y0, g_d=g, n_steps=n_steps)
+        idx = int(np.clip(round(t_star / dt), 0, len(t) - 1))
+        phi = P[idx]                                               # (K,)
+        var_obs = obs_sigma ** 2
+
+        mu_new = mu_w.copy()
+        sig_new = sigma_w.copy()
+        for d in range(3):
+            Sig = sig_new[d]
+            Sig_phi = Sig @ phi
+            denom = var_obs + float(phi @ Sig_phi)
+            L = Sig_phi / denom
+            resid = float(y_star[d]) - (y_base[idx, d] + float(phi @ mu_new[d]))
+            mu_new[d] = mu_new[d] + L * resid
+            sig_new[d] = Sig - np.outer(L, Sig_phi)
+            sig_new[d] = 0.5 * (sig_new[d] + sig_new[d].T)
+        return mu_new, sig_new

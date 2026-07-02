@@ -41,13 +41,13 @@ class OfflineExtractorNode(Node):
         # scripts/tune_prodmp_params.py / config/prodmp_params.yaml.
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 30.0))
         self.declare_parameter('alpha_s', default_params.get('alpha_s', 3.0))
-        self.declare_parameter('solver', default_params.get('solver', 'ridge'))  # New parameter for regression solver
+        self.declare_parameter('solver', default_params.get('solver', 'lwr'))  # regression solver (lwr recommended)
         self.declare_parameter('dt', default_params.get('dt', 0.01))
-        # See config/prodmp_params.yaml for why 12 (not 30+) is the recommended default:
-        # with alpha_s~3-4 more basis functions make the ridge fit ill-conditioned and
-        # DEGRADE reproduction (ringing forcing term / checkerboard weight covariance).
-        self.declare_parameter('num_basis', default_params.get('num_basis', 12))
-        self.declare_parameter('basis_width', default_params.get('basis_width', 0.8))
+        # With the well-conditioned RBF widths in prodmp_core + the 'lwr' solver,
+        # num_basis can be 30+ without the ringing/checkerboard covariance that the
+        # old spacing-based widths + global 'ridge' produced (see config comments).
+        self.declare_parameter('num_basis', default_params.get('num_basis', 30))
+        self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
         # Arm to train ('left'/'right'/'head') and folder holding recorded demos.
         # Left and right arms are recorded and trained SEPARATELY.
         self.declare_parameter('arm', default_params.get('arm', 'left'))
