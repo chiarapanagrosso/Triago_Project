@@ -42,6 +42,48 @@
                                   -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                                   -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
 
+    # --- Teleop workspace limiting (Requirement 2) ---------------------------
+    # Keeps the integrated teleop reference inside each arm's reachable region
+    # (shoulder-centred spherical shell INTERSECT axis-aligned box). Disabled by
+    # default so behaviour is unchanged until explicitly enabled.
+    #
+    # !! ESTIMATES for the TIAGo dual-arm !! These values are safe starting
+    # points derived from the nominal dual-arm geometry and MUST be calibrated
+    # before trusting them on hardware:
+    #   * shoulder_xyz: one-off TF lookup of arm_left_1_link / arm_right_1_link
+    #     relative to base_footprint (same arm_left_/arm_right_ link prefixes the
+    #     CBF constructor uses) gives the exact shell centres.
+    #   * box_min/box_max and reach_max_m: run
+    #     haption_interface/scripts/haption_workspace_mapper.py, which records the
+    #     reachable point cloud and prints the X/Y/Z limits (-> box_min/box_max)
+    #     and the traced outer sphere (-> reach_max_m).
+    workspace.enabled: false
+    # MUST equal the QpTarget publication frame (visualization.frame_id);
+    # validated at startup.
+    workspace.frame: base_footprint
+    # Shoulder (arm_*_1_link) centres -- ESTIMATED; calibrate via TF lookup.
+    workspace.left.shoulder_xyz: [0.05, 0.20, 1.10]
+    workspace.right.shoulder_xyz: [0.05, -0.20, 1.10]
+    # Reachable spherical shell per arm (m). reach_max kept below the ~0.87 m
+    # full extension to avoid the near-singular shell; reach_min keeps the
+    # end-effector off the torso.
+    workspace.left.reach_min_m: 0.20
+    workspace.left.reach_max_m: 0.80
+    workspace.right.reach_min_m: 0.20
+    workspace.right.reach_max_m: 0.80
+    # Generous trimming box per arm (front/side half-space, floor and overhead
+    # margins), expressed in workspace.frame.
+    workspace.left.box_min: [-0.10, -0.10, 0.40]
+    workspace.left.box_max: [0.85, 0.85, 1.70]
+    workspace.right.box_min: [-0.10, -0.85, 0.40]
+    workspace.right.box_max: [0.85, 0.10, 1.70]
+    # Rising-edge boundary-hit event emission.
+    workspace.event.enabled: true
+    workspace.event.topic: teleop/workspace_boundary_event
+    workspace.event.min_interval_s: 0.30               # debounce (s) per arm
+    workspace.event.enter_speed_threshold_mps: 0.005   # min outward speed for a hit
+    workspace.event.hysteresis_m: 0.01                 # exit margin (m) to re-arm
+
     # Haption strategy settings.  These are included here so the simulation
     # profile does not need robot.yaml as a second TargetManager parameter
     # file.  They also apply when `strategy:=joypad` is selected, harmlessly.
