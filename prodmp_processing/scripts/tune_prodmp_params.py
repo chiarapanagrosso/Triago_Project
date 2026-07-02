@@ -95,7 +95,7 @@ ARMS: Tuple[str, str] = ("left", "right")
 # Default baseline candidate = the current defaults in validate_bimanual_prodmp.py
 # (selected by a previous run of this script; kept here so future re-tuning always
 # compares against the CURRENT best, not an outdated one).
-BASELINE = dict(alpha_z=30.0, alpha_s=2.5, num_basis=40, overlap=1.0)
+BASELINE = dict(alpha_z=20.0, alpha_s=2.0, num_basis=15, overlap=0.8)
 
 
 @dataclass(frozen=True)
