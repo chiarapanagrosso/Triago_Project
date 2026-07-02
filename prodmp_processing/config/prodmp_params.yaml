@@ -9,12 +9,21 @@ shared_prodmp_params: &shared_params
                  # prodmp_core.py) account for this - do not lower alpha_s without also
                  # increasing settle_time.
   # With the well-conditioned RBF widths in prodmp_core (h_inv = K^1.5/(c*alpha_s*
-  # basis_width)) and the 'lwr' solver, the basis is no longer ill-conditioned, so
-  # num_basis can be 30+ without the forcing-term ringing / checkerboard weight
-  # covariance that the old spacing-based widths + global 'ridge' produced. Larger
-  # basis_width => wider, more overlapping kernels.
-  num_basis: 30
+  # basis_width)) and covariance shrinkage (below), num_basis can be 40+ without the
+  # forcing-term ringing or a rank-deficient weight covariance. More basis functions
+  # give finer temporal detail and a better mean-trajectory fit (the reference ProDMP
+  # papers use many hundreds+); the covariance is kept well-conditioned by shrinkage,
+  # NOT by starving the basis. Larger basis_width => wider, more overlapping kernels.
+  num_basis: 40
   basis_width: 1.0
+  # Weight-covariance regularisation. There are far fewer demonstrations (M) than
+  # weights per axis (K=num_basis), so the raw sample covariance Sigma_w has rank
+  # <= M-1 and is singular. Ledoit-Wolf-style shrinkage toward a scaled identity makes
+  # it full-rank / well-conditioned and damps the ill-determined goal-side kernels
+  # (whose weights blow up because the phase multiplier s -> 0 near the goal), which
+  # is what otherwise makes the +/-2 sigma tube balloon in the late/settle phase.
+  cov_shrinkage: 0.1        # rho in [0,1]; higher = smoother/rounder tube
+  cov_floor: 1.0e-8         # absolute diagonal loading (numerical PD)
   dt: 0.01
   data_dir: "/home/user/exchange/ros2_ws/src/prodmp_processing/data"
   output_filename: "prodmp_extracted_data"
@@ -22,7 +31,8 @@ shared_prodmp_params: &shared_params
 prodmp_offline_extractor:
   ros__parameters:
     <<: *shared_params
-    solver: "lwr"   # locally weighted regression (paper-consistent, well-behaved)
+    solver: "ridge"   # regularised joint least-squares: best mean-trajectory fit
+                      # (notably at the start); 'lwr' also available.
     num_mc_samples: 100
     # Arm to train and folder with its recorded demonstrations. Left and right
     # arms are recorded and trained SEPARATELY. The trained model is saved as

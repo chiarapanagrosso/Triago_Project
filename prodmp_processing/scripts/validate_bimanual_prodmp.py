@@ -100,11 +100,10 @@ class ProDMPConfig:
     # Re-run tune_prodmp_params.py if the demonstrated task/duration changes a lot.
     alpha_z: float = 30.0          # transformation-system stiffness
     alpha_s: float = 3.0           # phase decay rate (also sets RBF center spread)
-    num_basis: int = 30            # RBF count. With the well-conditioned widths in
-                                    # prodmp_core (h_inv = K^1.5/(c*alpha_s*basis_width))
-                                    # and the 'lwr' solver, 30+ basis functions no longer
-                                    # cause the ringing / checkerboard Sigma_w that the old
-                                    # spacing-based widths + global 'ridge' produced.
+    num_basis: int = 40            # RBF count. With the well-conditioned widths in
+                                    # prodmp_core and covariance shrinkage below, 40+ is
+                                    # safe (no ringing, full-rank Sigma_w) and improves
+                                    # the mean-trajectory fit.
     overlap: float = 1.0           # basis_width
     dt: float = 0.01               # nominal control timestep
     settle: float = -1.0           # extra seconds integrated past tau so the goal converges.
@@ -115,7 +114,11 @@ class ProDMPConfig:
                                     # rollout. A fixed hand-picked settle does NOT generalise
                                     # across datasets with different tau/alpha_s.
     s_floor: float = 1e-4          # target canonical-phase floor for the auto-settle formula
-    solver: str = "lwr"            # regression solver used by the extractor
+    solver: str = "ridge"          # regression solver used by the extractor ('ridge' or 'lwr')
+    cov_shrinkage: float = 0.1     # Ledoit-Wolf shrinkage of Sigma_w (rho in [0,1]); regularises
+                                    # the rank-deficient (M<<K) sample covariance and damps the
+                                    # goal-side kernel variance that balloons the late-phase tube.
+    cov_floor: float = 1e-8        # absolute diagonal loading of Sigma_w (numerical PD)
     mc_samples: int = 200          # Monte-Carlo samples for covariance propagation
     n_jobs: int = 1                # parallel workers for DBA/DTW (needs joblib; -1 = all cores)
     dtw_window: int = 0            # Sakoe-Chiba band in samples (0 = unconstrained)
@@ -375,7 +378,8 @@ def train_arm(
     dataset: List[Tuple[np.ndarray, np.ndarray]] = [(d["time"], d[arm]) for d in demos]
 
     extractor = ProDMPExtractor(
-        alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt, solver=cfg.solver
+        alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt, solver=cfg.solver,
+        cov_shrinkage=cfg.cov_shrinkage, cov_floor=cfg.cov_floor,
     )
 
     cleaned = extractor.preprocess_dataset(dataset)
@@ -821,10 +825,10 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=os.path.join(_THIS_DIR, "..", "data"),
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
-    parser.add_argument("--num-basis", type=int, default=30,
+    parser.add_argument("--num-basis", type=int, default=40,
                         help="Number of RBF basis functions. With the well-conditioned "
-                             "widths in prodmp_core and the 'lwr' solver, 30+ is fine "
-                             "(no ringing). See tune_prodmp_params.py.")
+                             "widths in prodmp_core and covariance shrinkage, 40+ is fine "
+                             "(no ringing, full-rank Sigma_w). See tune_prodmp_params.py.")
     parser.add_argument("--alpha-z", type=float, default=30.0,
                         help="Transformation-system stiffness. See tune_prodmp_params.py for "
                              "cross-validated tuning of this alongside alpha-s/num-basis/basis-width.")

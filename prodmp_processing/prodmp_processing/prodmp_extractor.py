@@ -134,7 +134,9 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
     return padded_dataset, padded_taus
 
 class ProDMPExtractor:
-    def __init__(self, alpha_z: float = 30.0, alpha_s: float = 3.0, dt: float = 0.01, solver: str = 'lwr'):
+    def __init__(self, alpha_z: float = 30.0, alpha_s: float = 3.0, dt: float = 0.01,
+                 solver: str = 'ridge', cov_shrinkage: float = 0.1,
+                 cov_floor: float = 1e-8):
         """
         Initializes the Extractor with DMP dynamic parameters.
 
@@ -142,18 +144,30 @@ class ProDMPExtractor:
             alpha_z (float): Spring constant for the canonical dynamical system.
             alpha_s (float): Phase decay constant.
             dt (float): Nominal control timestep.
-            solver (str): The regression solver to use ('lwr' or 'ridge'). Default
-                'lwr' (locally weighted regression, paper-consistent): each kernel
-                weight is fit independently, so the fit stays well-behaved even with
-                many basis functions. Combined with the well-conditioned RBF widths
-                in prodmp_core, this removes the forcing-term ringing that global
-                'ridge' produced on the (near-collinear) exponential basis.
+            solver (str): Regression solver for the forcing weights, 'ridge' or 'lwr'.
+                Default 'ridge' (regularised least squares on the full basis). With
+                the well-conditioned RBF widths in prodmp_core, ridge no longer rings,
+                and because it fits all kernels JOINTLY it reproduces the start of the
+                motion markedly better than 'lwr' (which fits each kernel only from its
+                local samples and starves the first, high-phase kernels near t=0 -
+                the cause of the poor early-phase mean trajectory).
+            cov_shrinkage (float): Ledoit-Wolf-style shrinkage rho in [0, 1] applied to
+                the weight covariance Sigma_w. Because there are far fewer demonstrations
+                (M) than weights per axis (K), the raw sample covariance has rank <= M-1
+                and is singular/ill-conditioned. Shrinking it toward a scaled-identity
+                target makes it full-rank and well-conditioned, and damps the inflated,
+                noisy variance of the goal-side kernels (whose weights are ill-determined
+                because the phase multiplier s -> 0 there). This is the covariance
+                regularisation used in the reference ProDMP papers.
+            cov_floor (float): Absolute diagonal loading added to Sigma_w (numerical PD).
         """
         self.alpha_z = alpha_z
         self.beta_z = alpha_z / 4.0  # Critical damping condition
         self.alpha_s = alpha_s
         self.dt = dt
         self.solver = solver
+        self.cov_shrinkage = float(np.clip(cov_shrinkage, 0.0, 1.0))
+        self.cov_floor = float(cov_floor)
         # Forcing-term shaping. With the phase-multiplier basis (paper Eq. 8) the
         # forcing naturally vanishes as s -> 0, so the previous cosine 'taper' hack
         # is no longer required. Set to 'taper' only for legacy behaviour.
@@ -494,13 +508,25 @@ class ProDMPExtractor:
             w_m = core.fit_weights(f_canonical, s_m, solver=self.solver)
             all_raw_weights[i] = w_m
 
-        # Compute Covariance Sigma_w mathematically linked to the DBA mean
+        # Compute Covariance Sigma_w mathematically linked to the DBA mean.
+        # With M demonstrations and K weights per axis (M << K), the raw sample
+        # covariance below has rank <= M-1 and is singular/ill-conditioned, and the
+        # goal-side kernels (whose weights are ill-determined because the phase
+        # multiplier s -> 0 there) get an inflated, noisy variance that makes the
+        # Cartesian tube balloon in the late phase / settle region. We therefore
+        # regularise it (paper convention): Ledoit-Wolf-style shrinkage toward a
+        # scaled-identity target, plus a small diagonal floor. This yields a
+        # full-rank, well-conditioned Sigma_w and a smooth, bounded tube.
         sigma_w = np.zeros((D, num_basis, num_basis))
+        rho = self.cov_shrinkage
         for d in range(D):
             # Centering deviation relative to the geometric DBA mean (mu_w)
-            deviation = all_raw_weights[:, d, :] - mu_w[d] # Shape: (M, num_basis)
-            sigma_w[d] = np.dot(deviation.T, deviation) / (M - 1)
-            
+            deviation = all_raw_weights[:, d, :] - mu_w[d]   # Shape: (M, num_basis)
+            S = np.dot(deviation.T, deviation) / max(M - 1, 1)
+            S = 0.5 * (S + S.T)                              # symmetrise
+            target = (np.trace(S) / num_basis) * np.eye(num_basis)
+            sigma_w[d] = (1.0 - rho) * S + rho * target + self.cov_floor * np.eye(num_basis)
+
         return sigma_w, all_raw_weights
 
 # --- IO SECTION IN PRODMP_EXTRACTOR ---
