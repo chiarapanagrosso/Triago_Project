@@ -7,37 +7,46 @@ ROS 2 node that records end-effector demonstrations for ONE arm at a time and
 writes them to CSV files, ready to train the ProDMP (prodmp_extractor).
 
 Per the project requirement, the left and right arms are recorded SEPARATELY:
-run one instance with ``arm:=left`` and another (or later) with ``arm:=right``.
-Each recording ("take") is written to its own timestamped CSV file so you can
-collect the >= 5 demonstrations per arm needed for training.
+run one instance with ``arm:=right`` (default).  Each recording ("take") is
+written to its own timestamped CSV file so you can collect the >= 5
+demonstrations per arm needed for training.
 
 CSV format (one row per control tick), directly loadable by the extractor:
     time, pos_x, pos_y, pos_z, quat_x, quat_y, quat_z, quat_w, vel_x, vel_y, vel_z
 where ``time`` is seconds relative to the start of that take.
 
-Control:
-  * Service ~/start_recording (std_srvs/Trigger): opens a new CSV take.
-  * Service ~/stop_recording  (std_srvs/Trigger): closes the current take.
-  * Optional parameter ``auto_stop_duration`` (> 0): automatically stops a take
-    after that many seconds (useful for fixed-length demonstrations).
+Automatic recording — NO second terminal / service calls needed:
+  * Starts recording automatically when QpTarget messages begin flowing on the
+    arm's target topic (i.e. the target manager is active and the user is
+    teleoperating).
+  * Stops recording automatically when the user presses the gripper button on
+    the haption (``virtuose/buttons``), which fires the approach/grasp sequence
+    via the GraspModuleManager. That final EE pose becomes the DMP goal.
+  * After stopping, the node is ready for the next take (another start will be
+    triggered on the next QpTarget after the grasp completes and teleoperation
+    resumes).
+
+Manual fallback (still works):
+  * Service ~/start_recording (std_srvs/Trigger)
+  * Service ~/stop_recording  (std_srvs/Trigger)
 
 Example:
-    ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right \
+    ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right \\
         -p output_dir:=/path/to/demos
-    ros2 service call /data_recorder/start_recording std_srvs/srv/Trigger
-    # ... perform the demonstration via teleoperation ...
-    ros2 service call /data_recorder/stop_recording std_srvs/srv/Trigger
+    # That's it — just start teleoperating.
 """
 
 import csv
 import os
 from datetime import datetime
 
+import numpy as np
 import rclpy
 from rclpy.node import Node
+from std_msgs.msg import Int8MultiArray
 from std_srvs.srv import Trigger
 
-from triago_qp_msgs.msg import QpState
+from triago_qp_msgs.msg import QpState, QpTarget
 
 
 class DataRecorderNode(Node):
@@ -45,15 +54,25 @@ class DataRecorderNode(Node):
         super().__init__('data_recorder')
 
         # ---- Parameters ----
-        self.arm = self.declare_parameter('arm', 'left').get_parameter_value().string_value
+        self.arm = self.declare_parameter('arm', 'right').get_parameter_value().string_value
         self.output_dir = self.declare_parameter(
             'output_dir', '/tmp/prodmp_demos').get_parameter_value().string_value
         self.state_topic = self.declare_parameter(
             'state_topic', '/qp_debug/ee_real').get_parameter_value().string_value
+        self.target_topic = self.declare_parameter(
+            'target_topic', '').get_parameter_value().string_value
+        self.buttons_topic = self.declare_parameter(
+            'buttons_topic', 'virtuose/buttons').get_parameter_value().string_value
+        self.gripper_button = self.declare_parameter(
+            'gripper_button', 1).get_parameter_value().integer_value
         self.auto_stop_duration = self.declare_parameter(
             'auto_stop_duration', 0.0).get_parameter_value().double_value
-        self.start_immediately = self.declare_parameter(
-            'start_immediately', False).get_parameter_value().bool_value
+        # Minimum recording duration (s) to discard accidental micro-takes.
+        self.min_duration = self.declare_parameter(
+            'min_duration', 1.0).get_parameter_value().double_value
+
+        if not self.target_topic:
+            self.target_topic = f'/qp/target_state/{self.arm}'
 
         if self.arm not in ('left', 'right', 'head'):
             self.get_logger().warn(f"Unexpected arm '{self.arm}'; expected left/right/head.")
@@ -69,18 +88,49 @@ class DataRecorderNode(Node):
         self._row_count = 0
         self._start_time = None        # rclpy.time.Time at take start
         self._current_path = None
+        self._previous_buttons = []
 
         # ---- Interfaces ----
         self.sub = self.create_subscription(QpState, self.state_topic, self.state_callback, 50)
+        # Auto-start trigger: first QpTarget message on the arm's target topic.
+        self.sub_target = self.create_subscription(
+            QpTarget, self.target_topic, self.target_callback, 10)
+        # Auto-stop trigger: haption gripper button (fires approach sequence).
+        self.sub_buttons = self.create_subscription(
+            Int8MultiArray, self.buttons_topic, self.buttons_callback, 10)
+        # Manual fallback services.
         self.start_srv = self.create_service(Trigger, '~/start_recording', self.handle_start)
         self.stop_srv = self.create_service(Trigger, '~/stop_recording', self.handle_stop)
 
         self.get_logger().info(
-            f"Data recorder ready for arm '{self.arm}'. Listening on '{self.state_topic}', "
-            f"writing to '{self.output_dir}'. Call ~/start_recording to begin.")
+            f"Data recorder ready for arm '{self.arm}'. Auto-start on first "
+            f"QpTarget on '{self.target_topic}'; auto-stop on gripper button "
+            f"(button {self.gripper_button}) on '{self.buttons_topic}'. "
+            f"Output: '{self.output_dir}'.")
 
-        if self.start_immediately:
+    # ----------------------------------------------------------- triggers ---
+    def target_callback(self, msg: QpTarget):
+        """Auto-start: begin a new take when QpTarget flows (teleop active)."""
+        if not self._recording:
             self._open_take()
+
+    def buttons_callback(self, msg: Int8MultiArray):
+        """Auto-stop: gripper button press fires the approach -> stop recording."""
+        buttons = list(msg.data)
+        if not self._previous_buttons:
+            self._previous_buttons = buttons
+            return
+        # Detect rising edge on the gripper button.
+        if (self.gripper_button < len(buttons) and
+                self.gripper_button < len(self._previous_buttons)):
+            was_pressed = self._previous_buttons[self.gripper_button]
+            is_pressed = buttons[self.gripper_button]
+            if is_pressed and not was_pressed:
+                if self._recording:
+                    self.get_logger().info(
+                        "Gripper button pressed -> approach triggered, stopping recording.")
+                    self._close_take()
+        self._previous_buttons = buttons
 
     # ----------------------------------------------------------- recording ---
     def _open_take(self) -> str:
@@ -109,6 +159,17 @@ class DataRecorderNode(Node):
         self._recording = False
         self._csv_file = None
         self._csv_writer = None
+        # Discard very short takes (accidental button presses).
+        if rows > 0 and self._start_time is not None:
+            duration = (self.get_clock().now() - self._start_time).nanoseconds * 1e-9
+            if duration < self.min_duration:
+                self.get_logger().warn(
+                    f"Discarding short take ({duration:.1f}s < {self.min_duration}s): {path}")
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                return 0
         self.get_logger().info(f"Recording stopped. Saved {rows} samples to {path}")
         return rows
 
