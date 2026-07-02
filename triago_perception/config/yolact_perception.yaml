@@ -1,0 +1,145 @@
+###############################################################################
+# YOLACT Perception Node Configuration
+#
+# Inspired by: "Target-Referred DMPs for Learning Bimanual Tasks from
+# Shared-Autonomy Telemanipulation" (Amadio et al., Humanoids 2022)
+# Section C: Vision System for Object Detection and Localization
+###############################################################################
+
+yolact_perception_node:
+  ros__parameters:
+
+    # =========================================================================
+    # DETECTOR BACKEND SELECTION
+    # =========================================================================
+    # Which detector to use for object segmentation:
+    #   'auto'   -> YOLACT if model_path is set, otherwise color fallback
+    #   'yoloe'  -> Zero-shot text-promptable detection (NO training needed!)
+    #   'yolact' -> Custom-trained YOLACT ONNX model (needs model_path)
+    #   'color'  -> Simple HSV color segmentation (no model, dev/testing only)
+    #
+    # To try the zero-shot path, set this to 'yoloe' and list your objects
+    # under 'yoloe_prompts' below.
+    detector_backend: 'yoloe'
+
+    # =========================================================================
+    # YOLOE ZERO-SHOT CONFIGURATION  (used when detector_backend == 'yoloe')
+    # =========================================================================
+    # The YOLOE model file. Downloaded automatically on first run by ultralytics.
+    # Options (smaller = faster, larger = more accurate):
+    #   'yoloe-11s-seg.pt'  (small, fastest - good for onboard CPU)
+    #   'yoloe-11m-seg.pt'  (medium)
+    #   'yoloe-11l-seg.pt'  (large, most accurate - needs GPU)
+    yoloe_model: 'yoloe-11s-seg.pt'
+
+    # The list of object types you expect on the table, in plain English.
+    # Add as many as you want - EACH ENTRY becomes a detectable object class.
+    # Be specific and descriptive for best zero-shot results.
+    yoloe_prompts:
+      - 'cardboard box'
+      - 'plastic envelope'
+      - 'valve'
+      # - 'bottle'
+      # - 'mug'
+      # - 'screwdriver'
+
+    # Confidence threshold for YOLOE detections (0.0 - 1.0).
+    # YOLOE usually works better with a lower threshold than YOLACT.
+    yoloe_confidence_threshold: 0.25
+
+    # =========================================================================
+    # YOLACT MODEL CONFIGURATION  (used when detector_backend == 'yolact')
+    # =========================================================================
+    # Path to the YOLACT ONNX model file.
+    # If empty or file not found, the node falls back to color segmentation.
+    # Train with ~100 labeled images per object class (as recommended in paper).
+    model_path: ''
+
+    # Use GPU (CUDA) for inference if available. Set to false for CPU-only
+    # machines (e.g., Intel NUC without discrete GPU).
+    use_gpu: true
+
+    # Minimum confidence score for a YOLACT detection to be accepted (0.0 - 1.0).
+    confidence_threshold: 0.5
+
+    # Non-Maximum Suppression IoU threshold. Overlapping detections with
+    # mask IoU above this value are suppressed.
+    nms_threshold: 0.5
+
+    # =========================================================================
+    # OBJECT CLASSES  (used by YOLACT / color backends)
+    # =========================================================================
+    # NOTE: For the 'yoloe' backend, the class names come from 'yoloe_prompts'
+    # above - this 'class_names' list is ignored in that mode.
+    class_names:
+      - 'target_object'
+      - 'obstacle'
+
+    # Which classes are considered "targets" (for ProDMP attractor pose).
+    # Objects not in this list are treated as obstacles for CBF avoidance.
+    #
+    # IMPORTANT for YOLOE: entries here must match the exact strings used in
+    # 'yoloe_prompts'. For example, to make the box the manipulation target:
+    #   target_class_names: ['cardboard box']
+    # Any detected object NOT listed here is treated as an obstacle.
+    target_class_names:
+      - 'cardboard box'
+
+    # =========================================================================
+    # ROS TOPIC CONFIGURATION
+    # =========================================================================
+    # RGB image topic from the head-mounted camera
+    rgb_topic: '/camera_head_camera_rgbd/rgb/image_raw'
+
+    # Depth image topic (aligned to RGB)
+    depth_topic: '/camera_head_camera_rgbd/depth/image_raw'
+
+    # Camera intrinsics topic (used to back-project pixels to 3D)
+    camera_info_topic: '/camera_head_camera_rgbd/depth/camera_info'
+
+    # =========================================================================
+    # FRAME CONFIGURATION
+    # =========================================================================
+    # Frame in which all 3D results are expressed (bounding boxes, poses).
+    # Must match the frame expected by downstream nodes (CBF, QP controller).
+    target_frame: 'base_footprint'
+
+    # Camera optical frame for TF lookups
+    camera_optical_frame: 'camera_head_camera_rgbd_depth_optical_frame'
+
+    # =========================================================================
+    # PROCESSING PARAMETERS
+    # =========================================================================
+    # Processing rate in Hz. Controls how often the full detection pipeline runs.
+    # Recommended: 5-10 Hz for onboard (balances CPU load vs responsiveness).
+    # The paper uses a vision node running at 1 Hz, but our pipeline is lighter.
+    processing_rate: 5.0
+
+    # Minimum number of 3D points required to consider a detection valid.
+    min_cluster_points: 50
+
+    # RANSAC plane segmentation distance threshold (meters).
+    # Used to isolate upper face of objects (as described in paper Section C.2).
+    plane_seg_threshold: 0.01
+
+    # Number of RANSAC iterations for upper face isolation.
+    ransac_iterations: 100
+
+    # Enable upper face isolation via plane segmentation.
+    # When true, follows the paper's approach of isolating the top face
+    # to filter camera noise. Disable for thin/flat objects.
+    use_upper_face_isolation: true
+
+    # =========================================================================
+    # TRACKING / MEMORY PARAMETERS
+    # =========================================================================
+    # Maximum frames an object can go undetected before being removed.
+    # At 5Hz processing_rate, 10 frames = 2 seconds of persistence.
+    max_unseen_frames: 10
+
+    # Distance threshold (meters) for matching new detections to tracked objects.
+    matching_distance_threshold: 0.15
+
+    # Dimension hysteresis: when true, bounding box dimensions can only grow
+    # (never shrink). This prevents flickering from partial occlusion.
+    dimension_hysteresis: true
