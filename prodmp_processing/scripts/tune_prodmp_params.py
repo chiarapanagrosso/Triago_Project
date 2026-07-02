@@ -95,7 +95,7 @@ ARMS: Tuple[str, str] = ("left", "right")
 # Default baseline candidate = the current defaults in validate_bimanual_prodmp.py
 # (selected by a previous run of this script; kept here so future re-tuning always
 # compares against the CURRENT best, not an outdated one).
-BASELINE = dict(alpha_z=30.0, alpha_s=3.0, num_basis=40, overlap=1.0)
+BASELINE = dict(alpha_z=30.0, alpha_s=2.5, num_basis=40, overlap=1.0)
 
 
 @dataclass(frozen=True)
@@ -145,7 +145,7 @@ def prepare_arm(demos: list, taus: List[float], arm: str, dt: float) -> Prepared
     dataset = [(d["time"], d[arm]) for d in demos]
     # alpha_z/alpha_s are irrelevant to preprocess_dataset/run_dba (pure geometry),
     # so any fixed values work here; the reference extractor is a throwaway.
-    ref = ProDMPExtractor(alpha_z=25.0, alpha_s=4.0, dt=dt, solver="ridge")
+    ref = ProDMPExtractor(alpha_z=25.0, alpha_s=2.5, dt=dt, solver="lwr")
     cleaned = ref.preprocess_dataset(dataset)
     barycenter, tau_avg = ref.run_dba(cleaned, taus, max_iter=20, epsilon=1e-5)
     return PreparedArm(cleaned=cleaned, taus=taus, barycenter=barycenter, tau_avg=float(tau_avg))
@@ -213,17 +213,17 @@ def combine_score(stage_a: Dict[str, float], stage_b: Dict[str, float]) -> float
 def build_grid(quick: bool, full: bool) -> List[Candidate]:
     if quick:
         alpha_z_vals = [25.0]
-        alpha_s_vals = [3.5, 4.0, 4.5]
-        num_basis_vals = [20, 30]
+        alpha_s_vals = [2.0, 2.5, 3.0]
+        num_basis_vals = [20, 40]
         overlap_vals = [1.0]
     elif full:
         alpha_z_vals = [15.0, 20.0, 25.0, 30.0, 40.0]
-        alpha_s_vals = [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0]
+        alpha_s_vals = [1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
         num_basis_vals = [10, 15, 20, 25, 30, 40, 50]
         overlap_vals = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0]
     else:
         alpha_z_vals = [20.0, 25.0, 30.0]
-        alpha_s_vals = [3.0, 3.5, 4.0, 4.5, 5.0]
+        alpha_s_vals = [2.0, 2.5, 3.0, 3.5]
         num_basis_vals = [15, 20, 25, 30, 40]
         overlap_vals = [0.8, 1.0, 1.2, 1.5]
 

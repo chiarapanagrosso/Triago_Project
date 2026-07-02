@@ -99,7 +99,9 @@ class ProDMPConfig:
     # prior hand-picked defaults, on BOTH the left and right arm independently).
     # Re-run tune_prodmp_params.py if the demonstrated task/duration changes a lot.
     alpha_z: float = 30.0          # transformation-system stiffness
-    alpha_s: float = 3.0           # phase decay rate (also sets RBF center spread)
+    alpha_s: float = 2.5           # phase decay rate. Sets s(tau)=exp(-alpha_s); the key knob
+                                    # for 'lwr' (2.0-2.5 spreads samples so the early kernels are
+                                    # well-supported -> good start-of-motion fit).
     num_basis: int = 40            # RBF count. With the well-conditioned widths in
                                     # prodmp_core and covariance shrinkage below, 40+ is
                                     # safe (no ringing, full-rank Sigma_w) and improves
@@ -114,7 +116,7 @@ class ProDMPConfig:
                                     # rollout. A fixed hand-picked settle does NOT generalise
                                     # across datasets with different tau/alpha_s.
     s_floor: float = 1e-4          # target canonical-phase floor for the auto-settle formula
-    solver: str = "ridge"          # regression solver used by the extractor ('ridge' or 'lwr')
+    solver: str = "lwr"            # regression solver used by the extractor ('lwr' paper, or 'ridge')
     cov_shrinkage: float = 0.1     # Ledoit-Wolf shrinkage of Sigma_w (rho in [0,1]); regularises
                                     # the rank-deficient (M<<K) sample covariance and damps the
                                     # goal-side kernel variance that balloons the late-phase tube.
@@ -832,7 +834,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--alpha-z", type=float, default=30.0,
                         help="Transformation-system stiffness. See tune_prodmp_params.py for "
                              "cross-validated tuning of this alongside alpha-s/num-basis/basis-width.")
-    parser.add_argument("--alpha-s", type=float, default=3.0,
+    parser.add_argument("--alpha-s", type=float, default=2.5,
                         help="Phase decay rate. Lower improves shape fidelity (mu_t vs barycenter) "
                              "but needs more settle for the goal to converge; --settle -1 (default) "
                              "auto-computes the needed settle time so this trade-off is handled "
