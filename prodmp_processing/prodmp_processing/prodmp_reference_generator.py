@@ -32,9 +32,9 @@ from triago_qp_msgs.msg import QpState, QpTarget
 from visualization_msgs.msg import Marker
 
 try:
-    from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig
+    from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 except ImportError:  # pragma: no cover - standalone execution fallback
-    from prodmp_core import ProDMP, ProDMPConfig
+    from prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 
 
 class ProDMPReferenceGenerator(Node):
@@ -59,6 +59,8 @@ class ProDMPReferenceGenerator(Node):
         self.gamma = 1.0
         self.R = np.eye(3)
         self.tau = float(self.tau_avg)   # temporal scaling (no spurious doubling)
+        self.settle_time = (self.settle_time_param if self.settle_time_param >= 0.0
+                            else required_settle_time(self.alpha_s, self.tau, self.s_floor))
         self.t = 0.0
 
         # ROS interfaces. Topics depend on the configured arm so a second instance
@@ -95,11 +97,13 @@ class ProDMPReferenceGenerator(Node):
 
         self.declare_parameter('data_dir', default_params.get('data_dir', '/tmp/prodmp_data'))
         self.declare_parameter('output_filename', default_params.get('output_filename', 'prodmp_extracted_data'))
-        self.declare_parameter('alpha_z', float(default_params.get('alpha_z', 25.0)))
-        self.declare_parameter('alpha_s', float(default_params.get('alpha_s', 5.0)))
+        # Defaults below match the cross-validated selection in
+        # scripts/tune_prodmp_params.py / config/prodmp_params.yaml.
+        self.declare_parameter('alpha_z', float(default_params.get('alpha_z', 30.0)))
+        self.declare_parameter('alpha_s', float(default_params.get('alpha_s', 3.0)))
         self.declare_parameter('dt', float(default_params.get('dt', 0.01)))
-        self.declare_parameter('num_basis', int(default_params.get('num_basis', 50)))
-        self.declare_parameter('basis_width', float(default_params.get('basis_width', 1.0)))
+        self.declare_parameter('num_basis', int(default_params.get('num_basis', 12)))
+        self.declare_parameter('basis_width', float(default_params.get('basis_width', 0.8)))
         # Which arm this instance drives and where its reference is published.
         self.declare_parameter('arm', 'left')
         # Target goal for generalisation. Empty -> reproduce the trained nominal goal.
@@ -109,7 +113,12 @@ class ProDMPReferenceGenerator(Node):
         # the trained duration so the nominal task is reproduced exactly.
         self.declare_parameter('temporal_scaling_with_gamma', False)
         # Seconds to keep integrating after tau so the attractor settles on the goal.
-        self.declare_parameter('settle_time', 2.0)
+        # -1 (default) auto-computes the minimum settle needed for the canonical
+        # phase to decay below 's_floor' via prodmp_core.required_settle_time(),
+        # which guarantees the goal-side covariance/forcing has actually vanished
+        # regardless of alpha_s/tau, instead of relying on a fixed guess.
+        self.declare_parameter('settle_time', float(default_params.get('settle_time', -1.0)))
+        self.declare_parameter('s_floor', float(default_params.get('s_floor', 1e-4)))
 
         gp = self.get_parameter
         self.data_dir = gp('data_dir').get_parameter_value().string_value
@@ -123,7 +132,8 @@ class ProDMPReferenceGenerator(Node):
         self.goal_param = np.array(gp('goal').get_parameter_value().double_array_value, dtype=float)
         self.use_nominal_goal = gp('use_nominal_goal').get_parameter_value().bool_value
         self.temporal_scaling_with_gamma = gp('temporal_scaling_with_gamma').get_parameter_value().bool_value
-        self.settle_time = gp('settle_time').get_parameter_value().double_value
+        self.settle_time_param = gp('settle_time').get_parameter_value().double_value
+        self.s_floor = gp('s_floor').get_parameter_value().double_value
         self.beta_z = self.alpha_z / 4.0
 
         if self.arm not in ('left', 'right', 'head'):
@@ -166,13 +176,16 @@ class ProDMPReferenceGenerator(Node):
 
         self.tau = self.gamma * self.tau_avg if self.temporal_scaling_with_gamma else self.tau_avg
 
+        self.settle_time = (self.settle_time_param if self.settle_time_param >= 0.0
+                            else required_settle_time(self.alpha_s, self.tau, self.s_floor))
+
         self.current_pos = np.copy(self.start_pos)
         self.current_vel = np.zeros(3)
         self.t = 0.0
         self.initialized = True
         self.get_logger().info(
-            f"EE captured for arm '{self.arm}'. gamma={self.gamma:.3f}, goal={np.round(self.current_goal, 3)}. "
-            "Starting ProDMP execution.")
+            f"EE captured for arm '{self.arm}'. gamma={self.gamma:.3f}, goal={np.round(self.current_goal, 3)}, "
+            f"tau={self.tau:.2f}s, settle_time={self.settle_time:.2f}s. Starting ProDMP execution.")
 
     def timer_callback(self):
         if not self.initialized:

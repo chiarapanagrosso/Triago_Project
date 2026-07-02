@@ -1,15 +1,24 @@
 shared_prodmp_params: &shared_params
-  alpha_z: 25.0
-  alpha_s: 4.0   # phase decay: balances shape fidelity (mu_t vs barycenter) vs goal convergence
-  # With alpha_s~4 the RBF centers sit close together, so the ridge-regression basis
+  # alpha_z/alpha_s/num_basis/basis_width below were selected by
+  # scripts/tune_prodmp_params.py: a cross-validated grid search over multiple
+  # independent demonstration datasets, confirmed to generalise on separate
+  # HOLDOUT datasets never used during the search (see that script's docstring).
+  # Re-run it if the demonstrated task/typical duration changes significantly.
+  alpha_z: 30.0
+  alpha_s: 3.0   # phase decay: lower improves shape fidelity (mu_t vs barycenter) but needs
+                 # more settle time for the goal-side covariance to pinch; the reference
+                 # generator's settle_time below (and required_settle_time() in
+                 # prodmp_core.py) account for this - do not lower alpha_s without also
+                 # increasing settle_time.
+  # With alpha_s~3-4 the RBF centers sit close together, so the ridge-regression basis
   # Gram matrix becomes ill-conditioned once num_basis grows much past ~15-20
   # (adjacent kernels near-collinear). That produces large, alternating-sign weights
   # that fit noise rather than the demonstrated shape - visible as ringing in the
   # reconstructed forcing term and a checkerboard weight covariance, and it makes
   # reproduction of the DBA barycenter WORSE, not better. Prefer fewer, well-
-  # separated basis functions; ~15 is a good default (see validate_bimanual_prodmp.py).
-  num_basis: 15
-  basis_width: 1.0
+  # separated basis functions (see scripts/tune_prodmp_params.py).
+  num_basis: 12
+  basis_width: 0.8
   dt: 0.01
   data_dir: "/home/user/exchange/ros2_ws/src/prodmp_processing/data"
   output_filename: "prodmp_extracted_data"
@@ -41,7 +50,12 @@ prodmp_reference_generator:
     use_nominal_goal: true
     goal: [0.0, 0.0, 0.0]
     temporal_scaling_with_gamma: false
-    settle_time: 2.0
+    # -1 = auto-compute via prodmp_core.required_settle_time(alpha_s, tau, s_floor),
+    # which GUARANTEES the canonical phase has decayed far enough for the goal-side
+    # covariance to pinch, for ANY alpha_s/tau. Set a fixed positive value only if
+    # you need a shorter/longer settle for a specific reason.
+    settle_time: -1.0
+    s_floor: 1.0e-4
 
 prodmp_data_recorder:
   ros__parameters:

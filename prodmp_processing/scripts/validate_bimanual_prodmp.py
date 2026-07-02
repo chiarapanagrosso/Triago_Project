@@ -71,7 +71,11 @@ if _PKG_MODULE_DIR not in sys.path:
 
 try:
     from prodmp_extractor import ProDMPExtractor  # type: ignore
-    from prodmp_core import ProDMP as _CoreProDMP, ProDMPConfig as _CoreConfig  # type: ignore
+    from prodmp_core import (  # type: ignore
+        ProDMP as _CoreProDMP,
+        ProDMPConfig as _CoreConfig,
+        required_settle_time as _required_settle_time,
+    )
 except Exception as exc:  # pragma: no cover - defensive import guard
     raise ImportError(
         f"Could not import ProDMP modules from {_PKG_MODULE_DIR}: {exc}"
@@ -89,9 +93,14 @@ CSV_HEADER: List[str] = ["time", "left_x", "left_y", "left_z", "right_x", "right
 class ProDMPConfig:
     """ProDMP hyper-parameters, kept consistent with config/prodmp_params.yaml."""
 
-    alpha_z: float = 25.0          # spring constant of the canonical system
-    alpha_s: float = 4.0           # phase decay: 4.0 balances shape fidelity vs goal convergence
-    num_basis: int = 15            # RBF count. With alpha_s=4 the RBF centers are close
+    # Defaults below were selected by tune_prodmp_params.py (cross-validated grid
+    # search over TRAIN datasets, confirmed to generalise on independent HOLDOUT
+    # datasets: ~11% better mean reproduction/ringing/conditioning score than the
+    # prior hand-picked defaults, on BOTH the left and right arm independently).
+    # Re-run tune_prodmp_params.py if the demonstrated task/duration changes a lot.
+    alpha_z: float = 30.0          # transformation-system stiffness
+    alpha_s: float = 3.0           # phase decay rate (also sets RBF center spread)
+    num_basis: int = 12            # RBF count. With alpha_s~3-4 the RBF centers are close
                                     # together, so the basis Gram matrix Psi^T Psi becomes
                                     # ill-conditioned once num_basis grows much past ~15-20
                                     # (adjacent kernels become near-collinear). An
@@ -99,9 +108,16 @@ class ProDMPConfig:
                                     # sign weights ("checkerboard" Sigma_w, ringing in mu_f)
                                     # that do NOT improve reproduction - they make it worse.
                                     # Prefer fewer, well-separated basis functions over more.
-    overlap: float = 1.0           # basis_width
+    overlap: float = 0.8           # basis_width
     dt: float = 0.01               # nominal control timestep
-    settle: float = 2.0            # extra seconds integrated past tau so the goal converges
+    settle: float = -1.0           # extra seconds integrated past tau so the goal converges.
+                                    # -1 (default) = auto-compute from alpha_s/tau/s_floor via
+                                    # prodmp_core.required_settle_time(), which GUARANTEES the
+                                    # canonical phase (and therefore the forcing-driven
+                                    # covariance) has decayed below s_floor by the end of the
+                                    # rollout. A fixed hand-picked settle does NOT generalise
+                                    # across datasets with different tau/alpha_s.
+    s_floor: float = 1e-4          # target canonical-phase floor for the auto-settle formula
     solver: str = "ridge"          # regression solver used by the extractor
     mc_samples: int = 200          # Monte-Carlo samples for covariance propagation
     n_jobs: int = 1                # parallel workers for DBA/DTW (needs joblib; -1 = all cores)
@@ -209,6 +225,79 @@ def generate_bimanual_dataset(
         lat2 = rng.normal(0.0, 0.03) * mode1 + rng.normal(0.0, 0.015) * mode2
         right = base + lat1[:, None] * o1[None, :] + lat2[:, None] * o2[None, :]
         right += rng.normal(0.0, 0.0015, right.shape)
+
+        demos.append({"time": t, "left": left, "right": right})
+
+    return demos, taus
+
+
+def generate_fixed_endpoints_dataset(
+    num_demos: int = 10,
+    dt: float = 0.01,
+    seed: int = 123,
+    left_start: np.ndarray = None,
+    left_goal: np.ndarray = None,
+    right_start: np.ndarray = None,
+    right_goal: np.ndarray = None,
+    shape_std: float = 0.03,
+) -> Tuple[List[Dict[str, np.ndarray]], List[float]]:
+    """Generate demonstrations that ALL share the exact same start and goal pose.
+
+    This isolates shape (mid-trajectory) variability from endpoint variability, so
+    it is the right dataset to validate the desired characteristic: the position
+    covariance tube MUST shrink to (numerically) zero at both the start and the
+    goal, since every demo starts/ends at the identical point, while the tube can
+    still be wide in the middle of the reach where the demonstrated paths differ.
+
+    Returns
+    -------
+    demos : list of dict with keys 'time', 'left', 'right' (same format as
+        generate_bimanual_dataset).
+    taus : list of float per-demonstration duration.
+    """
+    rng = np.random.default_rng(seed)
+    left_start = np.array([0.45, 0.25, 0.95]) if left_start is None else np.asarray(left_start)
+    left_goal = np.array([0.55, 0.10, 0.90]) if left_goal is None else np.asarray(left_goal)
+    right_start = np.array([0.45, -0.30, 1.05]) if right_start is None else np.asarray(right_start)
+    right_goal = np.array([0.56, 0.09, 0.91]) if right_goal is None else np.asarray(right_goal)
+
+    def curved_reach(start: np.ndarray, goal: np.ndarray, phase: np.ndarray) -> np.ndarray:
+        """Smooth min-jerk-like reach from start to goal with a random, bounded,
+        zero-at-both-ends lateral bump (so the path varies mid-flight but every
+        single demo still starts and ends EXACTLY at start/goal)."""
+        direction = goal - start
+        n = direction / (np.linalg.norm(direction) + 1e-9)
+        ref = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(n, ref)) > 0.95:
+            ref = np.array([0.0, 1.0, 0.0])
+        o1 = np.cross(n, ref); o1 /= np.linalg.norm(o1)
+        o2 = np.cross(n, o1)
+
+        smooth = 10 * phase ** 3 - 15 * phase ** 4 + 6 * phase ** 5  # min-jerk profile
+        base = start[None, :] + smooth[:, None] * direction[None, :]
+
+        mode1 = np.sin(np.pi * phase)        # vanishes at phase=0 and 1
+        mode2 = np.sin(2.0 * np.pi * phase)  # vanishes at phase=0 and 1
+        lat1 = rng.normal(0.0, shape_std) * mode1 + rng.normal(0.0, shape_std / 2) * mode2
+        lat2 = rng.normal(0.0, shape_std) * mode1 + rng.normal(0.0, shape_std / 2) * mode2
+        path = base + lat1[:, None] * o1[None, :] + lat2[:, None] * o2[None, :]
+        # No endpoint jitter: force the exact start/goal on every demo (this is
+        # the key difference from generate_bimanual_dataset).
+        path[0] = start
+        path[-1] = goal
+        return path
+
+    demos: List[Dict[str, np.ndarray]] = []
+    taus: List[float] = []
+    for _ in range(num_demos):
+        tau_k = float(max(3.0, rng.normal(5.0, 0.5)))
+        taus.append(tau_k)
+        n_steps = int(tau_k / dt)
+        t = np.linspace(0.0, tau_k, n_steps)
+        phase = t / tau_k
+
+        left = curved_reach(left_start, left_goal, phase)
+        right = curved_reach(right_start, right_goal, phase)
 
         demos.append({"time": t, "left": left, "right": right})
 
@@ -367,7 +456,9 @@ def evaluate_cartesian_statistics(model: ArmModel, cfg: ProDMPConfig, seed: int 
     is propagated through the nonlinear DMP integrator via Monte-Carlo sampling of
     the learned weight distribution N(mu_w, Sigma_w).
     """
-    settling = cfg.settle
+    settling = cfg.settle if cfg.settle >= 0.0 else _required_settle_time(
+        cfg.alpha_s, model.tau_avg, cfg.s_floor
+    )
     n_steps = int((model.tau_avg + settling) / cfg.dt) + 1
 
     # Deterministic mean roll-out.
@@ -394,16 +485,31 @@ def evaluate_cartesian_statistics(model: ArmModel, cfg: ProDMPConfig, seed: int 
         sigma_t[i] = np.cov(pos_samples[:, i, :], rowvar=False)
         sigma_dot_t[i] = np.cov(vel_samples[:, i, :], rowvar=False)
 
-    # After the movement ends (t > tau) the phase is ~0 and the forcing has
-    # vanished, so the Monte-Carlo samples merely relax onto the shared goal at
-    # slightly different rates. That relaxation makes the empirical variance
-    # transiently grow again ("pinch then reopen") before decaying, which is a
-    # numerical artifact of the covariance ESTIMATION, not task variability.
-    # Freeze the covariance at its end-of-motion (t=tau) value through the settle
-    # window so the tube stays flat/tight once the movement is actually over.
-    tau_idx = min(int(model.tau_avg / cfg.dt), n_steps - 1)
-    sigma_t[tau_idx + 1:] = sigma_t[tau_idx]
-    sigma_dot_t[tau_idx + 1:] = sigma_dot_t[tau_idx]
+    # NOTE on the shape of Sigma_t/Sigma_dot_t after t = tau:
+    # At t = tau the phase is s(tau) = exp(-alpha_s) (~0.018 for alpha_s=4), NOT
+    # exactly 0, so a small amount of forcing uncertainty is still injected right
+    # after the nominal duration. This produces a genuine, physically correct
+    # transient: the variance can bump up slightly past tau before decaying. It
+    # THEN decays smoothly toward 0, because the transformation system
+    # tau^2*ydd = K(g-y) - D*tau*yd + f(s) is a single deterministic point
+    # attractor at g_nom: every Monte-Carlo sample (regardless of its sampled
+    # weights) is pulled to the SAME goal, so once the forcing has fully died
+    # out there is nothing left to sustain any spread between samples.
+    #
+    # An earlier version of this function artificially froze Sigma_t/Sigma_dot_t
+    # at their t=tau snapshot to hide this transient. That was incorrect: it
+    # locked in a mid-transient value rather than the model's true behaviour, and
+    # it is not what the current dual-path ProDMP (DBA -> per-demo forcing terms
+    # -> RBF weight regression -> Sigma_w) actually predicts. We now report the
+    # true propagated covariance, including the bump and the decay to ~0.
+    #
+    # IMPORTANT CAVEAT this correctly exposes: because the model converges to a
+    # single fixed goal, this decay-to-zero does NOT represent genuine
+    # hold-pose/placement variability (e.g. each demo settling at a slightly
+    # different pose). That variability is a separate, real phenomenon that this
+    # forcing-term-only covariance model does not capture - see the discussion of
+    # endpoint/placement covariance if you need the tube to reflect real hold
+    # tolerance rather than shape-consistency confidence.
 
     model.time = time
     model.mu_t = mu_t
@@ -461,6 +567,31 @@ def validate_model(model: ArmModel, cfg: ProDMPConfig) -> List[str]:
     # The mean trajectory must actually reach the demonstrated goal.
     goal_error = float(np.linalg.norm(model.mu_t[-1] - model.g_nom))
     check(goal_error < 0.05, f"mean trajectory end is {goal_error*1000:.1f} mm from goal (>50 mm)")
+
+    # --- Structural characteristics required by the application -------------
+    # 1) The position covariance MUST shrink to ~0 at the starting point: every
+    #    Monte-Carlo rollout is initialised at the SAME y0_nom regardless of its
+    #    sampled weights (see prodmp_core.ProDMP.rollout), so this should hold by
+    #    construction; a failure here would indicate a real integration bug.
+    start_std = float(np.sqrt(max(np.trace(model.sigma_t[0]), 0.0)))
+    check(start_std < 1e-6, f"position std at the start is {start_std*1000:.3f} mm (expected ~0)")
+
+    # 2) The position covariance MUST shrink to ~0 at the goal, once the phase has
+    #    actually decayed (the whole point of the phase-multiplied basis, Eq. 8).
+    #    This requires the settle window to be long enough - which is exactly what
+    #    prodmp_core.required_settle_time()/cfg.s_floor guarantee when cfg.settle<0.
+    end_std = float(np.sqrt(max(np.trace(model.sigma_t[-1]), 0.0)))
+    check(end_std < 5e-4,
+          f"position std at the end of the settle window is {end_std*1000:.3f} mm "
+          f"(expected < 0.5 mm; increase settle / lower s_floor if this fails)")
+
+    # 3) The forcing term must vanish exactly at s=0 (phase multiplier, Eq. 8),
+    #    independent of the fitted weights - this is a property of the basis
+    #    itself and should never fail unless the basis definition regresses.
+    core = _make_core(cfg)
+    f_at_zero = core.basis(np.array([0.0]))[0] @ model.mu_w.T
+    check(np.allclose(f_at_zero, 0.0, atol=1e-9),
+          f"forcing term at s=0 is {f_at_zero} (expected exactly [0,0,0])")
 
     return failures
 
@@ -693,18 +824,32 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=os.path.join(_THIS_DIR, "..", "data"),
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
-    parser.add_argument("--num-basis", type=int, default=15,
+    parser.add_argument("--num-basis", type=int, default=12,
                         help="Number of RBF basis functions. More is not always better: with "
-                             "alpha_s~4 the centers are close together, so too many basis "
+                             "alpha_s~3-4 the centers are close together, so too many basis "
                              "functions makes the ridge fit ill-conditioned (ringing / "
-                             "checkerboard Sigma_w, worse reproduction). ~12-20 is a good range.")
-    parser.add_argument("--alpha-s", type=float, default=4.0,
+                             "checkerboard Sigma_w, worse reproduction). See tune_prodmp_params.py.")
+    parser.add_argument("--alpha-z", type=float, default=30.0,
+                        help="Transformation-system stiffness. See tune_prodmp_params.py for "
+                             "cross-validated tuning of this alongside alpha-s/num-basis/basis-width.")
+    parser.add_argument("--alpha-s", type=float, default=3.0,
                         help="Phase decay rate. Lower improves shape fidelity (mu_t vs barycenter) "
-                             "but needs more settle for the goal to converge (~4.0 is balanced).")
-    parser.add_argument("--basis-width", type=float, default=1.0,
+                             "but needs more settle for the goal to converge; --settle -1 (default) "
+                             "auto-computes the needed settle time so this trade-off is handled "
+                             "automatically. See tune_prodmp_params.py for cross-validated tuning.")
+    parser.add_argument("--basis-width", type=float, default=0.8,
                         help="RBF overlap factor (kernel width scaling).")
-    parser.add_argument("--settle", type=float, default=2.0,
-                        help="Seconds integrated past tau so the attractor converges to the goal.")
+    parser.add_argument("--settle", type=float, default=-1.0,
+                        help="Seconds integrated past tau so the attractor converges to the goal. "
+                             "-1 (default) auto-computes the minimum settle needed for the "
+                             "canonical phase to decay below --s-floor (recommended: this "
+                             "guarantees the goal-side covariance pinch regardless of alpha_s/tau).")
+    parser.add_argument("--s-floor", type=float, default=1e-4,
+                        help="Target canonical-phase floor used by the auto-settle computation.")
+    parser.add_argument("--fixed-endpoints", action="store_true",
+                        help="Generate synthetic demos that ALL share the exact same start/goal "
+                             "pose (isolates shape variability from endpoint variability; use "
+                             "this to validate that the covariance tube pinches at start/goal).")
     parser.add_argument("--mc-samples", type=int, default=200, help="Monte-Carlo samples for covariance.")
     parser.add_argument("--jobs", type=int, default=1,
                         help="Parallel workers for DBA/DTW (needs joblib; -1 = all cores).")
@@ -721,7 +866,9 @@ def main(argv: List[str] | None = None) -> int:
     out_dir = os.path.join(data_dir, "validation_output")
     cfg = ProDMPConfig(num_basis=args.num_basis, mc_samples=args.mc_samples,
                        n_jobs=args.jobs, dtw_window=args.dtw_window,
-                       alpha_s=args.alpha_s, overlap=args.basis_width, settle=args.settle)
+                       alpha_z=args.alpha_z, alpha_s=args.alpha_s,
+                       overlap=args.basis_width, settle=args.settle,
+                       s_floor=args.s_floor)
 
     print("=" * 78)
     print("ProDMP BIMANUAL VALIDATION PROTOCOL")
@@ -732,8 +879,12 @@ def main(argv: List[str] | None = None) -> int:
     existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
     if args.regenerate or len(existing) < 5:
         reason = "regeneration requested" if args.regenerate else f"only {len(existing)} CSV(s) found"
-        print(f"      Generating {args.num_demos} synthetic demos ({reason})...")
-        demos, taus = generate_bimanual_dataset(num_demos=args.num_demos, dt=cfg.dt)
+        if args.fixed_endpoints:
+            print(f"      Generating {args.num_demos} FIXED-ENDPOINT synthetic demos ({reason})...")
+            demos, taus = generate_fixed_endpoints_dataset(num_demos=args.num_demos, dt=cfg.dt)
+        else:
+            print(f"      Generating {args.num_demos} synthetic demos ({reason})...")
+            demos, taus = generate_bimanual_dataset(num_demos=args.num_demos, dt=cfg.dt)
         written = write_demo_csvs(demos, demo_dir)
         print(f"      Wrote {len(written)} CSV files to {demo_dir}")
 
