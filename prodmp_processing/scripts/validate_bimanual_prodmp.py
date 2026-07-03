@@ -811,6 +811,124 @@ def _plot_bimanual_3d(plt, models: Dict[str, ArmModel], out_dir: str) -> str:
     return path
 
 
+def _plot_spatial_invariance(plt, model: ArmModel, cfg: ProDMPConfig, out_dir: str) -> str:
+    """Spatial invariance: rollout to a rotated+scaled goal preserves shape.
+
+    Validates that the rotation-based spatial scaling (Cai & Liu) correctly
+    generalises: the rolled-out trajectory to a new goal has the SAME geometric
+    shape as the nominal rollout, just transformed by gamma*R.
+    """
+    from prodmp_core import ProDMP as _Core, ProDMPConfig as _Cfg
+
+    core = _Core(_Cfg(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s,
+                      num_basis=cfg.num_basis, basis_width=cfg.overlap, dt=cfg.dt))
+    tau = model.tau_avg
+    n_steps = int(tau / cfg.dt) + 1
+
+    # Nominal rollout
+    _, pos_nom, _ = core.rollout(model.mu_w, tau, model.y0_nom, model.g_nom,
+                                  y0_d=model.y0_nom, g_d=model.g_nom, n_steps=n_steps)
+
+    # New goal: rotate 45° about Z and scale by 0.7
+    theta = np.pi / 4
+    Rz = np.array([[np.cos(theta), -np.sin(theta), 0],
+                   [np.sin(theta),  np.cos(theta), 0],
+                   [0, 0, 1]])
+    scale = 0.7
+    disp_nom = model.g_nom - model.y0_nom
+    disp_new = scale * (Rz @ disp_nom)
+    g_new = model.y0_nom + disp_new
+
+    # Generalised rollout to new goal
+    _, pos_gen, _ = core.rollout(model.mu_w, tau, model.y0_nom, g_new,
+                                  y0_d=model.y0_nom, g_d=model.g_nom, n_steps=n_steps)
+
+    # Expected: the nominal trajectory transformed by gamma*R
+    gamma, R = core.spatial_scaling(model.y0_nom, g_new, model.y0_nom, model.g_nom)
+    pos_expected = model.y0_nom + (gamma * R @ (pos_nom - model.y0_nom).T).T
+
+    fig = plt.figure(figsize=(10, 8))
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    ax = fig.add_subplot(111, projection='3d')
+    ax.plot(pos_nom[:, 0], pos_nom[:, 1], pos_nom[:, 2], 'b-', lw=2, label='nominal (original goal)')
+    ax.plot(pos_gen[:, 0], pos_gen[:, 1], pos_gen[:, 2], 'r-', lw=2, label='generalised (new goal)')
+    ax.plot(pos_expected[:, 0], pos_expected[:, 1], pos_expected[:, 2], 'g--', lw=2,
+            label=r'expected ($\gamma R$ transform)')
+    ax.scatter(*model.y0_nom, c='blue', s=80, marker='o', label='start')
+    ax.scatter(*model.g_nom, c='blue', s=80, marker='^', label='goal (nominal)')
+    ax.scatter(*g_new, c='red', s=80, marker='^', label='goal (new)')
+    ax.set_xlabel('X [m]'); ax.set_ylabel('Y [m]'); ax.set_zlabel('Z [m]')
+    ax.set_title(f"Spatial invariance - '{model.arm}' arm\n"
+                 rf"(goal rotated {np.degrees(theta):.0f}° about Z, scaled $\gamma$={scale})")
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_spatial_invariance.png")
+    fig.savefig(path, dpi=120)
+
+    # Print numeric check
+    err = np.mean(np.linalg.norm(pos_gen - pos_expected, axis=1)) * 1000
+    print(f"      [{model.arm}] Spatial invariance error (gen vs gamma*R*nom): {err:.2f} mm")
+    return path
+
+
+def _plot_temporal_invariance(plt, model: ArmModel, cfg: ProDMPConfig, out_dir: str) -> str:
+    """Temporal invariance: faster/slower execution preserves the geometric path.
+
+    The DMP's canonical system decouples time from the shape: changing tau only
+    changes execution speed, not the path in Cartesian space.
+    """
+    from prodmp_core import ProDMP as _Core, ProDMPConfig as _Cfg
+
+    core = _Core(_Cfg(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s,
+                      num_basis=cfg.num_basis, basis_width=cfg.overlap, dt=cfg.dt))
+    tau_nom = model.tau_avg
+
+    fig, axs = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
+    fig.suptitle(f"Temporal invariance - '{model.arm}' arm\n"
+                 r"(same shape at $\tau$, $0.5\tau$, $2\tau$)", fontsize=13)
+    labels = ['X [m]', 'Y [m]', 'Z [m]']
+
+    for tau_scale, color, label in [(1.0, 'black', r'$\tau$ (nominal)'),
+                                     (0.5, 'blue', r'$0.5\tau$ (fast)'),
+                                     (2.0, 'green', r'$2\tau$ (slow)')]:
+        tau_k = tau_nom * tau_scale
+        n_steps = int(tau_k / cfg.dt) + 1
+        _, pos_k, _ = core.rollout(model.mu_w, tau_k, model.y0_nom, model.g_nom,
+                                    y0_d=model.y0_nom, g_d=model.g_nom, n_steps=n_steps)
+        # Plot in NORMALISED time [0, 1] to show shape invariance
+        t_norm = np.linspace(0, 1, len(pos_k))
+        for dim in range(3):
+            axs[dim].plot(t_norm, pos_k[:, dim], color=color, lw=2, label=label if dim == 0 else "")
+
+    for dim in range(3):
+        axs[dim].set_ylabel(labels[dim])
+        axs[dim].grid(True, alpha=0.3)
+    axs[0].legend(fontsize=10, loc='best')
+    axs[2].set_xlabel("normalised time [0 = start, 1 = end]")
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_temporal_invariance.png")
+    fig.savefig(path, dpi=120)
+
+    # Numeric check: shape error between nominal and fast/slow (in normalised time)
+    n_compare = 200
+    _, pos_nom, _ = core.rollout(model.mu_w, tau_nom, model.y0_nom, model.g_nom,
+                                  y0_d=model.y0_nom, g_d=model.g_nom,
+                                  n_steps=int(tau_nom / cfg.dt) + 1)
+    def resample(p): 
+        return np.column_stack([np.interp(np.linspace(0, 1, n_compare),
+                                          np.linspace(0, 1, len(p)), p[:, d]) for d in range(3)])
+    pos_nom_r = resample(pos_nom)
+    for tau_scale, name in [(0.5, 'fast'), (2.0, 'slow')]:
+        tau_k = tau_nom * tau_scale
+        _, pos_k, _ = core.rollout(model.mu_w, tau_k, model.y0_nom, model.g_nom,
+                                    y0_d=model.y0_nom, g_d=model.g_nom,
+                                    n_steps=int(tau_k / cfg.dt) + 1)
+        pos_k_r = resample(pos_k)
+        err = np.mean(np.linalg.norm(pos_nom_r - pos_k_r, axis=1)) * 1000
+        print(f"      [{model.arm}] Temporal invariance ({name} vs nominal): {err:.2f} mm")
+    return path
+
+
 def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ProDMPConfig,
                 show: bool = False) -> List[str]:
     """Render the full diagnostic-plot suite for both arms and save PNGs."""
@@ -828,6 +946,8 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ProDMPConfig,
         saved.append(_plot_time_tube(plt, model, "pos", out_dir))
         saved.append(_plot_time_tube(plt, model, "vel", out_dir))
         saved.append(_plot_spatial_3d(plt, model, out_dir))
+        saved.append(_plot_spatial_invariance(plt, model, cfg, out_dir))
+        saved.append(_plot_temporal_invariance(plt, model, cfg, out_dir))
     saved.append(_plot_bimanual_3d(plt, models, out_dir))
 
     if show:
