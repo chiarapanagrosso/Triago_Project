@@ -107,7 +107,12 @@ class ContinuousGraspManifold:
         object_position: np.ndarray,
         object_orientation: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compute the optimal grasp pose on the continuous manifold.
+        """Compute the optimal pre-grasp pose on the continuous manifold.
+
+        The manifold continuously tracks the pre-grasp pose (the position and
+        orientation from which the final approach begins).  The grasp pose
+        (contact position on the cylinder surface) is derived by stepping
+        forward along the approach axis by pregrasp_distance.
 
         Projects the EE position onto the cylinder's radial plane and takes
         atan2 of the radial components to find the closest angle theta.
@@ -124,8 +129,9 @@ class ContinuousGraspManifold:
         Returns
         -------
         tuple[np.ndarray, np.ndarray, np.ndarray]
-            (grasp_position, grasp_orientation_quat, pregrasp_position)
-            all in the base/world frame.
+            (pregrasp_position, pregrasp_orientation_quat, grasp_position)
+            all in the base/world frame.  The pregrasp is the primary tracked
+            pose; the grasp is derived from it.
         """
         object_rotation = Rotation.from_quat(object_orientation).as_matrix()
 
@@ -160,7 +166,7 @@ class ContinuousGraspManifold:
         ee_height = float(np.dot(ee_in_object, axis))
         h_clamped = float(np.clip(ee_height, self.height_range[0], self.height_range[1]))
 
-        # Compute grasp position in object frame.
+        # Compute grasp position in object frame (contact point on cylinder surface).
         grasp_pos_object = (
             self.grasp_radius * (np.cos(theta) * radial_x + np.sin(theta) * radial_y)
             + h_clamped * axis
@@ -175,11 +181,12 @@ class ContinuousGraspManifold:
         grasp_orientation = Rotation.from_matrix(world_rotation).as_quat()
 
         # Pregrasp: step back along the approach axis in the grasp frame.
+        # The pre-grasp is the primary tracked/visualized pose.
         pregrasp_position = (
             grasp_position - world_rotation @ self.approach_axis_grasp * self.pregrasp_distance
         )
 
-        return grasp_position, grasp_orientation, pregrasp_position
+        return pregrasp_position, grasp_orientation, grasp_position
 
     def is_feasible(
         self,
@@ -325,12 +332,8 @@ class GraspModuleManager:
             manager.param('grasp_module.feasibility_radius_m'))
         self.manifold_update_every_n_ticks = max(1, int(
             manager.param('grasp_module.manifold_update_every_n_ticks')))
-        raw_height_range = manager.param('grasp_module.manifold_height_range')
-        self.manifold_height_range = (
-            (float(raw_height_range[0]), float(raw_height_range[1]))
-            if raw_height_range is not None and len(raw_height_range) == 2
-            else (0.0, 0.0)
-        )
+        self.manifold_height_margin = float(
+            manager.param('grasp_module.manifold_height_margin_m'))
         self._manifold_tick_counter = 0
         self.continuous_tracking: dict[str, dict | None] = {'left': None, 'right': None}
         self.continuous_feasible: dict[str, bool] = {'left': False, 'right': False}
@@ -341,6 +344,18 @@ class GraspModuleManager:
         for object_id, object_config in self.registry.items():
             if not isinstance(object_config, dict):
                 continue
+            # Derive height range from cylinder dimensions when available.
+            visualization = object_config.get('visualization', {})
+            dimensions = visualization.get('dimensions', None)
+            if (dimensions is not None and len(dimensions) >= 2
+                    and visualization.get('shape', '').lower() == 'cylinder'):
+                cylinder_height = float(dimensions[1])
+                half_height = cylinder_height / 2.0
+                margin = self.manifold_height_margin
+                height_range = (-half_height + margin, half_height - margin)
+            else:
+                height_range = (0.0, 0.0)
+
             for grasp in object_config.get('grasps', []):
                 if grasp.get('generator') != 'cylinder_lateral':
                     continue
@@ -361,7 +376,7 @@ class GraspModuleManager:
                     grasp_offset=grasp_offset,
                     approach_axis_grasp=approach_axis,
                     pregrasp_distance=self.pregrasp_distance,
-                    height_range=self.manifold_height_range,
+                    height_range=height_range,
                 )
                 if object_id not in self._manifolds:
                     self._manifolds[object_id] = []
@@ -442,7 +457,7 @@ class GraspModuleManager:
                 model=tracked['model'],
                 link=tracked['link'],
                 grasp_position=tracked['grasp_position'],
-                grasp_orientation=tracked['grasp_orientation'],
+                grasp_orientation=tracked['pregrasp_orientation'],
                 pregrasp_position=tracked['pregrasp_position'],
                 score=0.0,
             )
@@ -551,8 +566,17 @@ class GraspModuleManager:
         pose, check feasibility, and if feasible solve for the closest point
         on the continuous manifold.  If multiple objects are feasible, the
         closest one wins.
+
+        Tracking is frozen (not recomputed) when the arm is in a grasp
+        transaction (state != IDLE).  The frozen pose remains in
+        continuous_tracking so visualization can still display it.
         """
         for arm in ('left', 'right'):
+            # Freeze tracking during an active grasp transaction: do not
+            # recompute the pre-grasp pose while the arm is executing.
+            if self.state[arm] != self.IDLE:
+                continue
+
             ee_position = getattr(self.manager, f'p_real_{arm}')
             if ee_position is None:
                 self.continuous_tracking[arm] = None
@@ -582,7 +606,7 @@ class GraspModuleManager:
                             object_orientation=object_orientation):
                         continue
 
-                    grasp_pos, grasp_ori, pregrasp_pos = manifold.solve(
+                    pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
                         ee_position, object_position, object_orientation)
 
                     dist = float(np.linalg.norm(ee_position - object_position))
@@ -593,9 +617,9 @@ class GraspModuleManager:
                             'model': model,
                             'link': link,
                             'object_position': object_position,
-                            'grasp_position': grasp_pos,
-                            'grasp_orientation': grasp_ori,
                             'pregrasp_position': pregrasp_pos,
+                            'pregrasp_orientation': pregrasp_ori,
+                            'grasp_position': grasp_pos,
                         }
 
             self.continuous_tracking[arm] = best_result
@@ -605,18 +629,28 @@ class GraspModuleManager:
         self._publish_continuous_tracking_visualization()
 
     def _publish_continuous_tracking_visualization(self) -> None:
-        """Publish gripper-like markers and a GRASP READY text at the tracked pose."""
+        """Publish gripper-like markers and a GRASP READY text at the tracked pre-grasp pose.
+
+        The visualization always shows the pre-grasp pose (the position the
+        gripper slides to before the final approach).  During an active grasp
+        transaction (states PREGRASP, FINAL_APPROACH, CLOSE, ATTACH, LIFT),
+        the frozen pre-grasp marker remains visible and an additional sphere
+        marker indicates the grasp target (contact position).
+        """
         markers = MarkerArray()
         stamp = self.manager.get_clock().now().to_msg()
         marker_id_base = 0
 
         for arm_index, arm in enumerate(('left', 'right')):
             id_offset = arm_index * 100
+            tracked = self.continuous_tracking[arm]
+            in_transaction = self.state[arm] in (
+                self.PREGRASP, self.FINAL_APPROACH, self.CLOSE, self.ATTACH, self.LIFT)
 
-            if self.continuous_feasible[arm] and self.continuous_tracking[arm] is not None:
-                tracked = self.continuous_tracking[arm]
-                position = tracked['grasp_position']
-                orientation = tracked['grasp_orientation']
+            if tracked is not None:
+                # Show the pre-grasp pose (primary tracked/visualized pose).
+                position = tracked['pregrasp_position']
+                orientation = tracked['pregrasp_orientation']
 
                 # Gripper-like visualization (CUBE markers, gold/yellow color).
                 gripper_parts = np.asarray(
@@ -671,8 +705,43 @@ class GraspModuleManager:
                 text_marker.color.a = 1.0
                 text_marker.text = 'GRASP READY'
                 markers.markers.append(text_marker)
+
+                # During a grasp transaction, show the grasp target (contact
+                # position) as a distinct sphere marker so the operator can see
+                # where the arm is heading.
+                if in_transaction:
+                    grasp_target_marker = Marker()
+                    grasp_target_marker.header.frame_id = self.reference_frame
+                    grasp_target_marker.header.stamp = stamp
+                    grasp_target_marker.ns = f'grasp_contact_target_{arm}'
+                    grasp_target_marker.id = id_offset + 60
+                    grasp_target_marker.type = Marker.SPHERE
+                    grasp_target_marker.action = Marker.ADD
+                    grasp_pos = tracked['grasp_position']
+                    grasp_target_marker.pose.position.x = float(grasp_pos[0])
+                    grasp_target_marker.pose.position.y = float(grasp_pos[1])
+                    grasp_target_marker.pose.position.z = float(grasp_pos[2])
+                    grasp_target_marker.pose.orientation.w = 1.0
+                    grasp_target_marker.scale.x = 0.02
+                    grasp_target_marker.scale.y = 0.02
+                    grasp_target_marker.scale.z = 0.02
+                    # Distinct color: cyan/teal for the contact target.
+                    grasp_target_marker.color.r = 0.0
+                    grasp_target_marker.color.g = 1.0
+                    grasp_target_marker.color.b = 1.0
+                    grasp_target_marker.color.a = 0.9
+                    markers.markers.append(grasp_target_marker)
+                else:
+                    # Delete the grasp contact target marker when not in transaction.
+                    del_marker = Marker()
+                    del_marker.header.frame_id = self.reference_frame
+                    del_marker.header.stamp = stamp
+                    del_marker.ns = f'grasp_contact_target_{arm}'
+                    del_marker.id = id_offset + 60
+                    del_marker.action = Marker.DELETE
+                    markers.markers.append(del_marker)
             else:
-                # Delete markers when not feasible.
+                # Delete markers when not feasible (and not in transaction).
                 gripper_parts = np.asarray(
                     self.manager.param('visualization.gripper_parts'), dtype=float
                 ).reshape(-1, 6)
@@ -692,6 +761,14 @@ class GraspModuleManager:
                 text_marker.id = id_offset + 50
                 text_marker.action = Marker.DELETE
                 markers.markers.append(text_marker)
+
+                del_marker = Marker()
+                del_marker.header.frame_id = self.reference_frame
+                del_marker.header.stamp = stamp
+                del_marker.ns = f'grasp_contact_target_{arm}'
+                del_marker.id = id_offset + 60
+                del_marker.action = Marker.DELETE
+                markers.markers.append(del_marker)
 
         if markers.markers:
             self.marker_pub.publish(markers)
