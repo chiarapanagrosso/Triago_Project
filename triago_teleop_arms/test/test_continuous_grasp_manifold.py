@@ -61,7 +61,7 @@ class TestSolve:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.7, 0.0, 0.8])
 
-        grasp_pos, grasp_ori, pregrasp_pos = manifold.solve(
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
             ee_pos, object_pos, object_ori)
 
         # With zero grasp_radius, the grasp point should be at the object center
@@ -75,7 +75,7 @@ class TestSolve:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.5, 0.3, 0.8])
 
-        grasp_pos, grasp_ori, pregrasp_pos = manifold.solve(
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
             ee_pos, object_pos, object_ori)
 
         # The grasp should be on the +y side of the cylinder ring.
@@ -90,7 +90,7 @@ class TestSolve:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.7, 0.1, 0.8])
 
-        grasp_pos, _, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, _, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
         # Distance from object center in the radial plane (xy plane for
         # vertical cylinder with identity orientation).
@@ -104,7 +104,7 @@ class TestSolve:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.7, 0.0, 0.8])
 
-        grasp_pos, grasp_ori, pregrasp_pos = manifold.solve(
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
             ee_pos, object_pos, object_ori)
 
         # The distance from pregrasp to grasp should equal pregrasp_distance.
@@ -118,9 +118,9 @@ class TestSolve:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.6, 0.15, 0.8])
 
-        _, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        _, pregrasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
 
-        assert np.linalg.norm(grasp_ori) == pytest.approx(1.0, abs=1e-9)
+        assert np.linalg.norm(pregrasp_ori) == pytest.approx(1.0, abs=1e-9)
 
     def test_solve_with_rotated_object(self):
         """Solve should work correctly when the object is rotated."""
@@ -130,12 +130,12 @@ class TestSolve:
         object_ori = Rotation.from_euler('z', np.pi / 2).as_quat()
         ee_pos = np.array([0.7, 0.0, 0.8])
 
-        grasp_pos, grasp_ori, pregrasp_pos = manifold.solve(
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
             ee_pos, object_pos, object_ori)
 
         # The grasp should still be valid (finite, reasonable distance).
         assert np.all(np.isfinite(grasp_pos))
-        assert np.all(np.isfinite(grasp_ori))
+        assert np.all(np.isfinite(pregrasp_ori))
         assert np.all(np.isfinite(pregrasp_pos))
         dist = np.linalg.norm(grasp_pos - object_pos)
         assert dist == pytest.approx(0.02, abs=1e-9)
@@ -150,7 +150,7 @@ class TestSolve:
         for angle in np.linspace(0, 2 * np.pi, 8, endpoint=False):
             ee_pos = object_pos + np.array([0.1 * np.cos(angle),
                                             0.1 * np.sin(angle), 0.0])
-            grasp_pos, _, _ = manifold.solve(ee_pos, object_pos, object_ori)
+            pregrasp_pos, _, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
             positions.append(grasp_pos.copy())
 
         # Each successive grasp should be at a different angle around the ring.
@@ -176,9 +176,9 @@ class TestHeightClamping:
         # EE is above the object center.
         ee_pos = np.array([0.6, 0.0, 1.0])
 
-        grasp_pos, _, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, _, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
-        # Z should stay at object center height.
+        # Z of grasp should stay at object center height.
         assert grasp_pos[2] == pytest.approx(object_pos[2], abs=1e-9)
 
     def test_height_clamped_to_range_bounds(self):
@@ -192,9 +192,9 @@ class TestHeightClamping:
         # EE far above the object.
         ee_pos = np.array([0.6, 0.0, 1.5])
 
-        grasp_pos, _, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, _, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
-        # Z should be clamped to object_pos[2] + 0.05 = 0.85.
+        # Z of grasp should be clamped to object_pos[2] + 0.05 = 0.85.
         assert grasp_pos[2] == pytest.approx(0.85, abs=1e-9)
 
     def test_height_within_range_is_not_clamped(self):
@@ -208,9 +208,9 @@ class TestHeightClamping:
         # EE is 0.03 above object center (within [-0.05, 0.05]).
         ee_pos = np.array([0.6, 0.0, 0.83])
 
-        grasp_pos, _, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, _, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
-        # Z should be at object_pos[2] + 0.03 = 0.83.
+        # Z of grasp should be at object_pos[2] + 0.03 = 0.83.
         assert grasp_pos[2] == pytest.approx(0.83, abs=1e-9)
 
 
@@ -291,7 +291,7 @@ class TestNonZeroRadius:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.65, 0.1, 0.8])
 
-        grasp_pos, _, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, _, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
         # The grasp should be at distance `radius` from the object center
         # in the radial plane.
@@ -306,7 +306,7 @@ class TestNonZeroRadius:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.65, 0.0, 0.8])
 
-        grasp_pos, _, pregrasp_pos = manifold.solve(
+        pregrasp_pos, _, grasp_pos = manifold.solve(
             ee_pos, object_pos, object_ori)
 
         grasp_dist = np.linalg.norm(grasp_pos - object_pos)
@@ -329,10 +329,10 @@ class TestOrientationCorrectness:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.7, 0.0, 0.8])
 
-        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
         # Extract local +X axis from the returned quaternion.
-        rot = Rotation.from_quat(grasp_ori)
+        rot = Rotation.from_quat(pregrasp_ori)
         local_x = rot.apply([1.0, 0.0, 0.0])
 
         # Radial inward direction: from grasp_pos toward object center.
@@ -354,9 +354,9 @@ class TestOrientationCorrectness:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.5, 0.3, 0.8])
 
-        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
-        rot = Rotation.from_quat(grasp_ori)
+        rot = Rotation.from_quat(pregrasp_ori)
         local_x = rot.apply([1.0, 0.0, 0.0])
 
         radial_inward = object_pos - grasp_pos
@@ -375,9 +375,9 @@ class TestOrientationCorrectness:
         object_ori = _identity_orientation()
         ee_pos = np.array([0.3, 0.0, 0.8])
 
-        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
-        rot = Rotation.from_quat(grasp_ori)
+        rot = Rotation.from_quat(pregrasp_ori)
         local_x = rot.apply([1.0, 0.0, 0.0])
 
         radial_inward = object_pos - grasp_pos
@@ -397,9 +397,9 @@ class TestOrientationCorrectness:
         angle = 3.0 * np.pi / 4.0  # 135 degrees
         ee_pos = object_pos + np.array([0.15 * np.cos(angle), 0.15 * np.sin(angle), 0.0])
 
-        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
-        rot = Rotation.from_quat(grasp_ori)
+        rot = Rotation.from_quat(pregrasp_ori)
         local_x = rot.apply([1.0, 0.0, 0.0])
 
         radial_inward = object_pos - grasp_pos
@@ -419,9 +419,9 @@ class TestOrientationCorrectness:
         object_ori = Rotation.from_euler('y', np.pi / 4).as_quat()
         ee_pos = np.array([0.7, 0.0, 0.8])
 
-        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+        pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(ee_pos, object_pos, object_ori)
 
-        rot = Rotation.from_quat(grasp_ori)
+        rot = Rotation.from_quat(pregrasp_ori)
         local_x = rot.apply([1.0, 0.0, 0.0])
 
         # Cylinder axis in world frame after rotation.
@@ -598,9 +598,9 @@ class TestRequestGripperPreference:
             'model': 'test_model',
             'link': 'link',
             'object_position': np.array([0.5, 0.0, 0.8]),
-            'grasp_position': np.array([0.52, 0.0, 0.8]),
-            'grasp_orientation': np.array([0.0, 0.0, 0.0, 1.0]),
             'pregrasp_position': np.array([0.60, 0.0, 0.8]),
+            'pregrasp_orientation': np.array([0.0, 0.0, 0.0, 1.0]),
+            'grasp_position': np.array([0.52, 0.0, 0.8]),
         }
 
         # Call request_gripper with close command.
@@ -660,9 +660,9 @@ class TestRequestGripperPreference:
             'model': 'test_model',
             'link': 'link',
             'object_position': np.array([0.5, 0.0, 0.8]),
-            'grasp_position': np.array([0.52, 0.0, 0.8]),
-            'grasp_orientation': np.array([0.0, 0.0, 0.0, 1.0]),
             'pregrasp_position': np.array([0.60, 0.0, 0.8]),
+            'pregrasp_orientation': np.array([0.0, 0.0, 0.0, 1.0]),
+            'grasp_position': np.array([0.52, 0.0, 0.8]),
         }
 
         result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')

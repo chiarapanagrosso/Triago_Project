@@ -186,9 +186,9 @@
     grasp_module.feasibility_radius_m: 0.25
     # Decimation: recompute the manifold solve every N ticks (100 Hz / 10 = 10 Hz).
     grasp_module.manifold_update_every_n_ticks: 10
-    # Height range along the cylinder axis [min, max] in metres. [0.0, 0.0]
-    # constrains the grasp to the cylinder center only.
-    grasp_module.manifold_height_range: [0.0, 0.0]
+    # Height margin from the top/bottom of the cylinder (metres). The valid
+    # grasp height range is derived as [-half_height + margin, +half_height - margin].
+    grasp_module.manifold_height_margin_m: 0.02
 
     # Gazebo model states contain poses, not collision/visual geometry.  These
     # marker definitions recreate the tutorial scene in RViz, including the
@@ -243,7 +243,7 @@
             cylinder_axis_object: [0.0, 0.0, 1.0]
             # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
             ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.0, 0.0, 0.0]
+            position: [0.02, 0.0, 0.0]
             approach_axis_grasp: [1.0, 0.0, 0.0]
       blue_cylinder:
         gazebo_model: blue_cylinder
@@ -261,5 +261,5 @@
             cylinder_axis_object: [0.0, 0.0, 1.0]
             # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
             ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.0, 0.0, 0.0]
+            position: [0.02, 0.0, 0.0]
             approach_axis_grasp: [1.0, 0.0, 0.0]
