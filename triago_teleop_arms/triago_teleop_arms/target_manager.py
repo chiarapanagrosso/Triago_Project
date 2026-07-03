@@ -164,7 +164,6 @@ class TargetManager(Node):
             'grasp_module.detach_service': '/DETACHLINK',
             'grasp_module.left.ee_link': 'gripper_left_base_link',
             'grasp_module.right.ee_link': 'gripper_right_base_link',
-            'grasp_module.acquisition_radius_m': 0.30,
             'grasp_module.pregrasp_distance_m': 0.08,
             'grasp_module.lift_distance_m': 0.12,
             'grasp_module.table_normal': [0.0, 0.0, 1.0],
