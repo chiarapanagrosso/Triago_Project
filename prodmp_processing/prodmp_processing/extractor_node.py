@@ -39,15 +39,15 @@ class OfflineExtractorNode(Node):
         self.declare_parameter('filename_val', default_params.get('filename_val', 'prodmp_extracted_data'))
         # Defaults below match the cross-validated selection in
         # scripts/tune_prodmp_params.py / config/prodmp_params.yaml.
-        self.declare_parameter('alpha_z', default_params.get('alpha_z', 20.0))
-        self.declare_parameter('alpha_s', default_params.get('alpha_s', 2.0))
-        self.declare_parameter('solver', default_params.get('solver', 'lwr'))  # 'lwr' (paper) or 'ridge'
+        self.declare_parameter('alpha_z', default_params.get('alpha_z', 30.0))
+        self.declare_parameter('alpha_s', default_params.get('alpha_s', 1.5))
+        self.declare_parameter('solver', default_params.get('solver', 'ridge'))  # 'ridge' or 'lwr'
         self.declare_parameter('dt', default_params.get('dt', 0.01))
         # With the well-conditioned RBF widths in prodmp_core and covariance
         # shrinkage (below), num_basis can be raised freely. Cross-validated tuning
         # finds 15 optimal for smooth reaching tasks (re-tune on real data).
-        self.declare_parameter('num_basis', default_params.get('num_basis', 15))
-        self.declare_parameter('basis_width', default_params.get('basis_width', 0.8))
+        self.declare_parameter('num_basis', default_params.get('num_basis', 200))
+        self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
         # Weight-covariance regularisation (M demos << K weights => raw sample cov is
         # singular). Ledoit-Wolf-style shrinkage toward a scaled identity.
         self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.1)))
