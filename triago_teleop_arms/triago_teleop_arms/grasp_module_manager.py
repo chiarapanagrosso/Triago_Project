@@ -449,11 +449,6 @@ class GraspModuleManager:
             self.manager.get_logger().info(
                 f'{arm} using continuous manifold pose for {candidate.object_id}.')
 
-        # Fall back to discrete candidate selection if continuous tracking
-        # is not feasible or not available.
-        if candidate is None:
-            candidate = self._select_candidate(arm)
-
         if candidate is None:
             self.manager.get_logger().info(f'No configured object is close enough to {arm}; closing fingers only.')
             self.manager._command_gripper_fingers(arm, 'close')
@@ -491,98 +486,6 @@ class GraspModuleManager:
         self.detach_client.call_async(request).add_done_callback(
             lambda future, selected_arm=arm: self._detach_done(selected_arm, future))
         return True
-
-    def _select_candidate(self, arm: str) -> GraspCandidate | None:
-        current_position = getattr(self.manager, f'p_real_{arm}')
-        current_orientation = getattr(self.manager, f'q_real_{arm}')
-        if current_position is None or current_orientation is None:
-            return None
-
-        acquisition_radius = float(self.manager.param('grasp_module.acquisition_radius_m'))
-        candidates: list[GraspCandidate] = []
-        for object_id, object_config in self.registry.items():
-            if not isinstance(object_config, dict):
-                continue
-            model = str(object_config.get('gazebo_model', object_id))
-            link = str(object_config.get('gazebo_link', 'link'))
-            state = self.model_states.get(model)
-            if state is None:
-                continue
-            object_position, object_orientation = self._world_to_base_pose(*state) or (None, None)
-            if object_position is None:
-                continue
-            for grasp in self._expanded_grasps(object_config):
-                candidate = self._make_candidate(
-                    object_id, model, link, object_position, object_orientation, grasp,
-                    current_position, current_orientation)
-                if candidate is not None and np.linalg.norm(candidate.grasp_position - current_position) <= acquisition_radius:
-                    candidates.append(candidate)
-        return min(candidates, key=lambda candidate: candidate.score, default=None)
-
-    def _make_candidate(self, object_id, model, link, object_position, object_orientation,
-                        grasp, current_position, current_orientation) -> GraspCandidate | None:
-        try:
-            grasp_position_object = np.asarray(grasp['position'], dtype=float)
-            if 'orientation_quat' in grasp:
-                grasp_rotation_object = Rotation.from_quat(grasp['orientation_quat']).as_matrix()
-            else:
-                grasp_rotation_object = Rotation.from_euler('xyz', grasp['rpy']).as_matrix()
-            approach_axis = self._unit_vector(grasp.get('approach_axis_grasp', [0.0, 0.0, -1.0]))
-        except (KeyError, TypeError, ValueError) as error:
-            self.manager.get_logger().error(f'Invalid grasp entry for {object_id}: {error}')
-            return None
-        if grasp_position_object.shape != (3,):
-            self.manager.get_logger().error(f'Grasp position for {object_id} must contain three values.')
-            return None
-
-        object_rotation = Rotation.from_quat(object_orientation).as_matrix()
-        world_rotation = object_rotation @ grasp_rotation_object
-        world_position = object_position + object_rotation @ grasp_position_object
-        # The approach vector points from pregrasp towards grasp in the grasp frame.
-        pregrasp_position = world_position - world_rotation @ approach_axis * self.pregrasp_distance
-        world_orientation = Rotation.from_matrix(world_rotation).as_quat()
-        position_cost = np.linalg.norm(pregrasp_position - current_position)
-        orientation_cost = Rotation.from_quat(world_orientation).inv() * Rotation.from_quat(current_orientation)
-        score = position_cost + 0.15 * orientation_cost.magnitude()
-        grasp_name = str(grasp.get('name', 'grasp'))
-        return GraspCandidate(object_id, grasp_name, model, link, world_position, world_orientation,
-                              pregrasp_position, float(score))
-
-    def _expanded_grasps(self, object_config):
-        """Expand simple cylinder-lateral grasp rings into concrete pose candidates.
-
-        Every generated frame has local X/Y perpendicular to the configured
-        cylinder axis; local Z is aligned with the cylinder axis.  Rotating
-        around local Z gives equivalent lateral grasps without hard-coding a
-        preferred yaw.
-        """
-        for grasp in object_config.get('grasps', []):
-            if grasp.get('generator') != 'cylinder_lateral':
-                yield grasp
-                continue
-            try:
-                cylinder_axis = self._unit_vector(grasp.get('cylinder_axis_object', [0.0, 0.0, 1.0]))
-                ee_z_direction = self._unit_vector(
-                    grasp.get('ee_z_direction_object', cylinder_axis))
-                if abs(float(np.dot(cylinder_axis, ee_z_direction))) < 0.999:
-                    raise ValueError(
-                        'ee_z_direction_object must be parallel or anti-parallel to cylinder_axis_object.')
-                yaw_samples = max(1, int(grasp.get('yaw_samples', 8)))
-                # Maps local +Z to the requested cylinder-axis direction,
-                # leaving local X/Y in the cylinder's lateral plane.
-                lateral_basis, _ = Rotation.align_vectors(
-                    np.asarray([ee_z_direction]), np.asarray([[0.0, 0.0, 1.0]]))
-            except (TypeError, ValueError) as error:
-                self.manager.get_logger().error(f'Invalid cylinder lateral grasp generator: {error}')
-                continue
-            for index in range(yaw_samples):
-                yaw = 2.0 * np.pi * index / yaw_samples
-                generated = dict(grasp)
-                generated['name'] = f"{grasp.get('name', 'lateral')}_{index:02d}"
-                generated['orientation_quat'] = (
-                    lateral_basis * Rotation.from_euler('z', yaw)).as_quat().tolist()
-                generated.pop('rpy', None)
-                yield generated
 
     def _send_pose_goal(self, arm, position, orientation, duration, timeout, state) -> None:
         duration = float(duration)
@@ -872,7 +775,6 @@ class GraspModuleManager:
         if not self.enabled:
             return
         markers = MarkerArray()
-        transforms = []
         stamp = self.manager.get_clock().now().to_msg()
 
         # Scene objects include static geometry such as the table.  /model_states
@@ -906,19 +808,7 @@ class GraspModuleManager:
             markers.markers.append(self._object_marker(
                 object_index * 10, object_id, object_config, object_position, object_orientation,
                 stamp, namespace='grasp_objects'))
-            for grasp_index, grasp in enumerate(self._expanded_grasps(object_config)):
-                candidate = self._make_candidate(
-                    object_id, model, str(object_config.get('gazebo_link', 'link')),
-                    object_position, object_orientation, grasp,
-                    np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]))
-                if candidate is None:
-                    continue
-                marker_id = object_index * 10 + grasp_index
-                markers.markers.extend(self._grasp_markers(marker_id, candidate, stamp))
-                transforms.extend(self._grasp_transforms(candidate, stamp))
         self.marker_pub.publish(markers)
-        if transforms:
-            self.tf_broadcaster.sendTransform(transforms)
 
     @staticmethod
     def _fallback_pose(config):
@@ -946,31 +836,6 @@ class GraspModuleManager:
             marker.scale.x, marker.scale.y, marker.scale.z = dimensions
         marker.color.r, marker.color.g, marker.color.b, marker.color.a = color
         return marker
-
-    def _grasp_markers(self, marker_id, candidate, stamp):
-        result = []
-        for suffix, position, color in (
-                ('grasp', candidate.grasp_position, (0.1, 1.0, 0.1)),
-                ('pregrasp', candidate.pregrasp_position, (0.1, 0.8, 1.0))):
-            marker = Marker()
-            marker.header.frame_id, marker.header.stamp = self.reference_frame, stamp
-            marker.ns = f'grasp_{suffix}'
-            marker.id = marker_id
-            marker.type, marker.action = Marker.SPHERE, Marker.ADD
-            marker.pose.position.x, marker.pose.position.y, marker.pose.position.z = position
-            marker.scale.x = marker.scale.y = marker.scale.z = 0.025
-            marker.color.r, marker.color.g, marker.color.b = color
-            marker.color.a = 0.95
-            result.append(marker)
-        return result
-
-    def _grasp_transforms(self, candidate, stamp):
-        prefix = self._frame_name(candidate.object_id, candidate.grasp_name)
-        return [
-            self._transform(f'{prefix}', candidate.grasp_position, candidate.grasp_orientation, stamp),
-            self._transform(f'{prefix}_pregrasp', candidate.pregrasp_position,
-                            candidate.grasp_orientation, stamp),
-        ]
 
     def _transform(self, child_frame, position, orientation, stamp):
         transform = TransformStamped()

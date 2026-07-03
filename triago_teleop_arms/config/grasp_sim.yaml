@@ -154,7 +154,6 @@
     grasp_module.left.ee_link: arm_left_7_link
     grasp_module.right.ee_link: arm_right_7_link
 
-    grasp_module.acquisition_radius_m: 0.30
     grasp_module.pregrasp_distance_m: 0.08
     grasp_module.lift_distance_m: 0.08
     grasp_module.table_normal: [0.0, 0.0, 1.0]
@@ -184,8 +183,6 @@
 
     # --- Continuous grasp manifold parameters. --------------------------------
     # Radius around the object center within which continuous tracking engages.
-    # Slightly smaller than acquisition_radius_m so the operator is already
-    # close when the manifold starts solving.
     grasp_module.feasibility_radius_m: 0.25
     # Decimation: recompute the manifold solve every N ticks (100 Hz / 10 = 10 Hz).
     grasp_module.manifold_update_every_n_ticks: 10
@@ -239,18 +236,13 @@
           color: [1.0, 0.0, 0.0, 0.65]
         grasps:
           - name: lateral_ring
-            # Generate equally valid lateral grasps around the cylinder.  The
-            # cylinder local Z is its longitudinal axis: every generated EE
-            # local X/Y plane is perpendicular to it, while EE local +X is the
-            # radial approach direction used for its pregrasp.
-            # NOTE: yaw_samples is still used for the static visualization of
-            # all discrete poses; runtime grasp selection now uses the
+            # Generate lateral grasps around the cylinder.  The cylinder local
+            # Z is its longitudinal axis; runtime grasp selection uses the
             # continuous manifold solver when the EE is in the feasibility zone.
             generator: cylinder_lateral
             cylinder_axis_object: [0.0, 0.0, 1.0]
             # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
             ee_z_direction_object: [0.0, 0.0, -1.0]
-            yaw_samples: 12
             position: [0.0, 0.0, 0.0]
             approach_axis_grasp: [1.0, 0.0, 0.0]
       blue_cylinder:
@@ -262,17 +254,12 @@
           color: [0.0, 0.0, 1.0, 0.65]
         grasps:
           - name: lateral_ring
-            # Generate equally valid lateral grasps around the cylinder.  The
-            # cylinder local Z is its longitudinal axis: every generated EE
-            # local X/Y plane is perpendicular to it, while EE local +X is the
-            # radial approach direction used for its pregrasp.
-            # NOTE: yaw_samples is still used for the static visualization of
-            # all discrete poses; runtime grasp selection now uses the
+            # Generate lateral grasps around the cylinder.  The cylinder local
+            # Z is its longitudinal axis; runtime grasp selection uses the
             # continuous manifold solver when the EE is in the feasibility zone.
             generator: cylinder_lateral
             cylinder_axis_object: [0.0, 0.0, 1.0]
             # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
             ee_z_direction_object: [0.0, 0.0, -1.0]
-            yaw_samples: 12
             position: [0.0, 0.0, 0.0]
             approach_axis_grasp: [1.0, 0.0, 0.0]

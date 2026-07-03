@@ -550,7 +550,7 @@ class TestRequestGripperPreference:
         from triago_teleop_arms.grasp_module_manager import GraspModuleManager
 
         manager = MagicMock()
-        manager.param.return_value = 0.3  # acquisition_radius_m fallback
+        manager.param.return_value = 0.3  # generic param fallback
         manager.get_logger.return_value = MagicMock()
         manager.claim_motion.return_value = True
         manager.now_seconds.return_value = 0.0
@@ -612,8 +612,8 @@ class TestRequestGripperPreference:
         assert gm.context['left'].grasp_name == 'continuous_manifold'
         assert gm.context['left'].object_id == 'test_object'
 
-    def test_falls_back_to_discrete_when_not_feasible(self):
-        """When continuous tracking is not feasible, discrete selection is used."""
+    def test_closes_fingers_only_when_not_feasible(self):
+        """When continuous tracking is not feasible, fingers close without grasp transaction."""
         from triago_teleop_arms.grasp_module_manager import GraspModuleManager
 
         manager = self._build_mock_manager()
@@ -623,19 +623,14 @@ class TestRequestGripperPreference:
         gm.continuous_feasible['left'] = False
         gm.continuous_tracking['left'] = None
 
-        # Mock _select_candidate to return None (no discrete candidate either).
-        gm._select_candidate = MagicMock(return_value=None)
-
         result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')
 
-        # Should fall through to _select_candidate.
-        gm._select_candidate.assert_called_once_with('left')
-        # No candidate found, so fingers-only close.
+        # No continuous candidate, so fingers-only close.
         assert result is True
         manager._command_gripper_fingers.assert_called_with('left', 'close')
 
-    def test_continuous_feasible_but_tracking_none_falls_back(self):
-        """Edge case: feasible is True but tracking data is None -> fallback."""
+    def test_continuous_feasible_but_tracking_none_closes_fingers(self):
+        """Edge case: feasible is True but tracking data is None -> close fingers only."""
         from triago_teleop_arms.grasp_module_manager import GraspModuleManager
 
         manager = self._build_mock_manager()
@@ -645,12 +640,11 @@ class TestRequestGripperPreference:
         gm.continuous_feasible['left'] = True
         gm.continuous_tracking['left'] = None
 
-        gm._select_candidate = MagicMock(return_value=None)
-
         result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')
 
-        # Should fall back to discrete.
-        gm._select_candidate.assert_called_once_with('left')
+        # No candidate available, so fingers-only close.
+        assert result is True
+        manager._command_gripper_fingers.assert_called_with('left', 'close')
 
     def test_does_not_use_continuous_when_state_not_idle(self):
         """If the arm is already in a transaction, request should be rejected."""
