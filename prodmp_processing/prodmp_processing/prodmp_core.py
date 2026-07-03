@@ -103,7 +103,7 @@ class ProDMPConfig:
 
     alpha_z: float = 25.0          # transformation-system gain (K = alpha_z*beta_z, D = alpha_z)
     alpha_s: float = 5.0           # canonical-system decay rate
-    num_basis: int = 30            # number of RBF kernels per dimension
+    num_basis: int = 500           # number of RBF kernels per dimension
     basis_width: float = 1.0       # overlap factor scaling the kernel widths
     dt: float = 0.01               # nominal integration timestep
 
@@ -124,28 +124,22 @@ class ProDMP:
             config = ProDMPConfig(**kwargs)
         self.cfg = config
 
-        # RBF centres in phase space: exponentially spaced to mirror the phase decay.
-        idx = np.linspace(0.0, 1.0, config.num_basis)
-        self.centers = np.exp(-config.alpha_s * idx)               # c_i, shape (K,)
+        # RBF centres in phase space (paper Eq. 5):
+        #   c_i = exp(-alpha_s * i / (N-1)),  i = 0, ..., N-1
+        N = config.num_basis
+        idx = np.arange(N, dtype=float)
+        self.centers = np.exp(-config.alpha_s * idx / max(N - 1, 1))  # c_i, shape (K,)
 
-        # RBF widths (variances h_i). Well-conditioned Ijspeert/pydmps scheme:
-        #   inverse-variance   h_inv_i = K^1.5 / (c_i * alpha_s * basis_width)
-        #   variance           h_i     = 1 / (2 h_inv_i)
-        # so that psi_i(s) = exp(-0.5 (s-c_i)^2 / h_i) = exp(-h_inv_i (s-c_i)^2).
-        #
-        # The previous scheme set the width from the raw neighbour spacing
-        # (sigma_i = |c_{i+1}-c_i| * basis_width). Because the centres are packed
-        # exponentially tightly near the goal, that made the goal-side kernels
-        # astronomically narrow (h ~ 1e-5), so the basis Gram matrix Psi^T Psi was
-        # severely ill-conditioned. That is the actual cause of the "forcing-term
-        # ringing / checkerboard Sigma_w" that was being worked around by forcing
-        # num_basis down to ~12. With this scheme the kernels overlap consistently
-        # and num_basis can grow to 30+ without ringing (larger basis_width =>
-        # wider kernels => more overlap).
-        h_inv = (config.num_basis ** 1.5) / (
-            self.centers * config.alpha_s * max(config.basis_width, 1e-6))
-        self.widths = 1.0 / (2.0 * h_inv) + 1e-12                  # h_i = variance
-        self.sigma = np.sqrt(self.widths)                          # std-dev sigma_i
+        # RBF widths (paper Eq. 5, spacing-based):
+        #   h_i = (c_{i+1} - c_i)^{-2},  h_N = h_{N-1}
+        # This produces widths that are naturally proportional to the local spacing
+        # of the centres, giving uniform coverage across the phase range.
+        diffs = np.diff(self.centers)                                  # (N-1,) negative values
+        h = np.zeros(N)
+        h[:N-1] = 1.0 / (diffs ** 2 + 1e-20)                        # avoid div-by-zero
+        h[N-1] = h[N-2] if N > 1 else 1.0                           # h_N = h_{N-1}
+        self.widths = h                                               # h_i (inverse variance)
+        self.sigma = 1.0 / np.sqrt(h + 1e-20)                        # approx std-dev
 
     # ------------------------------------------------------------------ basis ---
     @property
@@ -157,9 +151,12 @@ class ProDMP:
         return np.exp(-(self.cfg.alpha_s / tau) * np.asarray(t, dtype=float))
 
     def psi(self, s: np.ndarray) -> np.ndarray:
-        """Unnormalised Gaussian activations psi_i(s), shape (..., K)."""
+        """Unnormalised Gaussian activations psi_i(s), shape (..., K).
+
+        psi_i(s) = exp(-h_i * (s - c_i)^2)  with h_i from the paper's Eq. 5.
+        """
         s_col = np.atleast_1d(np.asarray(s, dtype=float))[:, None]    # (N, 1)
-        return np.exp(-0.5 * ((s_col - self.centers[None, :]) ** 2) / self.widths[None, :])
+        return np.exp(-self.widths[None, :] * (s_col - self.centers[None, :]) ** 2)
 
     def basis(self, s: np.ndarray) -> np.ndarray:
         """Phase-multiplied, normalised basis Psi(s), paper Eq. (8). Shape (N, K).

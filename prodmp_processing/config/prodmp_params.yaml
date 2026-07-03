@@ -12,7 +12,7 @@ shared_prodmp_params: &shared_params
   # Cross-validated on real 10 Hz teleoperation data (7 demos, 23-40s duration):
   # 200 basis functions are needed to capture the shape detail of a ~30s motion at
   # 10 Hz. The well-conditioned RBF widths + covariance shrinkage keep Sigma_w safe.
-  num_basis: 100
+  num_basis: 500
   basis_width: 1.0
   # Weight-covariance regularisation (paper Eq. 7: Sigma_w = (M*Sigma_hat + lambda_w*I) / (M + lambda_w)).
   # lambda_w acts as a prior: higher values shrink Sigma_w toward identity (smoother
@@ -26,8 +26,7 @@ shared_prodmp_params: &shared_params
 prodmp_offline_extractor:
   ros__parameters:
     <<: *shared_params
-    solver: "ridge"   # joint regularised least-squares; best reproduction on real
-                     # 10 Hz data. 'lwr' also works at alpha_s <= 1.5.
+    solver: "lwr"   # paper-exact locally weighted regression; matches Eq. 5 formulation.
     num_mc_samples: 100
     # Arm to train and folder with its recorded demonstrations. Left and right
     # arms are recorded and trained SEPARATELY. The trained model is saved as

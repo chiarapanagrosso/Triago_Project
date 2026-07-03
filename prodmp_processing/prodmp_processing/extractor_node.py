@@ -46,7 +46,7 @@ class OfflineExtractorNode(Node):
         # With the well-conditioned RBF widths in prodmp_core and covariance
         # shrinkage (below), num_basis can be raised freely. Cross-validated tuning
         # finds 15 optimal for smooth reaching tasks (re-tune on real data).
-        self.declare_parameter('num_basis', default_params.get('num_basis', 200))
+        self.declare_parameter('num_basis', default_params.get('num_basis', 500))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
         # Weight-covariance regularisation (M demos << K weights => raw sample cov is
         # singular). Ledoit-Wolf-style shrinkage toward a scaled identity.
