@@ -2,24 +2,18 @@ shared_prodmp_params: &shared_params
   # alpha_z/alpha_s/num_basis/basis_width below are sensible defaults for the
   # rotation-based ProDMP (Cai & Liu). Re-run scripts/tune_prodmp_params.py if the
   # demonstrated task / typical duration changes significantly.
-  alpha_z: 20.0
-  alpha_s: 2.0   # phase decay rate; sets the residual phase at the nominal end,
-                 # s(tau) = exp(-alpha_s) (~0.14 here). This is the key knob for the
-                 # 'lwr' solver: the phase moves fastest near the start (|ds/dt| = (alpha_s/tau) s
-                 # is largest at s=1), so a HIGH alpha_s leaves the early, high-phase kernels with
-                 # too few samples -> poor mean fit at the start of the motion. alpha_s ~= 2.0
-                 # spreads the samples so LWR recovers ridge-quality reproduction while keeping
-                 # s(tau) small enough (~14%) that the settle window stays reasonable (~14-18 s).
-                 # Do not raise much above 3 (starves the start) or drop below ~1.5 (forcing has
-                 # not decayed by tau -> very long settle). settle_time is auto-derived from it.
-  # With the well-conditioned RBF widths in prodmp_core (h_inv = K^1.5/(c*alpha_s*
-  # basis_width)) and covariance shrinkage (below), num_basis can be raised freely
-  # without ringing or a rank-deficient weight covariance. Cross-validated tuning
-  # (tune_prodmp_params.py) on multiple synthetic datasets finds that 15 kernels
-  # capture the smooth reaching trajectories optimally; more just adds ill-determined
-  # high-frequency weights. Re-tune on real data when available.
-  num_basis: 15
-  basis_width: 0.8
+  alpha_z: 30.0
+  alpha_s: 1.5   # phase decay rate; sets the residual phase at the nominal end,
+                 # s(tau) = exp(-alpha_s) (~0.22 here). For 10 Hz / 30s teleoperation
+                 # data, alpha_s=1.5 spreads the phase samples so all kernels are
+                 # well-supported by the LWR/ridge fit. Lower (1.0) gives marginally
+                 # better fit but needs ~90s settle; higher (>3) starves mid-motion
+                 # kernels at this sample rate. settle_time is auto-derived from it.
+  # Cross-validated on real 10 Hz teleoperation data (7 demos, 23-40s duration):
+  # 200 basis functions are needed to capture the shape detail of a ~30s motion at
+  # 10 Hz. The well-conditioned RBF widths + covariance shrinkage keep Sigma_w safe.
+  num_basis: 200
+  basis_width: 1.0
   # Weight-covariance regularisation. There are far fewer demonstrations (M) than
   # weights per axis (K=num_basis), so the raw sample covariance Sigma_w has rank
   # <= M-1 and is singular. Ledoit-Wolf-style shrinkage toward a scaled identity makes
@@ -35,9 +29,8 @@ shared_prodmp_params: &shared_params
 prodmp_offline_extractor:
   ros__parameters:
     <<: *shared_params
-    solver: "lwr"   # locally weighted regression (paper-consistent). With alpha_s~2.5
-                    # its per-kernel fit is well-posed across the whole phase, so it
-                    # matches ridge on reproduction. 'ridge' is also available.
+    solver: "ridge"   # joint regularised least-squares; best reproduction on real
+                     # 10 Hz data. 'lwr' also works at alpha_s <= 1.5.
     num_mc_samples: 100
     # Arm to train and folder with its recorded demonstrations. Left and right
     # arms are recorded and trained SEPARATELY. The trained model is saved as

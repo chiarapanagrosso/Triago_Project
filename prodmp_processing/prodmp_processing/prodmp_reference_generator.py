@@ -120,8 +120,8 @@ class ProDMPReferenceGenerator(Node):
         self.declare_parameter('alpha_z', float(default_params.get('alpha_z', 30.0)))
         self.declare_parameter('alpha_s', float(default_params.get('alpha_s', 3.0)))
         self.declare_parameter('dt', float(default_params.get('dt', 0.01)))
-        self.declare_parameter('num_basis', int(default_params.get('num_basis', 15)))
-        self.declare_parameter('basis_width', float(default_params.get('basis_width', 0.8)))
+        self.declare_parameter('num_basis', int(default_params.get('num_basis', 200)))
+        self.declare_parameter('basis_width', float(default_params.get('basis_width', 1.0)))
         # Which arm this instance drives and where its reference is published.
         self.declare_parameter('arm', 'left')
         # Target goal for generalisation. Empty -> reproduce the trained nominal goal.
