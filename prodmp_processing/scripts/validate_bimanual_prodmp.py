@@ -111,7 +111,7 @@ class ProDMPConfig:
                                     # rollout. A fixed hand-picked settle does NOT generalise
                                     # across datasets with different tau/alpha_s.
     s_floor: float = 1e-4          # target canonical-phase floor for the auto-settle formula
-    solver: str = "ridge"          # regression solver ('ridge' best for real 10Hz data)
+    solver: str = "lwr"            # regression solver ('lwr' = paper-exact, per-kernel, no ill-conditioning)
     cov_shrinkage: float = 0.1     # Ledoit-Wolf shrinkage of Sigma_w (rho in [0,1]); regularises
                                     # the rank-deficient (M<<K) sample covariance and damps the
                                     # goal-side kernel variance that balloons the late-phase tube.
