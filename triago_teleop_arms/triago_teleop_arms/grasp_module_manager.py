@@ -67,7 +67,10 @@ class GraspModuleManager:
         self.position_tolerance = float(manager.param('grasp_module.position_tolerance_m'))
         self.orientation_tolerance = float(manager.param('grasp_module.orientation_tolerance_rad'))
         self.approach_duration = float(manager.param('grasp_module.approach_duration_s'))
+        self.final_approach_duration = float(manager.param('grasp_module.final_approach_duration_s'))
         self.lift_duration = float(manager.param('grasp_module.lift_duration_s'))
+        self.timeout_scale = max(0.1, float(manager.param('grasp_module.timeout_scale')))
+        self.min_timeout_margin = max(0.0, float(manager.param('grasp_module.min_timeout_margin_s')))
         self.pregrasp_timeout = float(manager.param('grasp_module.pregrasp_timeout_s'))
         self.final_approach_timeout = float(manager.param('grasp_module.final_approach_timeout_s'))
         self.close_timeout = float(manager.param('grasp_module.close_timeout_s'))
@@ -295,12 +298,17 @@ class GraspModuleManager:
                 yield generated
 
     def _send_pose_goal(self, arm, position, orientation, duration, timeout, state) -> None:
+        duration = float(duration)
         if not self.manager.set_goal_pose(
                 arm, *position, *orientation, duration_s=duration, source='grasp_module'):
             self._fail(arm, f'Unable to set the {state} target.')
             return
         self.state[arm] = state
-        self.deadline[arm] = self.manager.now_seconds() + timeout
+        self.deadline[arm] = self.manager.now_seconds() + self._phase_timeout(timeout, duration)
+
+    def _phase_timeout(self, timeout, duration=0.0) -> float:
+        """Return a timeout with one global scale and a trajectory-time floor."""
+        return max(float(timeout) * self.timeout_scale, float(duration) + self.min_timeout_margin)
 
     def tick(self) -> None:
         """Advance active grasp transactions; called by TargetManager's control loop."""
@@ -311,19 +319,20 @@ class GraspModuleManager:
             if state in (self.IDLE, self.HOLD, self.ATTACH, self.DETACH, self.ERROR):
                 continue
             if self.manager.now_seconds() > self.deadline[arm]:
-                self._fail(arm, f'{state} timed out.')
+                self._fail(arm, f'{state} timed out. {self._target_error_summary(arm)}')
                 continue
             candidate = self.context[arm]
             if state == self.PREGRASP and self._pose_reached(arm, candidate.pregrasp_position, candidate.grasp_orientation):
                 self._send_pose_goal(arm, candidate.grasp_position, candidate.grasp_orientation,
-                                     self.approach_duration, self.final_approach_timeout,
+                                     self.final_approach_duration, self.final_approach_timeout,
                                      self.FINAL_APPROACH)
             elif state == self.FINAL_APPROACH and self._pose_reached(arm, candidate.grasp_position, candidate.grasp_orientation):
                 self.manager._command_gripper_fingers(arm, 'close')
                 self.state[arm] = self.CLOSE
                 now = self.manager.now_seconds()
                 self.close_ready_time[arm] = now + float(self.manager.param('grippers.command_duration_s'))
-                self.deadline[arm] = now + self.close_timeout
+                self.deadline[arm] = now + self._phase_timeout(
+                    self.close_timeout, self.manager.param('grippers.command_duration_s'))
             elif state == self.CLOSE and self.manager.now_seconds() >= self.close_ready_time[arm]:
                 self._attach(arm, candidate)
             elif state == self.LIFT and self._pose_reached(arm, getattr(self.manager, f'p_goal_{arm}'), candidate.grasp_orientation):
@@ -339,6 +348,21 @@ class GraspModuleManager:
         position_error = np.linalg.norm(actual_position - position)
         orientation_error = (Rotation.from_quat(orientation).inv() * Rotation.from_quat(actual_orientation)).magnitude()
         return position_error <= self.position_tolerance and orientation_error <= self.orientation_tolerance
+
+    def _target_error_summary(self, arm) -> str:
+        actual_position = getattr(self.manager, f'p_real_{arm}')
+        actual_orientation = getattr(self.manager, f'q_real_{arm}')
+        goal_position = getattr(self.manager, f'p_goal_{arm}', None)
+        goal_orientation = getattr(self.manager, f'q_goal_{arm}', None)
+        if actual_position is None or actual_orientation is None or goal_position is None or goal_orientation is None:
+            return 'Current or target pose is unavailable.'
+        position_error = np.linalg.norm(actual_position - goal_position)
+        orientation_error = (
+            Rotation.from_quat(goal_orientation).inv() *
+            Rotation.from_quat(actual_orientation)).magnitude()
+        return (
+            f'pos_err={position_error:.3f}m/{self.position_tolerance:.3f}m, '
+            f'ori_err={orientation_error:.3f}rad/{self.orientation_tolerance:.3f}rad')
 
     def _attach(self, arm: str, candidate: GraspCandidate) -> None:
         if not self.attach_client.service_is_ready():
