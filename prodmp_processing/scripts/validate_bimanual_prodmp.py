@@ -102,7 +102,7 @@ class ProDMPConfig:
     alpha_s: float = 1.5           # phase decay rate. s(tau)=exp(-1.5)~0.22; good for 10Hz/30s data.
     num_basis: int = 200           # RBF count. 200 needed for 10Hz / 30s teleoperation data.
     overlap: float = 1.0           # basis_width
-    dt: float = 0.01               # nominal control timestep
+    dt: float = 0.1                # control timestep [s]; must match the data recording rate
     settle: float = -1.0           # extra seconds integrated past tau so the goal converges.
                                     # -1 (default) = auto-compute from alpha_s/tau/s_floor via
                                     # prodmp_core.required_settle_time(), which GUARANTEES the
