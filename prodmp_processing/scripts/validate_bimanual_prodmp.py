@@ -133,7 +133,8 @@ class ArmModel:
     mu_w: np.ndarray                       # (3, num_basis)
     sigma_w: np.ndarray                    # (3, num_basis, num_basis)
     barycenter: np.ndarray                 # (N_bary, 3)
-    tau_avg: float
+    tau_avg: float                  # padded duration used for rollout (includes deceleration zone)
+    tau_demo: float = 0.0           # actual (unpadded) demo duration for display
     y0_nom: np.ndarray                     # (3,)
     g_nom: np.ndarray                      # (3,)
     # Evaluated Cartesian-space statistics (filled by evaluate_cartesian_statistics)
@@ -423,6 +424,7 @@ def train_arm(
         sigma_w=sigma_w,
         barycenter=barycenter,
         tau_avg=float(tau_padded),
+        tau_demo=float(tau_avg),
         y0_nom=barycenter[0, :].copy(),
         g_nom=barycenter[-1, :].copy(),
         raw_weights=raw_weights,
@@ -625,7 +627,8 @@ def summarise_model(model: ArmModel) -> None:
     mean_pos_std = np.sqrt(np.maximum(np.trace(model.sigma_t, axis1=1, axis2=2), 0.0))
     mean_vel_std = np.sqrt(np.maximum(np.trace(model.sigma_dot_t, axis1=1, axis2=2), 0.0))
     print(f"  Arm '{model.arm}':")
-    print(f"    tau_avg                 : {model.tau_avg:.3f} s")
+    print(f"    tau_avg                 : {model.tau_avg:.3f} s (padded: includes deceleration)")
+    print(f"    tau_demo                : {model.tau_demo:.3f} s (actual demo duration)")
     print(f"    start (y0)              : {np.round(model.y0_nom, 4).tolist()}")
     print(f"    goal  (g)               : {np.round(model.g_nom, 4).tolist()}")
     print(f"    mu_t                    : shape {model.mu_t.shape}")
@@ -743,12 +746,12 @@ def _plot_time_tube(plt, model: ArmModel, kind: str, out_dir: str) -> str:
     labels = ["X", "Y", "Z"]
     # For the position plot, overlay the DBA barycenter and the raw demos.
     if kind == "pos":
-        bary_t = np.linspace(0.0, model.tau_avg, model.barycenter.shape[0])
+        bary_t = np.linspace(0.0, model.tau_demo, model.barycenter.shape[0])
     for dim in range(3):
         std = np.sqrt(np.maximum(cov[:, dim, dim], 0.0))
         if kind == "pos":
             for j, y in enumerate(model.raw_trajectories):
-                axs[dim].plot(np.linspace(0.0, model.tau_avg, len(y)), y[:, dim],
+                axs[dim].plot(np.linspace(0.0, model.tau_demo, len(y)), y[:, dim],
                               color="gray", alpha=0.35, lw=0.8,
                               label="demos (time-normalised)" if j == 0 else "")
             axs[dim].plot(bary_t, model.barycenter[:, dim], color="green", lw=1.5,
@@ -756,13 +759,21 @@ def _plot_time_tube(plt, model: ArmModel, kind: str, out_dir: str) -> str:
         elif kind == "vel":
             # Plot velocity of each demo (finite differences, time-normalised)
             for j, y in enumerate(model.raw_trajectories):
-                t_demo = np.linspace(0.0, model.tau_avg, len(y))
+                t_demo = np.linspace(0.0, model.tau_demo, len(y))
                 dt_demo = t_demo[1] - t_demo[0] if len(t_demo) > 1 else 0.1
                 vel_demo = np.gradient(y[:, dim], dt_demo)
                 axs[dim].plot(t_demo, vel_demo, color="gray", alpha=0.35, lw=0.8,
                               label="demos (time-normalised)" if (j == 0 and dim == 0) else "")
-        axs[dim].plot(model.time, mean[:, dim], color="red", lw=2, label=r"$\mu_t$")
-        axs[dim].fill_between(model.time, mean[:, dim] - 2 * std, mean[:, dim] + 2 * std,
+        # Crop DMP rollout to [0, tau_demo] for display (the settle/pad zone beyond
+        # tau_demo is just flat at the goal and clutters the plot)
+        tau_display = model.tau_demo if model.tau_demo > 0 else model.tau_avg
+        idx_crop = np.searchsorted(model.time, tau_display, side='right')
+        t_display = model.time[:idx_crop]
+        mean_display = mean[:idx_crop, dim]
+        std_display = std[:idx_crop]
+        axs[dim].plot(t_display, mean_display, color="red", lw=2, label=r"$\mu_t$")
+        axs[dim].fill_between(t_display, mean_display - 2 * std_display,
+                              mean_display + 2 * std_display,
                               color="blue", alpha=0.2, label=r"$\pm 2\sigma$")
         axs[dim].set_ylabel(f"{labels[dim]} [{unit}]")
         axs[dim].grid(True, alpha=0.3)
