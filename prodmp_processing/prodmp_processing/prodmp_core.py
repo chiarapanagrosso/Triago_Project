@@ -223,7 +223,15 @@ class ProDMP:
                 weights[:, i] = (num @ f_target) / den
         elif solver == "ridge":
             Psi = self.basis(s_phase)                                 # (N, K)
-            gram = Psi.T @ Psi + reg * np.eye(K)
+            # Scale the ridge penalty with the number of basis functions so the
+            # Gram matrix conditioning stays bounded as num_basis grows. Without
+            # this, the exponentially-spaced, normalised basis becomes near-singular
+            # for large K (adjacent kernels are nearly collinear after normalisation)
+            # and the fit produces ringing / huge weights. This is equivalent to
+            # choosing a prior precision proportional to K (more parameters -> more
+            # regularisation per parameter).
+            scaled_reg = reg * max(1.0, K / 30.0)
+            gram = Psi.T @ Psi + scaled_reg * np.eye(K)
             pinv = np.linalg.solve(gram, Psi.T)                       # (K, N)
             weights = (pinv @ f_target).T                             # (D, K)
         else:

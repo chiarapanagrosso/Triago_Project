@@ -508,24 +508,27 @@ class ProDMPExtractor:
             w_m = core.fit_weights(f_canonical, s_m, solver=self.solver)
             all_raw_weights[i] = w_m
 
-        # Compute Covariance Sigma_w mathematically linked to the DBA mean.
-        # With M demonstrations and K weights per axis (M << K), the raw sample
-        # covariance below has rank <= M-1 and is singular/ill-conditioned, and the
-        # goal-side kernels (whose weights are ill-determined because the phase
-        # multiplier s -> 0 there) get an inflated, noisy variance that makes the
-        # Cartesian tube balloon in the late phase / settle region. We therefore
-        # regularise it (paper convention): Ledoit-Wolf-style shrinkage toward a
-        # scaled-identity target, plus a small diagonal floor. This yields a
-        # full-rank, well-conditioned Sigma_w and a smooth, bounded tube.
+        # Compute Covariance Sigma_w using the PAPER formula (ProMP, Eq. 7 in
+        # Wu et al. / Paraschos et al.):
+        #
+        #   Sigma_w = (M * Sigma_hat + lambda_w * I) / (M + lambda_w)
+        #
+        # where Sigma_hat is the (possibly rank-deficient) sample covariance and
+        # lambda_w is a regularisation hyperparameter. This is a Bayesian conjugate-
+        # prior interpretation: lambda_w pseudo-observations from a spherical prior
+        # combined with M real observations. It makes Sigma_w full-rank and well-
+        # conditioned even when M << K (number of demos << number of basis functions),
+        # which is critical for sampling and for the ProMP via-point conditioning.
+        #
+        # The previous Ledoit-Wolf shrinkage ((1-rho)*S + rho*target + floor*I) was
+        # similar in spirit but NOT the paper formula.
+        lambda_w = self.cov_shrinkage  # reuse the parameter; typical values 1e-2 to 10
         sigma_w = np.zeros((D, num_basis, num_basis))
-        rho = self.cov_shrinkage
         for d in range(D):
-            # Centering deviation relative to the geometric DBA mean (mu_w)
-            deviation = all_raw_weights[:, d, :] - mu_w[d]   # Shape: (M, num_basis)
-            S = np.dot(deviation.T, deviation) / max(M - 1, 1)
-            S = 0.5 * (S + S.T)                              # symmetrise
-            target = (np.trace(S) / num_basis) * np.eye(num_basis)
-            sigma_w[d] = (1.0 - rho) * S + rho * target + self.cov_floor * np.eye(num_basis)
+            deviation = all_raw_weights[:, d, :] - mu_w[d]   # (M, K)
+            sigma_hat = np.dot(deviation.T, deviation) / max(M - 1, 1)
+            sigma_hat = 0.5 * (sigma_hat + sigma_hat.T)       # symmetrise
+            sigma_w[d] = (M * sigma_hat + lambda_w * np.eye(num_basis)) / (M + lambda_w)
 
         return sigma_w, all_raw_weights
 
