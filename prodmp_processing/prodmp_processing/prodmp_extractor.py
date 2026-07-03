@@ -432,20 +432,35 @@ class ProDMPExtractor:
 
     # --- DUAL-PATH PRODMP EXTRACTION PIPELINE ---
     def extract_mean_weight_dba(self, barycenter: np.ndarray, tau_avg: float, num_basis: int, overlap_factor: float ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-        """PATH 1: Trains Nominal DMP utilizing the true averaged time vector."""
-        N = len(barycenter)
+        """PATH 1: Trains Nominal DMP utilizing the true averaged time vector.
 
-        # t_nom = np.linspace(0, tau_avg, N)
-        t_nom = np.linspace(0, tau_avg, N)
-        s_phase = np.exp(-(self.alpha_s / tau_avg) * t_nom)
+        The barycenter is padded with stationary samples at the goal before
+        inverse dynamics, so the DMP learns a natural deceleration to zero
+        velocity at the goal. Without this, the DBA's time-warping leaves the
+        barycenter with non-zero terminal velocity (~60 mm/s), which the DMP
+        faithfully reproduces — causing a large overshoot loop in 3D geometry.
+        """
+        # --- Pad barycenter with stationary goal samples ---
+        # This ensures: y_end = g, ydot_end = 0, yddot_end = 0, so the inverse
+        # dynamics gives f_target = 0 at the end, and the forcing term naturally
+        # learns to decay to zero. The pad duration is ~10% of tau or 3s min.
+        N_pad = max(int(0.1 * tau_avg / self.dt), int(3.0 / self.dt))
+        goal = barycenter[-1].copy()
+        pad = np.tile(goal, (N_pad, 1))
+        barycenter_padded = np.vstack([barycenter, pad])
+        tau_padded = tau_avg + N_pad * self.dt
+
+        N = len(barycenter_padded)
+        t_nom = np.linspace(0, tau_padded, N)
+        s_phase = np.exp(-(self.alpha_s / tau_padded) * t_nom)
         
         # Use the SAME derivative smoothing as the per-demo covariance path so the
         # mean forcing term is directly comparable to the individual demo forcing
         # terms. (Previously 0.005 here vs 1e-4 in the covariance path, which damped
         # and misaligned the red mean relative to the gray demos.)
-        ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter, smoothing=1e-4)
+        ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter_padded, smoothing=1e-4)
         
-        f_avg = self._compute_inverse_dynamics(barycenter, ydot_avg, yddot_avg, tau_avg, s_phase, self.method)
+        f_avg = self._compute_inverse_dynamics(barycenter_padded, ydot_avg, yddot_avg, tau_padded, s_phase, self.method)
 
         # PAPER CONVENTION (Cai & Liu 2023): the mean weights mu_w encode the NOMINAL
         # forcing term f_d DIRECTLY. Spatial generalisation (gamma, R) is applied only
@@ -456,7 +471,7 @@ class ProDMPExtractor:
                                    dt=self.dt))
         mu_w = core.fit_weights(f_avg, s_phase, solver=self.solver)
 
-        return mu_w, s_phase, f_avg, t_nom
+        return mu_w, s_phase, f_avg, t_nom, tau_padded
 
     def extract_covariance_raw_data(self, cleaned_dataset: List[Tuple[np.ndarray, np.ndarray]], taus: List[float], barycenter: np.ndarray, mu_w: np.ndarray, num_basis: int, overlap_factor: float) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -683,7 +698,7 @@ if __name__ == "__main__":
     barycenter, tau_avg = extractor.run_dba(cleaned_dataset, taus, max_iter=20, epsilon=1e-5)
     
     print("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
-    mu_w, s_phase_nom, f_avg, t_nom = extractor.extract_mean_weight_dba(barycenter, tau_avg, NUM_BASIS, 1.0)
+    mu_w, s_phase_nom, f_avg, t_nom, tau_padded = extractor.extract_mean_weight_dba(barycenter, tau_avg, NUM_BASIS, 1.0)
     
     print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
     sigma_w, raw_weights = extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, NUM_BASIS, 1.0)

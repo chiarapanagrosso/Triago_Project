@@ -407,7 +407,7 @@ def train_arm(
         cleaned, taus, max_iter=20, epsilon=1e-5,
         dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs,
     )
-    mu_w, s_phase, _, _ = extractor.extract_mean_weight_dba(
+    mu_w, s_phase, _, _, tau_padded = extractor.extract_mean_weight_dba(
         barycenter, tau_avg, cfg.num_basis, cfg.overlap
     )
     sigma_w, raw_weights = extractor.extract_covariance_raw_data(
@@ -422,7 +422,7 @@ def train_arm(
         mu_w=mu_w,
         sigma_w=sigma_w,
         barycenter=barycenter,
-        tau_avg=float(tau_avg),
+        tau_avg=float(tau_padded),
         y0_nom=barycenter[0, :].copy(),
         g_nom=barycenter[-1, :].copy(),
         raw_weights=raw_weights,
