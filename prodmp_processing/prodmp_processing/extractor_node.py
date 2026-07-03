@@ -96,7 +96,7 @@ class OfflineExtractorNode(Node):
         try:
             # Prefer real recorded demonstrations for the configured arm; fall back
             # to the synthetic generator only if too few real takes are available.
-            demo_dir = self.demo_dir if self.demo_dir else os.path.join(self.data_dir, 'demos')
+            demo_dir = self.demo_dir if self.demo_dir else os.path.join(self.data_dir, 'bimanual_demos')
             dataset, taus = load_demonstrations_from_csv(demo_dir, arm=self.arm)
             if len(dataset) >= 3:
                 self.get_logger().info(
