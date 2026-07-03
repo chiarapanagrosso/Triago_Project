@@ -498,19 +498,28 @@ class ProDMPExtractor:
         for i, (t_raw, y_raw) in enumerate(cleaned_dataset):
             tau_m = taus[i]
             
-            # Independent Time-to-Phase mapping preserving real execution time
-            s_m = np.exp(-(self.alpha_s / tau_m) * t_raw)
+            # Pad this demo with stationary goal samples (same as the mean path)
+            # so the weight spaces are aligned and the deviations are meaningful.
+            N_pad_i = max(int(0.1 * tau_m / self.dt), int(3.0 / self.dt))
+            goal_i = y_raw[-1].copy()
+            pad_i = np.tile(goal_i, (N_pad_i, 1))
+            y_padded = np.vstack([y_raw, pad_i])
+            tau_m_padded = tau_m + N_pad_i * self.dt
+            t_padded = np.linspace(0, tau_m_padded, len(y_padded))
             
-            # Kinematics strictly on raw timestamps
-            ydot_raw, yddot_raw = self._compute_derivatives(t_raw, y_raw, smoothing=1e-4)
-            f_raw = self._compute_inverse_dynamics(y_raw, ydot_raw, yddot_raw, tau_m, s_m, self.method)
+            # Independent Time-to-Phase mapping on padded demo
+            s_m = np.exp(-(self.alpha_s / tau_m_padded) * t_padded)
+            
+            # Kinematics strictly on padded timestamps
+            ydot_raw, yddot_raw = self._compute_derivatives(t_padded, y_padded, smoothing=1e-4)
+            f_raw = self._compute_inverse_dynamics(y_padded, ydot_raw, yddot_raw, tau_m_padded, s_m, self.method)
             
             # Spatial Invariance Projection: express this demo's forcing term in the
             # NOMINAL frame by undoing its own scaling/rotation (paper Eq. 5/6):
             #   f_d_i = (1 / gamma_i) R_i^T f_i,   gamma_i = ||dir_i|| / ||dir_nom||
             #   R_i rotates n_nom ONTO n_i, so R_i^T maps the demo back to nominal.
-            y0_i = y_raw[0, :]
-            g_i = y_raw[-1, :]
+            y0_i = y_padded[0, :]
+            g_i = y_padded[-1, :]
             dir_i = g_i - y0_i
             norm_i = np.linalg.norm(dir_i) + 1e-9
             n_i = dir_i / norm_i
