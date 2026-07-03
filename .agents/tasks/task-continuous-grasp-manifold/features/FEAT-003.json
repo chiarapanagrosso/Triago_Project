@@ -2,7 +2,7 @@
   "id": "FEAT-003",
   "type": "feat",
   "description": "Refine the continuous grasp manifold: solve() returns pre-grasp as primary, derive height range from cylinder dimensions, freeze tracking during grasp transactions, fix grasp_radius in YAML, update configs and parameter declarations.",
-  "status": "in_progress",
+  "status": "completed",
   "steps": [
     "Step 1 - Refactor solve() to focus on pre-grasp pose as the primary output, with grasp derived by stepping forward along approach axis by pregrasp_distance",
     "Step 2 - Replace manifold_height_range param with manifold_height_margin_m; derive height range from cylinder dimensions in registry",
@@ -31,5 +31,5 @@
     "cd /projects/sandbox/Triago_Project/triago_teleop_arms && python -m pytest test/test_continuous_grasp_manifold.py -x -v"
   ],
   "blocked_reason": null,
-  "findings": null
+  "findings": "All 69 tests pass (33 manifold + 11 workspace limiter + 25 workspace region). py_compile and ast.parse pass on all modified files. YAML config parses successfully. The solve() return order is now (pregrasp_position, pregrasp_orientation, grasp_position). The tracking dict keys changed from grasp_position/grasp_orientation/pregrasp_position to pregrasp_position/pregrasp_orientation/grasp_position."
 }
