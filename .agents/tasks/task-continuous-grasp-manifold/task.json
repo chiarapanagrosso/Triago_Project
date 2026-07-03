@@ -1,0 +1,7 @@
+{
+  "task_id": "task-continuous-grasp-manifold",
+  "task_description": "Replace discrete N-sample grasp generation with a continuous manifold solver. At runtime, compute the closest point on the grasp ring (parameterized by yaw angle theta) to the current EE position. This updates continuously (at a reduced rate) as the EE moves, creating a sliding attractor. Add a feasibility region so tracking only engages when the EE is close enough. Publish visual markers showing the tracked pose and a GRASP READY text. When the operator triggers a grasp within the feasibility zone, use the continuously-tracked pose directly.",
+  "status": "in_progress",
+  "feature_order": ["FEAT-001", "FEAT-002"],
+  "blocked_reason": null
+}

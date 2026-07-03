@@ -182,6 +182,17 @@
     grasp_module.reference_frame: base_footprint
     grasp_module.visualization_topic: /grasp_module/markers
 
+    # --- Continuous grasp manifold parameters. --------------------------------
+    # Radius around the object center within which continuous tracking engages.
+    # Slightly smaller than acquisition_radius_m so the operator is already
+    # close when the manifold starts solving.
+    grasp_module.feasibility_radius_m: 0.25
+    # Decimation: recompute the manifold solve every N ticks (100 Hz / 10 = 10 Hz).
+    grasp_module.manifold_update_every_n_ticks: 10
+    # Height range along the cylinder axis [min, max] in metres. [0.0, 0.0]
+    # constrains the grasp to the cylinder center only.
+    grasp_module.manifold_height_range: [0.0, 0.0]
+
     # Gazebo model states contain poses, not collision/visual geometry.  These
     # marker definitions recreate the tutorial scene in RViz, including the
     # table that is relevant for approach collision awareness.
@@ -232,6 +243,9 @@
             # cylinder local Z is its longitudinal axis: every generated EE
             # local X/Y plane is perpendicular to it, while EE local +X is the
             # radial approach direction used for its pregrasp.
+            # NOTE: yaw_samples is still used for the static visualization of
+            # all discrete poses; runtime grasp selection now uses the
+            # continuous manifold solver when the EE is in the feasibility zone.
             generator: cylinder_lateral
             cylinder_axis_object: [0.0, 0.0, 1.0]
             # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
@@ -252,6 +266,9 @@
             # cylinder local Z is its longitudinal axis: every generated EE
             # local X/Y plane is perpendicular to it, while EE local +X is the
             # radial approach direction used for its pregrasp.
+            # NOTE: yaw_samples is still used for the static visualization of
+            # all discrete poses; runtime grasp selection now uses the
+            # continuous manifold solver when the EE is in the feasibility zone.
             generator: cylinder_lateral
             cylinder_axis_object: [0.0, 0.0, 1.0]
             # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
