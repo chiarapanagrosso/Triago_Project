@@ -98,12 +98,9 @@ class ProDMPConfig:
     # datasets: ~11% better mean reproduction/ringing/conditioning score than the
     # prior hand-picked defaults, on BOTH the left and right arm independently).
     # Re-run tune_prodmp_params.py if the demonstrated task/duration changes a lot.
-    alpha_z: float = 30.0          # transformation-system stiffness (cross-validated)
-    alpha_s: float = 1.5           # phase decay rate. Sets s(tau)=exp(-alpha_s); the key knob
-                                    # for 'lwr' (2.0-2.5 spreads samples so the early kernels are
-                                    # well-supported -> good start-of-motion fit).
-    num_basis: int = 200            # RBF count. Cross-validated (tune_prodmp_params.py) optimal
-                                    # for smooth reaching tasks. Re-tune on real data when available.
+    alpha_z: float = 30.0          # transformation-system stiffness
+    alpha_s: float = 1.5           # phase decay rate. s(tau)=exp(-1.5)~0.22; good for 10Hz/30s data.
+    num_basis: int = 200           # RBF count. 200 needed for 10Hz / 30s teleoperation data.
     overlap: float = 1.0           # basis_width
     dt: float = 0.01               # nominal control timestep
     settle: float = -1.0           # extra seconds integrated past tau so the goal converges.
@@ -114,7 +111,7 @@ class ProDMPConfig:
                                     # rollout. A fixed hand-picked settle does NOT generalise
                                     # across datasets with different tau/alpha_s.
     s_floor: float = 1e-4          # target canonical-phase floor for the auto-settle formula
-    solver: str = "lwr"            # regression solver used by the extractor ('lwr' paper, or 'ridge')
+    solver: str = "ridge"          # regression solver ('ridge' best for real 10Hz data)
     cov_shrinkage: float = 0.1     # Ledoit-Wolf shrinkage of Sigma_w (rho in [0,1]); regularises
                                     # the rank-deficient (M<<K) sample covariance and damps the
                                     # goal-side kernel variance that balloons the late-phase tube.
@@ -848,18 +845,18 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=os.path.join(_THIS_DIR, "..", "data"),
                         help="Directory that holds (or will hold) the demo CSVs and outputs.")
     parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate (>=5).")
-    parser.add_argument("--num-basis", type=int, default=15,
+    parser.add_argument("--num-basis", type=int, default=200,
                         help="Number of RBF basis functions. Cross-validated optimal for "
                              "smooth reaching. Re-tune on real data.")
     parser.add_argument("--alpha-z", type=float, default=30.0,
                         help="Transformation-system stiffness. See tune_prodmp_params.py for "
                              "cross-validated tuning of this alongside alpha-s/num-basis/basis-width.")
-    parser.add_argument("--alpha-s", type=float, default=2.0,
+    parser.add_argument("--alpha-s", type=float, default=1.5,
                         help="Phase decay rate. Lower improves shape fidelity (mu_t vs barycenter) "
                              "but needs more settle for the goal to converge; --settle -1 (default) "
                              "auto-computes the needed settle time so this trade-off is handled "
                              "automatically. See tune_prodmp_params.py for cross-validated tuning.")
-    parser.add_argument("--basis-width", type=float, default=0.8,
+    parser.add_argument("--basis-width", type=float, default=1.0,
                         help="RBF overlap factor (kernel width scaling).")
     parser.add_argument("--settle", type=float, default=-1.0,
                         help="Seconds integrated past tau so the attractor converges to the goal. "
