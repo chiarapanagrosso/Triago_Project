@@ -98,13 +98,13 @@ class ProDMPConfig:
     # datasets: ~11% better mean reproduction/ringing/conditioning score than the
     # prior hand-picked defaults, on BOTH the left and right arm independently).
     # Re-run tune_prodmp_params.py if the demonstrated task/duration changes a lot.
-    alpha_z: float = 60.0          # transformation-system stiffness (cross-validated)
-    alpha_s: float = 2.0           # phase decay rate. Sets s(tau)=exp(-alpha_s); the key knob
+    alpha_z: float = 30.0          # transformation-system stiffness (cross-validated)
+    alpha_s: float = 1.5           # phase decay rate. Sets s(tau)=exp(-alpha_s); the key knob
                                     # for 'lwr' (2.0-2.5 spreads samples so the early kernels are
                                     # well-supported -> good start-of-motion fit).
-    num_basis: int = 100            # RBF count. Cross-validated (tune_prodmp_params.py) optimal
+    num_basis: int = 200            # RBF count. Cross-validated (tune_prodmp_params.py) optimal
                                     # for smooth reaching tasks. Re-tune on real data when available.
-    overlap: float = 0.8           # basis_width
+    overlap: float = 1.0           # basis_width
     dt: float = 0.01               # nominal control timestep
     settle: float = -1.0           # extra seconds integrated past tau so the goal converges.
                                     # -1 (default) = auto-compute from alpha_s/tau/s_floor via
