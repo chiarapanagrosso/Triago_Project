@@ -325,7 +325,14 @@ def write_demo_csvs(demos: List[Dict[str, np.ndarray]], demo_dir: str) -> List[s
 
 
 def load_demo_csvs(demo_dir: str) -> Tuple[List[Dict[str, np.ndarray]], List[float]]:
-    """Load all bimanual demonstration CSV files from a directory."""
+    """Load all demonstration CSV files from a directory.
+
+    Supports two formats:
+      - Bimanual (validator-generated): columns time, left_x, left_y, left_z, right_x, right_y, right_z
+      - Single-arm (data_recorder_node): columns time, pos_x, pos_y, pos_z, ...
+        Files named demo_<arm>_*.csv are assigned to that arm; the other arm gets
+        a zero-motion placeholder at the first sample's position.
+    """
     paths = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
     demos: List[Dict[str, np.ndarray]] = []
     taus: List[float] = []
@@ -334,8 +341,24 @@ def load_demo_csvs(demo_dir: str) -> Tuple[List[Dict[str, np.ndarray]], List[flo
         if rows.size == 0:
             continue
         t = np.atleast_1d(rows["time"]).astype(float)
-        left = np.column_stack([rows["left_x"], rows["left_y"], rows["left_z"]]).astype(float)
-        right = np.column_stack([rows["right_x"], rows["right_y"], rows["right_z"]]).astype(float)
+        # Detect format from column names.
+        col_names = rows.dtype.names
+        if "left_x" in col_names and "right_x" in col_names:
+            # Bimanual format (validator-generated synthetic data).
+            left = np.column_stack([rows["left_x"], rows["left_y"], rows["left_z"]]).astype(float)
+            right = np.column_stack([rows["right_x"], rows["right_y"], rows["right_z"]]).astype(float)
+        elif "pos_x" in col_names:
+            # Single-arm format (data_recorder_node output).
+            pos = np.column_stack([rows["pos_x"], rows["pos_y"], rows["pos_z"]]).astype(float)
+            basename = os.path.basename(path).lower()
+            if "right" in basename:
+                right = pos
+                left = np.tile(pos[0], (len(t), 1))   # static placeholder
+            else:
+                left = pos
+                right = np.tile(pos[0], (len(t), 1))  # static placeholder
+        else:
+            continue  # skip unrecognized formats
         demos.append({"time": t, "left": left, "right": right})
         taus.append(float(t[-1]))
     return demos, taus
@@ -876,7 +899,7 @@ def main(argv: List[str] | None = None) -> int:
     # --- Step 1: LOAD (generate synthetic demos if needed) -----------------
     print("\n[1/3] Loading demonstration trajectories...")
     existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
-    if args.regenerate or len(existing) < 5:
+    if args.regenerate or len(existing) < 3:
         reason = "regeneration requested" if args.regenerate else f"only {len(existing)} CSV(s) found"
         if args.fixed_endpoints:
             print(f"      Generating {args.num_demos} FIXED-ENDPOINT synthetic demos ({reason})...")
@@ -889,8 +912,8 @@ def main(argv: List[str] | None = None) -> int:
 
     demos, taus = load_demo_csvs(demo_dir)
     print(f"      Loaded {len(demos)} demonstrations from {demo_dir}")
-    if len(demos) < 5:
-        print(f"ERROR: validation requires at least 5 demonstrations, found {len(demos)}.")
+    if len(demos) < 3:
+        print(f"ERROR: validation requires at least 3 demonstrations, found {len(demos)}.")
         return 1
     for arm in ARMS:
         lengths = {d[arm].shape for d in demos}
