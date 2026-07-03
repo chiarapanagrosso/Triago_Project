@@ -899,14 +899,18 @@ def main(argv: List[str] | None = None) -> int:
     # --- Step 1: LOAD (generate synthetic demos if needed) -----------------
     print("\n[1/3] Loading demonstration trajectories...")
     existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
-    if args.regenerate or len(existing) < 3:
-        reason = "regeneration requested" if args.regenerate else f"only {len(existing)} CSV(s) found"
+    if args.regenerate:
         if args.fixed_endpoints:
-            print(f"      Generating {args.num_demos} FIXED-ENDPOINT synthetic demos ({reason})...")
+            print(f"      Generating {args.num_demos} FIXED-ENDPOINT synthetic demos (regeneration requested)...")
             demos, taus = generate_fixed_endpoints_dataset(num_demos=args.num_demos, dt=cfg.dt)
         else:
-            print(f"      Generating {args.num_demos} synthetic demos ({reason})...")
+            print(f"      Generating {args.num_demos} synthetic demos (regeneration requested)...")
             demos, taus = generate_bimanual_dataset(num_demos=args.num_demos, dt=cfg.dt)
+        written = write_demo_csvs(demos, demo_dir)
+        print(f"      Wrote {len(written)} CSV files to {demo_dir}")
+    elif len(existing) == 0:
+        print(f"      No CSVs found in {demo_dir}; generating {args.num_demos} synthetic demos...")
+        demos, taus = generate_bimanual_dataset(num_demos=args.num_demos, dt=cfg.dt)
         written = write_demo_csvs(demos, demo_dir)
         print(f"      Wrote {len(written)} CSV files to {demo_dir}")
 
