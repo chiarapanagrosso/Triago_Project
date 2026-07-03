@@ -305,6 +305,10 @@ def evaluate_on_holdout(candidate: Dict[str, float], holdout_datasets: List[Tupl
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Cross-validated self-tuning search for ProDMP hyperparameters.")
+    parser.add_argument("--data-dir", type=str, default=None,
+                        help="Directory with recorded demo CSVs (demo_right_*.csv). "
+                             "If provided, tunes on REAL data using leave-one-out "
+                             "cross-validation instead of generating synthetic datasets.")
     parser.add_argument("--num-train", type=int, default=3,
                         help="Number of independent TRAIN datasets used for the search.")
     parser.add_argument("--num-holdout", type=int, default=2,
@@ -328,21 +332,44 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     grid = build_grid(args.quick, args.full)
-    print("=" * 78)
-    print("ProDMP HYPERPARAMETER SELF-TUNING (cross-validated)")
-    print("=" * 78)
-    print(f"Grid size: {len(grid)} candidates | TRAIN datasets: {args.num_train} | "
-          f"HOLDOUT datasets: {args.num_holdout} | arms: {ARMS}")
-    print("Note: start-pinch (Sigma_t[0]=0) and forcing(s=0)=0 are STRUCTURAL "
-          "guarantees of the rollout/basis and are not part of this search. The "
-          "goal-side pinch is guaranteed by required_settle_time() for ANY "
-          "(alpha_s, tau) - also not a search target. This search optimises "
-          "shape-reproduction fidelity and reconstruction smoothness only.")
 
-    train_datasets = make_datasets(args.num_train, args.num_demos, args.dt,
-                                   args.fixed_endpoints, args.seed_start)
-    holdout_datasets = make_datasets(args.num_holdout, args.num_demos, args.dt,
-                                     args.fixed_endpoints, args.seed_start + 10_000)
+    # ---- Load real data or generate synthetic datasets ----
+    if args.data_dir is not None:
+        # Tune on REAL recorded data using leave-one-out cross-validation.
+        import sys, os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from validate_bimanual_prodmp import load_demo_csvs
+        demo_dir = os.path.abspath(args.data_dir)
+        all_demos, all_taus = load_demo_csvs(demo_dir)
+        if len(all_demos) < 3:
+            print(f"ERROR: need at least 3 recorded demos, found {len(all_demos)} in {demo_dir}")
+            return 1
+        # Build leave-one-out folds: each fold uses N-1 demos for training,
+        # 1 for holdout. We pack each fold as a "dataset" in the tuner's format.
+        print("=" * 78)
+        print("ProDMP HYPERPARAMETER SELF-TUNING (leave-one-out on REAL data)")
+        print("=" * 78)
+        print(f"Grid size: {len(grid)} candidates | {len(all_demos)} demos (leave-one-out) | "
+              f"Data dir: {demo_dir}")
+        train_datasets = []
+        holdout_datasets = []
+        for i in range(len(all_demos)):
+            train_fold = [all_demos[j] for j in range(len(all_demos)) if j != i]
+            train_taus = [all_taus[j] for j in range(len(all_taus)) if j != i]
+            holdout_fold = [all_demos[i]]
+            holdout_taus = [all_taus[i]]
+            train_datasets.append((train_fold, train_taus))
+            holdout_datasets.append((holdout_fold, holdout_taus))
+    else:
+        print("=" * 78)
+        print("ProDMP HYPERPARAMETER SELF-TUNING (cross-validated)")
+        print("=" * 78)
+        print(f"Grid size: {len(grid)} candidates | TRAIN datasets: {args.num_train} | "
+              f"HOLDOUT datasets: {args.num_holdout} | arms: {ARMS}")
+        train_datasets = make_datasets(args.num_train, args.num_demos, args.dt,
+                                       args.fixed_endpoints, args.seed_start)
+        holdout_datasets = make_datasets(args.num_holdout, args.num_demos, args.dt,
+                                         args.fixed_endpoints, args.seed_start + 10_000)
 
     details, mean_final = run_search(train_datasets, ARMS, grid, args.dt, args.top_k, args.s_floor)
 
