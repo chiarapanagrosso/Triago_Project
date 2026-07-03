@@ -653,58 +653,81 @@ class GraspModuleManager:
                 orientation = tracked['pregrasp_orientation']
 
                 # Gripper-like visualization (CUBE markers, gold/yellow color).
+                # Only show when NOT in a grasp transaction; delete otherwise.
                 gripper_parts = np.asarray(
                     self.manager.param('visualization.gripper_parts'), dtype=float
                 ).reshape(-1, 6)
-                for part_id, part_values in enumerate(gripper_parts):
-                    offset, size = part_values[:3], part_values[3:]
-                    marker = Marker()
-                    marker.header.frame_id = self.reference_frame
-                    marker.header.stamp = stamp
-                    marker.ns = f'continuous_grasp_target_{arm}'
-                    marker.id = id_offset + part_id
-                    marker.type = Marker.CUBE
-                    marker.action = Marker.ADD
-                    # Rotate offset by the grasp orientation (quaternion rotation).
-                    q_vec = orientation[:3]
-                    q_w = orientation[3]
-                    rotated = (offset
-                               + 2.0 * q_w * np.cross(q_vec, offset)
-                               + 2.0 * np.cross(q_vec, np.cross(q_vec, offset)))
-                    marker.pose.position.x = float(position[0] + rotated[0])
-                    marker.pose.position.y = float(position[1] + rotated[1])
-                    marker.pose.position.z = float(position[2] + rotated[2])
-                    marker.pose.orientation.x = float(orientation[0])
-                    marker.pose.orientation.y = float(orientation[1])
-                    marker.pose.orientation.z = float(orientation[2])
-                    marker.pose.orientation.w = float(orientation[3])
-                    marker.scale.x, marker.scale.y, marker.scale.z = map(float, size)
-                    # Gold/yellow color with alpha 0.7.
-                    marker.color.r = 1.0
-                    marker.color.g = 0.84
-                    marker.color.b = 0.0
-                    marker.color.a = 0.7
-                    markers.markers.append(marker)
+                if not in_transaction:
+                    for part_id, part_values in enumerate(gripper_parts):
+                        offset, size = part_values[:3], part_values[3:]
+                        marker = Marker()
+                        marker.header.frame_id = self.reference_frame
+                        marker.header.stamp = stamp
+                        marker.ns = f'continuous_grasp_target_{arm}'
+                        marker.id = id_offset + part_id
+                        marker.type = Marker.CUBE
+                        marker.action = Marker.ADD
+                        # Rotate offset by the grasp orientation (quaternion rotation).
+                        q_vec = orientation[:3]
+                        q_w = orientation[3]
+                        rotated = (offset
+                                   + 2.0 * q_w * np.cross(q_vec, offset)
+                                   + 2.0 * np.cross(q_vec, np.cross(q_vec, offset)))
+                        marker.pose.position.x = float(position[0] + rotated[0])
+                        marker.pose.position.y = float(position[1] + rotated[1])
+                        marker.pose.position.z = float(position[2] + rotated[2])
+                        marker.pose.orientation.x = float(orientation[0])
+                        marker.pose.orientation.y = float(orientation[1])
+                        marker.pose.orientation.z = float(orientation[2])
+                        marker.pose.orientation.w = float(orientation[3])
+                        marker.scale.x, marker.scale.y, marker.scale.z = map(float, size)
+                        # Gold/yellow color with alpha 0.7.
+                        marker.color.r = 1.0
+                        marker.color.g = 0.84
+                        marker.color.b = 0.0
+                        marker.color.a = 0.7
+                        markers.markers.append(marker)
+                else:
+                    # Delete gold gripper markers during transaction.
+                    for part_id in range(len(gripper_parts)):
+                        marker = Marker()
+                        marker.header.frame_id = self.reference_frame
+                        marker.header.stamp = stamp
+                        marker.ns = f'continuous_grasp_target_{arm}'
+                        marker.id = id_offset + part_id
+                        marker.action = Marker.DELETE
+                        markers.markers.append(marker)
 
                 # "GRASP READY" text marker above the object.
-                text_marker = Marker()
-                text_marker.header.frame_id = self.reference_frame
-                text_marker.header.stamp = stamp
-                text_marker.ns = f'continuous_grasp_text_{arm}'
-                text_marker.id = id_offset + 50
-                text_marker.type = Marker.TEXT_VIEW_FACING
-                text_marker.action = Marker.ADD
-                obj_pos = tracked['object_position']
-                text_marker.pose.position.x = float(obj_pos[0])
-                text_marker.pose.position.y = float(obj_pos[1])
-                text_marker.pose.position.z = float(obj_pos[2]) + 0.12
-                text_marker.scale.z = 0.04
-                text_marker.color.r = 0.0
-                text_marker.color.g = 1.0
-                text_marker.color.b = 0.0
-                text_marker.color.a = 1.0
-                text_marker.text = 'GRASP READY'
-                markers.markers.append(text_marker)
+                # Only show when feasible and NOT in a transaction.
+                if self.continuous_feasible[arm] and not in_transaction:
+                    text_marker = Marker()
+                    text_marker.header.frame_id = self.reference_frame
+                    text_marker.header.stamp = stamp
+                    text_marker.ns = f'continuous_grasp_text_{arm}'
+                    text_marker.id = id_offset + 50
+                    text_marker.type = Marker.TEXT_VIEW_FACING
+                    text_marker.action = Marker.ADD
+                    obj_pos = tracked['object_position']
+                    text_marker.pose.position.x = float(obj_pos[0])
+                    text_marker.pose.position.y = float(obj_pos[1])
+                    text_marker.pose.position.z = float(obj_pos[2]) + 0.12
+                    text_marker.scale.z = 0.04
+                    text_marker.color.r = 0.0
+                    text_marker.color.g = 1.0
+                    text_marker.color.b = 0.0
+                    text_marker.color.a = 1.0
+                    text_marker.text = f'GRASP READY ({arm.upper()})'
+                    markers.markers.append(text_marker)
+                else:
+                    # Delete text marker when not feasible or in transaction.
+                    text_marker = Marker()
+                    text_marker.header.frame_id = self.reference_frame
+                    text_marker.header.stamp = stamp
+                    text_marker.ns = f'continuous_grasp_text_{arm}'
+                    text_marker.id = id_offset + 50
+                    text_marker.action = Marker.DELETE
+                    markers.markers.append(text_marker)
 
                 # During a grasp transaction, show the grasp target (contact
                 # position) as a distinct sphere marker so the operator can see
