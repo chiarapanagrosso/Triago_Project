@@ -34,6 +34,197 @@ class GraspCandidate:
     score: float
 
 
+class ContinuousGraspManifold:
+    """Continuous cylinder-lateral grasp manifold parameterized by yaw angle theta.
+
+    Instead of discretizing into N candidate poses around the cylinder, this
+    class treats the grasp as a continuous ring of lateral poses parameterized
+    by theta in [0, 2*pi).  Given the EE position, it computes the theta that
+    minimizes angular distance (closest point on the manifold).
+
+    The manifold position is:
+        object_center + R_object @ (r * cos(theta), r * sin(theta), h_clamped)
+
+    where r is the grasp radius (distance from cylinder axis to grasp point)
+    and h_clamped is the height along the cylinder axis clamped to the
+    configured height range.
+
+    The orientation is derived from the lateral_basis (mapping local +Z to the
+    cylinder axis) composed with Rotation.from_euler('z', theta).
+    """
+
+    def __init__(
+        self,
+        cylinder_axis_object: np.ndarray,
+        ee_z_direction_object: np.ndarray,
+        grasp_offset: np.ndarray,
+        approach_axis_grasp: np.ndarray,
+        pregrasp_distance: float,
+        height_range: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        """Initialize the continuous manifold.
+
+        Parameters
+        ----------
+        cylinder_axis_object : np.ndarray
+            Unit vector of the cylinder axis in the object frame.
+        ee_z_direction_object : np.ndarray
+            Unit vector for the desired EE local Z in the object frame
+            (must be parallel/anti-parallel to cylinder_axis_object).
+        grasp_offset : np.ndarray
+            The nominal grasp position offset in the object frame (used to
+            extract the radial distance from the cylinder axis).
+        approach_axis_grasp : np.ndarray
+            Unit vector in the grasp frame pointing from pregrasp to grasp.
+        pregrasp_distance : float
+            Distance along the approach axis from grasp to pregrasp.
+        height_range : tuple[float, float]
+            Min/max height along the cylinder axis (relative to the object
+            center) that the grasp can slide to. (0.0, 0.0) means center only.
+        """
+        self.cylinder_axis = cylinder_axis_object / np.linalg.norm(cylinder_axis_object)
+        self.ee_z_direction = ee_z_direction_object / np.linalg.norm(ee_z_direction_object)
+        self.approach_axis_grasp = approach_axis_grasp / np.linalg.norm(approach_axis_grasp)
+        self.pregrasp_distance = float(pregrasp_distance)
+        self.height_range = (float(height_range[0]), float(height_range[1]))
+
+        # The lateral_basis maps local +Z to the cylinder axis direction.
+        self.lateral_basis, _ = Rotation.align_vectors(
+            np.asarray([self.ee_z_direction]), np.asarray([[0.0, 0.0, 1.0]]))
+
+        # Grasp radius: radial distance of the nominal grasp offset from the
+        # cylinder axis.  For a position like [0,0,0], the radius is 0 (grasp
+        # is on the axis).  The radius is the magnitude of the component of
+        # grasp_offset perpendicular to the cylinder axis.
+        offset = np.asarray(grasp_offset, dtype=float)
+        along_axis = np.dot(offset, self.cylinder_axis) * self.cylinder_axis
+        radial_component = offset - along_axis
+        self.grasp_radius = float(np.linalg.norm(radial_component))
+
+    def solve(
+        self,
+        ee_position: np.ndarray,
+        object_position: np.ndarray,
+        object_orientation: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute the optimal grasp pose on the continuous manifold.
+
+        Projects the EE position onto the cylinder's radial plane and takes
+        atan2 of the radial components to find the closest angle theta.
+
+        Parameters
+        ----------
+        ee_position : np.ndarray
+            Current end-effector position in the base frame (3D).
+        object_position : np.ndarray
+            Object center position in the base frame (3D).
+        object_orientation : np.ndarray
+            Object orientation quaternion (xyzw) in the base frame.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray, np.ndarray]
+            (grasp_position, grasp_orientation_quat, pregrasp_position)
+            all in the base/world frame.
+        """
+        object_rotation = Rotation.from_quat(object_orientation).as_matrix()
+
+        # Transform EE position into the object frame.
+        ee_in_object = object_rotation.T @ (ee_position - object_position)
+
+        # Project onto the plane perpendicular to the cylinder axis.
+        # Build a local 2D coordinate system in the radial plane.
+        # We need two orthogonal vectors perpendicular to cylinder_axis.
+        axis = self.cylinder_axis
+        # Pick an arbitrary vector not parallel to axis to build the basis.
+        if abs(axis[0]) < 0.9:
+            arbitrary = np.array([1.0, 0.0, 0.0])
+        else:
+            arbitrary = np.array([0.0, 1.0, 0.0])
+        radial_x = np.cross(axis, arbitrary)
+        radial_x /= np.linalg.norm(radial_x)
+        radial_y = np.cross(axis, radial_x)
+        radial_y /= np.linalg.norm(radial_y)
+
+        # EE projection onto the radial plane (in object frame).
+        ee_rx = float(np.dot(ee_in_object, radial_x))
+        ee_ry = float(np.dot(ee_in_object, radial_y))
+
+        # Optimal theta: angle of the EE projection in the radial plane.
+        theta = np.arctan2(ee_ry, ee_rx)
+
+        # Clamp height along cylinder axis.
+        ee_height = float(np.dot(ee_in_object, axis))
+        h_clamped = float(np.clip(ee_height, self.height_range[0], self.height_range[1]))
+
+        # Compute grasp position in object frame.
+        grasp_pos_object = (
+            self.grasp_radius * (np.cos(theta) * radial_x + np.sin(theta) * radial_y)
+            + h_clamped * axis
+        )
+
+        # Compute grasp orientation in object frame.
+        grasp_rotation_object = (self.lateral_basis * Rotation.from_euler('z', theta)).as_matrix()
+
+        # Transform to world/base frame.
+        grasp_position = object_position + object_rotation @ grasp_pos_object
+        world_rotation = object_rotation @ grasp_rotation_object
+        grasp_orientation = Rotation.from_matrix(world_rotation).as_quat()
+
+        # Pregrasp: step back along the approach axis in the grasp frame.
+        pregrasp_position = (
+            grasp_position - world_rotation @ self.approach_axis_grasp * self.pregrasp_distance
+        )
+
+        return grasp_position, grasp_orientation, pregrasp_position
+
+    def is_feasible(
+        self,
+        ee_position: np.ndarray,
+        object_position: np.ndarray,
+        feasibility_radius: float,
+        radial_band: tuple[float, float] | None = None,
+    ) -> bool:
+        """Check whether the EE is within the feasibility region for tracking.
+
+        The feasibility region is a sphere of configurable radius around the
+        object center.  Optionally, a radial band check ensures the EE is not
+        too close or too far from the cylinder surface.
+
+        Parameters
+        ----------
+        ee_position : np.ndarray
+            Current EE position (3D, base frame).
+        object_position : np.ndarray
+            Object center position (3D, base frame).
+        feasibility_radius : float
+            Maximum distance from the object center for tracking to engage.
+        radial_band : tuple[float, float] | None
+            Optional (min_radial, max_radial) band around the cylinder axis.
+            If None, only the sphere check is applied.
+
+        Returns
+        -------
+        bool
+            True if the EE is within the feasibility region.
+        """
+        distance = float(np.linalg.norm(ee_position - object_position))
+        if distance > feasibility_radius:
+            return False
+
+        if radial_band is not None:
+            min_r, max_r = radial_band
+            if min_r > 0.0 or max_r > 0.0:
+                # For the radial band we only need the distance from the axis,
+                # but we approximate it using the total distance since we do not
+                # have the object orientation here.  The sphere check already
+                # provides sufficient gating for the common case.
+                if distance < min_r or distance > max_r:
+                    return False
+
+        return True
+
+
 class GraspModuleManager:
     """Execute select, approach, close, attach, lift, and release operations."""
 
@@ -102,6 +293,53 @@ class GraspModuleManager:
             manager.get_logger().info(
                 'Grasp module enabled: awaiting Gazebo model states and link-attacher services.')
 
+        # --- Continuous grasp manifold tracking state. -----------------------
+        self.feasibility_radius = float(
+            manager.param('grasp_module.feasibility_radius_m'))
+        self.manifold_update_every_n_ticks = max(1, int(
+            manager.param('grasp_module.manifold_update_every_n_ticks')))
+        raw_height_range = manager.param('grasp_module.manifold_height_range')
+        self.manifold_height_range = (
+            (float(raw_height_range[0]), float(raw_height_range[1]))
+            if raw_height_range is not None and len(raw_height_range) == 2
+            else (0.0, 0.0)
+        )
+        self._manifold_tick_counter = 0
+        self.continuous_tracking: dict[str, dict | None] = {'left': None, 'right': None}
+        self.continuous_feasible: dict[str, bool] = {'left': False, 'right': False}
+
+        # Build ContinuousGraspManifold instances from registry entries that
+        # use the cylinder_lateral generator.
+        self._manifolds: dict[str, list[tuple[str, dict, ContinuousGraspManifold]]] = {}
+        for object_id, object_config in self.registry.items():
+            if not isinstance(object_config, dict):
+                continue
+            for grasp in object_config.get('grasps', []):
+                if grasp.get('generator') != 'cylinder_lateral':
+                    continue
+                try:
+                    cylinder_axis = self._unit_vector(
+                        grasp.get('cylinder_axis_object', [0.0, 0.0, 1.0]))
+                    ee_z_direction = self._unit_vector(
+                        grasp.get('ee_z_direction_object', cylinder_axis))
+                    approach_axis = self._unit_vector(
+                        grasp.get('approach_axis_grasp', [1.0, 0.0, 0.0]))
+                    grasp_offset = np.asarray(
+                        grasp.get('position', [0.0, 0.0, 0.0]), dtype=float)
+                except (TypeError, ValueError):
+                    continue
+                manifold = ContinuousGraspManifold(
+                    cylinder_axis_object=cylinder_axis,
+                    ee_z_direction_object=ee_z_direction,
+                    grasp_offset=grasp_offset,
+                    approach_axis_grasp=approach_axis,
+                    pregrasp_distance=self.pregrasp_distance,
+                    height_range=self.manifold_height_range,
+                )
+                if object_id not in self._manifolds:
+                    self._manifolds[object_id] = []
+                self._manifolds[object_id].append((object_id, object_config, manifold))
+
     @staticmethod
     def _unit_vector(values: Any) -> np.ndarray:
         vector = np.asarray(values, dtype=float)
@@ -166,7 +404,29 @@ class GraspModuleManager:
             self.manager.get_logger().warn(f'{arm} is already holding an object; open it to release first.')
             return False
 
-        candidate = self._select_candidate(arm)
+        # Prefer the continuously-tracked pose when the EE is in the
+        # feasibility zone (continuous manifold auto-selection).
+        candidate = None
+        if self.continuous_feasible[arm] and self.continuous_tracking[arm] is not None:
+            tracked = self.continuous_tracking[arm]
+            candidate = GraspCandidate(
+                object_id=tracked['object_id'],
+                grasp_name='continuous_manifold',
+                model=tracked['model'],
+                link=tracked['link'],
+                grasp_position=tracked['grasp_position'],
+                grasp_orientation=tracked['grasp_orientation'],
+                pregrasp_position=tracked['pregrasp_position'],
+                score=0.0,
+            )
+            self.manager.get_logger().info(
+                f'{arm} using continuous manifold pose for {candidate.object_id}.')
+
+        # Fall back to discrete candidate selection if continuous tracking
+        # is not feasible or not available.
+        if candidate is None:
+            candidate = self._select_candidate(arm)
+
         if candidate is None:
             self.manager.get_logger().info(f'No configured object is close enough to {arm}; closing fingers only.')
             self.manager._command_gripper_fingers(arm, 'close')
@@ -314,6 +574,10 @@ class GraspModuleManager:
         """Advance active grasp transactions; called by TargetManager's control loop."""
         if not self.enabled:
             return
+        # Continuous manifold tracking at a reduced rate.
+        self._manifold_tick_counter += 1
+        if self._manifold_tick_counter % self.manifold_update_every_n_ticks == 0:
+            self._update_continuous_tracking()
         for arm in ('left', 'right'):
             state = self.state[arm]
             if state in (self.IDLE, self.HOLD, self.ATTACH, self.DETACH, self.ERROR):
@@ -348,6 +612,158 @@ class GraspModuleManager:
         position_error = np.linalg.norm(actual_position - position)
         orientation_error = (Rotation.from_quat(orientation).inv() * Rotation.from_quat(actual_orientation)).magnitude()
         return position_error <= self.position_tolerance and orientation_error <= self.orientation_tolerance
+
+    def _update_continuous_tracking(self) -> None:
+        """Recompute the continuous manifold tracking for each arm.
+
+        Called at a reduced rate (every N ticks).  For each arm, for each
+        registry object with a cylinder_lateral grasp entry: get the object
+        pose, check feasibility, and if feasible solve for the closest point
+        on the continuous manifold.  If multiple objects are feasible, the
+        closest one wins.
+        """
+        for arm in ('left', 'right'):
+            ee_position = getattr(self.manager, f'p_real_{arm}')
+            if ee_position is None:
+                self.continuous_tracking[arm] = None
+                self.continuous_feasible[arm] = False
+                continue
+
+            best_result = None
+            best_distance = float('inf')
+
+            for object_id, entries in self._manifolds.items():
+                object_config = self.registry.get(object_id)
+                if object_config is None or not isinstance(object_config, dict):
+                    continue
+                model = str(object_config.get('gazebo_model', object_id))
+                link = str(object_config.get('gazebo_link', 'link'))
+                state = self.model_states.get(model)
+                if state is None:
+                    continue
+                pose = self._world_to_base_pose(*state)
+                if pose is None:
+                    continue
+                object_position, object_orientation = pose
+
+                for _, _, manifold in entries:
+                    if not manifold.is_feasible(
+                            ee_position, object_position, self.feasibility_radius):
+                        continue
+
+                    grasp_pos, grasp_ori, pregrasp_pos = manifold.solve(
+                        ee_position, object_position, object_orientation)
+
+                    dist = float(np.linalg.norm(ee_position - object_position))
+                    if dist < best_distance:
+                        best_distance = dist
+                        best_result = {
+                            'object_id': object_id,
+                            'model': model,
+                            'link': link,
+                            'object_position': object_position,
+                            'grasp_position': grasp_pos,
+                            'grasp_orientation': grasp_ori,
+                            'pregrasp_position': pregrasp_pos,
+                        }
+
+            self.continuous_tracking[arm] = best_result
+            self.continuous_feasible[arm] = best_result is not None
+
+        # Publish visualization for the continuous tracking state.
+        self._publish_continuous_tracking_visualization()
+
+    def _publish_continuous_tracking_visualization(self) -> None:
+        """Publish gripper-like markers and a GRASP READY text at the tracked pose."""
+        markers = MarkerArray()
+        stamp = self.manager.get_clock().now().to_msg()
+        marker_id_base = 0
+
+        for arm_index, arm in enumerate(('left', 'right')):
+            id_offset = arm_index * 100
+
+            if self.continuous_feasible[arm] and self.continuous_tracking[arm] is not None:
+                tracked = self.continuous_tracking[arm]
+                position = tracked['grasp_position']
+                orientation = tracked['grasp_orientation']
+
+                # Gripper-like visualization (CUBE markers, gold/yellow color).
+                gripper_parts = np.asarray(
+                    self.manager.param('visualization.gripper_parts'), dtype=float
+                ).reshape(-1, 6)
+                for part_id, part_values in enumerate(gripper_parts):
+                    offset, size = part_values[:3], part_values[3:]
+                    marker = Marker()
+                    marker.header.frame_id = self.reference_frame
+                    marker.header.stamp = stamp
+                    marker.ns = f'continuous_grasp_target_{arm}'
+                    marker.id = id_offset + part_id
+                    marker.type = Marker.CUBE
+                    marker.action = Marker.ADD
+                    # Rotate offset by the grasp orientation (quaternion rotation).
+                    q_vec = orientation[:3]
+                    q_w = orientation[3]
+                    rotated = (offset
+                               + 2.0 * q_w * np.cross(q_vec, offset)
+                               + 2.0 * np.cross(q_vec, np.cross(q_vec, offset)))
+                    marker.pose.position.x = float(position[0] + rotated[0])
+                    marker.pose.position.y = float(position[1] + rotated[1])
+                    marker.pose.position.z = float(position[2] + rotated[2])
+                    marker.pose.orientation.x = float(orientation[0])
+                    marker.pose.orientation.y = float(orientation[1])
+                    marker.pose.orientation.z = float(orientation[2])
+                    marker.pose.orientation.w = float(orientation[3])
+                    marker.scale.x, marker.scale.y, marker.scale.z = map(float, size)
+                    # Gold/yellow color with alpha 0.7.
+                    marker.color.r = 1.0
+                    marker.color.g = 0.84
+                    marker.color.b = 0.0
+                    marker.color.a = 0.7
+                    markers.markers.append(marker)
+
+                # "GRASP READY" text marker above the object.
+                text_marker = Marker()
+                text_marker.header.frame_id = self.reference_frame
+                text_marker.header.stamp = stamp
+                text_marker.ns = f'continuous_grasp_text_{arm}'
+                text_marker.id = id_offset + 50
+                text_marker.type = Marker.TEXT_VIEW_FACING
+                text_marker.action = Marker.ADD
+                obj_pos = tracked['object_position']
+                text_marker.pose.position.x = float(obj_pos[0])
+                text_marker.pose.position.y = float(obj_pos[1])
+                text_marker.pose.position.z = float(obj_pos[2]) + 0.12
+                text_marker.scale.z = 0.04
+                text_marker.color.r = 0.0
+                text_marker.color.g = 1.0
+                text_marker.color.b = 0.0
+                text_marker.color.a = 1.0
+                text_marker.text = 'GRASP READY'
+                markers.markers.append(text_marker)
+            else:
+                # Delete markers when not feasible.
+                gripper_parts = np.asarray(
+                    self.manager.param('visualization.gripper_parts'), dtype=float
+                ).reshape(-1, 6)
+                for part_id in range(len(gripper_parts)):
+                    marker = Marker()
+                    marker.header.frame_id = self.reference_frame
+                    marker.header.stamp = stamp
+                    marker.ns = f'continuous_grasp_target_{arm}'
+                    marker.id = id_offset + part_id
+                    marker.action = Marker.DELETE
+                    markers.markers.append(marker)
+
+                text_marker = Marker()
+                text_marker.header.frame_id = self.reference_frame
+                text_marker.header.stamp = stamp
+                text_marker.ns = f'continuous_grasp_text_{arm}'
+                text_marker.id = id_offset + 50
+                text_marker.action = Marker.DELETE
+                markers.markers.append(text_marker)
+
+        if markers.markers:
+            self.marker_pub.publish(markers)
 
     def _target_error_summary(self, arm) -> str:
         actual_position = getattr(self.manager, f'p_real_{arm}')

@@ -1,0 +1,22 @@
+{
+  "project_type": "ROS 2 Python teleoperation package (triago_teleop_arms)",
+  "language": "Python 3",
+  "build_system": "colcon / setuptools (setup.py based ROS 2 package). No compilation needed for Python.",
+  "test_framework": "pytest with standalone test files in test/ directory. Tests use numpy assertions and pytest.approx. No conftest.py. Pattern: test/test_*.py",
+  "build_command": "cd /projects/sandbox/Triago_Project/triago_teleop_arms && python -m py_compile triago_teleop_arms/grasp_module_manager.py",
+  "test_command": "cd /projects/sandbox/Triago_Project/triago_teleop_arms && python -m pytest test/ -x -v --ignore=test/test_workspace_integration.py 2>&1 | head -100",
+  "verification_instructions": "1. Run py_compile on all modified .py files to check syntax. 2. Run pytest on all test files. 3. Verify that the grasp_module_manager.py imports cleanly.",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "pip install numpy scipy pyyaml pytest (ROS 2 msgs are not importable without a full workspace, but the core logic uses numpy/scipy only)",
+  "environment_constraints": "Full ROS 2 workspace is not available for colcon build. Tests that import ROS messages (rclpy, gazebo_msgs, etc.) will not run. Pure-logic tests using numpy/scipy are runnable. Use py_compile for syntax validation of files with ROS imports.",
+  "contribution_requirements": "No CONTRIBUTING.md found. Follow existing code style: docstrings on all classes/methods, type hints via annotations, numpy for math, scipy.spatial.transform.Rotation for rotations.",
+  "key_patterns": "1. GraspModuleManager is owned by TargetManager, called via tick() at 100Hz. 2. _expanded_grasps() yields discrete grasp dicts that _make_candidate() turns into GraspCandidate objects. 3. _select_candidate() is called on gripper-close request to pick best candidate. 4. Visualization via MarkerArray published on /grasp_module/markers. 5. State machine: IDLE->PREGRASP->FINAL_APPROACH->CLOSE->ATTACH->LIFT->HOLD. 6. Parameters accessed via self.manager.param('key'). 7. EE position: self.manager.p_real_{arm}, orientation: self.manager.q_real_{arm} (quaternion xyzw). 8. WorkspaceLimiter is the exemplar for a well-tested, self-contained module with a clean API.",
+  "relevant_files": [
+    "triago_teleop_arms/triago_teleop_arms/grasp_module_manager.py",
+    "triago_teleop_arms/triago_teleop_arms/target_manager.py",
+    "triago_teleop_arms/config/grasp_sim.yaml",
+    "triago_teleop_arms/triago_teleop_arms/workspace_limiter.py",
+    "triago_teleop_arms/test/test_workspace_limiter.py"
+  ],
+  "directory_structure": "triago_teleop_arms/ - main ROS 2 package. triago_teleop_arms/triago_teleop_arms/ - Python source. triago_teleop_arms/config/ - YAML configs. triago_teleop_arms/test/ - pytest test files. triago_teleop_arms/launch/ - ROS 2 launch files."
+}
