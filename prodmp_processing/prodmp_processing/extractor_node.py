@@ -117,7 +117,7 @@ class OfflineExtractorNode(Node):
                 dtw_window=(self.dtw_window or None), n_jobs=self.n_jobs)
             
             self.get_logger().info("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
-            mu_w, s_phase_nom, f_avg, t_nom = self.extractor.extract_mean_weight_dba(barycenter, tau_avg, self.NUM_BASIS, self.overlap)
+            mu_w, s_phase_nom, f_avg, t_nom, tau_padded = self.extractor.extract_mean_weight_dba(barycenter, tau_avg, self.NUM_BASIS, self.overlap)
     
             print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
             sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
@@ -125,7 +125,7 @@ class OfflineExtractorNode(Node):
             
             self.get_logger().info('Saving data to .npz format...')
             nominal_pts = (barycenter[0, :], barycenter[-1, :])
-            self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_avg, 
+            self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_padded, 
                            nominal_pts, mu_w, sigma_w, raw_weights, taus, cleaned_dataset)
             
             self.get_logger().info(f"SUCCESS: Extraction complete. Saved to {save_path}.npz")

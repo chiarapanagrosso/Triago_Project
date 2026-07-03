@@ -162,7 +162,7 @@ def score_stage_a(cand: Candidate, prepared: PreparedArm, dt: float,
     added in stage B for the surviving top-K candidates only.
     """
     ext = ProDMPExtractor(alpha_z=cand.alpha_z, alpha_s=cand.alpha_s, dt=dt, solver="lwr")
-    mu_w, s_phase, f_avg, t_nom = ext.extract_mean_weight_dba(
+    mu_w, s_phase, _, _, tau_padded = ext.extract_mean_weight_dba(
         prepared.barycenter, prepared.tau_avg, cand.num_basis, cand.overlap
     )
     core = ProDMP(CoreConfig(alpha_z=cand.alpha_z, alpha_s=cand.alpha_s,
