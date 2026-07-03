@@ -2,7 +2,7 @@
   "id": "FEAT-001",
   "type": "feat",
   "description": "Replace discrete N-sample grasp generation with a continuous manifold solver and integrate continuous tracking, feasibility region, visualization, and auto-selection into the GraspModuleManager. Update YAML config to support continuous manifold parameters.",
-  "status": "in_progress",
+  "status": "completed",
   "steps": [
     "Step 1 - Add ContinuousGraspManifold class to grasp_module_manager.py: Create a new class (above GraspModuleManager) that encapsulates the continuous cylinder-lateral manifold. Constructor takes: cylinder_axis_object (unit vec), ee_z_direction_object (unit vec), grasp_height_range (min/max along cylinder axis, defaulting to [0,0] for center-only), approach_axis_grasp (unit vec), pregrasp_distance (float). Key method: solve(ee_position, object_position, object_orientation) -> (grasp_position, grasp_orientation, pregrasp_position) that computes the optimal theta by projecting the EE position onto the cylinder's radial plane (in object frame), taking atan2 of the radial components to get the closest angle, and optionally clamping the height along the cylinder axis. The orientation is derived from the lateral_basis (align cylinder_axis to local Z) composed with Rotation.from_euler('z', theta). Returns world-frame poses using the same object_rotation @ local_pose + object_position pattern as _make_candidate().",
     "Step 2 - Add feasibility region check: Add a method is_feasible(ee_position, object_position, feasibility_radius) -> bool to ContinuousGraspManifold (or as a standalone helper). The feasibility region is a sphere of configurable radius around the object center. When the EE is within this sphere, continuous tracking is active. Add a second check: the EE must also be within a min/max radial band (not too close, not too far from the cylinder surface) for the grasp to be geometrically achievable.",
@@ -33,5 +33,5 @@
     "python -m pytest test/ -x -v --ignore=test/test_workspace_integration.py"
   ],
   "blocked_reason": null,
-  "findings": ""
+  "findings": "pyenv global 3.12.13 needed to activate python. pip install numpy scipy pyyaml pytest required for test execution. ROS message modules (gazebo_msgs, visualization_msgs, etc.) are not importable but py_compile passes. hypothesis package not installed so PBT tests are skipped. The test file uses sys.modules mocking to import ContinuousGraspManifold without ROS dependencies."
 }
