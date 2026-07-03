@@ -133,18 +133,21 @@ class ContinuousGraspManifold:
         ee_in_object = object_rotation.T @ (ee_position - object_position)
 
         # Project onto the plane perpendicular to the cylinder axis.
-        # Build a local 2D coordinate system in the radial plane.
-        # We need two orthogonal vectors perpendicular to cylinder_axis.
+        # The radial basis must be consistent with the lateral_basis so that
+        # the orientation from_euler('z', theta) produces a local +X that
+        # points radially inward at the computed theta.
+        #
+        # At theta, the orientation is lateral_basis * from_euler('z', theta).
+        # Its local +X in the object frame is:
+        #   lateral_basis.apply([cos(theta), sin(theta), 0])
+        # This must point inward (toward the axis), i.e. opposite to the
+        # position offset.  So position = radius * (cos(theta)*radial_x +
+        # sin(theta)*radial_y) requires:
+        #   radial_x = -lateral_basis.apply([1, 0, 0])  (in object frame)
+        #   radial_y = -lateral_basis.apply([0, 1, 0])  (in object frame)
         axis = self.cylinder_axis
-        # Pick an arbitrary vector not parallel to axis to build the basis.
-        if abs(axis[0]) < 0.9:
-            arbitrary = np.array([1.0, 0.0, 0.0])
-        else:
-            arbitrary = np.array([0.0, 1.0, 0.0])
-        radial_x = np.cross(axis, arbitrary)
-        radial_x /= np.linalg.norm(radial_x)
-        radial_y = np.cross(axis, radial_x)
-        radial_y /= np.linalg.norm(radial_y)
+        radial_x = -self.lateral_basis.apply([1.0, 0.0, 0.0])
+        radial_y = -self.lateral_basis.apply([0.0, 1.0, 0.0])
 
         # EE projection onto the radial plane (in object frame).
         ee_rx = float(np.dot(ee_in_object, radial_x))
@@ -184,12 +187,15 @@ class ContinuousGraspManifold:
         object_position: np.ndarray,
         feasibility_radius: float,
         radial_band: tuple[float, float] | None = None,
+        object_orientation: np.ndarray | None = None,
     ) -> bool:
         """Check whether the EE is within the feasibility region for tracking.
 
         The feasibility region is a sphere of configurable radius around the
         object center.  Optionally, a radial band check ensures the EE is not
-        too close or too far from the cylinder surface.
+        too close or too far from the cylinder surface by computing the true
+        radial distance (distance from the cylinder axis in the plane
+        perpendicular to that axis).
 
         Parameters
         ----------
@@ -202,6 +208,12 @@ class ContinuousGraspManifold:
         radial_band : tuple[float, float] | None
             Optional (min_radial, max_radial) band around the cylinder axis.
             If None, only the sphere check is applied.
+        object_orientation : np.ndarray | None
+            Object orientation quaternion (xyzw) in the base frame.  Required
+            when radial_band is specified so that the true radial distance from
+            the cylinder axis can be computed.  If None and radial_band is
+            given, falls back to Euclidean distance (less accurate for tilted
+            cylinders or vertical offsets).
 
         Returns
         -------
@@ -215,11 +227,26 @@ class ContinuousGraspManifold:
         if radial_band is not None:
             min_r, max_r = radial_band
             if min_r > 0.0 or max_r > 0.0:
-                # For the radial band we only need the distance from the axis,
-                # but we approximate it using the total distance since we do not
-                # have the object orientation here.  The sphere check already
-                # provides sufficient gating for the common case.
-                if distance < min_r or distance > max_r:
+                # Compute the true radial distance from the cylinder axis by
+                # projecting the EE-object vector onto the plane perpendicular
+                # to the cylinder axis (in world frame).
+                if object_orientation is not None:
+                    object_rotation = Rotation.from_quat(object_orientation).as_matrix()
+                    # Cylinder axis in the world/base frame.
+                    axis_world = object_rotation @ self.cylinder_axis
+                    # Vector from object center to EE.
+                    delta = ee_position - object_position
+                    # Component along the cylinder axis.
+                    along_axis = np.dot(delta, axis_world) * axis_world
+                    # Radial component (perpendicular to axis).
+                    radial_component = delta - along_axis
+                    radial_distance = float(np.linalg.norm(radial_component))
+                else:
+                    # Fallback: use Euclidean distance when orientation is
+                    # unavailable (less accurate for tilted cylinders).
+                    radial_distance = distance
+
+                if radial_distance < min_r or radial_distance > max_r:
                     return False
 
         return True
@@ -648,7 +675,8 @@ class GraspModuleManager:
 
                 for _, _, manifold in entries:
                     if not manifold.is_feasible(
-                            ee_position, object_position, self.feasibility_radius):
+                            ee_position, object_position, self.feasibility_radius,
+                            object_orientation=object_orientation):
                         continue
 
                     grasp_pos, grasp_ori, pregrasp_pos = manifold.solve(

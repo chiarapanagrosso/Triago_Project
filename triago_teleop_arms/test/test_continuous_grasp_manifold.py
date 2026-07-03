@@ -313,3 +313,365 @@ class TestNonZeroRadius:
         pregrasp_dist = np.linalg.norm(pregrasp_pos - object_pos)
         # The pregrasp (backed off along radial approach) is farther out.
         assert pregrasp_dist > grasp_dist
+
+
+# --------------------------------------------------------------------------- #
+# Orientation correctness: local +X points radially inward
+# --------------------------------------------------------------------------- #
+class TestOrientationCorrectness:
+    """Tests that the returned orientation has local +X pointing radially inward."""
+
+    def test_local_x_points_radially_inward_theta_zero(self):
+        """For EE on +X side, local +X of the grasp frame should point toward -X (inward)."""
+        radius = 0.03
+        manifold = _default_manifold(grasp_offset=np.array([radius, 0.0, 0.0]))
+        object_pos = np.array([0.5, 0.0, 0.8])
+        object_ori = _identity_orientation()
+        ee_pos = np.array([0.7, 0.0, 0.8])
+
+        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+
+        # Extract local +X axis from the returned quaternion.
+        rot = Rotation.from_quat(grasp_ori)
+        local_x = rot.apply([1.0, 0.0, 0.0])
+
+        # Radial inward direction: from grasp_pos toward object center.
+        radial_inward = object_pos - grasp_pos
+        # Zero out the component along the cylinder axis (Z for vertical cylinder).
+        radial_inward[2] = 0.0
+        radial_inward_norm = radial_inward / np.linalg.norm(radial_inward)
+
+        # local +X should be aligned with the radial inward direction.
+        dot = np.dot(local_x, radial_inward_norm)
+        assert dot == pytest.approx(1.0, abs=0.01), (
+            f"local_x={local_x}, radial_inward={radial_inward_norm}, dot={dot}")
+
+    def test_local_x_points_radially_inward_theta_pi_over_2(self):
+        """For EE on +Y side, local +X should point toward -Y (inward)."""
+        radius = 0.03
+        manifold = _default_manifold(grasp_offset=np.array([radius, 0.0, 0.0]))
+        object_pos = np.array([0.5, 0.0, 0.8])
+        object_ori = _identity_orientation()
+        ee_pos = np.array([0.5, 0.3, 0.8])
+
+        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+
+        rot = Rotation.from_quat(grasp_ori)
+        local_x = rot.apply([1.0, 0.0, 0.0])
+
+        radial_inward = object_pos - grasp_pos
+        radial_inward[2] = 0.0
+        radial_inward_norm = radial_inward / np.linalg.norm(radial_inward)
+
+        dot = np.dot(local_x, radial_inward_norm)
+        assert dot == pytest.approx(1.0, abs=0.01), (
+            f"local_x={local_x}, radial_inward={radial_inward_norm}, dot={dot}")
+
+    def test_local_x_points_radially_inward_theta_pi(self):
+        """For EE on -X side, local +X should point toward +X (inward)."""
+        radius = 0.03
+        manifold = _default_manifold(grasp_offset=np.array([radius, 0.0, 0.0]))
+        object_pos = np.array([0.5, 0.0, 0.8])
+        object_ori = _identity_orientation()
+        ee_pos = np.array([0.3, 0.0, 0.8])
+
+        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+
+        rot = Rotation.from_quat(grasp_ori)
+        local_x = rot.apply([1.0, 0.0, 0.0])
+
+        radial_inward = object_pos - grasp_pos
+        radial_inward[2] = 0.0
+        radial_inward_norm = radial_inward / np.linalg.norm(radial_inward)
+
+        dot = np.dot(local_x, radial_inward_norm)
+        assert dot == pytest.approx(1.0, abs=0.01), (
+            f"local_x={local_x}, radial_inward={radial_inward_norm}, dot={dot}")
+
+    def test_local_x_points_radially_inward_arbitrary_angle(self):
+        """For EE at 135 degrees, local +X should point radially inward."""
+        radius = 0.03
+        manifold = _default_manifold(grasp_offset=np.array([radius, 0.0, 0.0]))
+        object_pos = np.array([0.5, 0.0, 0.8])
+        object_ori = _identity_orientation()
+        angle = 3.0 * np.pi / 4.0  # 135 degrees
+        ee_pos = object_pos + np.array([0.15 * np.cos(angle), 0.15 * np.sin(angle), 0.0])
+
+        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+
+        rot = Rotation.from_quat(grasp_ori)
+        local_x = rot.apply([1.0, 0.0, 0.0])
+
+        radial_inward = object_pos - grasp_pos
+        radial_inward[2] = 0.0
+        radial_inward_norm = radial_inward / np.linalg.norm(radial_inward)
+
+        dot = np.dot(local_x, radial_inward_norm)
+        assert dot == pytest.approx(1.0, abs=0.01), (
+            f"local_x={local_x}, radial_inward={radial_inward_norm}, dot={dot}")
+
+    def test_local_x_points_radially_inward_rotated_object(self):
+        """With a rotated object, local +X should still point radially inward."""
+        radius = 0.03
+        manifold = _default_manifold(grasp_offset=np.array([radius, 0.0, 0.0]))
+        object_pos = np.array([0.5, 0.0, 0.8])
+        # Object rotated 45 degrees around Y axis.
+        object_ori = Rotation.from_euler('y', np.pi / 4).as_quat()
+        ee_pos = np.array([0.7, 0.0, 0.8])
+
+        grasp_pos, grasp_ori, _ = manifold.solve(ee_pos, object_pos, object_ori)
+
+        rot = Rotation.from_quat(grasp_ori)
+        local_x = rot.apply([1.0, 0.0, 0.0])
+
+        # Cylinder axis in world frame after rotation.
+        obj_rot = Rotation.from_quat(object_ori).as_matrix()
+        axis_world = obj_rot @ np.array([0.0, 0.0, 1.0])
+
+        # Radial inward: from grasp_pos toward the cylinder axis line.
+        delta = object_pos - grasp_pos
+        along_axis = np.dot(delta, axis_world) * axis_world
+        radial_inward = delta - along_axis
+        if np.linalg.norm(radial_inward) > 1e-9:
+            radial_inward_norm = radial_inward / np.linalg.norm(radial_inward)
+            dot = np.dot(local_x, radial_inward_norm)
+            assert dot == pytest.approx(1.0, abs=0.01), (
+                f"local_x={local_x}, radial_inward={radial_inward_norm}, dot={dot}")
+
+
+# --------------------------------------------------------------------------- #
+# is_feasible() with object_orientation - true radial distance
+# --------------------------------------------------------------------------- #
+class TestIsFeasibleRadialDistance:
+    """Tests for is_feasible() with true radial distance computation."""
+
+    def test_radial_band_uses_true_radial_distance_vertical_cylinder(self):
+        """For a vertical cylinder, EE above the object should have small radial distance."""
+        manifold = _default_manifold()
+        object_pos = np.array([0.5, 0.0, 0.8])
+        object_ori = _identity_orientation()
+        # EE is directly above the object (radial distance = 0, axial = 0.15).
+        ee_pos = np.array([0.5, 0.0, 0.95])
+
+        # The Euclidean distance is 0.15, but the true radial distance is 0.
+        # With old code, this would fail the min_r=0.03 check using Euclidean.
+        # With the fix, radial distance is 0, so it fails min_r check correctly
+        # (too close to axis).
+        assert not manifold.is_feasible(
+            ee_pos, object_pos, feasibility_radius=0.25,
+            radial_band=(0.03, 0.20), object_orientation=object_ori)
+
+    def test_radial_band_ee_above_but_radially_valid(self):
+        """EE above and radially offset should be feasible with true radial check."""
+        manifold = _default_manifold()
+        object_pos = np.array([0.5, 0.0, 0.8])
+        object_ori = _identity_orientation()
+        # EE is above and offset in X: Euclidean = sqrt(0.1^2 + 0.1^2) ~ 0.141
+        # True radial distance (perpendicular to Z axis) = 0.1.
+        ee_pos = np.array([0.6, 0.0, 0.9])
+
+        # Euclidean distance is ~0.141, true radial is 0.1.
+        # Band is (0.03, 0.20): radial 0.1 is within band.
+        assert manifold.is_feasible(
+            ee_pos, object_pos, feasibility_radius=0.25,
+            radial_band=(0.03, 0.20), object_orientation=object_ori)
+
+    def test_radial_band_tilted_cylinder_correct_rejection(self):
+        """For a tilted cylinder, radial band should use distance from the tilted axis."""
+        # Cylinder tilted 45 degrees around Y axis.
+        manifold = ContinuousGraspManifold(
+            cylinder_axis_object=np.array([0.0, 0.0, 1.0]),
+            ee_z_direction_object=np.array([0.0, 0.0, -1.0]),
+            grasp_offset=np.array([0.02, 0.0, 0.0]),
+            approach_axis_grasp=np.array([1.0, 0.0, 0.0]),
+            pregrasp_distance=0.08,
+            height_range=(0.0, 0.0),
+        )
+        object_pos = np.array([0.5, 0.0, 0.8])
+        # Object rotated 45 degrees around Y: cylinder axis in world is
+        # (sin45, 0, cos45) = (0.707, 0, 0.707).
+        object_ori = Rotation.from_euler('y', np.pi / 4).as_quat()
+
+        # EE along the tilted axis direction (should have zero radial distance).
+        axis_world = Rotation.from_quat(object_ori).as_matrix() @ np.array([0.0, 0.0, 1.0])
+        ee_pos = object_pos + 0.1 * axis_world
+
+        # True radial distance from the tilted axis is 0.
+        assert not manifold.is_feasible(
+            ee_pos, object_pos, feasibility_radius=0.25,
+            radial_band=(0.03, 0.20), object_orientation=object_ori)
+
+    def test_radial_band_tilted_cylinder_correct_acceptance(self):
+        """For a tilted cylinder, EE perpendicular to the axis should be accepted."""
+        manifold = ContinuousGraspManifold(
+            cylinder_axis_object=np.array([0.0, 0.0, 1.0]),
+            ee_z_direction_object=np.array([0.0, 0.0, -1.0]),
+            grasp_offset=np.array([0.02, 0.0, 0.0]),
+            approach_axis_grasp=np.array([1.0, 0.0, 0.0]),
+            pregrasp_distance=0.08,
+            height_range=(0.0, 0.0),
+        )
+        object_pos = np.array([0.5, 0.0, 0.8])
+        object_ori = Rotation.from_euler('y', np.pi / 4).as_quat()
+
+        # EE in the Y direction (perpendicular to both world Z and the tilted axis).
+        ee_pos = object_pos + np.array([0.0, 0.1, 0.0])
+
+        # True radial distance from the tilted axis is 0.1 (purely radial).
+        assert manifold.is_feasible(
+            ee_pos, object_pos, feasibility_radius=0.25,
+            radial_band=(0.03, 0.20), object_orientation=object_ori)
+
+    def test_radial_band_without_orientation_uses_euclidean_fallback(self):
+        """Without object_orientation, falls back to Euclidean distance."""
+        manifold = _default_manifold()
+        object_pos = np.array([0.5, 0.0, 0.8])
+        # EE directly above (Euclidean 0.15, true radial 0).
+        ee_pos = np.array([0.5, 0.0, 0.95])
+
+        # Without orientation, uses Euclidean (0.15) which is within band.
+        assert manifold.is_feasible(
+            ee_pos, object_pos, feasibility_radius=0.25,
+            radial_band=(0.03, 0.20), object_orientation=None)
+
+
+# --------------------------------------------------------------------------- #
+# Integration: request_gripper preference logic (mock-based)
+# --------------------------------------------------------------------------- #
+class TestRequestGripperPreference:
+    """Integration-style tests for the continuous-pose preference in request_gripper.
+
+    Uses mocks to test that when continuous tracking is feasible, the
+    continuously-tracked pose is preferred over discrete candidate selection.
+    """
+
+    def _build_mock_manager(self):
+        """Build a minimal mock GraspModuleManager-like object for testing."""
+        from triago_teleop_arms.grasp_module_manager import GraspModuleManager
+
+        manager = MagicMock()
+        manager.param.return_value = 0.3  # acquisition_radius_m fallback
+        manager.get_logger.return_value = MagicMock()
+        manager.claim_motion.return_value = True
+        manager.now_seconds.return_value = 0.0
+        manager.p_real_left = np.array([0.5, 0.0, 0.8])
+        manager.q_real_left = np.array([0.0, 0.0, 0.0, 1.0])
+        manager.p_real_right = np.array([-0.5, 0.0, 0.8])
+        manager.q_real_right = np.array([0.0, 0.0, 0.0, 1.0])
+        return manager
+
+    def _build_grasp_module(self, manager):
+        """Construct a GraspModuleManager with minimal state for testing request_gripper."""
+        from triago_teleop_arms.grasp_module_manager import GraspModuleManager
+
+        # We cannot call __init__ due to ROS dependencies, so we manually
+        # construct the relevant state on a bare object.
+        gm = object.__new__(GraspModuleManager)
+        gm.manager = manager
+        gm.enabled = True
+        gm.state = {'left': GraspModuleManager.IDLE, 'right': GraspModuleManager.IDLE}
+        gm.context = {'left': None, 'right': None}
+        gm.attached = {'left': None, 'right': None}
+        gm.deadline = {'left': 0.0, 'right': 0.0}
+        gm.continuous_feasible = {'left': False, 'right': False}
+        gm.continuous_tracking = {'left': None, 'right': None}
+        gm.pregrasp_distance = 0.08
+        gm.approach_duration = 2.0
+        gm.pregrasp_timeout = 5.0
+        gm.timeout_scale = 1.0
+        gm.min_timeout_margin = 1.0
+        gm.registry = {}
+        gm.model_states = {}
+        return gm
+
+    def test_uses_continuous_pose_when_feasible(self):
+        """When continuous tracking is feasible, it should be used over discrete."""
+        from triago_teleop_arms.grasp_module_manager import GraspModuleManager, GraspCandidate
+
+        manager = self._build_mock_manager()
+        gm = self._build_grasp_module(manager)
+
+        # Set up continuous tracking result.
+        gm.continuous_feasible['left'] = True
+        gm.continuous_tracking['left'] = {
+            'object_id': 'test_object',
+            'model': 'test_model',
+            'link': 'link',
+            'object_position': np.array([0.5, 0.0, 0.8]),
+            'grasp_position': np.array([0.52, 0.0, 0.8]),
+            'grasp_orientation': np.array([0.0, 0.0, 0.0, 1.0]),
+            'pregrasp_position': np.array([0.60, 0.0, 0.8]),
+        }
+
+        # Call request_gripper with close command.
+        result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')
+
+        assert result is True
+        # Verify that the context was set to a continuous manifold candidate.
+        assert gm.context['left'] is not None
+        assert gm.context['left'].grasp_name == 'continuous_manifold'
+        assert gm.context['left'].object_id == 'test_object'
+
+    def test_falls_back_to_discrete_when_not_feasible(self):
+        """When continuous tracking is not feasible, discrete selection is used."""
+        from triago_teleop_arms.grasp_module_manager import GraspModuleManager
+
+        manager = self._build_mock_manager()
+        gm = self._build_grasp_module(manager)
+
+        # Continuous tracking not feasible.
+        gm.continuous_feasible['left'] = False
+        gm.continuous_tracking['left'] = None
+
+        # Mock _select_candidate to return None (no discrete candidate either).
+        gm._select_candidate = MagicMock(return_value=None)
+
+        result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')
+
+        # Should fall through to _select_candidate.
+        gm._select_candidate.assert_called_once_with('left')
+        # No candidate found, so fingers-only close.
+        assert result is True
+        manager._command_gripper_fingers.assert_called_with('left', 'close')
+
+    def test_continuous_feasible_but_tracking_none_falls_back(self):
+        """Edge case: feasible is True but tracking data is None -> fallback."""
+        from triago_teleop_arms.grasp_module_manager import GraspModuleManager
+
+        manager = self._build_mock_manager()
+        gm = self._build_grasp_module(manager)
+
+        # Feasible True but no tracking data (race condition).
+        gm.continuous_feasible['left'] = True
+        gm.continuous_tracking['left'] = None
+
+        gm._select_candidate = MagicMock(return_value=None)
+
+        result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')
+
+        # Should fall back to discrete.
+        gm._select_candidate.assert_called_once_with('left')
+
+    def test_does_not_use_continuous_when_state_not_idle(self):
+        """If the arm is already in a transaction, request should be rejected."""
+        from triago_teleop_arms.grasp_module_manager import GraspModuleManager
+
+        manager = self._build_mock_manager()
+        gm = self._build_grasp_module(manager)
+
+        gm.state['left'] = GraspModuleManager.PREGRASP
+        gm.continuous_feasible['left'] = True
+        gm.continuous_tracking['left'] = {
+            'object_id': 'test_object',
+            'model': 'test_model',
+            'link': 'link',
+            'object_position': np.array([0.5, 0.0, 0.8]),
+            'grasp_position': np.array([0.52, 0.0, 0.8]),
+            'grasp_orientation': np.array([0.0, 0.0, 0.0, 1.0]),
+            'pregrasp_position': np.array([0.60, 0.0, 0.8]),
+        }
+
+        result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')
+
+        # Should be rejected because state is PREGRASP.
+        assert result is False
