@@ -5,6 +5,7 @@
     # argument); the launch-time `strategy` argument may still override the
     # default below.
     strategy: haption_clutch
+    use_sim_time: true
 
     control.rate_hz: 100.0
     control.min_jerk_duration_s: 2.0
@@ -164,14 +165,18 @@
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
     grasp_module.position_tolerance_m: 0.015
     grasp_module.orientation_tolerance_rad: 0.12
-    grasp_module.approach_duration_s: 2.0
-    grasp_module.lift_duration_s: 3.0
+    grasp_module.approach_duration_s: 1.0
+    grasp_module.final_approach_duration_s: 0.5
+    grasp_module.lift_duration_s: 0.6
     # These are absolute phase deadlines, independent of the nominal
-    # minimum-jerk trajectory duration.
-    grasp_module.pregrasp_timeout_s: 15.0
-    grasp_module.final_approach_timeout_s: 15.0
+    # minimum-jerk trajectory duration. They use ROS time, so slow Gazebo RTF
+    # does not consume them faster than the simulated robot can move.
+    grasp_module.timeout_scale: 1.0
+    grasp_module.min_timeout_margin_s: 2.0
+    grasp_module.pregrasp_timeout_s: 30.0
+    grasp_module.final_approach_timeout_s: 20.0
     grasp_module.close_timeout_s: 5.0
-    grasp_module.lift_timeout_s: 15.0
+    grasp_module.lift_timeout_s: 20.0
     # Gazebo's world coordinates and the QP base_footprint frame are aligned
     # in tutorial.world because TRIAGo is spawned at the origin.
     grasp_module.reference_frame: base_footprint

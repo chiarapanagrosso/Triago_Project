@@ -99,6 +99,24 @@ haption.max_linear_speed_mps: 0.0
 haption.max_angular_speed_radps: 0.0
 ```
 
+For Gazebo grasp simulation, `grasp_sim.yaml` also keeps the timing knobs in
+one place:
+
+```yaml
+use_sim_time: true
+grasp_module.approach_duration_s: 1.0
+grasp_module.final_approach_duration_s: 0.5
+grasp_module.lift_duration_s: 0.6
+grasp_module.pregrasp_timeout_s: 30.0
+grasp_module.final_approach_timeout_s: 20.0
+grasp_module.lift_timeout_s: 20.0
+grasp_module.timeout_scale: 1.0
+```
+
+Keep `use_sim_time` enabled when Gazebo runs with a low real-time factor;
+otherwise wall-clock deadlines can expire before the simulated robot has had
+enough simulated time to reach the target.
+
 `master_to_robot_rotation` is a row-major 3×3 rotation matrix. Its default is
 a 180-degree rotation around Z, matching the previous Haption X/Y inversion.
 Set a non-zero speed limit only after verifying the direction and scale of the

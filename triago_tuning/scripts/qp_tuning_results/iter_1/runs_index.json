@@ -1,0 +1,572 @@
+{
+  "run_000": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": null,
+    "varying_value": null,
+    "label": "atan:baseline"
+  },
+  "run_001": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.075,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "eps_err",
+    "varying_value": 0.075,
+    "label": "atan:eps_err=0.075"
+  },
+  "run_002": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.1125,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "eps_err",
+    "varying_value": 0.1125,
+    "label": "atan:eps_err=0.1125"
+  },
+  "run_003": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.1875,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "eps_err",
+    "varying_value": 0.1875,
+    "label": "atan:eps_err=0.1875"
+  },
+  "run_004": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.225,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "eps_err",
+    "varying_value": 0.225,
+    "label": "atan:eps_err=0.225"
+  },
+  "run_005": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.0045,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_pos",
+    "varying_value": 0.0045,
+    "label": "atan:clf_k_gamma1_pos=0.0045"
+  },
+  "run_006": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.00825,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_pos",
+    "varying_value": 0.00825,
+    "label": "atan:clf_k_gamma1_pos=0.00825"
+  },
+  "run_007": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.01575,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_pos",
+    "varying_value": 0.01575,
+    "label": "atan:clf_k_gamma1_pos=0.01575"
+  },
+  "run_008": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.0195,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_pos",
+    "varying_value": 0.0195,
+    "label": "atan:clf_k_gamma1_pos=0.0195"
+  },
+  "run_009": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 650.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_pos",
+    "varying_value": 650.0,
+    "label": "atan:clf_k_gamma2_pos=650.0"
+  },
+  "run_010": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 975.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_pos",
+    "varying_value": 975.0,
+    "label": "atan:clf_k_gamma2_pos=975.0"
+  },
+  "run_011": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1625.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_pos",
+    "varying_value": 1625.0,
+    "label": "atan:clf_k_gamma2_pos=1625.0"
+  },
+  "run_012": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1950.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_pos",
+    "varying_value": 1950.0,
+    "label": "atan:clf_k_gamma2_pos=1950.0"
+  },
+  "run_013": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.004,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_rot",
+    "varying_value": 0.004,
+    "label": "atan:clf_k_gamma1_rot=0.004"
+  },
+  "run_014": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.006,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_rot",
+    "varying_value": 0.006,
+    "label": "atan:clf_k_gamma1_rot=0.006"
+  },
+  "run_015": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.01,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_rot",
+    "varying_value": 0.01,
+    "label": "atan:clf_k_gamma1_rot=0.01"
+  },
+  "run_016": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.012,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma1_rot",
+    "varying_value": 0.012,
+    "label": "atan:clf_k_gamma1_rot=0.012"
+  },
+  "run_017": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 825.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_rot",
+    "varying_value": 825.0,
+    "label": "atan:clf_k_gamma2_rot=825.0"
+  },
+  "run_018": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1138.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_rot",
+    "varying_value": 1138.0,
+    "label": "atan:clf_k_gamma2_rot=1138.0"
+  },
+  "run_019": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1762.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_rot",
+    "varying_value": 1762.0,
+    "label": "atan:clf_k_gamma2_rot=1762.0"
+  },
+  "run_020": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 2075.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "clf_k_gamma2_rot",
+    "varying_value": 2075.0,
+    "label": "atan:clf_k_gamma2_rot=2075.0"
+  },
+  "run_021": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 200.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_slack_pos",
+    "varying_value": 200.0,
+    "label": "atan:weight_slack_pos=200.0"
+  },
+  "run_022": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 4275.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_slack_pos",
+    "varying_value": 4275.0,
+    "label": "atan:weight_slack_pos=4275.0"
+  },
+  "run_023": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 8350.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_slack_pos",
+    "varying_value": 8350.0,
+    "label": "atan:weight_slack_pos=8350.0"
+  },
+  "run_024": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 12425.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_slack_pos",
+    "varying_value": 12425.0,
+    "label": "atan:weight_slack_pos=12425.0"
+  },
+  "run_025": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.0,
+      "weight_slack_pos": 16500.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_slack_pos",
+    "varying_value": 16500.0,
+    "label": "atan:weight_slack_pos=16500.0"
+  },
+  "run_026": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 0.075,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_damping",
+    "varying_value": 0.075,
+    "label": "atan:weight_damping=0.075"
+  },
+  "run_027": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 0.5375,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_damping",
+    "varying_value": 0.5375,
+    "label": "atan:weight_damping=0.5375"
+  },
+  "run_028": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.463,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_damping",
+    "varying_value": 1.463,
+    "label": "atan:weight_damping=1.463"
+  },
+  "run_029": {
+    "params": {
+      "clf_gamma_type": "atan",
+      "clf_k_gamma1_pos": 0.012,
+      "clf_k_gamma2_pos": 1300.0,
+      "clf_k_gamma1_rot": 0.008,
+      "clf_k_gamma2_rot": 1450.0,
+      "eps_err": 0.15,
+      "weight_vel": 5.0,
+      "weight_posture": 1.0,
+      "weight_damping": 1.925,
+      "weight_slack_pos": 2000.0,
+      "weight_slack_rot": 5000.0
+    },
+    "scenario": "atan",
+    "varying_param": "weight_damping",
+    "varying_value": 1.925,
+    "label": "atan:weight_damping=1.925"
+  }
+}
