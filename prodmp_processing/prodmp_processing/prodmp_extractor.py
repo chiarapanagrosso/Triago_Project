@@ -166,7 +166,7 @@ class ProDMPExtractor:
         self.alpha_s = alpha_s
         self.dt = dt
         self.solver = solver
-        self.cov_shrinkage = float(np.clip(cov_shrinkage, 0.0, 1.0))
+        self.cov_shrinkage = float(cov_shrinkage)  # lambda_w in paper Eq. 7; any positive value
         self.cov_floor = float(cov_floor)
         # Forcing-term shaping. With the phase-multiplier basis (paper Eq. 8) the
         # forcing naturally vanishes as s -> 0, so the previous cosine 'taper' hack

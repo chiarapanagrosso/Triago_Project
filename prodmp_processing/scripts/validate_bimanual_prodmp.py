@@ -753,6 +753,14 @@ def _plot_time_tube(plt, model: ArmModel, kind: str, out_dir: str) -> str:
                               label="demos (time-normalised)" if j == 0 else "")
             axs[dim].plot(bary_t, model.barycenter[:, dim], color="green", lw=1.5,
                           ls="--", label="DBA barycenter")
+        elif kind == "vel":
+            # Plot velocity of each demo (finite differences, time-normalised)
+            for j, y in enumerate(model.raw_trajectories):
+                t_demo = np.linspace(0.0, model.tau_avg, len(y))
+                dt_demo = t_demo[1] - t_demo[0] if len(t_demo) > 1 else 0.1
+                vel_demo = np.gradient(y[:, dim], dt_demo)
+                axs[dim].plot(t_demo, vel_demo, color="gray", alpha=0.35, lw=0.8,
+                              label="demos (time-normalised)" if (j == 0 and dim == 0) else "")
         axs[dim].plot(model.time, mean[:, dim], color="red", lw=2, label=r"$\mu_t$")
         axs[dim].fill_between(model.time, mean[:, dim] - 2 * std, mean[:, dim] + 2 * std,
                               color="blue", alpha=0.2, label=r"$\pm 2\sigma$")

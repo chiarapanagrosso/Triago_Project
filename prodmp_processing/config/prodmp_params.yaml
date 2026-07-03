@@ -17,7 +17,7 @@ shared_prodmp_params: &shared_params
   # Weight-covariance regularisation (paper Eq. 7: Sigma_w = (M*Sigma_hat + lambda_w*I) / (M + lambda_w)).
   # lambda_w acts as a prior: higher values shrink Sigma_w toward identity (smoother
   # tube, less sensitive to outlier demos). Typical range: 0.01 (minimal) to 10 (strong).
-  cov_shrinkage: 1.0
+  cov_shrinkage: 1000
   cov_floor: 1.0e-8         # (legacy, unused with paper formula)
   dt: 0.1
   data_dir: "/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"
