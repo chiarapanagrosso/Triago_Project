@@ -3,6 +3,7 @@
 import os
 import subprocess
 
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
@@ -15,6 +16,29 @@ from launch_ros.parameter_descriptions import ParameterValue
 HAPTION_STRATEGIES = {'haption_direct', 'haption_clutch', 'haption_joystick'}
 HAPTION_NODE_NAMES = {'/virtuose_server', '/virtuose_server_node_config'}
 HAPTION_TOPICS = {'/virtuose/pose', '/virtuose/velocity', '/virtuose/deadman'}
+
+
+def _default_world_name():
+    """Read the default world name from the shared config/world.yaml file.
+
+    This is the SAME file read by triago_qp_controller/launch/simulation.launch.py
+    (triago_qp_controller/config/world.yaml), so both launches -- started
+    separately, in separate terminals -- default to the same Gazebo world
+    without the user having to pass world_name:=... on both command lines.
+    Editing that one file is enough; either launch file can still override
+    the default explicitly with world_name:=... on the CLI.
+    """
+    try:
+        qp_controller_share = get_package_share_directory('triago_qp_controller')
+    except LookupError:
+        return 'tutorial'
+    world_config_path = os.path.join(qp_controller_share, 'config', 'world.yaml')
+    try:
+        with open(world_config_path, 'r') as config_file:
+            data = yaml.safe_load(config_file) or {}
+        return str(data.get('world_name', 'tutorial'))
+    except (FileNotFoundError, yaml.YAMLError):
+        return 'tutorial'
 
 
 def _ros2_list(kind):
@@ -86,8 +110,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('strategy', default_value='rviz',
                               description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
-        DeclareLaunchArgument('world_name', default_value='tutorial',
-                              description='World scenario name (tutorial, handover). '
+        DeclareLaunchArgument('world_name', default_value=_default_world_name(),
+                              description='World scenario name (tutorial, handover). Defaults '
+                                          'to the value in triago_qp_controller/config/world.yaml, '
+                                          'shared with simulation.launch.py so both launches agree '
+                                          'on the same world without repeating the argument. '
                                           'Auto-selects the grasp config unless overridden by config arg.'),
         DeclareLaunchArgument('config', default_value=PythonExpression([
             "'", os.path.join(share, 'config', 'grasp_handover.yaml'), "' if '",

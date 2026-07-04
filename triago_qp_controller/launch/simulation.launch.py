@@ -21,94 +21,36 @@ from launch.substitutions import PathJoinSubstitution
 from launch.event_handlers import OnProcessExit
 
 
-# Static world obstacles for the CBF (tables, platforms).
-# Format per entry: "name,shape,x,y,z,half_dim0,half_dim1,half_dim2"
-# shape: "box" or "cylinder"
-STATIC_OBSTACLES_BY_WORLD = {
-    'tutorial': [
-        'work_table,box,1.0,0.0,0.35,0.3,0.25,0.35',
-    ],
-    'handover': [
-        'picking_table,box,1.0,0.0,0.35,0.3,0.25,0.35',
-        'placement_platform,box,0.80,0.55,0.30,0.15,0.15,0.30',
-    ],
-}
+def _default_world_name():
+    """Read the default world name from the shared config/world.yaml file.
 
-
-def _create_controller_nodes(context, *args, **kwargs):
-    """OpaqueFunction: resolves world_name at runtime and creates CBF + QP nodes
-    with the correct static_obstacles parameter for the chosen world."""
-
-    world_name = context.perform_substitution(LaunchConfiguration('world_name'))
-
-    static_obstacles = STATIC_OBSTACLES_BY_WORLD.get(world_name, [])
-
-    cbf_node = Node(
-        package='triago_cbf_constructor',
-        executable='test1_cbf',
-        name='cbf_constructor_node',
-        output='screen',
-        parameters=[{
-            'use_sim_time': True,
-            'cbf_alpha': 0.5,
-            'cbf_safety_margin': 0.03,
-            'cbf_detection_horizon': 0.20,
-            'cbf_k_brake': 0.5,
-            'static_obstacles': static_obstacles,
-        }]
-    )
-
+    This lets `simulation.launch.py` and `teleop_arms_sim.launch.py` (started
+    separately, in separate terminals) agree on the same world without the
+    user having to pass world_name:=... to both commands. Editing
+    triago_qp_controller/config/world.yaml once is enough; either launch file
+    can still override it explicitly with world_name:=... on the CLI.
+    """
     pkg_share = get_package_share_directory('triago_qp_controller')
-    qp_controller_config_path = os.path.join(pkg_share, 'config', 'qp_controller_sim.yaml')
-    use_vision = context.perform_substitution(LaunchConfiguration('use_vision'))
+    world_config_path = os.path.join(pkg_share, 'config', 'world.yaml')
+    try:
+        with open(world_config_path, 'r') as config_file:
+            data = yaml.safe_load(config_file) or {}
+        return str(data.get('world_name', 'tutorial'))
+    except (FileNotFoundError, yaml.YAMLError):
+        return 'tutorial'
 
-    qp_node = Node(
-        package='triago_qp_controller',
-        executable='qp_controller_node',
-        name='qp_controller_node',
-        output='screen',
-        parameters=[
-            qp_controller_config_path,
-            {
-                'use_sim_time': True,
-                'use_vision': use_vision == 'true',
-            }
-        ]
-    )
 
-    start_qp_action = TimerAction(
-        period=2.0,
-        actions=[
-            LogInfo(msg="Starting QP controller node..."),
-            qp_node
-        ]
-    )
-
-    # Also start the teleop target_manager with the matching grasp config
-    teleop_share = get_package_share_directory('triago_teleop_arms')
-    grasp_config_map = {
-        'tutorial': os.path.join(teleop_share, 'config', 'grasp_sim.yaml'),
-        'handover': os.path.join(teleop_share, 'config', 'grasp_handover.yaml'),
-    }
-    grasp_config = grasp_config_map.get(world_name, grasp_config_map['tutorial'])
-
-    strategy = context.perform_substitution(LaunchConfiguration('strategy'))
-
-    teleop_node = Node(
-        package='triago_teleop_arms',
-        executable='target_manager',
-        name='target_manager',
-        output='screen',
-        emulate_tty=True,
-        parameters=[grasp_config, {'strategy': strategy}],
-    )
-
-    return [
-        LogInfo(msg=f"Controllers switched. Starting CBF, QP, and Teleop for world '{world_name}'..."),
-        cbf_node,
-        start_qp_action,
-        teleop_node,
-    ]
+# Per-world ROS parameter file consumed by
+# triago_perception/scripts/gazebo_groundtruth_obstacles.py. This node is a
+# TOGGLEABLE simulation stand-in for real perception: it publishes the known
+# Gazebo ground-truth obstacles (tables, platforms) on
+# /perception/bounding_boxes, the same topic the CBF already subscribes to.
+# Disable it (groundtruth_obstacles.enabled:=false) once real perception (or
+# another source) reports these obstacles instead.
+GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD = {
+    'tutorial': 'groundtruth_obstacles_tutorial.yaml',
+    'handover': 'groundtruth_obstacles_handover.yaml',
+}
 
 
 def generate_launch_description():
@@ -133,13 +75,16 @@ def generate_launch_description():
 
     world_name_arg = DeclareLaunchArgument(
         'world_name',
-        default_value='tutorial',
-        description='World to load: tutorial, handover. '
-                    'Also selects the matching grasp config and CBF obstacles.'
+        default_value=_default_world_name(),
+        description='World to load: tutorial, handover. Defaults to the '
+                    'value in triago_qp_controller/config/world.yaml, shared '
+                    'with teleop_arms_sim.launch.py so both launches agree '
+                    'on the same world without repeating the argument.'
     )
 
     world_name = LaunchConfiguration('world_name')
     start_base_stabilizer = LaunchConfiguration('start_base_stabilizer')
+    start_groundtruth_obstacles = LaunchConfiguration('start_groundtruth_obstacles')
 
     # 1. Start Gazebo Sim (This includes the PAL tuck_arm node)
     gazebo_sim = IncludeLaunchDescription(
@@ -231,14 +176,80 @@ def generate_launch_description():
         condition=IfCondition(start_base_stabilizer),
     )
 
-    # 4. Event Handlers for sequential logic
+    # 4. Define custom controller nodes
+    cbf_node = Node(
+        package='triago_cbf_constructor',
+        executable='test1_cbf', 
+        name='cbf_constructor_node',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            # --- CBF safety knobs (raised for safety; tune & re-validate on the obstacle test) ---
+            'cbf_alpha': 0.5,              # class-K gain (lower = more conservative approach)
+            'cbf_safety_margin': 0.03,     # hard standoff from contact [m]
+            'cbf_detection_horizon': 0.20, # start braking this far out [m] (was 0.10)
+            'cbf_k_brake': 0.5,            # predictive braking lookahead [s]
+        }]
+    )
 
-    # After controller switch completes, start CBF + QP + Teleop via OpaqueFunction
-    # (resolves world_name to select correct static obstacles and grasp config)
+    qp_node = Node(
+        package='triago_qp_controller',
+        executable='qp_controller_node', 
+        name='qp_controller_node',
+        output='screen',
+        # Target positions omitted to remain null by default
+        parameters=[
+            qp_controller_config_path,
+            {
+                'use_sim_time': True,
+                'use_vision': use_vision
+            }
+        ]
+    )
+
+    start_qp_action = TimerAction(
+        period=2.0,
+        actions=[
+            LogInfo(msg="Starting QP controller node..."),
+            qp_node
+        ]
+    )
+
+    # Gazebo ground-truth obstacle publisher (see module docstring above): a
+    # TOGGLEABLE simulation stand-in for real perception. Resolves world_name
+    # at runtime to load the matching per-world obstacle list
+    # (triago_perception/config/groundtruth_obstacles_<world>.yaml).
+    def _make_groundtruth_obstacles_node(context, *args, **kwargs):
+        resolved_world_name = context.perform_substitution(world_name)
+        config_file_name = GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD.get(
+            resolved_world_name, GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD['tutorial'])
+        perception_share = get_package_share_directory('triago_perception')
+        groundtruth_config_path = os.path.join(perception_share, 'config', config_file_name)
+
+        return [Node(
+            package='triago_perception',
+            executable='gazebo_groundtruth_obstacles.py',
+            name='gazebo_groundtruth_obstacles',
+            output='screen',
+            parameters=[groundtruth_config_path, {'use_sim_time': True}],
+            condition=IfCondition(start_groundtruth_obstacles),
+        )]
+
+    groundtruth_obstacles_action = OpaqueFunction(function=_make_groundtruth_obstacles_node)
+
+    # 5. Event Handlers for sequential logic
+    
+    # Trigger sequence for simulation controllers:
+    # Listens to the exit of switch_head_arm to ensure the switching phase is complete.
     start_simulation_controllers = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=switch_head_arm,
-            on_exit=[OpaqueFunction(function=_create_controller_nodes)]
+            on_exit=[
+                LogInfo(msg="Controllers switched successfully. Launching CBF and QP nodes..."),
+                cbf_node,
+                start_qp_action,
+                groundtruth_obstacles_action,
+            ]
         )
     )
 
@@ -264,15 +275,18 @@ def generate_launch_description():
         set_gazebo_model_path,
         use_vision_arg,
         world_name_arg,
+        gazebo_sim,
+        load_tsid_controllers,
+        handle_tuck_arm_exit,
         DeclareLaunchArgument(
             'start_base_stabilizer', default_value='true',
             description='Run the Gazebo-only base stabilizer.'),
         DeclareLaunchArgument(
-            'strategy', default_value='rviz',
-            description='Teleop strategy: rviz, keyboard, joypad, haption_direct, haption_clutch, haption_joystick'),
-        gazebo_sim,
-        load_tsid_controllers,
-        handle_tuck_arm_exit,
+            'start_groundtruth_obstacles', default_value='true',
+            description='Run the Gazebo ground-truth obstacle publisher '
+                        '(simulation stand-in for real perception on '
+                        '/perception/bounding_boxes). Set to false once real '
+                        'perception (or another source) covers these obstacles.'),
         base_stabilizer,
         start_simulation_controllers
     ])

@@ -1,0 +1,27 @@
+# ROS 2 parameters for gazebo_groundtruth_obstacles.py in the tutorial_world.
+#
+# This is a TOGGLEABLE simulation stand-in for real perception: it publishes
+# the known Gazebo ground-truth static obstacles (here, only the work table)
+# on the same /perception/bounding_boxes topic that tabletop_perception_node
+# will eventually cover. Set enabled:=false to turn it off once real
+# perception (or another source) reports these obstacles.
+/**:
+  ros__parameters:
+    enabled: true
+    robot_model: triago
+    model_states_topic: /model_states
+    reference_frame: base_footprint
+    bounding_boxes_topic: /perception/bounding_boxes
+    publish_rate_hz: 5.0
+    # /model_states poses are in Gazebo world; the CBF/QP expect base_footprint.
+    # TRIAGo currently spawns with base_footprint coincident with its Gazebo
+    # model origin (same convention as grasp_module.model_to_base_*).
+    model_to_base_translation: [0.0, 0.0, 0.0]
+    model_to_base_rpy: [0.0, 0.0, 0.0]
+    # Dimensions are FULL box side lengths [m], matching the SDF <box><size>
+    # (NOT half-extents), consistent with tutorial.world's work_table.
+    obstacles_yaml: |
+      - gazebo_model: work_table
+        ns: table_bbox
+        id: 0
+        dimensions: [0.6, 0.5, 0.7]
