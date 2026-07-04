@@ -147,16 +147,33 @@ def test_metrics_bad_run_no_converge():
 
 
 def test_stall_detection():
-    # error stuck at a large plateau while cbf is engaged -> high stall_frac
+    # distance-to-goal stuck at a large plateau while cbf is engaged -> high stall,
+    # zero progress (never gets closer to the goal).
     t = np.arange(0, 10, 0.01)
-    e = 0.25 + 0.0 * t
-    ep = np.stack([e, 0 * e, 0 * e], axis=1)
-    ph = {"tp_l": t, "ep_l": ep, "eo_l": 0 * ep,
-          "tp_r": t, "ep_r": ep, "eo_r": 0 * ep,
+    dgoal = 0.25 + 0.0 * t
+    ep = np.stack([dgoal, 0 * dgoal, 0 * dgoal], axis=1)
+    ph = {"tp_l": t, "ep_l": ep, "eo_l": 0 * ep, "dgoal_l": dgoal,
+          "tp_r": t, "ep_r": ep, "eo_r": 0 * ep, "dgoal_r": dgoal,
           "tc": t, "cbf": 0.01 + 0 * t,
-          "ts": t, "slack": np.stack([0.02 + 0 * e] * 4, axis=1)}
+          "ts": t, "slack": np.stack([0.02 + 0 * dgoal] * 4, axis=1)}
     m = metrics.compute_phase_metrics(ph, metrics.MetricConfig())
-    assert m["stall_frac"] > 0.8
+    assert m["stall_frac"] > 0.8, m["stall_frac"]
+    assert m["progress_frac"] == 0.0, m["progress_frac"]
+
+
+def test_progress_and_slide():
+    # distance-to-goal steadily shrinks (arm slides to the goal) -> high progress,
+    # ~zero stall even though a barrier is active the whole time.
+    t = np.arange(0, 10, 0.01)
+    dgoal = np.linspace(0.3, 0.02, t.size)     # approaches the goal
+    ep = np.stack([dgoal, 0 * dgoal, 0 * dgoal], axis=1)
+    ph = {"tp_l": t, "ep_l": ep, "eo_l": 0 * ep, "dgoal_l": dgoal,
+          "tp_r": t, "ep_r": ep, "eo_r": 0 * ep, "dgoal_r": dgoal,
+          "tc": t, "cbf": 0.01 + 0 * t,
+          "ts": t, "slack": np.stack([0.02 + 0 * dgoal] * 4, axis=1)}
+    m = metrics.compute_phase_metrics(ph, metrics.MetricConfig())
+    assert m["progress_frac"] > 0.85, m["progress_frac"]
+    assert m["stall_frac"] < 0.1, m["stall_frac"]
 
 
 # ---------------------------------------------------------------------------

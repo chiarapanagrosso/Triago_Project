@@ -277,7 +277,16 @@ class Evaluator(Node):
         cbf = np.asarray(b["cbf"], float)
         freq = np.asarray(b["freq"], float)
 
+        # Distance to the FINAL goal (last target sample = goal held during settle),
+        # used for progress/stall (slide-vs-stall), independent of tracking lag.
+        if len(t):
+            dgoal_l = np.linalg.norm(pl - tlp[-1], axis=1)
+            dgoal_r = np.linalg.norm(pr - trp[-1], axis=1)
+        else:
+            dgoal_l = np.array([]); dgoal_r = np.array([])
+
         phase = dict(tp_l=t, ep_l=ep_l, eo_l=eo_l, tp_r=t, ep_r=ep_r, eo_r=eo_r,
+                     dgoal_l=dgoal_l, dgoal_r=dgoal_r,
                      tu_l=t, u_l=u_l, tu_r=t, u_r=u_r, tc=t, cbf=cbf,
                      ts=t, slack=slack, tm=t, cbf_mult=cbf_mult,
                      tj=t, joint_mult=joint_mult, tf=t, freq=freq)
@@ -288,6 +297,7 @@ class Evaluator(Node):
             eo_l=np.linalg.norm(eo_l, axis=1) if len(t) else np.array([]),
             ep_r=np.linalg.norm(ep_r, axis=1) if len(t) else np.array([]),
             eo_r=np.linalg.norm(eo_r, axis=1) if len(t) else np.array([]),
+            dgoal_l=dgoal_l, dgoal_r=dgoal_r,
             cbf=cbf, slack=(np.linalg.norm(slack, axis=1) if slack.size else np.array([])),
             traj_done_t=np.array([self.phase_meta[ph]["traj_done_t"]]))
         return phase, npz

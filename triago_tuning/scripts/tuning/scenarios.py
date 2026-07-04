@@ -138,6 +138,11 @@ class Waypoint:
     # (safe, guaranteed-moderate excitation); if False, rpy is absolute in the
     # base frame (matches send_target / the historical collide scenario).
     rpy_relative: bool = True
+    # If True, pos is an *offset* from the measured phase-start position (keeps
+    # the arm near a known-good region and the two arms well separated -> no
+    # spurious CBF activation in the "free" scenario); if False, pos is absolute
+    # in the base frame (used by the collide scenario's swapped goals).
+    pos_relative: bool = False
 
 
 @dataclass
@@ -152,8 +157,8 @@ class Scenario:
     expect_cbf_active: bool = False  # documentation / sanity for reports
 
 
-def _mk(pos, rpy, rel=True) -> Waypoint:
-    return Waypoint(tuple(pos), tuple(rpy), rel)
+def _mk(pos, rpy, rel=True, prel=False) -> Waypoint:
+    return Waypoint(tuple(pos), tuple(rpy), rel, prel)
 
 
 # Defaults derived from the historical iter_*.yaml workspace magnitudes.
@@ -161,18 +166,20 @@ def _mk(pos, rpy, rel=True) -> Waypoint:
 # times, orientation as *relative* deltas so it is workspace-agnostic.
 # Collide: single swapped-goal P2P with absolute rpy (reproduces the old test).
 def default_scenarios() -> Dict[str, Scenario]:
+    # Free scenario: SMALL OFFSETS from each arm's measured start pose (pos_relative
+    # + rpy_relative). This keeps each arm near a known-good region, keeps the two
+    # arms well separated (no arm-vs-arm CBF), and still excites all 3 position and
+    # all 3 orientation error channels at different times. Same pattern for both
+    # arms (each relative to its own start) -> symmetric and workspace-agnostic.
+    free_offsets = [
+        _mk([0.12, 0.10, 0.10], [0.4, -0.3, 0.5], rel=True, prel=True),
+        _mk([-0.10, -0.10, -0.10], [-0.4, 0.4, -0.4], rel=True, prel=True),
+        _mk([0.10, 0.12, 0.12], [0.3, 0.4, 0.3], rel=True, prel=True),
+    ]
     free = Scenario(
         name="free",
-        left=[
-            _mk([0.55, 0.35, 1.05], [0.5, -0.4, 0.6], rel=True),
-            _mk([0.62, 0.18, 0.92], [-0.5, 0.5, -0.5], rel=True),
-            _mk([0.50, 0.45, 1.12], [0.4, 0.5, 0.4], rel=True),
-        ],
-        right=[
-            _mk([0.55, -0.35, 1.05], [0.5, 0.4, -0.6], rel=True),
-            _mk([0.62, -0.18, 0.92], [-0.5, -0.5, 0.5], rel=True),
-            _mk([0.50, -0.45, 1.12], [0.4, -0.5, -0.4], rel=True),
-        ],
+        left=[_mk(w.pos, w.rpy, rel=True, prel=True) for w in free_offsets],
+        right=[_mk(w.pos, w.rpy, rel=True, prel=True) for w in free_offsets],
         v_max=0.15, w_max=0.30, min_seg_duration=4.0, settle_time=6.0,
         expect_cbf_active=False,
     )
@@ -193,7 +200,8 @@ def scenario_from_dict(name: str, d: dict) -> Scenario:
         out = []
         for w in d[key]:
             out.append(Waypoint(tuple(w["pos"]), tuple(w["rpy"]),
-                                bool(w.get("rpy_relative", True))))
+                                bool(w.get("rpy_relative", True)),
+                                bool(w.get("pos_relative", False))))
         return out
     return Scenario(
         name=name,
@@ -249,7 +257,9 @@ def build_arm_timeline(start_pos: np.ndarray, start_quat: np.ndarray,
     cur_R = quat_to_matrix(cur_q)
 
     for wp in waypoints:
-        goal_p = np.asarray(wp.pos, float)
+        # pos_relative -> offset from the phase-start anchor p0; else absolute.
+        goal_p = (p0 + np.asarray(wp.pos, float)) if wp.pos_relative \
+            else np.asarray(wp.pos, float)
         goal_R = _segment_goal_R(cur_R, wp)
         goal_q = quat_normalize(matrix_to_quat(goal_R))
 

@@ -90,15 +90,20 @@ optimizer:
 # goals so the arms cross and the collision barrier must engage.
 # ----------------------------------------------------------------------------
 scenarios:
+  # FREE: small offsets from each arm's MEASURED start pose (pos_relative +
+  # rpy_relative). This keeps each arm near a known-good region, keeps the two
+  # arms well separated (no arm-vs-arm CBF), and excites all 6 error channels.
+  # If your free phase still shows cbf_active_frac > ~0.05 or a small cbf_min,
+  # shrink these offsets or move the robot's start pose to a clearer region.
   free:
     left:
-      - {pos: [0.55,  0.35, 1.05], rpy: [ 0.5, -0.4,  0.6], rpy_relative: true}
-      - {pos: [0.62,  0.18, 0.92], rpy: [-0.5,  0.5, -0.5], rpy_relative: true}
-      - {pos: [0.50,  0.45, 1.12], rpy: [ 0.4,  0.5,  0.4], rpy_relative: true}
+      - {pos: [ 0.12,  0.10,  0.10], rpy: [ 0.4, -0.3,  0.5], pos_relative: true, rpy_relative: true}
+      - {pos: [-0.10, -0.10, -0.10], rpy: [-0.4,  0.4, -0.4], pos_relative: true, rpy_relative: true}
+      - {pos: [ 0.10,  0.12,  0.12], rpy: [ 0.3,  0.4,  0.3], pos_relative: true, rpy_relative: true}
     right:
-      - {pos: [0.55, -0.35, 1.05], rpy: [ 0.5,  0.4, -0.6], rpy_relative: true}
-      - {pos: [0.62, -0.18, 0.92], rpy: [-0.5, -0.5,  0.5], rpy_relative: true}
-      - {pos: [0.50, -0.45, 1.12], rpy: [ 0.4, -0.5, -0.4], rpy_relative: true}
+      - {pos: [ 0.12,  0.10,  0.10], rpy: [ 0.4, -0.3,  0.5], pos_relative: true, rpy_relative: true}
+      - {pos: [-0.10, -0.10, -0.10], rpy: [-0.4,  0.4, -0.4], pos_relative: true, rpy_relative: true}
+      - {pos: [ 0.10,  0.12,  0.12], rpy: [ 0.3,  0.4,  0.3], pos_relative: true, rpy_relative: true}
     v_max: 0.15
     w_max: 0.30
     min_seg_duration: 4.0
@@ -134,10 +139,10 @@ scoring:
     - {key: free.settle,                    dir: min, weight: 1.0,  good: 3.0,   bad: 20.0, group: tracking}
     - {key: free.overshoot,                 dir: min, weight: 0.5,  good: 0.01,  bad: 0.15, group: tracking}
     - {key: free.cmd_reversals_per_s,       dir: min, weight: 0.75, good: 2.0,   bad: 30.0, group: smoothness}
-    - {key: free.cmd_rate_rms,              dir: min, weight: 0.25, good: 20.0,  bad: 200.0, group: smoothness}
+    - {key: free.cmd_rate_rms,              dir: min, weight: 0.25, good: 0.3,   bad: 3.0,  group: smoothness}
     - {key: collide.cbf_min,                dir: max, weight: 1.0,  good: 0.03,  bad: 0.0,  group: safety_progress}
     - {key: collide.stall_frac,             dir: min, weight: 1.0,  good: 0.0,   bad: 0.30, group: safety_progress}
-    - {key: collide.progress_frac,          dir: max, weight: 1.0,  good: 0.9,   bad: 0.2,  group: safety_progress}
+    - {key: collide.progress_frac,          dir: max, weight: 1.0,  good: 0.5,   bad: 0.05, group: safety_progress}
     - {key: collide.cmd_reversals_per_s,    dir: min, weight: 0.75, good: 5.0,   bad: 40.0, group: smoothness}
     - {key: collide.cbf_mult_reversals_per_s, dir: min, weight: 0.5, good: 1.0,  bad: 10.0, group: smoothness}
     - {key: collide.slack_max,              dir: min, weight: 0.5,  good: 0.01,  bad: 0.06, group: safety_progress}

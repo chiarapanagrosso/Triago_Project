@@ -105,32 +105,38 @@ def _settle_time(t: np.ndarray, e_pos: np.ndarray, e_ori: np.ndarray,
     return NAN
 
 
-def _stall_frac(t: np.ndarray, e_pos: np.ndarray, cbf: Optional[np.ndarray],
-                tcbf: Optional[np.ndarray], slack_norm: Optional[np.ndarray],
-                tslack: Optional[np.ndarray], cfg: MetricConfig) -> float:
+def _progress_and_stall(t: np.ndarray, dgoal: np.ndarray, cbf: Optional[np.ndarray],
+                        tcbf: Optional[np.ndarray], slack_norm: Optional[np.ndarray],
+                        tslack: Optional[np.ndarray], cfg: MetricConfig):
     """
-    Fraction of (motion) time the arm is *stuck against a constraint*: not making
-    progress (|d|e|/dt| small) while still far from the target AND a barrier/slack
-    is active. This is exactly the "local-minimum, fails to slide" failure mode.
+    From the distance-to-final-goal signal ``dgoal(t)`` compute:
+      progress = clip((dgoal[0] - min(dgoal)) / dgoal[0], 0, 1)  -- how much closer
+                 to the goal the EE got (1 = reached it, 0 = never got closer);
+      stall    = time-fraction where the EE is NOT approaching the goal
+                 (d(dgoal)/dt >= -eps) while still far from it AND a barrier/CLF
+                 slack is active -- i.e. wedged against a constraint in a local
+                 minimum instead of sliding around it.
     """
+    dgoal = np.asarray(dgoal, float)
+    d0 = float(dgoal[0])
+    progress = float(np.clip((d0 - np.nanmin(dgoal)) / d0, 0.0, 1.0)) if d0 > 1e-6 else NAN
     if len(t) < 3:
-        return NAN
-    de = np.abs(_safe_diff(e_pos, t))
-    e_mid = 0.5 * (e_pos[1:] + e_pos[:-1])
+        return progress, NAN
+    dd = _safe_diff(dgoal, t)                    # d(distance-to-goal)/dt
+    dmid = 0.5 * (dgoal[1:] + dgoal[:-1])
     tm = 0.5 * (t[1:] + t[:-1])
-    far = e_mid > cfg.stall_far_factor * cfg.pos_tol
-    slow = de < cfg.stall_progress_eps
+    far = dmid > cfg.stall_far_factor * cfg.pos_tol
+    not_approaching = dd > -cfg.stall_progress_eps
     active = np.zeros_like(tm, dtype=bool)
     if cbf is not None and tcbf is not None and len(tcbf) > 1:
         active |= np.interp(tm, tcbf, cbf) < cfg.cbf_active_thresh
     if slack_norm is not None and tslack is not None and len(tslack) > 1:
         active |= np.interp(tm, tslack, slack_norm) > cfg.slack_active_thresh
-    stuck = far & slow & active
-    if tm[-1] - tm[0] <= 0:
-        return NAN
-    # time-weighted fraction
+    stuck = far & not_approaching & active
     w = np.diff(t)
-    return float(np.sum(w[stuck]) / np.sum(w))
+    denom = float(np.sum(w))
+    stall = float(np.sum(w[stuck]) / denom) if denom > 0 else NAN
+    return progress, stall
 
 
 # ---------------------------------------------------------------------------
@@ -248,18 +254,33 @@ def compute_phase_metrics(phase: Dict[str, np.ndarray],
     m["cbf_mult_reversals_per_s"], m["cbf_mult_max"] = _mult_stats(g("cbf_mult"), g("tm"))
     m["joint_mult_reversals_per_s"], m["joint_mult_max"] = _mult_stats(g("joint_mult"), g("tj"))
 
-    # stall / sliding (use the worse-tracking arm's error signal)
-    which_t, which_e = ("tp_l", "ep_l") if worst("pos_rmse") == left.get("pos_rmse") else ("tp_r", "ep_r")
-    te = np.asarray(g(which_t, []))
-    ee = _as_norm(g(which_e, np.empty((0, 3)))) if g(which_e) is not None else np.array([])
+    # stall / sliding / progress -- measured against the FINAL GOAL (fixed), NOT
+    # the moving reference. The tracking error vs the moving reference starts at
+    # ~0 and only reflects lag, so it cannot express "did the EE get closer to
+    # where it was ultimately sent". ``dgoal_*`` = ||pos - final_goal|| is supplied
+    # by the recorder. progress_frac = fractional reduction of distance-to-goal;
+    # stall_frac = fraction of time not approaching the goal while still far and a
+    # barrier/slack is active (the local-minimum failure we want to tune out).
     sl_norm = _as_norm(np.asarray(slack, float)) if (slack is not None and np.asarray(slack).size) else None
-    m["stall_frac"] = _stall_frac(te, ee, cbf if cbf.size else None,
-                                  tc if tc.size else None, sl_norm, ts if ts.size else None, cfg)
-    # progress = net error reduction fraction over the motion window
-    if ee.size >= 2 and ee[0] > 1e-6:
-        m["progress_frac"] = float(np.clip((ee[0] - np.min(ee)) / ee[0], 0.0, 1.0))
-    else:
-        m["progress_frac"] = NAN
+    prog_list, stall_list = [], []
+    for tk, dk in (("tp_l", "dgoal_l"), ("tp_r", "dgoal_r")):
+        tt = np.asarray(g(tk, []))
+        dg = g(dk)
+        if dg is None:
+            continue
+        dg = np.asarray(dg, float)
+        if dg.size < 2 or tt.size != dg.size:
+            continue
+        p, s = _progress_and_stall(tt, dg, cbf if cbf.size else None,
+                                   tc if tc.size else None, sl_norm,
+                                   ts if ts.size else None, cfg)
+        if np.isfinite(p):
+            prog_list.append(p)
+        if np.isfinite(s):
+            stall_list.append(s)
+    # worst arm: min progress, max stall
+    m["progress_frac"] = float(min(prog_list)) if prog_list else NAN
+    m["stall_frac"] = float(max(stall_list)) if stall_list else NAN
 
     # QP health
     freq = np.asarray(g("freq", []))

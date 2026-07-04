@@ -83,12 +83,15 @@ def default_metric_specs() -> List[MetricSpec]:
         MetricSpec("free.overshoot", "min", 0.5, good=0.01, bad=0.15, group="tracking"),
         # free-space smoothness
         MetricSpec("free.cmd_reversals_per_s", "min", 0.75, good=2.0, bad=30.0, group="smoothness"),
-        MetricSpec("free.cmd_rate_rms", "min", 0.25, good=20.0, bad=200.0, group="smoothness"),
+        MetricSpec("free.cmd_rate_rms", "min", 0.25, good=0.3, bad=3.0, group="smoothness"),
         # collide safety margin adequacy (rewarded modestly; hard gate is separate)
         MetricSpec("collide.cbf_min", "max", 1.0, good=0.03, bad=0.0, group="safety_progress"),
         # collide sliding / anti-stall (safe but not over-conservative)
         MetricSpec("collide.stall_frac", "min", 1.0, good=0.0, bad=0.30, group="safety_progress"),
-        MetricSpec("collide.progress_frac", "max", 1.0, good=0.9, bad=0.2, group="safety_progress"),
+        # In the collide scenario the swapped goal is blocked by the other arm, so
+        # even an ideal "sliding" controller cannot reach it -- reward getting a
+        # meaningful fraction of the way there (vs. a pure staller at ~0).
+        MetricSpec("collide.progress_frac", "max", 1.0, good=0.5, bad=0.05, group="safety_progress"),
         # collide smoothness
         MetricSpec("collide.cmd_reversals_per_s", "min", 0.75, good=5.0, bad=40.0, group="smoothness"),
         MetricSpec("collide.cbf_mult_reversals_per_s", "min", 0.5, good=1.0, bad=10.0, group="smoothness"),
