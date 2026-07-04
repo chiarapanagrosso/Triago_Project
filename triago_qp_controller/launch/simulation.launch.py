@@ -9,8 +9,7 @@ from launch.actions import (
     RegisterEventHandler, 
     SetEnvironmentVariable,
     TimerAction,
-    DeclareLaunchArgument,
-    OpaqueFunction
+    DeclareLaunchArgument
 )
 from launch.substitutions import LaunchConfiguration
 from launch.conditions import IfCondition
@@ -60,6 +59,17 @@ def generate_launch_description():
     qp_controller_config_path = os.path.join(pkg_share, 'config', 'qp_controller_sim.yaml')
     with open(qp_controller_config_path, 'r') as config_file:
         qp_controller_params = yaml.safe_load(config_file)['qp_controller_node']['ros__parameters']
+
+    # Resolve world_name from the YAML at parse time (used for groundtruth obstacle config selection).
+    # The LaunchConfiguration('world_name') arg can still override this at runtime for Gazebo,
+    # but for the groundtruth node config we use the YAML value since it's a static file path.
+    resolved_world_name = str(qp_controller_params.get('world_name', 'tutorial'))
+
+    # Resolve the groundtruth obstacles config path for the current world.
+    perception_share = get_package_share_directory('triago_perception')
+    groundtruth_config_file = GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD.get(
+        resolved_world_name, GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD['tutorial'])
+    groundtruth_config_path = os.path.join(perception_share, 'config', groundtruth_config_file)
 
     set_gazebo_model_path = SetEnvironmentVariable(
         name='GAZEBO_MODEL_PATH', 
@@ -215,27 +225,19 @@ def generate_launch_description():
         ]
     )
 
-    # Gazebo ground-truth obstacle publisher (see module docstring above): a
-    # TOGGLEABLE simulation stand-in for real perception. Resolves world_name
-    # at runtime to load the matching per-world obstacle list
-    # (triago_perception/config/groundtruth_obstacles_<world>.yaml).
-    def _make_groundtruth_obstacles_node(context, *args, **kwargs):
-        resolved_world_name = context.perform_substitution(world_name)
-        config_file_name = GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD.get(
-            resolved_world_name, GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD['tutorial'])
-        perception_share = get_package_share_directory('triago_perception')
-        groundtruth_config_path = os.path.join(perception_share, 'config', config_file_name)
-
-        return [Node(
-            package='triago_perception',
-            executable='gazebo_groundtruth_obstacles.py',
-            name='gazebo_groundtruth_obstacles',
-            output='screen',
-            parameters=[groundtruth_config_path, {'use_sim_time': True}],
-            condition=IfCondition(start_groundtruth_obstacles),
-        )]
-
-    groundtruth_obstacles_action = OpaqueFunction(function=_make_groundtruth_obstacles_node)
+    # Gazebo ground-truth obstacle publisher: a TOGGLEABLE simulation stand-in
+    # for real perception. Publishes known Gazebo static obstacles (tables,
+    # platforms) on /perception/bounding_boxes — the same topic the CBF already
+    # subscribes to. Disable via start_groundtruth_obstacles:=false once real
+    # perception covers these obstacles.
+    groundtruth_obstacles_node = Node(
+        package='triago_perception',
+        executable='gazebo_groundtruth_obstacles.py',
+        name='gazebo_groundtruth_obstacles',
+        output='screen',
+        parameters=[groundtruth_config_path, {'use_sim_time': True}],
+        condition=IfCondition(start_groundtruth_obstacles),
+    )
 
     # 5. Event Handlers for sequential logic
     
@@ -248,7 +250,7 @@ def generate_launch_description():
                 LogInfo(msg="Controllers switched successfully. Launching CBF and QP nodes..."),
                 cbf_node,
                 start_qp_action,
-                groundtruth_obstacles_action,
+                groundtruth_obstacles_node,
             ]
         )
     )
