@@ -23,9 +23,22 @@ def generate_launch_description():
     pkg_share = get_package_share_directory('triago_qp_controller')
     custom_models_path = os.path.join(pkg_share, 'models')
     custom_worlds_path = os.path.join(pkg_share, 'worlds')
-    qp_controller_config_path = os.path.join(pkg_share, 'config', 'qp_controller_sim.yaml')
+    # Allow the tuning framework (triago_tuning) to inject a per-run QP config by
+    # setting TRIAGO_QP_CONFIG. Falls back to the normal config when unset, so
+    # nothing changes for a regular launch.
+    qp_controller_config_path = os.environ.get(
+        'TRIAGO_QP_CONFIG',
+        os.path.join(pkg_share, 'config', 'qp_controller_sim.yaml'))
     with open(qp_controller_config_path, 'r') as config_file:
         qp_controller_params = yaml.safe_load(config_file)['qp_controller_node']['ros__parameters']
+
+    # For unattended batch tuning, skip RViz/visualizer unless TRIAGO_RUN_RVIZ=1.
+    run_rviz = os.environ.get('TRIAGO_RUN_RVIZ', '1') not in ('0', 'false', 'False', '')
+
+    # Allow the tuning framework to inject per-run CBF-node parameter overrides by
+    # setting TRIAGO_CBF_PARAMS to a YAML params file path. Falls back to the
+    # inline defaults below when unset.
+    cbf_params_file = os.environ.get('TRIAGO_CBF_PARAMS', '')
 
     set_gazebo_model_path = SetEnvironmentVariable(
         name='GAZEBO_MODEL_PATH', 
@@ -138,19 +151,25 @@ def generate_launch_description():
     )
 
     # 4. Define custom controller nodes (previously in simulation.launch.py)
+    cbf_node_parameters = [{
+        'use_sim_time': True,
+        # --- CBF safety knobs (raised for safety; tune & re-validate on the obstacle test) ---
+        'cbf_alpha': 0.5,              # class-K gain (lower = more conservative approach)
+        'cbf_safety_margin': 0.03,     # hard standoff from contact [m]
+        'cbf_detection_horizon': 0.20, # start braking this far out [m] (was 0.10)
+        'cbf_k_brake': 0.5,            # predictive braking lookahead [s]
+    }]
+    if cbf_params_file:
+        # A per-run YAML overrides/augments the inline defaults above (used by
+        # the triago_tuning framework to sweep the CBF-node knobs).
+        cbf_node_parameters.append(cbf_params_file)
+
     cbf_node = Node(
         package='triago_cbf_constructor',
         executable='test1_cbf', 
         name='cbf_constructor_node',
         output='screen',
-        parameters=[{
-            'use_sim_time': True,
-            # --- CBF safety knobs (raised for safety; tune & re-validate on the obstacle test) ---
-            'cbf_alpha': 0.5,              # class-K gain (lower = more conservative approach)
-            'cbf_safety_margin': 0.03,     # hard standoff from contact [m]
-            'cbf_detection_horizon': 0.20, # start braking this far out [m] (was 0.10)
-            'cbf_k_brake': 0.5,            # predictive braking lookahead [s]
-        }]
+        parameters=cbf_node_parameters
     )
 
     qp_node = Node(
@@ -200,9 +219,8 @@ def generate_launch_description():
                     switch_right_arm,
                     switch_left_arm,
                     switch_head_arm,
-                    rviz_visual,
-                    image_visualizer_node
                 ]
+                + ([rviz_visual, image_visualizer_node] if run_rviz else [])
                 if 'tuck_arm.py' in event.action.cmd[0] or 'tuck_arm' in event.action.name
                 else []
             )

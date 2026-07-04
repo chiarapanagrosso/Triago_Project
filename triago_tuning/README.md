@@ -57,13 +57,20 @@ This framework fixes all of that:
   pip install optuna numpy matplotlib pyyaml
   ```
 
-### Headless Gazebo
-The headless launch maps its `gui` flag to your `triago_gazebo.launch.py`
-`gzclient` argument (`gui:=false` -> `gzclient:=false` -> no Gazebo client
-window), matching how this project is launched
-(`ros2 launch triago_qp_controller simulation.launch.py gzclient:=False`). If you
-ever change the Gazebo bring-up to use a different argument name, edit the single
-marked line in `triago_qp_controller/launch/simulation_tuning.launch.py`.
+### How the tuner launches the simulation
+The tuner does **not** use a separate/parallel launch file. It launches your
+project's own `triago_qp_controller/launch/simulation.launch.py` unmodified in
+its node graph, and injects the per-run configuration purely through three
+environment variables that file now reads:
+
+- `TRIAGO_QP_CONFIG` — path to the per-run QP controller parameter YAML.
+- `TRIAGO_CBF_PARAMS` — path to the per-run CBF-node parameter YAML.
+- `TRIAGO_RUN_RVIZ` — `"0"` skips RViz/the image visualiser for fast, headless
+  batch runs (`run_rviz: false` in the campaign YAML, the default).
+
+When none of these are set, `simulation.launch.py` behaves exactly as before —
+so a normal `ros2 launch triago_qp_controller simulation.launch.py` is
+unaffected by any of this.
 
 ---
 
@@ -220,42 +227,50 @@ feasibility/aggregation logic — none of which need ROS.
 
 ## 10. Reliability: teardown between runs
 
-The full bring-up is heavy (Gazebo, TSID controllers, MoveIt's `move_group`, a
-gripper service, twist relay/mux, base stabilizer, plus the CBF and QP nodes),
-and third-party nodes have their own shutdown quirks — `move_group` in
-particular can segfault in its C++ destructor on a plain SIGINT (a known
-upstream MoveIt issue, not something a launch script controls). None of that is
-a QP/CBF bug *by itself*, **but** if a straggler process from one run survives
-into the next, it can make the next trial mysteriously fail (duplicate node
-names, stale discovery state, a topic that never gets a fresh publisher) —
-which looks like "the tuning got stuck" even though each individual crash was
-harmless.
+`sim_runner.py`'s launch and teardown mechanism deliberately mirrors this
+project's own proven tuning sweeps: launch the project's real
+`simulation.launch.py` (not a parallel launch file — see §2 above), then tear it
+down the same simple way that has been validated not to leak state between
+runs:
 
-`sim_runner.py` defends against this in three ways, each visible in the per-run
-log (`logs/<run_id>_sim.log`), which now also has a header (exact commands,
-domain id, timeouts) and a `TEARDOWN START/END` block:
+1. **SIGINT the whole launch process group**, then poll for exit for up to
+   `graceful_sigint_timeout` (default 8 s) — this lets Gazebo, TSID, the CBF/QP
+   nodes, etc. shut down cleanly.
+2. **SIGKILL** the group if it is still alive after that.
+3. **A broad `pkill` sweep** over every process name this bring-up is known to
+   spawn (`kill_patterns` in the campaign YAML — Gazebo, MoveIt's `move_group`,
+   the gripper service, twist relay/mux, the base stabilizer, controller
+   spawners, our own CBF/QP/evaluator nodes, ...), followed by a check that logs
+   an explicit `WARNING: processes still alive...` line with PIDs if anything
+   survived.
 
-1. **Escalating, polled shutdown** of the whole launch process group: SIGINT
-   (let nodes exit cleanly) → poll → SIGTERM → poll → SIGKILL, each step waiting
-   only as long as needed (not a fixed sleep), controlled by
-   `graceful_sigint_timeout` / `sigterm_timeout` in the campaign YAML.
-2. **A broad, verified sweep** for every known node name in this bring-up
-   (Gazebo, MoveIt, the gripper service, twist relay/mux, controller spawners,
-   the CBF/QP/evaluator nodes, ...) after the main teardown, followed by a check
-   that logs an explicit `WARNING: processes still alive...` line with PIDs if
-   anything survived — so a broken next run is diagnosable, not mysterious.
-3. **Per-run `ROS_DOMAIN_ID` rotation** (`domain_id_min`/`domain_id_max` in the
-   YAML): even if a straggler somehow survives both of the above, the next run
-   uses a different DDS domain and cannot collide with it.
+The sweep step matters because a few third-party nodes have their own shutdown
+quirks — MoveIt's `move_group` in particular can raise/segfault in its C++
+destructor on a plain SIGINT (a known upstream issue, not something a launch
+script controls). That is not a QP/CBF bug by itself, but if such a straggler
+survives into the *next* run it can leave stale ROS discovery/node-name state
+and make that next trial silently fail to see its own controller — looking like
+"the tuning gets stuck" even though the individual crash was harmless. The
+sweep guarantees it cannot leak forward regardless of how any single node
+exits.
+
+Every run's log (`logs/<run_id>_sim.log`) has a header (exact launch/eval
+commands, timeouts) and an explicit `=== TEARDOWN START/END ===` block, so you
+can see directly what happened and whether anything survived.
 
 ### If a trial still looks stuck
-- Check the **live log first**: `tail -f logs/<run_id>_sim.log`. Look for the
-  `TEARDOWN` block of the *previous* run — a `WARNING: processes still alive`
-  line tells you exactly what to `pkill` by hand and confirms the diagnosis.
+- Check the **live log first**: `tail -f logs/<run_id>_sim.log`. A "stuck"
+  console during the **collide** scenario is very often expected — the QP is
+  correctly holding position against the arm-vs-arm barrier (`Command Norm:
+  0.0000` in the dashboard) — the evaluator still ends that phase on its own
+  fixed schedule; it does not wait for convergence.
+- Look at the `TEARDOWN` block of the *previous* run for a
+  `WARNING: processes still alive` line — that tells you exactly what to
+  `pkill` by hand and confirms the diagnosis.
 - Raise `startup_grace` if trials are timing out with `no_ready` early in a
   campaign (this stack's bring-up, especially MoveIt, can take a while on a
   loaded machine).
-- Raise `graceful_sigint_timeout`/`sigterm_timeout` if your machine is slow and
-  processes need more time to exit before being force-killed.
-- If you must, disable `domain_id_enabled` — but leave it on unless you have a
-  specific reason (e.g. a network policy that reserves those domain IDs).
+- Raise `graceful_sigint_timeout` if your machine is slow and processes need
+  more time to exit gracefully before being force-killed.
+- If your world/robot configuration spawns extra processes not covered by the
+  default `kill_patterns`, add them under `kill_patterns:` in the campaign YAML.

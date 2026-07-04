@@ -6,38 +6,35 @@ Responsibilities (per configuration):
   * write a per-run CBF-node YAML        (the sampled ``cbf`` overrides),
   * write the scenario spec JSON         (free + collide trajectories + tolerances),
   * for each repeated seed:
-      - launch ``simulation_tuning.launch.py`` headless with those YAMLs, on its
-        own ``ROS_DOMAIN_ID`` (see below),
+      - launch the project's **own** ``simulation.launch.py`` (unchanged bring-up:
+        Gazebo + TSID controllers + CBF + QP), pointing it at the per-run YAMLs via
+        environment variables,
       - run ``evaluator_node.py`` (waits for the controller, drives both
         scenarios, records, computes metrics, writes ``runs/<run_id>.json``),
-      - tear the whole launch down with an escalating SIGINT -> SIGTERM -> SIGKILL
-        sequence, then run a broad verified sweep for stragglers,
+      - tear the simulation down: SIGINT the whole launch process group, poll for
+        exit, SIGKILL if it doesn't, then sweep-kill any known leftover process by
+        name,
   * aggregate the per-seed runs (median metrics, worst-case safety).
 
-Reliability notes (learned from real campaign logs)
------------------------------------------------------
-The TRIAGo bring-up is heavy: Gazebo, TSID controllers, MoveIt's ``move_group``,
-a gripper service, twist relays/mux, a base stabilizer, plus the CBF and QP
-nodes. Several of these third-party nodes have their own shutdown quirks
-(``move_group`` in particular can segfault in ``moveit_cpp``'s destructor on a
-normal SIGINT -- a known upstream issue, not something this script can prevent).
-None of that indicates a QP/CBF problem *if it happens strictly during
-teardown, after the evaluator has already written its run JSON* -- but if
-teardown does not fully clear every process before the next launch starts,
-lingering nodes/discovery state can make the *next* run silently fail to see
-its own controller (looking like it "gets stuck"). Two defenses:
+Launch mechanism
+-----------------
+This mirrors the proven approach used by this project's own tuning sweeps
+(``run_sweep.py``): rather than a parallel/alternate launch file, the **existing**
+``simulation.launch.py`` reads three environment variables so a normal,
+un-instrumented launch is completely unaffected when they are unset:
 
-1. **Escalating, polled shutdown** (SIGINT -> wait -> SIGTERM -> wait -> SIGKILL)
-   of the whole launch process group, instead of a fixed 3s sleep, so heavy
-   processes get a real chance to exit cleanly before being force-killed.
-2. **A broad, verified sweep** for every known node in the bring-up (Gazebo,
-   MoveIt, gripper service, twist relay/mux, base stabilizer, CBF/QP nodes,
-   controller spawners, ...), followed by a check that logs a clear WARNING if
-   anything is still alive -- so failures are visible in the log instead of
-   silently corrupting the next run.
-3. **Per-run ``ROS_DOMAIN_ID`` rotation**: even if a straggler somehow survives
-   teardown, the next run uses a different DDS domain and cannot collide with
-   it (duplicate node names, stale discovery state, etc.).
+  - ``TRIAGO_QP_CONFIG``   -- path to the per-run QP controller parameter YAML.
+  - ``TRIAGO_CBF_PARAMS``  -- path to the per-run CBF-node parameter YAML.
+  - ``TRIAGO_RUN_RVIZ``    -- ``"0"`` skips RViz/the image visualiser for fast,
+                              headless batch runs (default unset -> RViz runs).
+
+Teardown is a single escalation (SIGINT -> poll -> SIGKILL) of the whole launch
+process group, plus a broad ``pkill`` sweep over every process name this bring-up
+is known to spawn (Gazebo, MoveIt, the gripper service, twist relay/mux, the CBF
+and QP nodes, ...). This keeps the reliable, previously-validated behaviour:
+teardown does not depend on how cleanly any single third-party node (e.g.
+MoveIt's ``move_group``, which can raise on shutdown) exits -- the sweep clears
+it regardless, so it cannot leak into the next run.
 
 Every failure mode (launch crash, timeout, missing output) degrades gracefully
 to a ``status != 'ok'`` run rather than aborting the campaign.
@@ -63,12 +60,14 @@ import yaml
 from . import params as P
 from . import scoring as S
 
-# Every process name/pattern this stack is known to spawn (from real campaign
-# logs: Gazebo, TSID/ros2_control, MoveIt, gripper service, twist relay/mux,
-# base stabilizer, and our own CBF/QP/evaluator nodes). Used both for the
-# graceful-shutdown target and the post-teardown verification sweep.
-KNOWN_NODE_PATTERNS: Tuple[str, ...] = (
-    "gzserver", "gzclient", "ruby.*gz",
+# Every process name/pattern this stack is known to spawn: Gazebo, ros2_control /
+# TSID, MoveIt, the gripper service, twist relay/mux, the base stabilizer, and our
+# own CBF/QP/evaluator nodes. Used for the post-teardown sweep so a slow or
+# misbehaving third-party node (e.g. MoveIt's move_group, which can raise on
+# shutdown) can never leak into the next run.
+KILL_PATTERNS: Tuple[str, ...] = (
+    "gzserver", "gzclient", "gazebo",
+    "simulation.launch",
     "robot_state_publisher",
     "move_group", "moveit",
     "gripper_grasper_srv",
@@ -80,11 +79,9 @@ KNOWN_NODE_PATTERNS: Tuple[str, ...] = (
     "test1_cbf",
     "qp_controller_node",
     "visualizer_node.py",
-    "spawner",              # ros2_control controller spawners
-    "controller_manager",
+    "send_target",
+    "spawner", "controller_manager",
     "evaluator_node.py",
-    "ros2 launch",
-    "ros2 control",
 )
 
 
@@ -94,24 +91,17 @@ class RunnerConfig:
     base_qp_config: str                      # path to qp_controller_sim.yaml
     scripts_dir: str                         # dir containing evaluator_node.py
     launch_pkg: str = "triago_qp_controller"
-    launch_file: str = "simulation_tuning.launch.py"
+    launch_file: str = "simulation.launch.py"
     world_name: str = "tutorial"
-    gui: bool = False
+    run_rviz: bool = False                   # False -> fast headless batch runs
     ros_setup: str = ""                      # optional: sourced before ros2 cmds
     repeats: int = 3                         # seeds per configuration
     ready_timeout: float = 150.0             # controller must appear within this
     eval_timeout_margin: float = 90.0        # extra wall-time beyond scenario dur
-    # Heavy bring-up (Gazebo + TSID + MoveIt + CBF + QP): give it real time to
-    # come up before the evaluator starts polling for readiness.
-    startup_grace: float = 12.0              # wait after launch before evaluator
+    startup_grace: float = 8.0               # wait after launch before evaluator
     inter_run_sleep: float = 6.0             # settle between runs (after teardown)
-    # Escalating shutdown timeouts for the main launch process group.
-    graceful_sigint_timeout: float = 15.0    # time to exit after SIGINT before SIGTERM
-    sigterm_timeout: float = 8.0             # time to exit after SIGTERM before SIGKILL
-    # Per-run DDS domain isolation (defence-in-depth against imperfect teardown).
-    domain_id_enabled: bool = True
-    domain_id_min: int = 30
-    domain_id_max: int = 59
+    graceful_sigint_timeout: float = 8.0     # time to exit after SIGINT before SIGKILL
+    kill_patterns: Tuple[str, ...] = KILL_PATTERNS
     scenarios: Dict[str, Any] = field(default_factory=dict)   # free/collide specs
     rate_hz: float = 100.0
     pos_tol: float = 0.02
@@ -124,7 +114,6 @@ class SimRunner:
     def __init__(self, cfg: RunnerConfig, scoring_cfg: S.ScoringConfig):
         self.cfg = cfg
         self.scoring = scoring_cfg
-        self._domain_counter = 0
         # Fail fast on a mis-configured ros_setup: otherwise `source <bad> && cmd`
         # silently short-circuits and EVERY trial no-ops (NaN metrics, ~seconds each).
         if cfg.ros_setup:
@@ -206,15 +195,6 @@ class SimRunner:
             total += nwp * float(s.get("min_seg_duration", 4.0)) + float(s.get("settle_time", 6.0))
         return total
 
-    def _next_domain_id(self) -> Optional[int]:
-        if not self.cfg.domain_id_enabled:
-            return None
-        lo, hi = self.cfg.domain_id_min, self.cfg.domain_id_max
-        span = max(1, hi - lo + 1)
-        domain = lo + (self._domain_counter % span)
-        self._domain_counter += 1
-        return domain
-
     # -- run one simulation ---------------------------------------------------
     def _run_once(self, qp_cfg: str, cbf_cfg: str, scen: str, run_id: str, seed: int) -> Dict[str, Any]:
         log_path = os.path.join(self.cfg.output_dir, "logs", f"{run_id}_sim.log")
@@ -222,16 +202,16 @@ class SimRunner:
         if os.path.exists(run_json):
             os.remove(run_json)
 
-        domain_id = self._next_domain_id()
+        # Environment variables read by simulation.launch.py to inject this run's
+        # QP/CBF config and to skip RViz for fast headless batch execution.
         env = dict(os.environ)
-        if domain_id is not None:
-            env["ROS_DOMAIN_ID"] = str(domain_id)
+        env["TRIAGO_QP_CONFIG"] = qp_cfg
+        env["TRIAGO_CBF_PARAMS"] = cbf_cfg
+        env["TRIAGO_RUN_RVIZ"] = "1" if self.cfg.run_rviz else "0"
 
         launch_cmd = (
             f"ros2 launch {self.cfg.launch_pkg} {self.cfg.launch_file} "
-            f"gui:={'true' if self.cfg.gui else 'false'} "
-            f"world_name:={self.cfg.world_name} "
-            f"qp_config:={qp_cfg} cbf_params_file:={cbf_cfg}"
+            f"world_name:={self.cfg.world_name}"
         )
         eval_cmd = (
             f"python3 {os.path.join(self.cfg.scripts_dir, 'evaluator_node.py')} "
@@ -246,7 +226,7 @@ class SimRunner:
         launch_p = None
         status = "ok"
         with open(log_path, "w") as log:
-            self._write_header(log, run_id, seed, domain_id, qp_cfg, cbf_cfg, scen,
+            self._write_header(log, run_id, seed, qp_cfg, cbf_cfg, scen,
                                launch_cmd, eval_cmd, eval_timeout)
             try:
                 launch_p = self._popen(launch_cmd, log, env)
@@ -262,9 +242,7 @@ class SimRunner:
                         status = "eval_timeout"
                         log.write(f"[sim_runner] evaluator exceeded {eval_timeout:.0f}s "
                                  f"-> terminating it\n")
-                        self._terminate_process_group(ev, log, "evaluator",
-                                                      self.cfg.graceful_sigint_timeout,
-                                                      self.cfg.sigterm_timeout)
+                        self._terminate_process_group(ev, log, "evaluator")
                     else:
                         log.write(f"[sim_runner] evaluator exited rc={ev_rc}\n")
                 except Exception as e:  # noqa
@@ -275,26 +253,24 @@ class SimRunner:
                 log.write(f"\n[sim_runner] launch error: {e}\n")
             finally:
                 log.write("\n=== TEARDOWN START ===\n"); log.flush()
-                self._terminate_process_group(launch_p, log, "launch",
-                                              self.cfg.graceful_sigint_timeout,
-                                              self.cfg.sigterm_timeout)
+                self._terminate_process_group(launch_p, log, "launch")
                 self._sweep_teardown(log)
                 log.write("=== TEARDOWN END ===\n"); log.flush()
 
             elapsed = time.time() - t_start
             log.write(f"\n=== RUN SUMMARY: run_id={run_id} seed={seed} "
-                     f"domain_id={domain_id} status={status} elapsed={elapsed:.1f}s ===\n")
+                     f"status={status} elapsed={elapsed:.1f}s ===\n")
             log.flush()
 
         run = self._read_run(run_json, run_id, status)
         return run
 
     @staticmethod
-    def _write_header(log, run_id, seed, domain_id, qp_cfg, cbf_cfg, scen,
+    def _write_header(log, run_id, seed, qp_cfg, cbf_cfg, scen,
                       launch_cmd, eval_cmd, eval_timeout):
         log.write(
             "======================================================================\n"
-            f" RUN {run_id}  (seed={seed}, ROS_DOMAIN_ID={domain_id})\n"
+            f" RUN {run_id}  (seed={seed})\n"
             f" started: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
             f" qp_config:  {qp_cfg}\n"
             f" cbf_config: {cbf_cfg}\n"
@@ -366,18 +342,18 @@ class SimRunner:
             self._reap(p)
             if not self._group_alive(pgid):
                 return True
-            time.sleep(0.5)
+            time.sleep(0.3)
         self._reap(p)
         return not self._group_alive(pgid)
 
-    def _terminate_process_group(self, p: Optional[subprocess.Popen], log,
-                                 label: str, graceful_timeout: float,
-                                 term_timeout: float) -> None:
+    def _terminate_process_group(self, p: Optional[subprocess.Popen], log, label: str) -> None:
         """
-        Escalating shutdown of a whole process group: SIGINT (let nodes shut down
-        cleanly) -> poll -> SIGTERM -> poll -> SIGKILL. Every step is polled for
-        actual exit rather than a fixed sleep, so heavy processes (Gazebo, MoveIt)
-        get real time to close but a hung one is still force-killed promptly.
+        SIGINT the whole process group (let nodes shut down cleanly), poll for up
+        to ``graceful_sigint_timeout``, then SIGKILL if it's still alive. This is
+        the same two-step shutdown validated in this project's own tuning runs;
+        the broad ``pkill`` sweep afterwards (see ``_sweep_teardown``) is what
+        actually guarantees nothing leaks into the next run, so this step does not
+        need to be more elaborate than a single escalation.
         """
         if p is None:
             return
@@ -393,26 +369,17 @@ class SimRunner:
             return
 
         log.write(f"[teardown] {label} (pgid={pgid}): SIGINT, waiting up to "
-                 f"{graceful_timeout:.0f}s\n"); log.flush()
+                 f"{self.cfg.graceful_sigint_timeout:.0f}s\n"); log.flush()
         try:
             os.killpg(pgid, signal.SIGINT)
         except ProcessLookupError:
             return
-        if self._poll_group_dead(p, pgid, graceful_timeout):
+        if self._poll_group_dead(p, pgid, self.cfg.graceful_sigint_timeout):
             log.write(f"[teardown] {label}: exited cleanly after SIGINT\n"); log.flush()
             return
 
-        log.write(f"[teardown] {label}: still alive after {graceful_timeout:.0f}s -> "
-                 f"SIGTERM, waiting up to {term_timeout:.0f}s\n"); log.flush()
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        if self._poll_group_dead(p, pgid, term_timeout):
-            log.write(f"[teardown] {label}: exited after SIGTERM\n"); log.flush()
-            return
-
-        log.write(f"[teardown] {label}: still alive after SIGTERM -> SIGKILL\n")
+        log.write(f"[teardown] {label}: still alive after "
+                 f"{self.cfg.graceful_sigint_timeout:.0f}s -> SIGKILL\n")
         try:
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
@@ -425,28 +392,27 @@ class SimRunner:
         """
         Backstop cleanup: force-kill every known node pattern of this bring-up
         (some ExecuteProcess actions / controller spawners can end up outside the
-        main launch's process group), then verify nothing survived. Any survivor
-        is logged as a clear WARNING so a broken next run is diagnosable instead
-        of silently mysterious.
+        main launch's process group, and third-party nodes like MoveIt's
+        ``move_group`` can misbehave on shutdown), then verify nothing survived.
+        Any survivor is logged as a WARNING so a broken next run is diagnosable.
         """
-        log.write(f"[teardown] sweeping {len(KNOWN_NODE_PATTERNS)} known node "
+        log.write(f"[teardown] sweeping {len(self.cfg.kill_patterns)} known node "
                  f"patterns...\n"); log.flush()
-        for pat in KNOWN_NODE_PATTERNS:
+        for pat in self.cfg.kill_patterns:
             try:
                 subprocess.run(["pkill", "-9", "-f", pat], stdout=log,
                                stderr=subprocess.STDOUT, timeout=10)
             except Exception as e:
                 log.write(f"[teardown] pkill '{pat}' error: {e}\n")
-        time.sleep(2.0)
+        time.sleep(2.0)  # let the OS finish reaping before we verify below
 
         survivors = []
-        for pat in KNOWN_NODE_PATTERNS:
+        for pat in self.cfg.kill_patterns:
             try:
                 r = subprocess.run(["pgrep", "-f", pat], stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, timeout=5)
                 if r.returncode == 0 and r.stdout.strip():
-                    pids = r.stdout.decode().split()
-                    survivors.append((pat, pids))
+                    survivors.append((pat, r.stdout.decode().split()))
             except Exception:
                 pass
         if survivors:

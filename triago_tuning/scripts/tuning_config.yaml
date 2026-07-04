@@ -16,37 +16,39 @@ ros_setup: ""            # e.g. "/home/user/ros2_ws_sim/install/setup.bash"
 # Base QP controller YAML. "AUTO" -> use the installed package share copy.
 base_qp_config: AUTO
 
-# Launch settings
+# Launch settings. simulation.launch.py is the project's OWN, unmodified-bringup
+# launch file: the tuning framework injects the per-run QP/CBF config and toggles
+# RViz purely through environment variables (TRIAGO_QP_CONFIG, TRIAGO_CBF_PARAMS,
+# TRIAGO_RUN_RVIZ), so this is exactly the same simulation you launch by hand.
 launch_pkg: triago_qp_controller
-launch_file: simulation_tuning.launch.py
+launch_file: simulation.launch.py
 world_name: tutorial
-gui: false               # headless (much faster; many runs back-to-back)
+run_rviz: false          # false -> headless (much faster; many runs back-to-back)
 
 # Per-configuration evaluation
 repeats: 3               # seeds per configuration (beats Gazebo contact noise)
 ready_timeout: 150.0     # s: controller must publish /qp_debug/ee_real within this
-startup_grace: 12.0      # s: wait after launch before starting the evaluator
-                         # (Gazebo + TSID + MoveIt + CBF + QP bring-up is heavy;
-                         # raise this if trials show "ready timeout" early on)
+startup_grace: 8.0       # s: wait after launch before starting the evaluator
 inter_run_sleep: 6.0     # s: settle between seeds AFTER teardown completes
 eval_timeout_margin: 90.0
 
 # --- Teardown reliability (see triago_tuning/README.md "Reliability" section) ---
-# Escalating shutdown of the whole simulation between every seed: SIGINT (let
-# nodes -- Gazebo, MoveIt, TSID, etc. -- shut down cleanly) -> SIGTERM -> SIGKILL,
-# each step polled for real exit instead of a fixed sleep, followed by a broad
-# sweep + verification for any known node pattern still alive. Raise these if
-# your machine is slow and processes need more time to exit gracefully.
-graceful_sigint_timeout: 15.0   # s: wait after SIGINT before escalating
-sigterm_timeout: 8.0            # s: wait after SIGTERM before SIGKILL
+# Between every seed: SIGINT the whole simulation process group (let nodes shut
+# down cleanly), wait up to graceful_sigint_timeout, SIGKILL if it's still alive,
+# then force-kill every known node name in this bring-up (kill_patterns below) so
+# a slow/misbehaving third-party node (e.g. MoveIt's move_group, which can raise
+# on shutdown) can never leak into the next run. Raise the timeout if your
+# machine is slow and processes need more time to exit gracefully.
+graceful_sigint_timeout: 8.0   # s: wait after SIGINT before SIGKILL
 
-# Per-run ROS_DOMAIN_ID rotation: defence-in-depth so that even if a straggler
-# process from a previous run's teardown survives, the NEXT run uses a different
-# DDS domain and cannot collide with it (duplicate node names, stale discovery).
-# Requires no extra setup; disable only if your network policy conflicts with it.
-domain_id_enabled: true
-domain_id_min: 30
-domain_id_max: 59
+# Every process name/pattern this bring-up is known to spawn; force-killed after
+# every run regardless of how it exited. Extend this list if your world/robot
+# config adds other nodes. Leave unset to use the built-in default list.
+# kill_patterns:
+#   - gzserver
+#   - gzclient
+#   - move_group
+#   - ...
 
 # Reference-tracking sampling / tolerances (used by evaluator + metrics)
 rate_hz: 100.0
