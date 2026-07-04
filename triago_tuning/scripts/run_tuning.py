@@ -115,6 +115,8 @@ def main():
     ap.add_argument("--n-trials", type=int, default=None)
     ap.add_argument("--time-budget-hours", type=float, default=None)
     ap.add_argument("--report-every", type=int, default=10)
+    ap.add_argument("--repeats", type=int, default=None,
+                    help="override seeds-per-configuration (e.g. 1 for a fast smoke test)")
     ap.add_argument("--report-only", action="store_true",
                     help="just (re)build the report from the existing study and exit")
     ap.add_argument("--dry-run", action="store_true",
@@ -122,6 +124,8 @@ def main():
     args = ap.parse_args()
 
     camp = load_campaign(args.config)
+    if args.repeats is not None:
+        camp["repeats"] = args.repeats
     output_dir = os.path.expanduser(args.output_dir or camp.get("output_dir", "./qp_tuning_results"))
     os.makedirs(output_dir, exist_ok=True)
 
@@ -189,8 +193,10 @@ def main():
             info = optimizer.tell(ask, {"status": "infeasible", "reason": ask.reason})
             index[tag] = {"number": ask.trial.number, "params": ask.params,
                           "status": "infeasible", "reason": ask.reason}
-            print(f"  {tag}: INFEASIBLE ({ask.reason}) -- pruned")
+            print(f"  {tag}: INFEASIBLE ({ask.reason}) -- pruned", flush=True)
         else:
+            print(f"  {tag}: launching sim, {runner.cfg.repeats} seed(s)... "
+                  f"(live log: {output_dir}/logs/{tag}_s0_sim.log)", flush=True)
             agg, raw = runner.evaluate(ask.params, tag)
             info = optimizer.tell(ask, agg)
             index[tag] = {
@@ -202,7 +208,7 @@ def main():
             dt = time.time() - t0
             print(f"  {tag}: safe={info['safe']} score={info['score']:.3f} "
                   f"cbf_min={S.get_metric(agg, 'collide.cbf_min'):.4f} "
-                  f"pos_rmse={S.get_metric(agg, 'free.pos_rmse'):.4f} ({dt:.0f}s)")
+                  f"pos_rmse={S.get_metric(agg, 'free.pos_rmse'):.4f} ({dt:.0f}s)", flush=True)
 
         _save_index(index_path, index)
         made += 1
