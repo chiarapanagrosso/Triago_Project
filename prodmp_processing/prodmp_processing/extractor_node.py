@@ -16,17 +16,14 @@ class OfflineExtractorNode(Node):
     def __init__(self):
         super().__init__('prodmp_offline_extractor')
 
-        # 1. Find the default config file dynamically
         package_share_dir = get_package_share_directory('prodmp_processing')
         default_yaml_path = os.path.join(package_share_dir, 'config', 'prodmp_params.yaml')
         
-        # 2. Parse the YAML file to extract defaults
         default_params = {}
         if os.path.exists(default_yaml_path):
             with open(default_yaml_path, 'r') as file:
                 yaml_content = yaml.safe_load(file)
                 try:
-                    # Navigate the standard ROS 2 YAML structure: node_name -> ros__parameters
                     default_params = yaml_content['prodmp_offline_extractor']['ros__parameters']
                     self.get_logger().info(f"Loaded defaults from {default_yaml_path}")
                 except KeyError:
@@ -34,34 +31,25 @@ class OfflineExtractorNode(Node):
         else:
             self.get_logger().warn(f"Config file not found at {default_yaml_path}. Using hardcoded defaults.")
 
-        # 3. Declare parameters with fallbacks from YAML
         self.declare_parameter('data_dir', default_params.get('data_dir', '/tmp/prodmp_data'))
         self.declare_parameter('filename_val', default_params.get('filename_val', 'prodmp_extracted_data'))
-        # Defaults below match the cross-validated selection in
-        # scripts/tune_prodmp_params.py / config/prodmp_params.yaml.
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 30.0))
         self.declare_parameter('alpha_s', default_params.get('alpha_s', 1.5))
-        self.declare_parameter('solver', default_params.get('solver', 'ridge'))  # 'ridge' or 'lwr'
-        self.declare_parameter('dt', default_params.get('dt', 0.01))
-        # With the well-conditioned RBF widths in prodmp_core and covariance
-        # shrinkage (below), num_basis can be raised freely. Cross-validated tuning
-        # finds 15 optimal for smooth reaching tasks (re-tune on real data).
-        self.declare_parameter('num_basis', default_params.get('num_basis', 500))
+        self.declare_parameter('solver', default_params.get('solver', 'lwr'))
+        self.declare_parameter('dt', default_params.get('dt', 0.1))
+        self.declare_parameter('num_basis', default_params.get('num_basis', 200))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
-        # Data-scaled weight-covariance shrinkage rho in [0, 1]. Keep small so
-        # Sigma_w remains demo-derived and statistically meaningful.
-        self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.05)))
+        self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.1)))
         self.declare_parameter('cov_floor', float(default_params.get('cov_floor', 1e-8)))
-        # Arm to train ('left'/'right'/'head') and folder holding recorded demos.
-        # Left and right arms are recorded and trained SEPARATELY.
+        # sample = shape variability around empirical aligned-demo weight mean.
+        # dba = covariance around DBA nominal weights. both computes/saves both,
+        # with active sigma_w sample-centered.
+        self.declare_parameter('covariance_center', default_params.get('covariance_center', 'sample'))
         self.declare_parameter('arm', default_params.get('arm', 'left'))
         self.declare_parameter('demo_dir', default_params.get('demo_dir', ''))
-        # DBA acceleration: parallel workers (needs joblib; -1 = all cores) and an
-        # optional Sakoe-Chiba band in samples (0 = unconstrained).
         self.declare_parameter('n_jobs', default_params.get('n_jobs', 1))
         self.declare_parameter('dtw_window', default_params.get('dtw_window', 0))
         
-        # 4. Fetch the final values
         self.data_dir = self.get_parameter('data_dir').get_parameter_value().string_value
         self.filename_val = self.get_parameter('filename_val').get_parameter_value().string_value
         self.alpha_val = self.get_parameter('alpha_z').get_parameter_value().double_value
@@ -72,30 +60,32 @@ class OfflineExtractorNode(Node):
         self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
         self.cov_shrinkage = self.get_parameter('cov_shrinkage').get_parameter_value().double_value
         self.cov_floor = self.get_parameter('cov_floor').get_parameter_value().double_value
+        self.covariance_center = self.get_parameter('covariance_center').get_parameter_value().string_value
         self.arm = self.get_parameter('arm').get_parameter_value().string_value
         self.demo_dir = self.get_parameter('demo_dir').get_parameter_value().string_value
         self.n_jobs = self.get_parameter('n_jobs').get_parameter_value().integer_value
         self.dtw_window = self.get_parameter('dtw_window').get_parameter_value().integer_value
-        # overlap_factor = self.get_parameter('basis_width').get_parameter_value().double_value
 
-        # Ensure data directory exists
         if not os.path.exists(self.data_dir):
             os.makedirs(self.data_dir)
             self.get_logger().info(f"Created data directory: {self.data_dir}")
 
-        # Instantiate the Extractor Class
-        self.extractor = ProDMPExtractor(alpha_z=self.alpha_val, alpha_s=self.alpha_s_val, dt=self.dt_val,
-                                         solver=self.solver, cov_shrinkage=self.cov_shrinkage,
-                                         cov_floor=self.cov_floor)
-        self.get_logger().info(f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, alpha_s={self.alpha_s_val}, solver={self.solver}")    
+        self.extractor = ProDMPExtractor(
+            alpha_z=self.alpha_val,
+            alpha_s=self.alpha_s_val,
+            dt=self.dt_val,
+            solver=self.solver,
+            cov_shrinkage=self.cov_shrinkage,
+            cov_floor=self.cov_floor,
+            covariance_center=self.covariance_center,
+        )
+        self.get_logger().info(
+            f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, "
+            f"alpha_s={self.alpha_s_val}, solver={self.solver}, "
+            f"covariance_center={self.covariance_center}")
 
     def execute_extraction_pipeline(self):
-        """
-        Orchestrates the formal ProDMP extraction pipeline.
-        """
         try:
-            # Prefer real recorded demonstrations for the configured arm; fall back
-            # to the synthetic generator only if too few real takes are available.
             demo_dir = self.demo_dir if self.demo_dir else os.path.join(self.data_dir, 'bimanual_demos')
             dataset, taus = load_demonstrations_from_csv(demo_dir, arm=self.arm)
             if len(dataset) >= 3:
@@ -117,10 +107,12 @@ class OfflineExtractorNode(Node):
                 dtw_window=(self.dtw_window or None), n_jobs=self.n_jobs)
             
             self.get_logger().info("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
-            mu_w, s_phase_nom, f_avg, t_nom, tau_padded = self.extractor.extract_mean_weight_dba(barycenter, tau_avg, self.NUM_BASIS, self.overlap)
+            mu_w, s_phase_nom, f_avg, t_nom, tau_padded = self.extractor.extract_mean_weight_dba(
+                barycenter, tau_avg, self.NUM_BASIS, self.overlap)
     
             print("5. PATH 2: Extracting covariance from DTW-aligned demo weights...")
-            sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
+            sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(
+                cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
             save_path = os.path.join(self.data_dir, f"{self.filename_val}_{self.arm}")
             
             self.get_logger().info('Saving data to .npz format...')
@@ -134,12 +126,14 @@ class OfflineExtractorNode(Node):
             self.get_logger().error(f"FAILED: Extraction error: {str(e)}")
             raise e
 
+
 def main(args=None):
     rclpy.init(args=args)
     node = OfflineExtractorNode()
     node.execute_extraction_pipeline()
     node.destroy_node()
     rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()
