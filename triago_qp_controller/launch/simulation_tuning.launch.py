@@ -7,8 +7,9 @@ Headless, parameter-injectable variant of ``simulation.launch.py`` used by the
 (Gazebo + TSID controllers + CBF constructor + QP controller) but:
 
 * **runs headless** by default (``gui:=false``): RViz and the image visualiser
-  are skipped, and ``gui`` is forwarded to the Gazebo bring-up so gzclient is not
-  started. This lets the tuner run many simulations back-to-back, much faster.
+  are skipped, and the ``gui`` flag is forwarded to the Gazebo bring-up as
+  ``gzclient`` so the Gazebo client window is not started. This lets the tuner
+  run many simulations back-to-back, much faster.
 * **injects per-run parameters**: ``qp_config`` selects the QP controller YAML
   and ``cbf_params_file`` selects a YAML of CBF-node parameters, so each tuning
   run can override the knobs under test without editing any tracked file.
@@ -22,10 +23,10 @@ Launch arguments
   cbf_params_file   (default: '' -> use the built-in safe defaults below)
   start_base_stabilizer (default: true)
 
-NOTE: the exact argument that disables the Gazebo client window
-(``gui`` here) must match what your ``triago_gazebo.launch.py`` expects. If your
-bring-up uses a different name (e.g. ``gzclient`` or ``headless``), change the
-single ``('gui', gui)`` line below accordingly -- everything else is generic.
+NOTE: the ``gui`` flag is forwarded to ``triago_gazebo.launch.py`` as its
+``gzclient`` argument (i.e. ``gui:=false`` -> ``gzclient:=false`` -> headless),
+matching this project's bring-up. If your Gazebo launch used a different name
+(e.g. ``gui`` or ``headless``), change the single marked line below.
 """
 
 import os
@@ -86,7 +87,9 @@ def _build(context, *args, **kwargs):
             ('end_effector_left', 'pal-pro-gripper'),
             ('end_effector_right', 'pal-pro-gripper'),
             ('world_name', PathJoinSubstitution([custom_worlds_path, world_name])),
-            ('gui', gui),  # <-- adjust name here if your triago_gazebo differs
+            # This project's triago_gazebo uses 'gzclient' (gzclient:=false -> headless).
+            # gui:=false -> gzclient:=false. Change the arg NAME here if yours differs.
+            ('gzclient', gui),
         ]
     )
 

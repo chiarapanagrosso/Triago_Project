@@ -57,12 +57,13 @@ This framework fixes all of that:
   pip install optuna numpy matplotlib pyyaml
   ```
 
-### One thing to check for your machine
-The headless launch forwards `gui:=false` to your `triago_gazebo.launch.py` to
-suppress the Gazebo client. If your bring-up uses a different argument name
-(e.g. `gzclient`, `headless`), edit the single marked line in
-`triago_qp_controller/launch/simulation_tuning.launch.py`. Everything else is
-generic.
+### Headless Gazebo
+The headless launch maps its `gui` flag to your `triago_gazebo.launch.py`
+`gzclient` argument (`gui:=false` -> `gzclient:=false` -> no Gazebo client
+window), matching how this project is launched
+(`ros2 launch triago_qp_controller simulation.launch.py gzclient:=False`). If you
+ever change the Gazebo bring-up to use a different argument name, edit the single
+marked line in `triago_qp_controller/launch/simulation_tuning.launch.py`.
 
 ---
 
