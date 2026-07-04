@@ -215,3 +215,47 @@ cd triago_tuning/scripts && python3 tuning/tests/test_pure.py
 Covers the parameter registry/conditionals, trajectory excitation of all 6 error
 channels, metric computation (incl. stall detection), and the scoring/safety/
 feasibility/aggregation logic — none of which need ROS.
+
+---
+
+## 10. Reliability: teardown between runs
+
+The full bring-up is heavy (Gazebo, TSID controllers, MoveIt's `move_group`, a
+gripper service, twist relay/mux, base stabilizer, plus the CBF and QP nodes),
+and third-party nodes have their own shutdown quirks — `move_group` in
+particular can segfault in its C++ destructor on a plain SIGINT (a known
+upstream MoveIt issue, not something a launch script controls). None of that is
+a QP/CBF bug *by itself*, **but** if a straggler process from one run survives
+into the next, it can make the next trial mysteriously fail (duplicate node
+names, stale discovery state, a topic that never gets a fresh publisher) —
+which looks like "the tuning got stuck" even though each individual crash was
+harmless.
+
+`sim_runner.py` defends against this in three ways, each visible in the per-run
+log (`logs/<run_id>_sim.log`), which now also has a header (exact commands,
+domain id, timeouts) and a `TEARDOWN START/END` block:
+
+1. **Escalating, polled shutdown** of the whole launch process group: SIGINT
+   (let nodes exit cleanly) → poll → SIGTERM → poll → SIGKILL, each step waiting
+   only as long as needed (not a fixed sleep), controlled by
+   `graceful_sigint_timeout` / `sigterm_timeout` in the campaign YAML.
+2. **A broad, verified sweep** for every known node name in this bring-up
+   (Gazebo, MoveIt, the gripper service, twist relay/mux, controller spawners,
+   the CBF/QP/evaluator nodes, ...) after the main teardown, followed by a check
+   that logs an explicit `WARNING: processes still alive...` line with PIDs if
+   anything survived — so a broken next run is diagnosable, not mysterious.
+3. **Per-run `ROS_DOMAIN_ID` rotation** (`domain_id_min`/`domain_id_max` in the
+   YAML): even if a straggler somehow survives both of the above, the next run
+   uses a different DDS domain and cannot collide with it.
+
+### If a trial still looks stuck
+- Check the **live log first**: `tail -f logs/<run_id>_sim.log`. Look for the
+  `TEARDOWN` block of the *previous* run — a `WARNING: processes still alive`
+  line tells you exactly what to `pkill` by hand and confirms the diagnosis.
+- Raise `startup_grace` if trials are timing out with `no_ready` early in a
+  campaign (this stack's bring-up, especially MoveIt, can take a while on a
+  loaded machine).
+- Raise `graceful_sigint_timeout`/`sigterm_timeout` if your machine is slow and
+  processes need more time to exit before being force-killed.
+- If you must, disable `domain_id_enabled` — but leave it on unless you have a
+  specific reason (e.g. a network policy that reserves those domain IDs).

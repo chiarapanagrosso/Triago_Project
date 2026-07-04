@@ -25,9 +25,28 @@ gui: false               # headless (much faster; many runs back-to-back)
 # Per-configuration evaluation
 repeats: 3               # seeds per configuration (beats Gazebo contact noise)
 ready_timeout: 150.0     # s: controller must publish /qp_debug/ee_real within this
-startup_grace: 8.0       # s: wait after launch before starting the evaluator
-inter_run_sleep: 6.0     # s: teardown/settle between seeds
+startup_grace: 12.0      # s: wait after launch before starting the evaluator
+                         # (Gazebo + TSID + MoveIt + CBF + QP bring-up is heavy;
+                         # raise this if trials show "ready timeout" early on)
+inter_run_sleep: 6.0     # s: settle between seeds AFTER teardown completes
 eval_timeout_margin: 90.0
+
+# --- Teardown reliability (see triago_tuning/README.md "Reliability" section) ---
+# Escalating shutdown of the whole simulation between every seed: SIGINT (let
+# nodes -- Gazebo, MoveIt, TSID, etc. -- shut down cleanly) -> SIGTERM -> SIGKILL,
+# each step polled for real exit instead of a fixed sleep, followed by a broad
+# sweep + verification for any known node pattern still alive. Raise these if
+# your machine is slow and processes need more time to exit gracefully.
+graceful_sigint_timeout: 15.0   # s: wait after SIGINT before escalating
+sigterm_timeout: 8.0            # s: wait after SIGTERM before SIGKILL
+
+# Per-run ROS_DOMAIN_ID rotation: defence-in-depth so that even if a straggler
+# process from a previous run's teardown survives, the NEXT run uses a different
+# DDS domain and cannot collide with it (duplicate node names, stale discovery).
+# Requires no extra setup; disable only if your network policy conflicts with it.
+domain_id_enabled: true
+domain_id_min: 30
+domain_id_max: 59
 
 # Reference-tracking sampling / tolerances (used by evaluator + metrics)
 rate_hz: 100.0
