@@ -22,20 +22,20 @@ from launch.event_handlers import OnProcessExit
 
 
 def _default_world_name():
-    """Read the default world name from the shared config/world.yaml file.
+    """Read the default world name from qp_controller_sim.yaml.
 
     This lets `simulation.launch.py` and `teleop_arms_sim.launch.py` (started
     separately, in separate terminals) agree on the same world without the
-    user having to pass world_name:=... to both commands. Editing
-    triago_qp_controller/config/world.yaml once is enough; either launch file
-    can still override it explicitly with world_name:=... on the CLI.
+    user having to pass world_name:=... to both commands. Editing the
+    world_name field in qp_controller_sim.yaml once is enough; either launch
+    file can still override it explicitly with world_name:=... on the CLI.
     """
     pkg_share = get_package_share_directory('triago_qp_controller')
-    world_config_path = os.path.join(pkg_share, 'config', 'world.yaml')
+    config_path = os.path.join(pkg_share, 'config', 'qp_controller_sim.yaml')
     try:
-        with open(world_config_path, 'r') as config_file:
+        with open(config_path, 'r') as config_file:
             data = yaml.safe_load(config_file) or {}
-        return str(data.get('world_name', 'tutorial'))
+        return str(data.get('qp_controller_node', {}).get('ros__parameters', {}).get('world_name', 'tutorial'))
     except (FileNotFoundError, yaml.YAMLError):
         return 'tutorial'
 
@@ -77,9 +77,9 @@ def generate_launch_description():
         'world_name',
         default_value=_default_world_name(),
         description='World to load: tutorial, handover. Defaults to the '
-                    'value in triago_qp_controller/config/world.yaml, shared '
-                    'with teleop_arms_sim.launch.py so both launches agree '
-                    'on the same world without repeating the argument.'
+                    'world_name field in qp_controller_sim.yaml, shared with '
+                    'teleop_arms_sim.launch.py so both launches agree on the '
+                    'same world without repeating the argument.'
     )
 
     world_name = LaunchConfiguration('world_name')
