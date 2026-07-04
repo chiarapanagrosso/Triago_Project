@@ -41,6 +41,7 @@ from tuning import metrics as MT            # noqa: E402
 
 import rclpy                                 # noqa: E402
 from rclpy.node import Node                  # noqa: E402
+from rclpy.parameter import Parameter        # noqa: E402
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy  # noqa: E402
 from std_msgs.msg import Float64, Float64MultiArray                 # noqa: E402
 
@@ -60,7 +61,12 @@ class Evaluator(Node):
     PHASES = ("free", "collide")
 
     def __init__(self, args):
-        super().__init__("qp_tuning_evaluator")
+        # Use SIM time so all phase timing, reference publishing and recorded
+        # timestamps are synchronised with the (use_sim_time) controller. This is
+        # essential when Gazebo's real-time factor is < 1, otherwise the wall clock
+        # would advance the trajectory faster than the simulation can follow.
+        super().__init__("qp_tuning_evaluator",
+                         parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)])
         self.args = args
         with open(args.scenario_file) as f:
             self.scen_spec = json.load(f)
