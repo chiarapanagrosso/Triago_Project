@@ -48,9 +48,9 @@ class OfflineExtractorNode(Node):
         # finds 15 optimal for smooth reaching tasks (re-tune on real data).
         self.declare_parameter('num_basis', default_params.get('num_basis', 500))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
-        # Weight-covariance regularisation (M demos << K weights => raw sample cov is
-        # singular). Ledoit-Wolf-style shrinkage toward a scaled identity.
-        self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.1)))
+        # Data-scaled weight-covariance shrinkage rho in [0, 1]. Keep small so
+        # Sigma_w remains demo-derived and statistically meaningful.
+        self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.05)))
         self.declare_parameter('cov_floor', float(default_params.get('cov_floor', 1e-8)))
         # Arm to train ('left'/'right'/'head') and folder holding recorded demos.
         # Left and right arms are recorded and trained SEPARATELY.
@@ -119,7 +119,7 @@ class OfflineExtractorNode(Node):
             self.get_logger().info("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
             mu_w, s_phase_nom, f_avg, t_nom, tau_padded = self.extractor.extract_mean_weight_dba(barycenter, tau_avg, self.NUM_BASIS, self.overlap)
     
-            print("5. PATH 2: Extracting Variance from Raw Human Dynamics...")
+            print("5. PATH 2: Extracting covariance from DTW-aligned demo weights...")
             sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
             save_path = os.path.join(self.data_dir, f"{self.filename_val}_{self.arm}")
             
