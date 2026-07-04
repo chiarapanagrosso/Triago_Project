@@ -52,6 +52,14 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         "[CBF] Safety params: alpha=%.3f, safety_margin=%.3f m, detection_horizon=%.3f m, k_brake=%.3f s",
         alpha_, safety_margin_, detection_horizon_, k_brake_);
 
+    // --- Static world obstacles (tables, platforms) registered at startup ---
+    // Format: semicolon-separated entries, each entry is:
+    //   "name,shape,x,y,z,dim0,dim1,dim2"
+    // shape: "box" or "cylinder"
+    // For box: dim0=half_x, dim1=half_y, dim2=half_z
+    // For cylinder: dim0=radius, dim1=half_length, dim2=unused
+    this->declare_parameter<std::vector<std::string>>("static_obstacles", std::vector<std::string>{});
+
     
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
         "/robot_description",
@@ -256,6 +264,58 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     buildAutoCapsules();
  
     geom_data_ = pinocchio::GeometryData(geom_model_);
+
+    // --- Register static world obstacles from parameters ---
+    {
+        auto static_obs = this->get_parameter("static_obstacles").as_string_array();
+        for (const auto& entry : static_obs) {
+            if (entry.empty()) continue;
+            // Parse: "name,shape,x,y,z,dim0,dim1,dim2"
+            std::istringstream iss(entry);
+            std::string name, shape;
+            double x, y, z, d0, d1, d2;
+            char comma;
+            if (!(std::getline(iss, name, ',') &&
+                  std::getline(iss, shape, ',') &&
+                  (iss >> x >> comma >> y >> comma >> z >> comma >> d0 >> comma >> d1 >> comma >> d2))) {
+                RCLCPP_WARN(this->get_logger(), "[CBF] Failed to parse static_obstacle: '%s'", entry.c_str());
+                continue;
+            }
+
+            hpp::fcl::CollisionGeometryPtr_t fcl_shape;
+            if (shape == "box") {
+                fcl_shape.reset(new hpp::fcl::Box(d0 * 2.0, d1 * 2.0, d2 * 2.0));
+            } else if (shape == "cylinder") {
+                fcl_shape.reset(new hpp::fcl::Cylinder(d0, d1 * 2.0));
+            } else {
+                RCLCPP_WARN(this->get_logger(), "[CBF] Unknown static obstacle shape '%s' for '%s'", shape.c_str(), name.c_str());
+                continue;
+            }
+
+            Eigen::Vector3d pos(x, y, z);
+            pinocchio::SE3 placement(Eigen::Matrix3d::Identity(), pos);
+            pinocchio::GeometryObject geom_obj(name, 0, placement, fcl_shape);
+            geom_obj.meshColor << 0.6, 0.3, 0.0, 0.3;
+
+            size_t new_id = geom_model_.addGeometryObject(geom_obj);
+
+            // Add collision pairs vs all robot moving parts
+            for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+                if (i == new_id) continue;
+                if (geom_model_.geometryObjects[i].parentJoint > 0) {
+                    geom_model_.addCollisionPair(pinocchio::CollisionPair(i, new_id));
+                }
+            }
+
+            RCLCPP_INFO(this->get_logger(), "[CBF] Static obstacle '%s' (%s) at [%.2f, %.2f, %.2f]",
+                        name.c_str(), shape.c_str(), x, y, z);
+        }
+
+        // Reinitialize geom_data_ if we added any static obstacles
+        if (!static_obs.empty()) {
+            geom_data_ = pinocchio::GeometryData(geom_model_);
+        }
+    }
 
     // Save the baseline collision pairs for later restoration after grasp release.
     baseline_collision_pairs_ = geom_model_.collisionPairs;
