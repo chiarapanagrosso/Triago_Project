@@ -58,6 +58,10 @@ def _maybe_start_haption_server(context, *args, **kwargs):
 def generate_launch_description():
     share = get_package_share_directory('triago_teleop_arms')
     haption_interface_share = get_package_share_directory('haption_interface')
+    # Map of world_name -> grasp config file. When the user passes
+    # world_name:=handover (matching the simulation.launch.py arg), the
+    # appropriate config is selected automatically. An explicit `config` arg
+    # still overrides this mapping.
     config_default = os.path.join(share, 'config', 'grasp_sim.yaml')
     joy_default = os.path.join(share, 'config', 'joypad.yaml')
     strategy = LaunchConfiguration('strategy')
@@ -82,8 +86,15 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('strategy', default_value='rviz',
                               description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
-        DeclareLaunchArgument('config', default_value=config_default,
-                              description='TargetManager ROS parameter YAML file.'),
+        DeclareLaunchArgument('world_name', default_value='tutorial',
+                              description='World scenario name (tutorial, handover). '
+                                          'Auto-selects the grasp config unless overridden by config arg.'),
+        DeclareLaunchArgument('config', default_value=PythonExpression([
+            "'", os.path.join(share, 'config', 'grasp_handover.yaml'), "' if '",
+            LaunchConfiguration('world_name'), "' == 'handover' else '",
+            os.path.join(share, 'config', 'grasp_sim.yaml'), "'"
+        ]), description='TargetManager ROS parameter YAML file. '
+                       'Auto-resolved from world_name if not set explicitly.'),
         DeclareLaunchArgument('joy_config', default_value=joy_default,
                               description='joy_node ROS parameter YAML file.'),
         DeclareLaunchArgument(

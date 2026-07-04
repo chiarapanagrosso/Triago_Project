@@ -17,6 +17,7 @@ from geometry_msgs.msg import TransformStamped
 from linkattacher_msgs.srv import AttachLink, DetachLink
 from scipy.spatial.transform import Rotation
 from tf2_ros import TransformBroadcaster
+from triago_cbf_msgs.msg import GraspStateUpdate
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -323,6 +324,11 @@ class GraspModuleManager:
             MarkerArray, str(manager.param('grasp_module.visualization_topic')), 10)
         self.tf_broadcaster = TransformBroadcaster(manager)
 
+        # --- Grasp-state notification publisher (for CBF collision management) ---
+        grasp_state_topic = str(manager.param('grasp_module.grasp_state_topic'))
+        self.grasp_state_pub = manager.create_publisher(
+            GraspStateUpdate, grasp_state_topic, 10)
+
         if self.enabled:
             manager.get_logger().info(
                 'Grasp module enabled: awaiting Gazebo model states and link-attacher services.')
@@ -474,6 +480,8 @@ class GraspModuleManager:
         self.context[arm] = candidate
         self._send_pose_goal(arm, candidate.pregrasp_position, candidate.grasp_orientation,
                              self.approach_duration, self.pregrasp_timeout, self.PREGRASP)
+        # Notify CBF: we are APPROACHING this object (relax gripper<->object collision)
+        self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.APPROACHING)
         self.manager.get_logger().info(
             f'{arm} selected {candidate.object_id} (score={candidate.score:.3f}); moving to pregrasp.')
         return True
@@ -838,6 +846,8 @@ class GraspModuleManager:
             return
         candidate = self.context[arm]
         self.attached[arm] = candidate
+        # Notify CBF: object is now ATTACHED to this arm
+        self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.ATTACHED)
         current_position = getattr(self.manager, f'p_real_{arm}').copy()
         lift_position = current_position + self.table_normal * self.lift_distance
         self._send_pose_goal(arm, lift_position, candidate.grasp_orientation,
@@ -852,6 +862,10 @@ class GraspModuleManager:
         if not response.success:
             self._fail(arm, f'Detach rejected: {response.message}')
             return
+        # Notify CBF: object is RELEASED (before clearing local state)
+        released_candidate = self.attached[arm]
+        if released_candidate is not None:
+            self._publish_grasp_state(arm, released_candidate.object_id, GraspStateUpdate.RELEASED)
         self.attached[arm] = None
         self.context[arm] = None
         self.state[arm] = self.IDLE
@@ -866,9 +880,83 @@ class GraspModuleManager:
 
     def _fail(self, arm: str, message: str) -> None:
         self.manager.get_logger().error(f'{arm} grasp transaction failed: {message}')
+        # On failure, notify CBF to restore collision pairs if we were approaching
+        candidate = self.context[arm]
+        if candidate is not None:
+            self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.RELEASED)
         self.context[arm] = None
         self.state[arm] = self.ERROR
         self.manager.release_motion(arm, 'grasp_module')
+
+    # =========================================================================
+    # GRASP-STATE NOTIFICATION (CBF collision pair management)
+    # =========================================================================
+
+    def _get_collision_shape(self, object_id: str) -> tuple[int, list[float]]:
+        """Return (shape_type, dimensions) for an object from its registry config.
+
+        shape_type: 0=CYLINDER, 1=BOX, 2=SPHERE
+        dimensions: [dim0, dim1, dim2] as half-extents matching GraspStateUpdate.
+
+        Falls back to a small sphere if collision_shape is not configured.
+        """
+        object_config = self.registry.get(object_id)
+        if object_config is None or not isinstance(object_config, dict):
+            return (2, [0.03, 0.0, 0.0])  # Fallback: small sphere
+
+        collision_shape = object_config.get('collision_shape', {})
+        if not isinstance(collision_shape, dict):
+            return (2, [0.03, 0.0, 0.0])
+
+        shape_type_str = str(collision_shape.get('type', 'sphere')).lower()
+        raw_dims = collision_shape.get('dimensions', [0.03, 0.0, 0.0])
+        dims = [float(d) for d in raw_dims[:3]]
+        while len(dims) < 3:
+            dims.append(0.0)
+
+        type_map = {'cylinder': 0, 'box': 1, 'sphere': 2}
+        shape_type = type_map.get(shape_type_str, 2)
+
+        return (shape_type, dims)
+
+    def _publish_grasp_state(self, arm: str, object_id: str, phase: int) -> None:
+        """Publish a GraspStateUpdate message to notify the CBF of a phase change.
+
+        The CBF uses this to dynamically relax/restore collision pairs between
+        the arm's gripper and the target object during the grasp lifecycle.
+        """
+        msg = GraspStateUpdate()
+        msg.header.stamp = self.manager.get_clock().now().to_msg()
+        msg.arm = arm
+        msg.grasp_phase = phase
+        msg.object_id = object_id
+
+        # Get collision shape from registry
+        shape_type, dims = self._get_collision_shape(object_id)
+        msg.shape_type = shape_type
+        msg.shape_dimensions = dims
+
+        # Get object pose in base_footprint frame
+        object_config = self.registry.get(object_id, {})
+        model_name = str(object_config.get('gazebo_model', object_id)) if isinstance(object_config, dict) else object_id
+        state = self.model_states.get(model_name)
+        if state is not None:
+            pose = self._world_to_base_pose(*state)
+            if pose is not None:
+                position, orientation = pose
+                msg.object_position = [float(position[0]), float(position[1]), float(position[2])]
+                msg.object_orientation = [float(orientation[0]), float(orientation[1]),
+                                          float(orientation[2]), float(orientation[3])]
+            else:
+                msg.object_position = [0.0, 0.0, 0.0]
+                msg.object_orientation = [0.0, 0.0, 0.0, 1.0]
+        else:
+            msg.object_position = [0.0, 0.0, 0.0]
+            msg.object_orientation = [0.0, 0.0, 0.0, 1.0]
+
+        self.grasp_state_pub.publish(msg)
+        self.manager.get_logger().info(
+            f'[GraspState] Published: arm={arm}, object={object_id}, phase={phase}')
 
     def _publish_scene_visualization(self) -> None:
         """Publish configured Gazebo scene geometry and live candidate grasp frames."""
