@@ -19,24 +19,24 @@ HAPTION_TOPICS = {'/virtuose/pose', '/virtuose/velocity', '/virtuose/deadman'}
 
 
 def _default_world_name():
-    """Read the default world name from the shared config/world.yaml file.
+    """Read the default world name from qp_controller_sim.yaml.
 
-    This is the SAME file read by triago_qp_controller/launch/simulation.launch.py
-    (triago_qp_controller/config/world.yaml), so both launches -- started
-    separately, in separate terminals -- default to the same Gazebo world
-    without the user having to pass world_name:=... on both command lines.
-    Editing that one file is enough; either launch file can still override
-    the default explicitly with world_name:=... on the CLI.
+    This is the SAME file read by triago_qp_controller/launch/simulation.launch.py,
+    so both launches -- started separately, in separate terminals -- default to
+    the same Gazebo world without the user having to pass world_name:=... on
+    both command lines. Editing the world_name field in qp_controller_sim.yaml
+    once is enough; either launch file can still override it explicitly with
+    world_name:=... on the CLI.
     """
     try:
         qp_controller_share = get_package_share_directory('triago_qp_controller')
     except LookupError:
         return 'tutorial'
-    world_config_path = os.path.join(qp_controller_share, 'config', 'world.yaml')
+    config_path = os.path.join(qp_controller_share, 'config', 'qp_controller_sim.yaml')
     try:
-        with open(world_config_path, 'r') as config_file:
+        with open(config_path, 'r') as config_file:
             data = yaml.safe_load(config_file) or {}
-        return str(data.get('world_name', 'tutorial'))
+        return str(data.get('qp_controller_node', {}).get('ros__parameters', {}).get('world_name', 'tutorial'))
     except (FileNotFoundError, yaml.YAMLError):
         return 'tutorial'
 
@@ -112,7 +112,7 @@ def generate_launch_description():
                               description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
         DeclareLaunchArgument('world_name', default_value=_default_world_name(),
                               description='World scenario name (tutorial, handover). Defaults '
-                                          'to the value in triago_qp_controller/config/world.yaml, '
+                                          'to the world_name field in qp_controller_sim.yaml, '
                                           'shared with simulation.launch.py so both launches agree '
                                           'on the same world without repeating the argument. '
                                           'Auto-selects the grasp config unless overridden by config arg.'),

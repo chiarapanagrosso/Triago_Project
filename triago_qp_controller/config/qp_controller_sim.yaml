@@ -1,5 +1,13 @@
 qp_controller_node:
   ros__parameters:
+    # ------------------------------------------------------------------
+    # World selection. Read by both simulation.launch.py and
+    # teleop_arms_sim.launch.py so they agree on the same world without
+    # needing to pass world_name:= on both command lines.
+    # Valid values: tutorial, handover
+    # ------------------------------------------------------------------
+    world_name: tutorial
+
     camera_mount_parent_frame: arm_head_tool_link
     camera_mount_translation: [0.0, 0.0, 0.0]
     camera_mount_quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
