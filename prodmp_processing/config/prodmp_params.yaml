@@ -1,25 +1,15 @@
 shared_prodmp_params: &shared_params
-  # alpha_z/alpha_s/num_basis/basis_width below are sensible defaults for the
-  # rotation-based ProDMP (Cai & Liu). Re-run scripts/tune_prodmp_params.py if the
-  # demonstrated task / typical duration changes significantly.
+  # Current validation defaults used for the ProDMP evaluation/plots.
   alpha_z: 30.0
-  alpha_s: 1.5   # phase decay rate; sets the residual phase at the nominal end,
-                 # s(tau) = exp(-alpha_s) (~0.22 here). For 10 Hz / 30s teleoperation
-                 # data, alpha_s=1.5 spreads the phase samples so all kernels are
-                 # well-supported by the LWR/ridge fit. Lower (1.0) gives marginally
-                 # better fit but needs ~90s settle; higher (>3) starves mid-motion
-                 # kernels at this sample rate. settle_time is auto-derived from it.
-  # Cross-validated on real 10 Hz teleoperation data (7 demos, 23-40s duration):
-  # 200 basis functions are needed to capture the shape detail of a ~30s motion at
-  # 10 Hz. The well-conditioned RBF widths + covariance shrinkage keep Sigma_w safe.
-  num_basis: 500
+  alpha_s: 1.5   # phase decay rate; s(tau) = exp(-alpha_s) (~0.22 here).
+  # Current bimanual validation setting. Re-run scripts/tune_prodmp_params.py if
+  # the demonstrated task / typical duration changes significantly.
+  num_basis: 200
   basis_width: 1.0
   # Covariance regularisation for Sigma_w, interpreted as a data-scaled shrinkage
   # intensity rho in [0, 1]: Sigma = (1-rho)*S + rho*(trace(S)/K)*I + floor*I.
-  # Keep this small so the covariance remains demo-derived and statistically
-  # meaningful. The previous value 1000 acted like an arbitrary identity prior and
-  # dominated the demonstration variance.
-  cov_shrinkage: 0.05
+  # rho=0.1 is the value used by validate_bimanual_prodmp.py during evaluation.
+  cov_shrinkage: 0.1
   cov_floor: 1.0e-8
   dt: 0.1
   data_dir: "/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"
