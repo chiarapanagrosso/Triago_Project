@@ -4,16 +4,17 @@ validate_bimanual_prodmp.py
 
 Standalone validation/plotting script for the ProDMP extraction pipeline.
 
-The script now loads its default hyper-parameters from
-``prodmp_processing/config/prodmp_params.yaml`` so the validation plots match the
-ROS extractor/reference-generator configuration. Command-line arguments override
-YAML values only when explicitly provided.
+The script loads defaults from ``prodmp_processing/config/prodmp_params.yaml``.
+Command-line arguments override YAML values only when explicitly provided.
 
 Validation flow per arm:
   1. load demonstrations;
-  2. train ProDMPExtractor: DBA mean -> mu_w, DTW-aligned padded demos -> Sigma_w;
-  3. roll out the mean and Monte-Carlo samples;
-  4. save .npz outputs and optional diagnostic figures.
+  2. train ProDMPExtractor on the DBA barycenter;
+  3. compute both covariance modes from DTW-aligned padded demo weights:
+       sample-centered: Cov(w_i) around empirical mean w_bar;
+       DBA-centered:    E[(w_i - mu_w_DBA)(w_i - mu_w_DBA)^T];
+  4. propagate both covariances through the DMP rollout;
+  5. save .npz outputs and optional side-by-side diagnostic figures.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ class ValidationConfig:
     solver: str = "lwr"
     cov_shrinkage: float = 0.1
     cov_floor: float = 1e-8
+    covariance_center: str = "sample"
     settle: float = -1.0
     s_floor: float = 1e-4
     mc_samples: int = 200
@@ -69,6 +71,9 @@ class ArmModel:
     arm: str
     mu_w: np.ndarray
     sigma_w: np.ndarray
+    sigma_w_sample_centered: np.ndarray
+    sigma_w_dba_centered: np.ndarray
+    demo_weight_mean: np.ndarray
     barycenter: np.ndarray
     tau_avg: float
     tau_demo: float
@@ -77,11 +82,20 @@ class ArmModel:
     raw_weights: np.ndarray
     s_phase: np.ndarray
     raw_trajectories: List[np.ndarray]
+    aligned_trajectories: np.ndarray = field(default=None)
+    s_phase_aligned: np.ndarray = field(default=None)
+    sample_mean_mu_w_relative_bias: float = 0.0
+    sample_centered_mean_trace: float = 0.0
+    dba_centered_mean_trace: float = 0.0
     time: np.ndarray = field(default=None)
     mu_t: np.ndarray = field(default=None)
     mu_dot_t: np.ndarray = field(default=None)
     sigma_t: np.ndarray = field(default=None)
     sigma_dot_t: np.ndarray = field(default=None)
+    sigma_t_sample: np.ndarray = field(default=None)
+    sigma_dot_t_sample: np.ndarray = field(default=None)
+    sigma_t_dba: np.ndarray = field(default=None)
+    sigma_dot_t_dba: np.ndarray = field(default=None)
 
 
 def _yaml_params(path: str) -> dict:
@@ -115,6 +129,7 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         solver=str(params.get("solver", ValidationConfig.solver)),
         cov_shrinkage=_as_float(params, "cov_shrinkage", ValidationConfig.cov_shrinkage),
         cov_floor=_as_float(params, "cov_floor", ValidationConfig.cov_floor),
+        covariance_center=str(params.get("covariance_center", ValidationConfig.covariance_center)),
         settle=_as_float(params, "settle_time", ValidationConfig.settle),
         s_floor=_as_float(params, "s_floor", ValidationConfig.s_floor),
         n_jobs=_as_int(params, "n_jobs", ValidationConfig.n_jobs),
@@ -122,7 +137,6 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         data_dir=str(params.get("data_dir", ValidationConfig.data_dir)),
     )
 
-    # CLI overrides only when explicitly supplied.
     for attr, value in {
         "alpha_z": args.alpha_z,
         "alpha_s": args.alpha_s,
@@ -132,6 +146,7 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         "solver": args.solver,
         "cov_shrinkage": args.cov_shrinkage,
         "cov_floor": args.cov_floor,
+        "covariance_center": args.covariance_center,
         "settle": args.settle,
         "s_floor": args.s_floor,
         "mc_samples": args.mc_samples,
@@ -141,6 +156,8 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
     }.items():
         if value is not None:
             setattr(cfg, attr, value)
+    if cfg.covariance_center not in ("sample", "dba", "both"):
+        raise ValueError("covariance_center must be one of: sample, dba, both")
     return cfg
 
 
@@ -161,14 +178,12 @@ def generate_bimanual_dataset(num_demos: int = 6, dt: float = 0.1, seed: int = 4
         t = np.linspace(0.0, tau, n_steps)
         phase = t / tau
 
-        # Left: approach and hold.
         left_goal_i = left_goal + rng.normal(0.0, 0.004, 3)
         approach = np.clip(phase / 0.3, 0.0, 1.0)
         smooth = 0.5 * (1.0 - np.cos(np.pi * approach))
         left = left_start + smooth[:, None] * (left_goal_i - left_start)
         left += rng.normal(0.0, 0.0015, left.shape)
 
-        # Right: reach with bounded shape variability that vanishes at endpoints.
         right_goal_i = right_goal + rng.normal(0.0, 0.006, 3)
         direction = right_goal_i - right_start
         n = direction / (np.linalg.norm(direction) + 1e-9)
@@ -238,24 +253,45 @@ def _core(cfg: ValidationConfig) -> CoreProDMP:
                                  num_basis=cfg.num_basis, basis_width=cfg.overlap, dt=cfg.dt))
 
 
+def _select_sigma(model: ArmModel, center: str) -> np.ndarray:
+    if center == "dba":
+        return model.sigma_w_dba_centered
+    return model.sigma_w_sample_centered
+
+
 def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], cfg: ValidationConfig) -> ArmModel:
     dataset = [(d["time"], d[arm]) for d in demos]
+    # Always compute both covariance modes for validation/plot comparison.
     extractor = ProDMPExtractor(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt,
                                 solver=cfg.solver, cov_shrinkage=cfg.cov_shrinkage,
-                                cov_floor=cfg.cov_floor)
+                                cov_floor=cfg.cov_floor, covariance_center="both")
     cleaned = extractor.preprocess_dataset(dataset)
     barycenter, tau_demo = extractor.run_dba(cleaned, taus, max_iter=20, epsilon=1e-5,
                                              dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs)
     mu_w, s_phase, _, _, tau_padded = extractor.extract_mean_weight_dba(
         barycenter, tau_demo, cfg.num_basis, cfg.overlap)
-    sigma_w, raw_weights = extractor.extract_covariance_raw_data(
+    sigma_w_active, raw_weights = extractor.extract_covariance_raw_data(
         cleaned, taus, barycenter, mu_w, cfg.num_basis, cfg.overlap)
+    diag = extractor.last_covariance_diagnostics
+    sigma_sample = diag["sigma_w_sample_centered"]
+    sigma_dba = diag["sigma_w_dba_centered"]
+    active_center = "sample" if cfg.covariance_center == "both" else cfg.covariance_center
+    sigma_w = sigma_sample if active_center == "sample" else sigma_dba
     return ArmModel(
-        arm=arm, mu_w=mu_w, sigma_w=sigma_w, barycenter=barycenter,
+        arm=arm, mu_w=mu_w, sigma_w=sigma_w,
+        sigma_w_sample_centered=sigma_sample,
+        sigma_w_dba_centered=sigma_dba,
+        demo_weight_mean=diag["demo_weight_mean"],
+        barycenter=barycenter,
         tau_avg=float(tau_padded), tau_demo=float(tau_demo),
         y0_nom=barycenter[0].copy(), g_nom=barycenter[-1].copy(),
         raw_weights=raw_weights, s_phase=s_phase,
         raw_trajectories=[y.copy() for _, y in cleaned],
+        aligned_trajectories=diag.get("aligned_trajectories"),
+        s_phase_aligned=diag.get("s_phase_aligned"),
+        sample_mean_mu_w_relative_bias=float(diag.get("sample_mean_mu_w_relative_bias", 0.0)),
+        sample_centered_mean_trace=float(diag.get("sample_centered_mean_trace", 0.0)),
+        dba_centered_mean_trace=float(diag.get("dba_centered_mean_trace", 0.0)),
     )
 
 
@@ -267,7 +303,7 @@ def sample_weights(mu_w: np.ndarray, sigma_w: np.ndarray, rng: np.random.Generat
     return sample
 
 
-def evaluate_model(model: ArmModel, cfg: ValidationConfig, seed: int = 7) -> ArmModel:
+def propagate_covariance(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndarray, seed: int = 7):
     settle = cfg.settle if cfg.settle >= 0.0 else required_settle_time(cfg.alpha_s, model.tau_avg, cfg.s_floor)
     n_steps = int((model.tau_avg + settle) / cfg.dt) + 1
     core = _core(cfg)
@@ -277,7 +313,7 @@ def evaluate_model(model: ArmModel, cfg: ValidationConfig, seed: int = 7) -> Arm
     pos_samples = np.zeros((cfg.mc_samples, n_steps, 3))
     vel_samples = np.zeros((cfg.mc_samples, n_steps, 3))
     for k in range(cfg.mc_samples):
-        w = sample_weights(model.mu_w, model.sigma_w, rng)
+        w = sample_weights(model.mu_w, sigma_w, rng)
         _, p, v = core.rollout(w, model.tau_avg, model.y0_nom, model.g_nom,
                                y0_d=model.y0_nom, g_d=model.g_nom, n_steps=n_steps)
         pos_samples[k] = p
@@ -287,8 +323,23 @@ def evaluate_model(model: ArmModel, cfg: ValidationConfig, seed: int = 7) -> Arm
     for i in range(n_steps):
         sigma_t[i] = np.cov(pos_samples[:, i, :], rowvar=False)
         sigma_dot_t[i] = np.cov(vel_samples[:, i, :], rowvar=False)
-    model.time, model.mu_t, model.mu_dot_t = time, mu_t, mu_dot_t
-    model.sigma_t, model.sigma_dot_t = sigma_t, sigma_dot_t
+    return time, mu_t, mu_dot_t, sigma_t, sigma_dot_t
+
+
+def evaluate_model(model: ArmModel, cfg: ValidationConfig, seed: int = 7) -> ArmModel:
+    model.time, model.mu_t, model.mu_dot_t, model.sigma_t_sample, model.sigma_dot_t_sample = propagate_covariance(
+        model, cfg, model.sigma_w_sample_centered, seed=seed)
+    _, _, _, model.sigma_t_dba, model.sigma_dot_t_dba = propagate_covariance(
+        model, cfg, model.sigma_w_dba_centered, seed=seed)
+    active_center = "sample" if cfg.covariance_center == "both" else cfg.covariance_center
+    if active_center == "dba":
+        model.sigma_t = model.sigma_t_dba
+        model.sigma_dot_t = model.sigma_dot_t_dba
+        model.sigma_w = model.sigma_w_dba_centered
+    else:
+        model.sigma_t = model.sigma_t_sample
+        model.sigma_dot_t = model.sigma_dot_t_sample
+        model.sigma_w = model.sigma_w_sample_centered
     return model
 
 
@@ -296,12 +347,13 @@ def validate_model(model: ArmModel, cfg: ValidationConfig) -> List[str]:
     failures = []
     if model.mu_w.shape != (3, cfg.num_basis):
         failures.append(f"[{model.arm}] mu_w shape {model.mu_w.shape} != (3,{cfg.num_basis})")
-    if model.sigma_w.shape != (3, cfg.num_basis, cfg.num_basis):
-        failures.append(f"[{model.arm}] sigma_w shape {model.sigma_w.shape} invalid")
-    for d in range(3):
-        eig = np.linalg.eigvalsh(0.5 * (model.sigma_w[d] + model.sigma_w[d].T))
-        if np.min(eig) < -1e-6:
-            failures.append(f"[{model.arm}] sigma_w[{d}] is not PSD")
+    for name, sigma_w in (("sample", model.sigma_w_sample_centered), ("dba", model.sigma_w_dba_centered)):
+        if sigma_w.shape != (3, cfg.num_basis, cfg.num_basis):
+            failures.append(f"[{model.arm}] {name} sigma_w shape {sigma_w.shape} invalid")
+        for d in range(3):
+            eig = np.linalg.eigvalsh(0.5 * (sigma_w[d] + sigma_w[d].T))
+            if np.min(eig) < -1e-6:
+                failures.append(f"[{model.arm}] {name} sigma_w[{d}] is not PSD")
     goal_error = float(np.linalg.norm(model.mu_t[-1] - model.g_nom))
     if goal_error > 0.05:
         failures.append(f"[{model.arm}] final mean is {goal_error*1000:.1f} mm from goal")
@@ -314,36 +366,131 @@ def validate_model(model: ArmModel, cfg: ValidationConfig) -> List[str]:
 def save_model(model: ArmModel, out_dir: str) -> str:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}.npz")
-    np.savez_compressed(path, arm=model.arm, mu_w=model.mu_w, sigma_w=model.sigma_w,
-                        barycenter=model.barycenter, tau_avg=model.tau_avg,
-                        tau_demo=model.tau_demo, y0_nom=model.y0_nom, g_nom=model.g_nom,
-                        time=model.time, mu_t=model.mu_t, mu_dot_t=model.mu_dot_t,
-                        sigma_t=model.sigma_t, sigma_dot_t=model.sigma_dot_t,
-                        raw_weights=model.raw_weights, s_phase=model.s_phase)
+    np.savez_compressed(
+        path,
+        arm=model.arm,
+        mu_w=model.mu_w,
+        sigma_w=model.sigma_w,
+        sigma_w_sample_centered=model.sigma_w_sample_centered,
+        sigma_w_dba_centered=model.sigma_w_dba_centered,
+        demo_weight_mean=model.demo_weight_mean,
+        sample_mean_mu_w_relative_bias=model.sample_mean_mu_w_relative_bias,
+        sample_centered_mean_trace=model.sample_centered_mean_trace,
+        dba_centered_mean_trace=model.dba_centered_mean_trace,
+        barycenter=model.barycenter,
+        tau_avg=model.tau_avg,
+        tau_demo=model.tau_demo,
+        y0_nom=model.y0_nom,
+        g_nom=model.g_nom,
+        time=model.time,
+        mu_t=model.mu_t,
+        mu_dot_t=model.mu_dot_t,
+        sigma_t=model.sigma_t,
+        sigma_dot_t=model.sigma_dot_t,
+        sigma_t_sample=model.sigma_t_sample,
+        sigma_dot_t_sample=model.sigma_dot_t_sample,
+        sigma_t_dba=model.sigma_t_dba,
+        sigma_dot_t_dba=model.sigma_dot_t_dba,
+        raw_weights=model.raw_weights,
+        s_phase=model.s_phase,
+        aligned_trajectories=model.aligned_trajectories,
+        s_phase_aligned=model.s_phase_aligned,
+    )
     return path
 
 
 def summarise(model: ArmModel) -> None:
-    pos_std = np.sqrt(np.maximum(np.trace(model.sigma_t, axis1=1, axis2=2), 0.0))
-    vel_std = np.sqrt(np.maximum(np.trace(model.sigma_dot_t, axis1=1, axis2=2), 0.0))
+    def max_pos_std(sigma_t):
+        return float(np.max(np.sqrt(np.maximum(np.trace(sigma_t, axis1=1, axis2=2), 0.0))))
+    def max_vel_std(sigma_dot_t):
+        return float(np.max(np.sqrt(np.maximum(np.trace(sigma_dot_t, axis1=1, axis2=2), 0.0))))
+
     print(f"  Arm '{model.arm}':")
-    print(f"    tau_demo / tau_padded : {model.tau_demo:.3f} / {model.tau_avg:.3f} s")
-    print(f"    start / goal          : {np.round(model.y0_nom,4).tolist()} -> {np.round(model.g_nom,4).tolist()}")
-    print(f"    max position 1-sigma : {np.max(pos_std)*1000:.2f} mm")
-    print(f"    max velocity 1-sigma : {np.max(vel_std)*1000:.2f} mm/s")
-    print(f"    final error          : {np.linalg.norm(model.mu_t[-1]-model.g_nom)*1000:.2f} mm")
+    print(f"    tau_demo / tau_padded       : {model.tau_demo:.3f} / {model.tau_avg:.3f} s")
+    print(f"    start / goal                : {np.round(model.y0_nom,4).tolist()} -> {np.round(model.g_nom,4).tolist()}")
+    print(f"    ||w_bar-mu_w_DBA||/||mu_w|| : {model.sample_mean_mu_w_relative_bias:.3e}")
+    print(f"    tr Sigma_w sample / DBA     : {model.sample_centered_mean_trace:.3e} / {model.dba_centered_mean_trace:.3e}")
+    print(f"    max pos 1-sigma sample/DBA  : {max_pos_std(model.sigma_t_sample)*1000:.2f} / {max_pos_std(model.sigma_t_dba)*1000:.2f} mm")
+    print(f"    max vel 1-sigma sample/DBA  : {max_vel_std(model.sigma_dot_t_sample)*1000:.2f} / {max_vel_std(model.sigma_dot_t_dba)*1000:.2f} mm/s")
+    print(f"    final error                 : {np.linalg.norm(model.mu_t[-1]-model.g_nom)*1000:.2f} mm")
 
 
-def reconstruct_forcing(model: ArmModel, cfg: ValidationConfig):
+def reconstruct_forcing(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndarray):
     core = _core(cfg)
     Psi = core.basis(model.s_phase)
     mu_f = Psi @ model.mu_w.T
     f_m = np.stack([Psi @ model.raw_weights[m].T for m in range(model.raw_weights.shape[0])], axis=0)
     sigma_f = np.zeros((len(model.s_phase), 3))
     for d in range(3):
-        var = np.einsum("nk,kl,nl->n", Psi, model.sigma_w[d], Psi)
+        var = np.einsum("nk,kl,nl->n", Psi, sigma_w[d], Psi)
         sigma_f[:, d] = np.sqrt(np.clip(var, 0.0, None))
     return mu_f, f_m, sigma_f
+
+
+def _plot_covariance_mode_comparison(plt, model: ArmModel, out_dir: str) -> str:
+    labels = ["X", "Y", "Z"]
+    modes = [
+        ("sample-centered", model.sigma_t_sample),
+        ("DBA-centered", model.sigma_t_dba),
+    ]
+    fig, axs = plt.subplots(3, 2, figsize=(16, 10), sharex=True)
+    fig.suptitle(
+        f"Position covariance mode comparison - {model.arm}\n"
+        r"sample: $\Sigma=\mathrm{Cov}(w_i-ar{w})$   vs   DBA: $\Sigma=E[(w_i-\mu_w^{DBA})(w_i-\mu_w^{DBA})^T]$"
+    )
+
+    # Phase-aligned plotting: use the aligned barycenter phase grid, not raw demo time.
+    n = min(len(model.s_phase_aligned), len(model.barycenter), len(model.time))
+    s = model.s_phase_aligned[:n]
+    mu = model.mu_t[:n]
+    for col, (title, sigma_t) in enumerate(modes):
+        for d in range(3):
+            ax = axs[d, col]
+            if model.aligned_trajectories is not None:
+                for j, y in enumerate(model.aligned_trajectories):
+                    ax.plot(s, y[:n, d], color="gray", alpha=0.30, lw=0.8,
+                            label="DTW-aligned demos" if j == 0 and d == 0 else "")
+            ax.plot(s, model.barycenter[:n, d], color="green", lw=1.5, ls="--",
+                    label="DBA barycenter" if d == 0 else "")
+            std = np.sqrt(np.maximum(sigma_t[:n, d, d], 0.0))
+            ax.plot(s, mu[:, d], color="red", lw=2, label=r"rollout $\mu_w^{DBA}$" if d == 0 else "")
+            ax.fill_between(s, mu[:, d] - 2 * std, mu[:, d] + 2 * std,
+                            color="blue", alpha=0.2, label=r"$\pm 2\sigma$" if d == 0 else "")
+            ax.invert_xaxis()
+            ax.grid(True, alpha=0.3)
+            ax.set_ylabel(f"{labels[d]} [m]")
+            if d == 0:
+                ax.set_title(title)
+                ax.legend(fontsize=8)
+            if d == 2:
+                ax.set_xlabel("aligned canonical phase s")
+    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_covariance_modes_position_phase.png")
+    fig.savefig(path, dpi=120)
+    return path
+
+
+def _plot_covariance_heatmap_comparison(plt, model: ArmModel, out_dir: str) -> str:
+    labels = ["X", "Y", "Z"]
+    fig, axs = plt.subplots(3, 2, figsize=(12, 14))
+    fig.suptitle(f"Weight covariance comparison - {model.arm}")
+    vmax = max(float(np.max(model.sigma_w_sample_centered)), float(np.max(model.sigma_w_dba_centered)))
+    vmin = min(float(np.min(model.sigma_w_sample_centered)), float(np.min(model.sigma_w_dba_centered)))
+    for d in range(3):
+        for col, (title, sigma_w) in enumerate((
+            ("sample-centered", model.sigma_w_sample_centered),
+            ("DBA-centered", model.sigma_w_dba_centered),
+        )):
+            ax = axs[d, col]
+            im = ax.imshow(sigma_w[d], cmap="viridis", origin="upper", aspect="auto", vmin=vmin, vmax=vmax)
+            ax.set_title(f"{title} - {labels[d]}")
+            ax.set_xlabel("basis j")
+            ax.set_ylabel("basis i")
+            fig.colorbar(im, ax=ax, fraction=0.046)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_covariance_modes_heatmap.png")
+    fig.savefig(path, dpi=120)
+    return path
 
 
 def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig, show: bool = False) -> List[str]:
@@ -357,14 +504,17 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
     saved = []
     labels = ["X", "Y", "Z"]
     for arm, model in sorted(models.items()):
-        # Position tube.
+        saved.append(_plot_covariance_mode_comparison(plt, model, out_dir))
+        saved.append(_plot_covariance_heatmap_comparison(plt, model, out_dir))
+
+        # Active covariance position tube in time, kept as controller/debug plot.
         fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
-        fig.suptitle(f"ProDMP position tube - {arm}")
+        fig.suptitle(f"Active ProDMP position tube - {arm} ({cfg.covariance_center})")
         idx_crop = np.searchsorted(model.time, model.tau_demo, side="right")
         for d in range(3):
             for j, y in enumerate(model.raw_trajectories):
                 axs[d].plot(np.linspace(0.0, model.tau_demo, len(y)), y[:, d], color="gray", alpha=0.35, lw=0.8,
-                            label="demos" if j == 0 and d == 0 else "")
+                            label="raw demos" if j == 0 and d == 0 else "")
             axs[d].plot(np.linspace(0.0, model.tau_demo, len(model.barycenter)), model.barycenter[:, d],
                         color="green", lw=1.5, ls="--", label="DBA" if d == 0 else "")
             std = np.sqrt(np.maximum(model.sigma_t[:idx_crop, d, d], 0.0))
@@ -378,44 +528,33 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         axs[0].legend(fontsize=8)
         axs[-1].set_xlabel("time [s]")
         fig.tight_layout()
-        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_tube_pos.png")
+        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_tube_pos_active_time.png")
         fig.savefig(path, dpi=120); saved.append(path)
 
-        # Forcing validation.
-        mu_f, f_m, sigma_f = reconstruct_forcing(model, cfg)
-        fig, axs = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
-        fig.suptitle(f"Forcing validation - {arm}")
-        for d in range(3):
-            for m in range(f_m.shape[0]):
-                axs[d].plot(model.s_phase, f_m[m, :, d], color="gray", alpha=0.35, lw=0.8)
-            axs[d].plot(model.s_phase, mu_f[:, d], color="red", lw=2)
-            axs[d].fill_between(model.s_phase, mu_f[:, d] - 2 * sigma_f[:, d],
-                                mu_f[:, d] + 2 * sigma_f[:, d], color="blue", alpha=0.2)
-            axs[d].invert_xaxis(); axs[d].grid(True, alpha=0.3); axs[d].set_ylabel(f"f {labels[d]}")
-        axs[-1].set_xlabel("phase s")
-        fig.tight_layout()
-        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_forcing.png")
-        fig.savefig(path, dpi=120); saved.append(path)
-
-        # Covariance heatmap.
-        fig, axs = plt.subplots(1, 3, figsize=(16, 5))
-        fig.suptitle(f"Weight covariance Sigma_w - {arm}")
-        for d in range(3):
-            im = axs[d].imshow(model.sigma_w[d], cmap="viridis", origin="upper", aspect="auto")
-            axs[d].set_title(labels[d]); axs[d].set_xlabel("basis j")
-            if d == 0:
-                axs[d].set_ylabel("basis i")
-            fig.colorbar(im, ax=axs[d], fraction=0.046)
-        fig.tight_layout()
-        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_covariance.png")
-        fig.savefig(path, dpi=120); saved.append(path)
+        # Forcing validation for both modes.
+        for mode_name, sigma_w in (("sample", model.sigma_w_sample_centered), ("dba", model.sigma_w_dba_centered)):
+            mu_f, f_m, sigma_f = reconstruct_forcing(model, cfg, sigma_w)
+            fig, axs = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
+            fig.suptitle(f"Forcing validation - {arm} - {mode_name} covariance")
+            for d in range(3):
+                for m in range(f_m.shape[0]):
+                    axs[d].plot(model.s_phase, f_m[m, :, d], color="gray", alpha=0.35, lw=0.8)
+                axs[d].plot(model.s_phase, mu_f[:, d], color="red", lw=2)
+                axs[d].fill_between(model.s_phase, mu_f[:, d] - 2 * sigma_f[:, d],
+                                    mu_f[:, d] + 2 * sigma_f[:, d], color="blue", alpha=0.2)
+                axs[d].invert_xaxis(); axs[d].grid(True, alpha=0.3); axs[d].set_ylabel(f"f {labels[d]}")
+            axs[-1].set_xlabel("phase s")
+            fig.tight_layout()
+            path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_forcing_{mode_name}.png")
+            fig.savefig(path, dpi=120); saved.append(path)
 
         # 3D spatial.
         fig = plt.figure(figsize=(9, 8))
         ax = fig.add_subplot(111, projection="3d")
         ax.set_title(f"3D spatial geometry - {arm}")
-        for j, y in enumerate(model.raw_trajectories):
-            ax.plot(y[:, 0], y[:, 1], y[:, 2], color="gray", alpha=0.5, label="demos" if j == 0 else "")
+        if model.aligned_trajectories is not None:
+            for j, y in enumerate(model.aligned_trajectories):
+                ax.plot(y[:, 0], y[:, 1], y[:, 2], color="gray", alpha=0.5, label="aligned demos" if j == 0 else "")
         ax.plot(model.barycenter[:, 0], model.barycenter[:, 1], model.barycenter[:, 2],
                 color="green", lw=2, ls="--", label="DBA")
         ax.plot(model.mu_t[:, 0], model.mu_t[:, 1], model.mu_t[:, 2], color="red", lw=2, label="mean")
@@ -423,10 +562,9 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         ax.scatter(*model.g_nom, color="purple", s=60, label="goal")
         ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
         ax.legend(fontsize=8)
-        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_spatial3d.png")
+        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_spatial3d_aligned.png")
         fig.savefig(path, dpi=120); saved.append(path)
 
-    # Combined bimanual view.
     fig = plt.figure(figsize=(10, 8))
     ax = fig.add_subplot(111, projection="3d")
     ax.set_title("Bimanual ProDMP mean trajectories")
@@ -461,6 +599,8 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--solver", default=None, choices=["lwr", "ridge"])
     parser.add_argument("--cov-shrinkage", type=float, default=None)
     parser.add_argument("--cov-floor", type=float, default=None)
+    parser.add_argument("--covariance-center", default=None, choices=["sample", "dba", "both"],
+                        help="Active covariance mode for saved sigma_w; plots always compare sample vs DBA.")
     parser.add_argument("--settle", type=float, default=None)
     parser.add_argument("--s-floor", type=float, default=None)
     parser.add_argument("--mc-samples", type=int, default=None)
@@ -485,6 +625,7 @@ def main(argv: List[str] | None = None) -> int:
     print(f"num_basis/basis_width    : {cfg.num_basis} / {cfg.overlap}")
     print(f"dt / solver              : {cfg.dt} / {cfg.solver}")
     print(f"cov_shrinkage/cov_floor  : {cfg.cov_shrinkage} / {cfg.cov_floor}")
+    print(f"active covariance_center : {cfg.covariance_center} (plots compare sample vs DBA)")
 
     existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
     if args.regenerate or not existing:
@@ -506,7 +647,7 @@ def main(argv: List[str] | None = None) -> int:
         print(f"      --- {arm} ---")
         models[arm] = train_arm(arm, demos, taus, cfg)
 
-    print("\n[3/3] Evaluating Cartesian mean and covariance...")
+    print("\n[3/3] Evaluating Cartesian mean and BOTH covariance modes...")
     failures: List[str] = []
     for arm in ARMS:
         models[arm] = evaluate_model(models[arm], cfg)
@@ -534,7 +675,7 @@ def main(argv: List[str] | None = None) -> int:
             print(f"  - {failure}")
         print("=" * 78)
         return 1
-    print("RESULT: PASSED - ProDMP outputs valid mu_t and Sigma_t for both arms.")
+    print("RESULT: PASSED - ProDMP outputs valid mu_t and Sigma_t for both covariance modes.")
     print("=" * 78)
     return 0
 
