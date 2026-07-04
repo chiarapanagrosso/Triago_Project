@@ -183,6 +183,9 @@ def main():
     max_asks = max(n_trials * 25, n_trials + 300)
     while not _STOP["flag"]:
         if made >= n_trials:
+            print(f"[run_tuning] reached trial budget: {made} feasible evaluation(s) "
+                  f"completed (--n-trials={n_trials}). Increase --n-trials or the "
+                  f"n_trials in the config for a longer run.", flush=True)
             break
         if asked >= max_asks:
             print(f"[run_tuning] reached ask cap ({max_asks}) after {made} feasible "
