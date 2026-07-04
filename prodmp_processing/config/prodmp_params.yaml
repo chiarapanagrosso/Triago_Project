@@ -14,11 +14,13 @@ shared_prodmp_params: &shared_params
   # 10 Hz. The well-conditioned RBF widths + covariance shrinkage keep Sigma_w safe.
   num_basis: 500
   basis_width: 1.0
-  # Weight-covariance regularisation (paper Eq. 7: Sigma_w = (M*Sigma_hat + lambda_w*I) / (M + lambda_w)).
-  # lambda_w acts as a prior: higher values shrink Sigma_w toward identity (smoother
-  # tube, less sensitive to outlier demos). Typical range: 0.01 (minimal) to 10 (strong).
-  cov_shrinkage: 1000
-  cov_floor: 1.0e-8         # (legacy, unused with paper formula)
+  # Covariance regularisation for Sigma_w, interpreted as a data-scaled shrinkage
+  # intensity rho in [0, 1]: Sigma = (1-rho)*S + rho*(trace(S)/K)*I + floor*I.
+  # Keep this small so the covariance remains demo-derived and statistically
+  # meaningful. The previous value 1000 acted like an arbitrary identity prior and
+  # dominated the demonstration variance.
+  cov_shrinkage: 0.05
+  cov_floor: 1.0e-8
   dt: 0.1
   data_dir: "/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"
   output_filename: "prodmp_extracted_data"
@@ -59,7 +61,7 @@ prodmp_reference_generator:
     # --- Live RViz visualisation (topic /rviz/prodmp_reference_<arm>) ---
     publish_rviz: true        # publish the MarkerArray (planned path, tube, target, trail)
     rviz_rate_hz: 20.0        # MarkerArray publish rate (independent of the control rate)
-    rviz_tube_samples: 30     # number of translucent spheres drawn along the uncertainty tube
+    rviz_tube_samples: 30     # number of translucent spheres drawn along the tube
     rviz_sigma_scale: 2.0     # tube radius in standard deviations (2.0 ~= 95% band)
 
 prodmp_data_recorder:
