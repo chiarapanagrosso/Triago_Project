@@ -8,16 +8,108 @@ from launch.actions import (
     LogInfo, 
     RegisterEventHandler, 
     SetEnvironmentVariable,
-    TimerAction
+    TimerAction,
+    DeclareLaunchArgument,
+    OpaqueFunction
 )
 from launch.substitutions import LaunchConfiguration
-from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from launch.substitutions import PathJoinSubstitution
 from launch.event_handlers import OnProcessExit
+
+
+# Static world obstacles for the CBF (tables, platforms).
+# Format per entry: "name,shape,x,y,z,half_dim0,half_dim1,half_dim2"
+# shape: "box" or "cylinder"
+STATIC_OBSTACLES_BY_WORLD = {
+    'tutorial': [
+        'work_table,box,1.0,0.0,0.35,0.3,0.25,0.35',
+    ],
+    'handover': [
+        'picking_table,box,1.0,0.0,0.35,0.3,0.25,0.35',
+        'placement_platform,box,0.80,0.55,0.30,0.15,0.15,0.30',
+    ],
+}
+
+
+def _create_controller_nodes(context, *args, **kwargs):
+    """OpaqueFunction: resolves world_name at runtime and creates CBF + QP nodes
+    with the correct static_obstacles parameter for the chosen world."""
+
+    world_name = context.perform_substitution(LaunchConfiguration('world_name'))
+
+    static_obstacles = STATIC_OBSTACLES_BY_WORLD.get(world_name, [])
+
+    cbf_node = Node(
+        package='triago_cbf_constructor',
+        executable='test1_cbf',
+        name='cbf_constructor_node',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'cbf_alpha': 0.5,
+            'cbf_safety_margin': 0.03,
+            'cbf_detection_horizon': 0.20,
+            'cbf_k_brake': 0.5,
+            'static_obstacles': static_obstacles,
+        }]
+    )
+
+    pkg_share = get_package_share_directory('triago_qp_controller')
+    qp_controller_config_path = os.path.join(pkg_share, 'config', 'qp_controller_sim.yaml')
+    use_vision = context.perform_substitution(LaunchConfiguration('use_vision'))
+
+    qp_node = Node(
+        package='triago_qp_controller',
+        executable='qp_controller_node',
+        name='qp_controller_node',
+        output='screen',
+        parameters=[
+            qp_controller_config_path,
+            {
+                'use_sim_time': True,
+                'use_vision': use_vision == 'true',
+            }
+        ]
+    )
+
+    start_qp_action = TimerAction(
+        period=2.0,
+        actions=[
+            LogInfo(msg="Starting QP controller node..."),
+            qp_node
+        ]
+    )
+
+    # Also start the teleop target_manager with the matching grasp config
+    teleop_share = get_package_share_directory('triago_teleop_arms')
+    grasp_config_map = {
+        'tutorial': os.path.join(teleop_share, 'config', 'grasp_sim.yaml'),
+        'handover': os.path.join(teleop_share, 'config', 'grasp_handover.yaml'),
+    }
+    grasp_config = grasp_config_map.get(world_name, grasp_config_map['tutorial'])
+
+    strategy = context.perform_substitution(LaunchConfiguration('strategy'))
+
+    teleop_node = Node(
+        package='triago_teleop_arms',
+        executable='target_manager',
+        name='target_manager',
+        output='screen',
+        emulate_tty=True,
+        parameters=[grasp_config, {'strategy': strategy}],
+    )
+
+    return [
+        LogInfo(msg=f"Controllers switched. Starting CBF, QP, and Teleop for world '{world_name}'..."),
+        cbf_node,
+        start_qp_action,
+        teleop_node,
+    ]
+
 
 def generate_launch_description():
     pkg_share = get_package_share_directory('triago_qp_controller')
@@ -41,7 +133,9 @@ def generate_launch_description():
 
     world_name_arg = DeclareLaunchArgument(
         'world_name',
-        default_value = 'tutorial'
+        default_value='tutorial',
+        description='World to load: tutorial, handover. '
+                    'Also selects the matching grasp config and CBF obstacles.'
     )
 
     world_name = LaunchConfiguration('world_name')
@@ -137,57 +231,14 @@ def generate_launch_description():
         condition=IfCondition(start_base_stabilizer),
     )
 
-    # 4. Define custom controller nodes (previously in simulation.launch.py)
-    cbf_node = Node(
-        package='triago_cbf_constructor',
-        executable='test1_cbf', 
-        name='cbf_constructor_node',
-        output='screen',
-        parameters=[{
-            'use_sim_time': True,
-            # --- CBF safety knobs (raised for safety; tune & re-validate on the obstacle test) ---
-            'cbf_alpha': 0.5,              # class-K gain (lower = more conservative approach)
-            'cbf_safety_margin': 0.03,     # hard standoff from contact [m]
-            'cbf_detection_horizon': 0.20, # start braking this far out [m] (was 0.10)
-            'cbf_k_brake': 0.5,            # predictive braking lookahead [s]
-        }]
-    )
+    # 4. Event Handlers for sequential logic
 
-    qp_node = Node(
-        package='triago_qp_controller',
-        executable='qp_controller_node', 
-        name='qp_controller_node',
-        output='screen',
-        # Target positions omitted to remain null by default
-        parameters=[
-            qp_controller_config_path,
-            {
-                'use_sim_time': True,
-                'use_vision': use_vision
-            }
-        ]
-    )
-
-    start_qp_action = TimerAction(
-        period=2.0,
-        actions=[
-            LogInfo(msg="Starting QP controller node..."),
-            qp_node
-        ]
-    )
-
-    # 5. Event Handlers for sequential logic
-    
-    # Trigger sequence for simulation controllers:
-    # Listens to the exit of switch_head_arm to ensure the switching phase is complete.
+    # After controller switch completes, start CBF + QP + Teleop via OpaqueFunction
+    # (resolves world_name to select correct static obstacles and grasp config)
     start_simulation_controllers = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=switch_head_arm,
-            on_exit=[
-                LogInfo(msg="Controllers switched successfully. Launching CBF and QP nodes..."),
-                cbf_node,
-                start_qp_action
-            ]
+            on_exit=[OpaqueFunction(function=_create_controller_nodes)]
         )
     )
 
@@ -213,12 +264,15 @@ def generate_launch_description():
         set_gazebo_model_path,
         use_vision_arg,
         world_name_arg,
-        gazebo_sim,
-        load_tsid_controllers,
-        handle_tuck_arm_exit,
         DeclareLaunchArgument(
             'start_base_stabilizer', default_value='true',
             description='Run the Gazebo-only base stabilizer.'),
+        DeclareLaunchArgument(
+            'strategy', default_value='rviz',
+            description='Teleop strategy: rviz, keyboard, joypad, haption_direct, haption_clutch, haption_joystick'),
+        gazebo_sim,
+        load_tsid_controllers,
+        handle_tuck_arm_exit,
         base_stabilizer,
         start_simulation_controllers
     ])

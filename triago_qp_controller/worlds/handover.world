@@ -34,15 +34,15 @@
     <include><uri>model://ground_plane</uri></include>
 
     <!-- ================================================================
-         PICKING TABLE: main workspace with multiple objects.
-         Positioned in front of the robot at x=0.85, centered y=0.
+         PICKING TABLE: same dimensions as tutorial_world (0.6 x 0.5 x 0.7)
+         Same pose: centered at x=1.0, y=0, table top at z=0.70.
     ================================================================ -->
     <model name="picking_table">
       <static>true</static>
-      <pose>0.85 0.0 0.35 0 0 0</pose>
+      <pose>1.000 0.0 0.35 0 0 0</pose>
       <link name="link">
         <collision name="col">
-          <geometry><box><size>0.70 0.60 0.70</size></box></geometry>
+          <geometry><box><size>0.6 0.5 0.7</size></box></geometry>
           <surface>
             <contact>
               <ode>
@@ -56,7 +56,7 @@
           </surface>
         </collision>
         <visual name="vis">
-          <geometry><box><size>0.70 0.60 0.70</size></box></geometry>
+          <geometry><box><size>0.6 0.5 0.7</size></box></geometry>
           <material>
             <script>
               <uri>file://media/materials/scripts/gazebo.material</uri>
@@ -69,14 +69,18 @@
 
     <!-- ================================================================
          PLACEMENT PLATFORM: target location for placing objects after
-         hand-over. Positioned to the right side of the robot.
+         hand-over. Positioned on the LEFT side (positive y), clearly
+         separated from the picking table.
+         Size: 0.30 x 0.30 x 0.60 (smaller, lower table).
+         Pose: x=0.80, y=0.55 (left of main table, with gap).
+         Table top at z=0.60.
     ================================================================ -->
     <model name="placement_platform">
       <static>true</static>
-      <pose>0.85 -0.50 0.30 0 0 0</pose>
+      <pose>0.80 0.55 0.30 0 0 0</pose>
       <link name="link">
         <collision name="col">
-          <geometry><box><size>0.35 0.35 0.60</size></box></geometry>
+          <geometry><box><size>0.30 0.30 0.60</size></box></geometry>
           <surface>
             <contact>
               <ode>
@@ -90,7 +94,7 @@
           </surface>
         </collision>
         <visual name="vis">
-          <geometry><box><size>0.35 0.35 0.60</size></box></geometry>
+          <geometry><box><size>0.30 0.30 0.60</size></box></geometry>
           <material>
             <script>
               <uri>file://media/materials/scripts/gazebo.material</uri>
@@ -104,10 +108,10 @@
     <!-- Placement target area indicator (green circle on top of platform) -->
     <model name="placement_target">
       <static>true</static>
-      <pose>0.85 -0.50 0.601 0 0 0</pose>
+      <pose>0.80 0.55 0.601 0 0 0</pose>
       <link name="link">
         <visual name="vis">
-          <geometry><cylinder><radius>0.12</radius><length>0.003</length></cylinder></geometry>
+          <geometry><cylinder><radius>0.10</radius><length>0.003</length></cylinder></geometry>
           <material>
             <script>
               <uri>file://media/materials/scripts/gazebo.material</uri>
@@ -121,20 +125,20 @@
     <!-- ================================================================
          GRASPABLE OBJECTS: Multiple objects on the picking table.
          All are dynamic (graspable) with consistent contact physics.
-         Table top is at z=0.70. Objects rest on top of it.
-         
-         Object layout (seen from above, table center at x=0.85, y=0):
-           - Red cylinder:    front-left   (x=0.70, y=0.12)
-           - Blue cylinder:   front-right  (x=0.70, y=-0.12)
-           - Green box:       back-center  (x=1.00, y=0.0)
-           - Yellow cylinder: back-left    (x=1.00, y=0.18)
-           - Orange box:      back-right   (x=1.00, y=-0.18)
+         Table top at z=0.70. Objects rest on top.
+
+         Object layout (seen from above, table center at x=1.0, y=0):
+           - Red cylinder:    front-right  (x=0.80, y=-0.12)
+           - Blue cylinder:   front-left   (x=0.80, y=0.12)
+           - Green box:       back-center  (x=1.10, y=0.0)
+           - Yellow cylinder: back-left    (x=1.10, y=0.15)
+           - Orange box:      back-right   (x=1.10, y=-0.15)
     ================================================================ -->
 
     <!-- RED CYLINDER: radius=0.02m, height=0.12m -->
     <model name="red_cylinder">
       <static>false</static>
-      <pose>0.70 0.12 0.76 0 0 0</pose>
+      <pose>0.80 -0.12 0.76 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -171,7 +175,7 @@
     <!-- BLUE CYLINDER: radius=0.02m, height=0.12m -->
     <model name="blue_cylinder">
       <static>false</static>
-      <pose>0.70 -0.12 0.76 0 0 0</pose>
+      <pose>0.80 0.12 0.76 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -208,7 +212,7 @@
     <!-- GREEN BOX: 0.04 x 0.04 x 0.08m (tall box) -->
     <model name="green_box">
       <static>false</static>
-      <pose>1.00 0.0 0.74 0 0 0</pose>
+      <pose>1.10 0.0 0.74 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -242,10 +246,10 @@
       </link>
     </model>
 
-    <!-- YELLOW CYLINDER: radius=0.025m, height=0.10m (slightly thicker/shorter) -->
+    <!-- YELLOW CYLINDER: radius=0.025m, height=0.10m -->
     <model name="yellow_cylinder">
       <static>false</static>
-      <pose>1.00 0.18 0.75 0 0 0</pose>
+      <pose>1.10 0.15 0.75 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -282,7 +286,7 @@
     <!-- ORANGE BOX: 0.05 x 0.03 x 0.06m (rectangular) -->
     <model name="orange_box">
       <static>false</static>
-      <pose>1.00 -0.18 0.73 0 0 0</pose>
+      <pose>1.10 -0.15 0.73 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
