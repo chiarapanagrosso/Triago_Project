@@ -128,6 +128,10 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     RCLCPP_INFO(this->get_logger(), "CBF safety gate: %s (tol = %.4f)",
                 cbf_safety_gate_ ? "ENABLED" : "DISABLED", cbf_violation_tol_);
 
+    // --- Declare + read all previously-hardcoded tunable knobs ---
+    // (cost weights, null-space gains, joint-limit CBF gain, OSQP backend settings).
+    declareTunableParameters();
+
     if (clf_gamma_type_ != "constant" && clf_gamma_type_ != "atan") {
         RCLCPP_WARN(this->get_logger(),
             "Unknown clf_gamma_type '%s'. Falling back to 'constant'.", clf_gamma_type_.c_str());
@@ -316,6 +320,61 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     timer_ = this->create_wall_timer(std::chrono::milliseconds(10), std::bind(&QPControllerNode::controlLoop, this));
 }
 
+void QPControllerNode::declareTunableParameters() {
+    // ------------------------------------------------------------------
+    // Every knob below used to be a hardcoded C++ literal. Defaults are the
+    // historical values, so declaring them changes NOTHING unless overridden.
+    // Grouped by role so the tuning framework (and humans) can reason about them.
+    // ------------------------------------------------------------------
+
+    // QP cost-function weights (baked into the CasADi objective at solver build).
+    weight_vel_       = this->declare_parameter<double>("weight_vel",       weight_vel_);
+    weight_posture_   = this->declare_parameter<double>("weight_posture",   weight_posture_);
+    weight_damping_   = this->declare_parameter<double>("weight_damping",   weight_damping_);
+    weight_slack_pos_ = this->declare_parameter<double>("weight_slack_pos", weight_slack_pos_);
+    weight_slack_rot_ = this->declare_parameter<double>("weight_slack_rot", weight_slack_rot_);
+    weight_vis_slack_ = this->declare_parameter<double>("weight_vis_slack", weight_vis_slack_);
+
+    // Null-space / secondary-task knobs (used every control tick).
+    nullspace_damping_ = this->declare_parameter<double>("nullspace_damping", nullspace_damping_);
+    k_manip_           = this->declare_parameter<double>("k_manip",           k_manip_);
+    alpha_joints_      = this->declare_parameter<double>("alpha_joints",      alpha_joints_);
+
+    // Vision-CBF gain (only affects the loop when use_vision == true).
+    alpha_vis_ = this->declare_parameter<double>("alpha_vis", alpha_vis_);
+
+    // OSQP backend settings.
+    osqp_eps_abs_      = this->declare_parameter<double>("osqp_eps_abs",      osqp_eps_abs_);
+    osqp_eps_rel_      = this->declare_parameter<double>("osqp_eps_rel",      osqp_eps_rel_);
+    osqp_max_iter_     = this->declare_parameter<int>(   "osqp_max_iter",     osqp_max_iter_);
+    osqp_polish_       = this->declare_parameter<bool>(  "osqp_polish",       osqp_polish_);
+    osqp_adaptive_rho_ = this->declare_parameter<bool>(  "osqp_adaptive_rho", osqp_adaptive_rho_);
+
+    // Guard against non-physical values that would silently break the QP.
+    auto require_positive = [this](double& v, const char* name, double fallback) {
+        if (!(v > 0.0)) {
+            RCLCPP_WARN(this->get_logger(),
+                "%s must be > 0; got %.6g. Falling back to %.6g.", name, v, fallback);
+            v = fallback;
+        }
+    };
+    require_positive(weight_slack_pos_, "weight_slack_pos", 10000.0);
+    require_positive(weight_slack_rot_, "weight_slack_rot", 5000.0);
+    require_positive(alpha_joints_,     "alpha_joints",     0.5);
+    if (osqp_max_iter_ < 1) {
+        RCLCPP_WARN(this->get_logger(), "osqp_max_iter must be >= 1; got %d. Using 4000.", osqp_max_iter_);
+        osqp_max_iter_ = 4000;
+    }
+
+    RCLCPP_INFO(this->get_logger(),
+        "[QP tunables] w_vel=%.3g w_posture=%.3g w_damping=%.3g w_slack_pos=%.3g w_slack_rot=%.3g "
+        "w_vis_slack=%.3g | nullspace_damping=%.3g k_manip=%.3g alpha_joints=%.3g alpha_vis=%.3g | "
+        "osqp[eps_abs=%.1e eps_rel=%.1e max_iter=%d polish=%d adaptive_rho=%d]",
+        weight_vel_, weight_posture_, weight_damping_, weight_slack_pos_, weight_slack_rot_,
+        weight_vis_slack_, nullspace_damping_, k_manip_, alpha_joints_, alpha_vis_,
+        osqp_eps_abs_, osqp_eps_rel_, osqp_max_iter_, (int)osqp_polish_, (int)osqp_adaptive_rho_);
+}
+
 void QPControllerNode::initCasadiSolver() {
     // --- SYMBOLIC PROBLEM DEFINITION ---
     MX u = MX::sym("u", n_dof_);
@@ -361,15 +420,16 @@ void QPControllerNode::initCasadiSolver() {
     }
     casadi::MX W_vel = casadi::MX::diag(weight_vel_vec);
 
-    double weight_vel = 5.0;     //5.0
-    double weight_posture = 1.0; //1.0
-    double weight_damping = 1.0;
-    
-    // Decoupled Slack Penalties - Lower weight for rotation allows the solver to 
+    // Cost weights are now ROS parameters (see declareTunableParameters()).
+    // Defaults reproduce the original hardcoded values.
+    // Decoupled Slack Penalties - Lower weight for rotation allows the solver to
     // sacrifice orientation near singularities to maintain position tracking.
-    double weight_slack_pos = 10000; //1000.0;
-    double weight_slack_rot = 5000; //1000.0;  // 10x softer penalty on orientation
-    double weight_vis_slack = 100.0;
+    const double weight_vel = weight_vel_;
+    const double weight_posture = weight_posture_;
+    const double weight_damping = weight_damping_;
+    const double weight_slack_pos = weight_slack_pos_;
+    const double weight_slack_rot = weight_slack_rot_;
+    const double weight_vis_slack = weight_vis_slack_;
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), mtimes(W_vel, u))  
            + 0.5 * weight_posture * mtimes((u - u_posture_ref).T(), (u - u_posture_ref)) 
@@ -553,11 +613,11 @@ void QPControllerNode::initCasadiSolver() {
     opts["error_on_fail"] = false;
     opts["osqp"] = Dict{
         {"verbose", false},
-        {"eps_abs", 1e-5},
-        {"eps_rel", 1e-5},
-        {"max_iter", 4000},
-        {"polish", true},
-        {"adaptive_rho", true}
+        {"eps_abs", osqp_eps_abs_},
+        {"eps_rel", osqp_eps_rel_},
+        {"max_iter", osqp_max_iter_},
+        {"polish", osqp_polish_},
+        {"adaptive_rho", osqp_adaptive_rho_}
     };
 
     solver_ = qpsol("solver", "osqp", qp, opts);
@@ -780,7 +840,7 @@ void QPControllerNode::controlLoop() {
     // ==============================================================================
     // [NULL-SPACE MANIPULABILITY GRADIENT]
     // ==============================================================================
-    double damping_factor = 0.01;
+    double damping_factor = nullspace_damping_; // ROS param 'nullspace_damping' (was 0.01)
     Eigen::MatrixXd J_J_T = J_tot_ * J_tot_.transpose();
     Eigen::MatrixXd identity = Eigen::MatrixXd::Identity(J_tot_.rows(), J_tot_.rows());
     
@@ -790,7 +850,7 @@ void QPControllerNode::controlLoop() {
     Eigen::VectorXd u_ref_null = Eigen::VectorXd::Zero(n_dof_);
     Eigen::VectorXd q_manip_ref = Eigen::VectorXd::Zero(n_dof_);
 
-    const double k_manip = 10.0; 
+    const double k_manip = k_manip_; // ROS param 'k_manip' (was 10.0)
     
     double w_left = std::sqrt(std::max(0.0, (J_left_active * J_left_active.transpose()).determinant()));
     double w_right = std::sqrt(std::max(0.0, (J_right_active * J_right_active.transpose()).determinant()));
@@ -942,7 +1002,7 @@ void QPControllerNode::controlLoop() {
 
     // F. Joint Limit Constraint Params 
     for(int i=0; i<n_dof_; ++i) p_values.push_back(q_local[joint_q_indices_[i]]);
-    p_values.push_back(0.5); 
+    p_values.push_back(alpha_joints_); // joint-limit CBF class-K gain (ROS param 'alpha_joints', was 0.5)
 
     // 4. Solve
     try {

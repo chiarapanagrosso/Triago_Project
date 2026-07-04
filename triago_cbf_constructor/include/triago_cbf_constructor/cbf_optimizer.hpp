@@ -211,6 +211,13 @@ private:
     double safety_margin_ = 0.03;        // raised from 0.01 (1cm -> 3cm standoff)
     double detection_horizon_ = 0.20;    // raised from 0.10 (10cm -> 20cm braking room)
     double k_brake_ = 0.5;               // predictive braking lookahead [s]
+
+    // Minimum controllable barrier-gradient norm. A collision pair whose gradient
+    // w.r.t. the CONTROLLED arm DoFs is smaller than this is dropped (the arms
+    // cannot influence it, so the constraint would be spurious / ill-conditioned).
+    // Was hardcoded to 1e-4 inside solveHyperplane(); exposed for tuning the
+    // sensitivity/robustness trade-off of the active constraint set.
+    double grad_min_norm_ = 1e-4;
     
     // --- Random Number Generator ---
     std::mt19937 gen_;

@@ -48,9 +48,23 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     safety_margin_     = this->declare_parameter<double>("cbf_safety_margin", safety_margin_);
     detection_horizon_ = this->declare_parameter<double>("cbf_detection_horizon", detection_horizon_);
     k_brake_           = this->declare_parameter<double>("cbf_k_brake", k_brake_);
+    grad_min_norm_     = this->declare_parameter<double>("cbf_grad_min_norm", grad_min_norm_);
+
+    // Update rate / sample count: the constructor args are the defaults, but a ROS
+    // param may override them so the tuning framework can sweep them without touching
+    // the executable. dt_ MUST be finalized here because it sets the control timer
+    // (created at the end of this constructor) and the reachable-radius computation.
+    dt_ = this->declare_parameter<double>("cbf_update_dt", dt_);
+    N_  = this->declare_parameter<int>("cbf_num_samples", N_);
+    if (!(dt_ > 0.0)) {
+        RCLCPP_WARN(this->get_logger(), "cbf_update_dt must be > 0; got %.6g. Using 0.005 s.", dt_);
+        dt_ = 0.005;
+    }
     RCLCPP_INFO(this->get_logger(),
-        "[CBF] Safety params: alpha=%.3f, safety_margin=%.3f m, detection_horizon=%.3f m, k_brake=%.3f s",
-        alpha_, safety_margin_, detection_horizon_, k_brake_);
+        "[CBF] Safety params: alpha=%.3f, safety_margin=%.3f m, detection_horizon=%.3f m, "
+        "k_brake=%.3f s, grad_min_norm=%.1e | update_dt=%.4f s (%.1f Hz), num_samples=%d",
+        alpha_, safety_margin_, detection_horizon_, k_brake_, grad_min_norm_,
+        dt_, (dt_ > 0.0 ? 1.0 / dt_ : 0.0), N_);
 
     
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
@@ -1849,7 +1863,8 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
 
         // FILTRO CRITICO: Se le braccia controllate non possono muovere 
         // questi punti (gradiente nullo), ignoriamo il vincolo per evitare crash.
-        if (H_cbf.norm() < 1e-4) {
+        // Soglia esposta come ROS param 'cbf_grad_min_norm' (era hardcoded 1e-4).
+        if (H_cbf.norm() < grad_min_norm_) {
             continue; 
         }
 

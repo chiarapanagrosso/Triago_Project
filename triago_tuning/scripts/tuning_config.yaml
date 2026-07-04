@@ -1,0 +1,143 @@
+# ============================================================================
+# TRIAGo QP-controller auto-tuning campaign configuration
+# ----------------------------------------------------------------------------
+# Edit this file, then run:
+#     python3 run_tuning.py --config tuning_config.yaml --time-budget-hours 8
+# The campaign is resumable: re-run the same command to continue.
+# ============================================================================
+
+# Where results (study.db, runs/, configs/, logs/, report/) are written.
+output_dir: ~/qp_tuning_results
+
+# Optional: a script to `source` before every ros2 command (e.g. your overlay).
+# Leave empty if you launch run_tuning.py from an already-sourced shell.
+ros_setup: ""            # e.g. "/home/user/ros2_ws_sim/install/setup.bash"
+
+# Base QP controller YAML. "AUTO" -> use the installed package share copy.
+base_qp_config: AUTO
+
+# Launch settings
+launch_pkg: triago_qp_controller
+launch_file: simulation_tuning.launch.py
+world_name: tutorial
+gui: false               # headless (much faster; many runs back-to-back)
+
+# Per-configuration evaluation
+repeats: 3               # seeds per configuration (beats Gazebo contact noise)
+ready_timeout: 150.0     # s: controller must publish /qp_debug/ee_real within this
+startup_grace: 8.0       # s: wait after launch before starting the evaluator
+inter_run_sleep: 6.0     # s: teardown/settle between seeds
+eval_timeout_margin: 90.0
+
+# Reference-tracking sampling / tolerances (used by evaluator + metrics)
+rate_hz: 100.0
+pos_tol: 0.02            # m  (settle position tolerance)
+ori_tol: 0.05            # rad (settle orientation tolerance)
+settle_hold: 1.0         # s
+
+# Budget (either or both; whichever is hit first stops the campaign)
+n_trials: 300
+time_budget_hours: 8
+
+# ----------------------------------------------------------------------------
+# Parameters to tune (jointly). Names must match the ROS params exposed by the
+# controller / CBF node. Comment out any you want to freeze at its default.
+# ----------------------------------------------------------------------------
+active_params:
+  # --- CLF shape & convergence (tracking) ---
+  - clf_gamma_type          # constant | atan  (parent of the k_gamma* below)
+  - eps_err
+  - clf_k_gamma_pos         # used when clf_gamma_type == constant
+  - clf_k_gamma_rot
+  - clf_k_gamma1_pos        # used when clf_gamma_type == atan
+  - clf_k_gamma2_pos
+  - clf_k_gamma1_rot
+  - clf_k_gamma2_rot
+  # --- cost weights ---
+  - weight_slack_pos
+  - weight_slack_rot
+  - weight_vel
+  - weight_damping          # key smoothness / anti-chatter knob
+  - weight_posture
+  # --- null-space secondary task ---
+  - k_manip
+  - nullspace_damping
+  # --- controller-side & collision safety ---
+  - alpha_joints
+  - cbf_alpha
+  - cbf_safety_margin
+  - cbf_detection_horizon
+  - cbf_k_brake
+
+# Optionally force-evaluate specific configurations first (besides the C++
+# defaults, which are always enqueued when enqueue_defaults: true).
+enqueue_defaults: true
+enqueue: []
+
+optimizer:
+  mode: single            # "single" (TPE composite) or "multi" (NSGA-II Pareto)
+  study_name: triago_qp
+  study_db: study.db
+  sampler_seed: 0
+
+# ----------------------------------------------------------------------------
+# Scenarios. Positions are absolute in the base frame [m]; rpy in [rad].
+# rpy_relative: true  -> rpy is a delta applied to the measured start orientation
+#                        (workspace-agnostic; good for exciting orientation).
+# rpy_relative: false -> rpy is the absolute target orientation (base frame).
+# The FREE scenario keeps each arm on its own side (no arm-vs-arm proximity) and
+# excites all 6 error channels at different times. The COLLIDE scenario swaps the
+# goals so the arms cross and the collision barrier must engage.
+# ----------------------------------------------------------------------------
+scenarios:
+  free:
+    left:
+      - {pos: [0.55,  0.35, 1.05], rpy: [ 0.5, -0.4,  0.6], rpy_relative: true}
+      - {pos: [0.62,  0.18, 0.92], rpy: [-0.5,  0.5, -0.5], rpy_relative: true}
+      - {pos: [0.50,  0.45, 1.12], rpy: [ 0.4,  0.5,  0.4], rpy_relative: true}
+    right:
+      - {pos: [0.55, -0.35, 1.05], rpy: [ 0.5,  0.4, -0.6], rpy_relative: true}
+      - {pos: [0.62, -0.18, 0.92], rpy: [-0.5, -0.5,  0.5], rpy_relative: true}
+      - {pos: [0.50, -0.45, 1.12], rpy: [ 0.4, -0.5, -0.4], rpy_relative: true}
+    v_max: 0.15
+    w_max: 0.30
+    min_seg_duration: 4.0
+    settle_time: 6.0
+    expect_cbf_active: false
+  collide:
+    left:
+      - {pos: [0.60, -0.50, 1.00], rpy: [3.14, 0.0, 0.0], rpy_relative: false}
+    right:
+      - {pos: [0.60,  0.50, 1.00], rpy: [3.14, 0.0, 0.0], rpy_relative: false}
+    v_max: 0.15
+    w_max: 0.30
+    min_seg_duration: 10.0
+    settle_time: 6.0
+    expect_cbf_active: true
+
+# ----------------------------------------------------------------------------
+# Scoring. Safety is a HARD gate (never traded for performance). r0_min_* reject
+# configurations whose effective near-origin CLF rate is too low to ever track.
+# Each metric maps to goodness in [0,1] between its `good` and `bad` anchors.
+# ----------------------------------------------------------------------------
+scoring:
+  safety_key: collide.cbf_min
+  safety_min: 0.0
+  r0_min_pos: 2.0
+  r0_min_rot: 1.5
+  unsafe_penalty: 10.0
+  metrics:
+    - {key: free.pos_rmse,                  dir: min, weight: 1.5,  good: 0.01,  bad: 0.20, group: tracking}
+    - {key: free.ori_rmse,                  dir: min, weight: 1.0,  good: 0.02,  bad: 0.40, group: tracking}
+    - {key: free.final_pos,                 dir: min, weight: 1.0,  good: 0.005, bad: 0.05, group: tracking}
+    - {key: free.final_ori,                 dir: min, weight: 0.5,  good: 0.01,  bad: 0.10, group: tracking}
+    - {key: free.settle,                    dir: min, weight: 1.0,  good: 3.0,   bad: 20.0, group: tracking}
+    - {key: free.overshoot,                 dir: min, weight: 0.5,  good: 0.01,  bad: 0.15, group: tracking}
+    - {key: free.cmd_reversals_per_s,       dir: min, weight: 0.75, good: 2.0,   bad: 30.0, group: smoothness}
+    - {key: free.cmd_rate_rms,              dir: min, weight: 0.25, good: 20.0,  bad: 200.0, group: smoothness}
+    - {key: collide.cbf_min,                dir: max, weight: 1.0,  good: 0.03,  bad: 0.0,  group: safety_progress}
+    - {key: collide.stall_frac,             dir: min, weight: 1.0,  good: 0.0,   bad: 0.30, group: safety_progress}
+    - {key: collide.progress_frac,          dir: max, weight: 1.0,  good: 0.9,   bad: 0.2,  group: safety_progress}
+    - {key: collide.cmd_reversals_per_s,    dir: min, weight: 0.75, good: 5.0,   bad: 40.0, group: smoothness}
+    - {key: collide.cbf_mult_reversals_per_s, dir: min, weight: 0.5, good: 1.0,  bad: 10.0, group: smoothness}
+    - {key: collide.slack_max,              dir: min, weight: 0.5,  good: 0.01,  bad: 0.06, group: safety_progress}

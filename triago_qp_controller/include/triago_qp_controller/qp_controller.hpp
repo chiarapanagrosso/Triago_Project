@@ -208,6 +208,40 @@ private:
     bool cbf_safety_gate_ = true;
     double cbf_violation_tol_ = 1e-3;
 
+    // ============================================================================
+    // QP COST-FUNCTION WEIGHTS (exposed as ROS params; see declareTunableParameters).
+    // ----------------------------------------------------------------------------
+    // These were previously hardcoded C++ locals inside initCasadiSolver(), so any
+    // attempt to tune them from a YAML/param file was silently ignored. They are now
+    // real parameters, read once in the constructor and baked into the CasADi cost
+    // when the solver is (lazily) built on the first CBF message. Defaults reproduce
+    // the historical hardcoded values exactly.
+    //   obj = 0.5*w_vel*u'Wu + 0.5*w_posture*||u-u_null||^2
+    //       + 0.5*w_slack_pos*(dpl^2+dpr^2) + 0.5*w_slack_rot*(drl^2+drr^2)
+    //       + 0.5*w_vis_slack*||dvis||^2 + 0.5*w_damping*||u-u_prev||^2
+    // ----------------------------------------------------------------------------
+    double weight_vel_       = 5.0;      // penalty on joint velocity magnitude (u'Wu)
+    double weight_posture_   = 1.0;      // pull of u towards the null-space posture ref
+    double weight_damping_   = 1.0;      // penalty on command change u-u_prev (smoothness)
+    double weight_slack_pos_ = 10000.0;  // penalty on position CLF relaxation (tracking stiffness)
+    double weight_slack_rot_ = 5000.0;   // penalty on orientation CLF relaxation
+    double weight_vis_slack_ = 100.0;    // penalty on vision-CBF relaxation (only if use_vision)
+
+    // --- Null-space / secondary-task knobs (were hardcoded in controlLoop) ---
+    double nullspace_damping_ = 0.01; // damped-pinv factor for the null-space projector
+    double k_manip_           = 10.0; // gain on the manipulability-gradient posture task
+    double alpha_joints_      = 0.5;  // class-K gain of the joint-limit CBF (h_dot >= -alpha*h)
+
+    // --- OSQP backend settings (were hardcoded in initCasadiSolver) ---
+    double osqp_eps_abs_      = 1e-5;
+    double osqp_eps_rel_      = 1e-5;
+    int    osqp_max_iter_     = 4000;
+    bool   osqp_polish_       = true;
+    bool   osqp_adaptive_rho_ = true;
+
+    // Declares + reads every tunable knob above (kept out of the constructor body).
+    void declareTunableParameters();
+
     casadi::Function manip_grad_func_;
 
     // Integral Error States (12 DoF total: Pos/Rot for Left/Right)

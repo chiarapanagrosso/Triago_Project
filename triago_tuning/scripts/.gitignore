@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pyo
+# tuning run outputs
+qp_tuning_results/
+study.db
