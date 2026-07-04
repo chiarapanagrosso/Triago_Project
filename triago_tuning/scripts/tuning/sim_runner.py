@@ -28,6 +28,16 @@ un-instrumented launch is completely unaffected when they are unset:
   - ``TRIAGO_RUN_RVIZ``    -- ``"0"`` skips RViz/the image visualiser for fast,
                               headless batch runs (default unset -> RViz runs).
 
+The Gazebo **client** (GUI) window is suppressed the same way you'd do it by
+hand: ``gzclient:=False`` is passed straight on the ``ros2 launch`` command
+line (``show_gzclient: false`` in the campaign YAML, the default). This is a
+normal launch argument of the nested ``triago_gazebo.launch.py``, not an env
+var, and needs no change to ``simulation.launch.py`` itself -- ROS 2's launch
+CLI threads a top-level ``key:=value`` down to any matching
+``DeclareLaunchArgument`` anywhere in the included launch tree. ``gzserver``
+(the physics) always runs; only the GUI is toggled, which is what actually
+speeds up back-to-back batch runs.
+
 Teardown is a single escalation (SIGINT -> poll -> SIGKILL) of the whole launch
 process group, plus a broad ``pkill`` sweep over every process name this bring-up
 is known to spawn (Gazebo, MoveIt, the gripper service, twist relay/mux, the CBF
@@ -94,6 +104,13 @@ class RunnerConfig:
     launch_file: str = "simulation.launch.py"
     world_name: str = "tutorial"
     run_rviz: bool = False                   # False -> fast headless batch runs
+    # Gazebo CLIENT (GUI) window. This is the SAME 'gzclient' launch argument you
+    # use manually (`ros2 launch triago_qp_controller simulation.launch.py
+    # gzclient:=False`) -- simulation.launch.py doesn't need to declare it itself;
+    # it propagates straight through to the nested triago_gazebo.launch.py, which
+    # requires the CAPITALISED strings 'True'/'False' (not lowercase). gzserver
+    # (the physics engine) always runs; only the visualisation window is toggled.
+    show_gzclient: bool = False              # False -> no Gazebo GUI window
     ros_setup: str = ""                      # optional: sourced before ros2 cmds
     repeats: int = 3                         # seeds per configuration
     ready_timeout: float = 150.0             # controller must appear within this
@@ -209,9 +226,17 @@ class SimRunner:
         env["TRIAGO_CBF_PARAMS"] = cbf_cfg
         env["TRIAGO_RUN_RVIZ"] = "1" if self.cfg.run_rviz else "0"
 
+        # 'gzclient' is declared by the nested triago_gazebo.launch.py and is set
+        # here exactly as you'd set it by hand
+        # (`ros2 launch triago_qp_controller simulation.launch.py gzclient:=False`)
+        # -- ROS 2's launch CLI threads a top-level key:=value straight down to any
+        # DeclareLaunchArgument of that name anywhere in the included launch tree,
+        # so simulation.launch.py itself needs no changes. Must be capitalised
+        # 'True'/'False' (triago_gazebo.launch.py validates against exactly that).
+        gzclient_value = "True" if self.cfg.show_gzclient else "False"
         launch_cmd = (
             f"ros2 launch {self.cfg.launch_pkg} {self.cfg.launch_file} "
-            f"world_name:={self.cfg.world_name}"
+            f"world_name:={self.cfg.world_name} gzclient:={gzclient_value}"
         )
         eval_cmd = (
             f"python3 {os.path.join(self.cfg.scripts_dir, 'evaluator_node.py')} "

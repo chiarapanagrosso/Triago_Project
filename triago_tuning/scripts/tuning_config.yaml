@@ -23,7 +23,9 @@ base_qp_config: AUTO
 launch_pkg: triago_qp_controller
 launch_file: simulation.launch.py
 world_name: tutorial
-run_rviz: false          # false -> headless (much faster; many runs back-to-back)
+run_rviz: false          # false -> skip RViz/visualizer (much faster; many runs back-to-back)
+show_gzclient: false     # false -> no Gazebo GUI window (same as `gzclient:=False` by hand);
+                         # gzserver (physics) always runs, only the visualisation is toggled
 
 # Per-configuration evaluation
 repeats: 3               # seeds per configuration (beats Gazebo contact noise)

@@ -72,6 +72,16 @@ When none of these are set, `simulation.launch.py` behaves exactly as before —
 so a normal `ros2 launch triago_qp_controller simulation.launch.py` is
 unaffected by any of this.
 
+The tuner also passes **`gzclient:=False`** on the `ros2 launch` command line —
+the exact same argument you'd use by hand
+(`ros2 launch triago_qp_controller simulation.launch.py gzclient:=False`) to
+suppress the Gazebo GUI window (`show_gzclient: false` in the campaign YAML,
+the default). This is a normal launch argument declared by the nested
+`triago_gazebo.launch.py`, not an env var, so `simulation.launch.py` needs no
+change for it. `gzserver` (the physics engine) always runs; only the
+visualisation window is skipped, which is what actually speeds up back-to-back
+batch runs.
+
 ---
 
 ## 3. Layout
