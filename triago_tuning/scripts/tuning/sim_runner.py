@@ -66,6 +66,19 @@ class SimRunner:
     def __init__(self, cfg: RunnerConfig, scoring_cfg: S.ScoringConfig):
         self.cfg = cfg
         self.scoring = scoring_cfg
+        # Fail fast on a mis-configured ros_setup: otherwise `source <bad> && cmd`
+        # silently short-circuits and EVERY trial no-ops (NaN metrics, ~seconds each).
+        if cfg.ros_setup:
+            cfg.ros_setup = os.path.expanduser(cfg.ros_setup)
+            if not os.path.isfile(cfg.ros_setup):
+                raise FileNotFoundError(
+                    f"ros_setup file not found: '{cfg.ros_setup}'. Fix 'ros_setup' in your "
+                    f"campaign YAML (point it at your workspace's install/setup.bash), or set "
+                    f"it to \"\" and source the workspace before running run_tuning.py.")
+        elif not cfg.dry_run and not shutil.which("ros2"):
+            raise EnvironmentError(
+                "'ros2' is not on PATH and no 'ros_setup' is configured. Source your ROS 2 "
+                "workspace before running, or set 'ros_setup' in the campaign YAML.")
         os.makedirs(os.path.join(cfg.output_dir, "configs"), exist_ok=True)
         os.makedirs(os.path.join(cfg.output_dir, "runs"), exist_ok=True)
         os.makedirs(os.path.join(cfg.output_dir, "logs"), exist_ok=True)
