@@ -177,23 +177,35 @@ def main():
     print(f"[run_tuning] resuming with {start_done} completed trials; "
           f"target +{n_trials} (mode={mode}, repeats={runner.cfg.repeats})")
 
-    made = 0
+    made = 0        # feasible configurations actually simulated (counts toward budget)
+    asked = 0       # total configurations proposed (incl. pruned ones)
+    # Safety cap so a tiny feasible region can't loop forever pruning trials.
+    max_asks = max(n_trials * 25, n_trials + 300)
     while not _STOP["flag"]:
         if made >= n_trials:
+            break
+        if asked >= max_asks:
+            print(f"[run_tuning] reached ask cap ({max_asks}) after {made} feasible "
+                  f"evaluations -- the feasible region seems tiny; widen bounds or "
+                  f"lower r0_min_* in the scoring config.", flush=True)
             break
         if deadline and time.time() > deadline:
             print("[run_tuning] time budget reached.")
             break
 
         ask = optimizer.ask()
+        asked += 1
         tag = f"trial_{ask.trial.number:04d}"
         t0 = time.time()
 
         if not ask.feasible:
-            info = optimizer.tell(ask, {"status": "infeasible", "reason": ask.reason})
+            # pruned a-priori: no simulation, no log, and does NOT consume --n-trials
+            optimizer.tell(ask, {"status": "infeasible", "reason": ask.reason})
             index[tag] = {"number": ask.trial.number, "params": ask.params,
                           "status": "infeasible", "reason": ask.reason}
-            print(f"  {tag}: INFEASIBLE ({ask.reason}) -- pruned", flush=True)
+            print(f"  {tag}: INFEASIBLE ({ask.reason}) -- pruned (no sim)", flush=True)
+            _save_index(index_path, index)
+            continue
         else:
             print(f"  {tag}: launching sim, {runner.cfg.repeats} seed(s)... "
                   f"(live log: {output_dir}/logs/{tag}_s0_sim.log)", flush=True)
