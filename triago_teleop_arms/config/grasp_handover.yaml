@@ -1,0 +1,296 @@
+/**:
+  ros__parameters:
+    # ==========================================================================
+    # HANDOVER WORLD Configuration
+    # ==========================================================================
+    # TargetManager profile for the handover world scenario.
+    # Multiple graspable objects on a picking table, placement platform to the
+    # right side. Objects are obstacles for the CBF until they are being grasped.
+    #
+    # Load with:  world_name:=handover  grasp_config:=grasp_handover.yaml
+    # ==========================================================================
+
+    strategy: haption_clutch
+    use_sim_time: true
+
+    control.rate_hz: 100.0
+    control.min_jerk_duration_s: 2.0
+
+    topics.qp_state: qp_debug/ee_real
+    topics.qp_target_left: qp/target_state/left
+    topics.qp_target_right: qp/target_state/right
+    topics.marker_left: visualization_marker/left_array
+    topics.marker_right: visualization_marker/right_array
+
+    grippers.left.command_topic: gripper_left_controller/joint_trajectory
+    grippers.right.command_topic: gripper_right_controller/joint_trajectory
+    grippers.left.joint_name: gripper_left_finger_joint
+    grippers.right.joint_name: gripper_right_finger_joint
+    grippers.left.open_position: 0.08
+    grippers.right.open_position: 0.08
+    grippers.left.closed_position: 0.045
+    grippers.right.closed_position: 0.045
+    grippers.command_duration_s: 1.0
+
+    grippers.real.enabled: false
+
+    safety.target_policy: disabled
+    safety.max_position_error_m: 0.10
+    safety.max_orientation_error_rad: 0.15
+
+    visualization.enabled: true
+    visualization.frame_id: base_footprint
+    visualization.gripper_alpha: 0.8
+    visualization.gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
+                                  -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
+                                  -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
+
+    # --- Teleop workspace limiting ---
+    workspace.enabled: false
+    workspace.frame: base_footprint
+    workspace.left.shoulder_xyz: [0.05, 0.20, 1.10]
+    workspace.right.shoulder_xyz: [0.05, -0.20, 1.10]
+    workspace.left.reach_min_m: 0.20
+    workspace.left.reach_max_m: 0.80
+    workspace.right.reach_min_m: 0.20
+    workspace.right.reach_max_m: 0.80
+    workspace.left.box_min: [-0.10, -0.10, 0.40]
+    workspace.left.box_max: [0.85, 0.85, 1.70]
+    workspace.right.box_min: [-0.10, -0.85, 0.40]
+    workspace.right.box_max: [0.85, 0.10, 1.70]
+    workspace.event.enabled: true
+    workspace.event.topic: teleop/workspace_boundary_event
+    workspace.event.min_interval_s: 0.30
+    workspace.event.enter_speed_threshold_mps: 0.005
+    workspace.event.hysteresis_m: 0.01
+
+    # --- Haption strategy settings ---
+    haption.velocity_topic: virtuose/velocity
+    haption.pose_topic: virtuose/pose
+    haption.buttons_topic: virtuose/buttons
+    haption.feedback_enabled_topic: virtuose/feedback_enabled
+    haption.joystick_mode_topic: virtuose/joystick_mode_active
+    haption.deadman_topic: virtuose/deadman
+    haption.require_deadman: true
+    haption.deadman_timeout_s: 0.20
+    haption.active_arm_topic: virtuose/active_arm
+    haption.joystick.force_topic: virtuose/joystick_force_cmd
+    haption.initial_active_arm: right
+    haption.double_click_timeout_s: 0.30
+    haption.linear_scale: 1.0
+    haption.angular_scale: 1.0
+    haption.master_to_robot_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
+    haption.max_linear_speed_mps: 0.0
+    haption.max_angular_speed_radps: 0.0
+    haption.buttons.clutch: 0
+    haption.buttons.gripper: 1
+    haption.buttons.arm_switch: 1
+
+    haption.joystick.neutral_position_m: [0.5, -0.03, -0.03]
+    haption.joystick.neutral_orientation_xyzw: [0.0, 0.7071068, 0.0, 0.7071068]
+    haption.joystick.homing_position_tolerance_m: 0.02
+    haption.joystick.homing_orientation_tolerance_rad: 0.08
+    haption.joystick.require_homing_orientation: false
+    haption.joystick.homing_rate_hz: 50.0
+    haption.joystick.linear_deadband_m: 0.02
+    haption.joystick.angular_deadband_rad: 0.15
+    haption.joystick.linear_gain: 2.5
+    haption.joystick.angular_gain: 1.5
+    haption.joystick.linear_stiffness_n_per_m: 50.0
+    haption.joystick.angular_stiffness_nm_per_rad: 0.8
+    haption.joystick.linear_damping_ns_per_m: 5.0
+    haption.joystick.angular_damping_nms_per_rad: 0.012
+    haption.joystick.max_force_n: 15.0
+    haption.joystick.max_torque_nm: 0.0
+
+    # --- Joypad settings ---
+    joypad.topic: joy
+    joypad.max_speed_mps: 0.2
+    joypad.deadzone: 0.05
+    joypad.axes.linear_xyz: [1, 0, 4]
+    joypad.axes.left_rotation_modifier: 2
+    joypad.axes.right_rotation_modifier: 5
+    joypad.buttons.left_enable: 4
+    joypad.buttons.right_enable: 5
+    joypad.buttons.open_gripper: 0
+    joypad.buttons.close_gripper: 2
+
+    # ==========================================================================
+    # GRASP MODULE - Handover World
+    # ==========================================================================
+    grasp_module.enabled: true
+    grasp_module.robot_model: triago
+    grasp_module.model_states_topic: /model_states
+    grasp_module.attach_service: /ATTACHLINK
+    grasp_module.detach_service: /DETACHLINK
+
+    # Physical Gazebo links used by the link-attacher.
+    grasp_module.left.ee_link: arm_left_7_link
+    grasp_module.right.ee_link: arm_right_7_link
+
+    grasp_module.pregrasp_distance_m: 0.08
+    grasp_module.lift_distance_m: 0.08
+    grasp_module.table_normal: [0.0, 0.0, 1.0]
+    grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
+    grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
+    grasp_module.position_tolerance_m: 0.015
+    grasp_module.orientation_tolerance_rad: 0.12
+    grasp_module.approach_duration_s: 1.0
+    grasp_module.final_approach_duration_s: 0.5
+    grasp_module.lift_duration_s: 0.6
+    grasp_module.timeout_scale: 1.0
+    grasp_module.min_timeout_margin_s: 2.0
+    grasp_module.pregrasp_timeout_s: 30.0
+    grasp_module.final_approach_timeout_s: 20.0
+    grasp_module.close_timeout_s: 5.0
+    grasp_module.lift_timeout_s: 20.0
+    grasp_module.reference_frame: base_footprint
+    grasp_module.visualization_topic: /grasp_module/markers
+
+    # --- Grasp-State notification topic (published to CBF) ---
+    grasp_module.grasp_state_topic: /grasp_module/grasp_state
+
+    # --- Continuous grasp manifold parameters ---
+    grasp_module.feasibility_radius_m: 0.25
+    grasp_module.manifold_update_every_n_ticks: 10
+    grasp_module.manifold_height_margin_m: 0.02
+
+    # ==========================================================================
+    # SCENE VISUALIZATION (static geometry from the handover world)
+    # ==========================================================================
+    grasp_module.scene_yaml: |
+      ground_plane:
+        gazebo_model: ground_plane
+        fallback_pose:
+          position: [0.0, 0.0, -0.01]
+          rpy: [0.0, 0.0, 0.0]
+        visualization:
+          shape: cube
+          dimensions: [4.0, 4.0, 0.02]
+          color: [0.35, 0.35, 0.35, 0.25]
+      picking_table:
+        gazebo_model: picking_table
+        fallback_pose:
+          position: [0.85, 0.0, 0.35]
+          rpy: [0.0, 0.0, 0.0]
+        visualization:
+          shape: cube
+          dimensions: [0.70, 0.60, 0.70]
+          color: [0.45, 0.25, 0.10, 0.70]
+      placement_platform:
+        gazebo_model: placement_platform
+        fallback_pose:
+          position: [0.85, -0.50, 0.30]
+          rpy: [0.0, 0.0, 0.0]
+        visualization:
+          shape: cube
+          dimensions: [0.35, 0.35, 0.60]
+          color: [0.50, 0.50, 0.50, 0.70]
+      placement_target:
+        gazebo_model: placement_target
+        fallback_pose:
+          position: [0.85, -0.50, 0.601]
+          rpy: [0.0, 0.0, 0.0]
+        visualization:
+          shape: cylinder
+          dimensions: [0.12, 0.003]
+          color: [0.0, 1.0, 0.0, 0.35]
+
+    # ==========================================================================
+    # OBJECT REGISTRY (graspable objects in the handover world)
+    # ==========================================================================
+    # Each object defines:
+    #   - gazebo_model/link: for link-attacher
+    #   - visualization: for RViz display
+    #   - collision_shape: primitive shape + dimensions for CBF obstacle registration
+    #   - grasps: manifold configuration for continuous grasp tracking
+    #
+    # collision_shape is used by the grasp module to populate the GraspStateUpdate
+    # message sent to the CBF so it knows the object's bounding geometry.
+    # ==========================================================================
+    grasp_module.registry_yaml: |
+      red_cylinder:
+        gazebo_model: red_cylinder
+        gazebo_link: link
+        visualization:
+          shape: cylinder
+          dimensions: [0.02, 0.12]
+          color: [1.0, 0.0, 0.0, 0.65]
+        collision_shape:
+          type: cylinder
+          dimensions: [0.02, 0.06, 0.0]
+        grasps:
+          - name: lateral_ring
+            generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            position: [0.02, 0.0, 0.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]
+      blue_cylinder:
+        gazebo_model: blue_cylinder
+        gazebo_link: link
+        visualization:
+          shape: cylinder
+          dimensions: [0.02, 0.12]
+          color: [0.0, 0.0, 1.0, 0.65]
+        collision_shape:
+          type: cylinder
+          dimensions: [0.02, 0.06, 0.0]
+        grasps:
+          - name: lateral_ring
+            generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            position: [0.02, 0.0, 0.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]
+      green_box:
+        gazebo_model: green_box
+        gazebo_link: link
+        visualization:
+          shape: cube
+          dimensions: [0.04, 0.04, 0.08]
+          color: [0.0, 0.8, 0.0, 0.65]
+        collision_shape:
+          type: box
+          dimensions: [0.02, 0.02, 0.04]
+        grasps:
+          - name: lateral_ring
+            generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            position: [0.02, 0.0, 0.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]
+      yellow_cylinder:
+        gazebo_model: yellow_cylinder
+        gazebo_link: link
+        visualization:
+          shape: cylinder
+          dimensions: [0.025, 0.10]
+          color: [1.0, 1.0, 0.0, 0.65]
+        collision_shape:
+          type: cylinder
+          dimensions: [0.025, 0.05, 0.0]
+        grasps:
+          - name: lateral_ring
+            generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            position: [0.025, 0.0, 0.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]
+      orange_box:
+        gazebo_model: orange_box
+        gazebo_link: link
+        visualization:
+          shape: cube
+          dimensions: [0.05, 0.03, 0.06]
+          color: [1.0, 0.5, 0.0, 0.65]
+        collision_shape:
+          type: box
+          dimensions: [0.025, 0.015, 0.03]
+        grasps:
+          - name: lateral_ring
+            generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            position: [0.025, 0.0, 0.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]

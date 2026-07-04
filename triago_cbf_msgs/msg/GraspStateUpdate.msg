@@ -1,0 +1,58 @@
+# GraspStateUpdate.msg
+# Communicates grasp-phase transitions from the grasp module to the CBF.
+# The CBF uses this to dynamically update collision pairs:
+#
+# APPROACHING: The gripper is moving toward the target object.
+#   -> Relax collision pairs between the grasping arm's gripper and the
+#      target object so the QP can drive the end-effector to the object.
+#   -> All other collision pairs (other arm vs object, arm vs other objects)
+#      remain active.
+#
+# ATTACHED: The object has been grasped and is rigidly linked to the arm.
+#   -> The grasped object must NOT collide with the grasping arm links.
+#   -> The grasped object must NOT collide with the other arm or its links.
+#   -> The grasped object must still avoid collisions with other world
+#      obstacles (table, other objects on the table, placement platform).
+#   NOTE: In practice, once attached the object moves with the arm, so
+#         self-collision between object and grasping arm is impossible.
+#         The constraint that matters is: grasped object vs other arm,
+#         and grasped object vs remaining world obstacles.
+#
+# RELEASED: The object has been detached and placed.
+#   -> Restore all original collision pairs for that object.
+#   -> The object is again a world obstacle for both arms.
+
+std_msgs/Header header
+
+# Which arm is performing the action: "left" or "right"
+string arm
+
+# Grasp phase constant values:
+uint8 IDLE=0
+uint8 APPROACHING=1
+uint8 ATTACHED=2
+uint8 RELEASED=3
+
+# Current grasp phase
+uint8 grasp_phase
+
+# Identifier of the target object in the world (matches obstacle name in CBF).
+# e.g., "red_cylinder", "green_box"
+string object_id
+
+# Primitive collision shape of the object for the CBF to register as obstacle.
+# shape_type: 0=CYLINDER, 1=BOX, 2=SPHERE
+uint8 SHAPE_CYLINDER=0
+uint8 SHAPE_BOX=1
+uint8 SHAPE_SPHERE=2
+uint8 shape_type
+
+# Shape dimensions:
+#   CYLINDER: [radius, half_length]
+#   BOX: [half_x, half_y, half_z]
+#   SPHERE: [radius, 0, 0]
+float64[3] shape_dimensions
+
+# Object pose in world/base_footprint frame (position + quaternion xyzw)
+float64[3] object_position
+float64[4] object_orientation

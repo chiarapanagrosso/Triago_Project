@@ -1,0 +1,320 @@
+<?xml version="1.0" ?>
+<sdf version="1.4">
+  <world name="handover_world">
+
+    <!-- ================================================================
+         PHYSICS: ODE tuned for grasp simulation with multiple objects.
+         1 ms step for controller stability; moderate solver iterations for
+         stable contacts without killing real-time factor.
+    ================================================================ -->
+    <physics type="ode">
+      <gravity>0 0 -9.81</gravity>
+      <ode>
+        <solver>
+          <type>quick</type>
+          <iters>50</iters>
+          <sor>1.1</sor>
+        </solver>
+        <constraints>
+          <cfm>0.00001</cfm>
+          <erp>0.2</erp>
+          <contact_max_correcting_vel>0.5</contact_max_correcting_vel>
+          <contact_surface_layer>0.002</contact_surface_layer>
+        </constraints>
+      </ode>
+      <real_time_update_rate>1000</real_time_update_rate>
+      <max_step_size>0.001</max_step_size>
+    </physics>
+
+    <plugin name="ros2_linkattacher" filename="libgazebo_link_attacher.so"/>
+    <plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so"/>
+
+    <!-- Standard illumination and ground -->
+    <include><uri>model://sun</uri></include>
+    <include><uri>model://ground_plane</uri></include>
+
+    <!-- ================================================================
+         PICKING TABLE: main workspace with multiple objects.
+         Positioned in front of the robot at x=0.85, centered y=0.
+    ================================================================ -->
+    <model name="picking_table">
+      <static>true</static>
+      <pose>0.85 0.0 0.35 0 0 0</pose>
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.70 0.60 0.70</size></box></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <kp>100000</kp>
+                <kd>20</kd>
+                <max_vel>0.2</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.70 0.60 0.70</size></box></geometry>
+          <material>
+            <script>
+              <uri>file://media/materials/scripts/gazebo.material</uri>
+              <name>Gazebo/Wood</name>
+            </script>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ================================================================
+         PLACEMENT PLATFORM: target location for placing objects after
+         hand-over. Positioned to the right side of the robot.
+    ================================================================ -->
+    <model name="placement_platform">
+      <static>true</static>
+      <pose>0.85 -0.50 0.30 0 0 0</pose>
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.35 0.35 0.60</size></box></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <kp>100000</kp>
+                <kd>20</kd>
+                <max_vel>0.2</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.35 0.35 0.60</size></box></geometry>
+          <material>
+            <script>
+              <uri>file://media/materials/scripts/gazebo.material</uri>
+              <name>Gazebo/Grey</name>
+            </script>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Placement target area indicator (green circle on top of platform) -->
+    <model name="placement_target">
+      <static>true</static>
+      <pose>0.85 -0.50 0.601 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><cylinder><radius>0.12</radius><length>0.003</length></cylinder></geometry>
+          <material>
+            <script>
+              <uri>file://media/materials/scripts/gazebo.material</uri>
+              <name>Gazebo/Green</name>
+            </script>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ================================================================
+         GRASPABLE OBJECTS: Multiple objects on the picking table.
+         All are dynamic (graspable) with consistent contact physics.
+         Table top is at z=0.70. Objects rest on top of it.
+         
+         Object layout (seen from above, table center at x=0.85, y=0):
+           - Red cylinder:    front-left   (x=0.70, y=0.12)
+           - Blue cylinder:   front-right  (x=0.70, y=-0.12)
+           - Green box:       back-center  (x=1.00, y=0.0)
+           - Yellow cylinder: back-left    (x=1.00, y=0.18)
+           - Orange box:      back-right   (x=1.00, y=-0.18)
+    ================================================================ -->
+
+    <!-- RED CYLINDER: radius=0.02m, height=0.12m -->
+    <model name="red_cylinder">
+      <static>false</static>
+      <pose>0.70 0.12 0.76 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose>
+          <mass>0.15</mass>
+          <inertia>
+            <ixx>0.000198</ixx>
+            <iyy>0.000198</iyy>
+            <izz>0.000030</izz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <soft_cfm>0.001</soft_cfm>
+                <soft_erp>0.2</soft_erp>
+                <kp>5000</kp>
+                <kd>50</kd>
+                <max_vel>0.1</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- BLUE CYLINDER: radius=0.02m, height=0.12m -->
+    <model name="blue_cylinder">
+      <static>false</static>
+      <pose>0.70 -0.12 0.76 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose>
+          <mass>0.15</mass>
+          <inertia>
+            <ixx>0.000198</ixx>
+            <iyy>0.000198</iyy>
+            <izz>0.000030</izz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <soft_cfm>0.001</soft_cfm>
+                <soft_erp>0.2</soft_erp>
+                <kp>5000</kp>
+                <kd>50</kd>
+                <max_vel>0.1</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- GREEN BOX: 0.04 x 0.04 x 0.08m (tall box) -->
+    <model name="green_box">
+      <static>false</static>
+      <pose>1.00 0.0 0.74 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose>
+          <mass>0.20</mass>
+          <inertia>
+            <ixx>0.000117</ixx>
+            <iyy>0.000117</iyy>
+            <izz>0.000027</izz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><box><size>0.04 0.04 0.08</size></box></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <soft_cfm>0.001</soft_cfm>
+                <soft_erp>0.2</soft_erp>
+                <kp>5000</kp>
+                <kd>50</kd>
+                <max_vel>0.1</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.04 0.04 0.08</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Green</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- YELLOW CYLINDER: radius=0.025m, height=0.10m (slightly thicker/shorter) -->
+    <model name="yellow_cylinder">
+      <static>false</static>
+      <pose>1.00 0.18 0.75 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose>
+          <mass>0.18</mass>
+          <inertia>
+            <ixx>0.000178</ixx>
+            <iyy>0.000178</iyy>
+            <izz>0.000056</izz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.025</radius><length>0.10</length></cylinder></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <soft_cfm>0.001</soft_cfm>
+                <soft_erp>0.2</soft_erp>
+                <kp>5000</kp>
+                <kd>50</kd>
+                <max_vel>0.1</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.025</radius><length>0.10</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Yellow</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ORANGE BOX: 0.05 x 0.03 x 0.06m (rectangular) -->
+    <model name="orange_box">
+      <static>false</static>
+      <pose>1.00 -0.18 0.73 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose>
+          <mass>0.18</mass>
+          <inertia>
+            <ixx>0.000068</ixx>
+            <iyy>0.000092</iyy>
+            <izz>0.000051</izz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><box><size>0.05 0.03 0.06</size></box></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <soft_cfm>0.001</soft_cfm>
+                <soft_erp>0.2</soft_erp>
+                <kp>5000</kp>
+                <kd>50</kd>
+                <max_vel>0.1</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.05 0.03 0.06</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Orange</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+  </world>
+</sdf>
