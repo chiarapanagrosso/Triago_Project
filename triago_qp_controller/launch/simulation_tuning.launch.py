@@ -87,9 +87,11 @@ def _build(context, *args, **kwargs):
             ('end_effector_left', 'pal-pro-gripper'),
             ('end_effector_right', 'pal-pro-gripper'),
             ('world_name', PathJoinSubstitution([custom_worlds_path, world_name])),
-            # This project's triago_gazebo uses 'gzclient' (gzclient:=false -> headless).
-            # gui:=false -> gzclient:=false. Change the arg NAME here if yours differs.
-            ('gzclient', gui),
+            # This project's triago_gazebo declares 'gzclient' as a choice arg that
+            # only accepts the capitalised strings 'True'/'False' (gzclient:=False
+            # -> headless). Map our gui flag to exactly that. Change the arg NAME
+            # here (and/or the accepted values) if your Gazebo bring-up differs.
+            ('gzclient', 'True' if gui_on else 'False'),
         ]
     )
 
