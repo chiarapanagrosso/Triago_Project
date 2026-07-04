@@ -55,11 +55,16 @@ install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(DIRECTORY config
+  DESTINATION share/${PROJECT_NAME}
+)
+
 # Install Python diagnostic plotters
 install(PROGRAMS
   scripts/perception_diagnostics_plotter.py
   scripts/target_pose_stability_plotter.py
   scripts/perception_groundtruth_plotter.py
+  scripts/gazebo_groundtruth_obstacles.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

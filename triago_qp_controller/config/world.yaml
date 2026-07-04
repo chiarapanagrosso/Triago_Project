@@ -1,0 +1,14 @@
+# Shared world-selection file, read by BOTH launch files:
+#   - triago_qp_controller/launch/simulation.launch.py
+#   - triago_teleop_arms/launch/teleop_arms_sim.launch.py
+#
+# Change `world_name` here once and both launches (started separately, in
+# separate terminals) will default to the same Gazebo world and the matching
+# grasp/CBF-obstacle configuration, without needing to pass
+# world_name:=... on each command line.
+#
+# Either launch file can still override this default explicitly, e.g.:
+#   ros2 launch triago_qp_controller simulation.launch.py world_name:=handover
+#
+# Valid values: tutorial, handover
+world_name: tutorial
