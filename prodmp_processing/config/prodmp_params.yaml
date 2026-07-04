@@ -11,6 +11,11 @@ shared_prodmp_params: &shared_params
   # rho=0.1 is the value used by validate_bimanual_prodmp.py during evaluation.
   cov_shrinkage: 0.1
   cov_floor: 1.0e-8
+  # sample: covariance around empirical aligned-demo weight mean w_bar. This is
+  #         the geometric shape-variability covariance.
+  # dba:    covariance around DBA nominal weights mu_w. Useful for comparison.
+  # both:   compute/save both; the active sigma_w remains sample-centered.
+  covariance_center: "sample"
   dt: 0.1
   data_dir: "/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"
   output_filename: "prodmp_extracted_data"
