@@ -6,7 +6,7 @@ qp_controller_node:
     # needing to pass world_name:= on both command lines.
     # Valid values: tutorial, handover
     # ------------------------------------------------------------------
-    world_name: tutorial
+    world_name: handover
 
     camera_mount_parent_frame: arm_head_tool_link
     camera_mount_translation: [0.0, 0.0, 0.0]
