@@ -57,14 +57,7 @@ def generate_launch_description():
         default_value = 'tutorial'
     )
 
-    camera_model_arg = DeclareLaunchArgument(
-        'camera_model',
-        default_value='orbbec-astra-pro',
-        description="Camera model to load; set to 'no-camera' to disable the RealSense plugin."
-    )
-
     world_name = LaunchConfiguration('world_name')
-    camera_model = LaunchConfiguration('camera_model')
     start_base_stabilizer = LaunchConfiguration('start_base_stabilizer')
 
     # 1. Start Gazebo Sim (This includes the PAL tuck_arm node)
@@ -78,7 +71,6 @@ def generate_launch_description():
             ('end_effector_left', 'pal-pro-gripper'),
             ('end_effector_right', 'pal-pro-gripper'),
             ('world_name', PathJoinSubstitution([custom_worlds_path, world_name])),
-            ('camera_model', camera_model),
         ]
     )
 
@@ -239,7 +231,6 @@ def generate_launch_description():
         set_gazebo_model_path,
         use_vision_arg,
         world_name_arg,
-        camera_model_arg,
         gazebo_sim,
         load_tsid_controllers,
         handle_tuck_arm_exit,
