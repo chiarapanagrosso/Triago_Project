@@ -270,7 +270,7 @@ def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], c
                                              dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs)
     mu_w, s_phase, _, _, tau_padded = extractor.extract_mean_weight_dba(
         barycenter, tau_demo, cfg.num_basis, cfg.overlap)
-    sigma_w_active, raw_weights = extractor.extract_covariance_raw_data(
+    _, raw_weights = extractor.extract_covariance_raw_data(
         cleaned, taus, barycenter, mu_w, cfg.num_basis, cfg.overlap)
     diag = extractor.last_covariance_diagnostics
     sigma_sample = diag["sigma_w_sample_centered"]
@@ -427,7 +427,23 @@ def reconstruct_forcing(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndar
     return mu_f, f_m, sigma_f
 
 
-def _plot_covariance_mode_comparison(plt, model: ArmModel, out_dir: str) -> str:
+def _save_report_figure(fig, path_without_ext: str, dpi: int = 150) -> List[str]:
+    """Save every validation figure as PNG and PDF for report use."""
+    paths = []
+    for ext in ("png", "pdf"):
+        path = f"{path_without_ext}.{ext}"
+        fig.savefig(path, dpi=dpi, bbox_inches="tight")
+        paths.append(path)
+    return paths
+
+
+def _set_phase_axis(ax) -> None:
+    """Canonical phase should be shown in motion order: s=1 at left, s=0 at right."""
+    ax.set_xlim(1.0, 0.0)
+    ax.set_xlabel("aligned canonical phase s")
+
+
+def _plot_covariance_mode_comparison(plt, model: ArmModel, out_dir: str) -> List[str]:
     labels = ["X", "Y", "Z"]
     modes = [
         ("sample-centered", model.sigma_t_sample),
@@ -436,7 +452,7 @@ def _plot_covariance_mode_comparison(plt, model: ArmModel, out_dir: str) -> str:
     fig, axs = plt.subplots(3, 2, figsize=(16, 10), sharex=True)
     fig.suptitle(
         f"Position covariance mode comparison - {model.arm}\n"
-        r"sample: $\Sigma=\mathrm{Cov}(w_i-ar{w})$   vs   DBA: $\Sigma=E[(w_i-\mu_w^{DBA})(w_i-\mu_w^{DBA})^T]$"
+        r"sample: $\Sigma=\mathrm{Cov}(w_i-\bar{w})$   vs   DBA: $\Sigma=E[(w_i-\mu_w^{DBA})(w_i-\mu_w^{DBA})^T]$"
     )
 
     # Phase-aligned plotting: use the aligned barycenter phase grid, not raw demo time.
@@ -456,21 +472,17 @@ def _plot_covariance_mode_comparison(plt, model: ArmModel, out_dir: str) -> str:
             ax.plot(s, mu[:, d], color="red", lw=2, label=r"rollout $\mu_w^{DBA}$" if d == 0 else "")
             ax.fill_between(s, mu[:, d] - 2 * std, mu[:, d] + 2 * std,
                             color="blue", alpha=0.2, label=r"$\pm 2\sigma$" if d == 0 else "")
-            ax.invert_xaxis()
             ax.grid(True, alpha=0.3)
             ax.set_ylabel(f"{labels[d]} [m]")
+            _set_phase_axis(ax)
             if d == 0:
                 ax.set_title(title)
                 ax.legend(fontsize=8)
-            if d == 2:
-                ax.set_xlabel("aligned canonical phase s")
     fig.tight_layout(rect=(0, 0, 1, 0.93))
-    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_covariance_modes_position_phase.png")
-    fig.savefig(path, dpi=120)
-    return path
+    return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_covariance_modes_position_phase"))
 
 
-def _plot_covariance_heatmap_comparison(plt, model: ArmModel, out_dir: str) -> str:
+def _plot_covariance_heatmap_comparison(plt, model: ArmModel, out_dir: str) -> List[str]:
     labels = ["X", "Y", "Z"]
     fig, axs = plt.subplots(3, 2, figsize=(12, 14))
     fig.suptitle(f"Weight covariance comparison - {model.arm}")
@@ -488,9 +500,83 @@ def _plot_covariance_heatmap_comparison(plt, model: ArmModel, out_dir: str) -> s
             ax.set_ylabel("basis i")
             fig.colorbar(im, ax=ax, fraction=0.046)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
-    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_covariance_modes_heatmap.png")
-    fig.savefig(path, dpi=120)
-    return path
+    return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_covariance_modes_heatmap"))
+
+
+def _plot_active_position_phase(plt, model: ArmModel, out_dir: str, cfg: ValidationConfig) -> List[str]:
+    labels = ["X", "Y", "Z"]
+    n = min(len(model.s_phase_aligned), len(model.barycenter), len(model.time))
+    s = model.s_phase_aligned[:n]
+    fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
+    fig.suptitle(f"Active ProDMP position tube in aligned phase - {model.arm} ({cfg.covariance_center})")
+    for d in range(3):
+        if model.aligned_trajectories is not None:
+            for j, y in enumerate(model.aligned_trajectories):
+                axs[d].plot(s, y[:n, d], color="gray", alpha=0.30, lw=0.8,
+                            label="DTW-aligned demos" if j == 0 and d == 0 else "")
+        axs[d].plot(s, model.barycenter[:n, d], color="green", lw=1.5, ls="--", label="DBA" if d == 0 else "")
+        std = np.sqrt(np.maximum(model.sigma_t[:n, d, d], 0.0))
+        axs[d].plot(s, model.mu_t[:n, d], color="red", lw=2, label="mean" if d == 0 else "")
+        axs[d].fill_between(s, model.mu_t[:n, d] - 2 * std, model.mu_t[:n, d] + 2 * std,
+                            color="blue", alpha=0.2, label="±2σ" if d == 0 else "")
+        axs[d].set_ylabel(f"{labels[d]} [m]")
+        axs[d].grid(True, alpha=0.3)
+        _set_phase_axis(axs[d])
+    axs[0].legend(fontsize=8)
+    fig.tight_layout()
+    return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_tube_pos_active_phase"))
+
+
+def _save_3d_html(model: ArmModel, out_dir: str) -> List[str]:
+    try:
+        import plotly.graph_objects as go
+    except Exception:
+        return []
+    fig = go.Figure()
+    if model.aligned_trajectories is not None:
+        for j, y in enumerate(model.aligned_trajectories):
+            fig.add_trace(go.Scatter3d(
+                x=y[:, 0], y=y[:, 1], z=y[:, 2], mode="lines",
+                line=dict(color="rgba(120,120,120,0.35)", width=2),
+                name="aligned demos" if j == 0 else "aligned demo", showlegend=(j == 0)))
+    fig.add_trace(go.Scatter3d(x=model.barycenter[:, 0], y=model.barycenter[:, 1], z=model.barycenter[:, 2],
+                               mode="lines", line=dict(color="green", width=5), name="DBA barycenter"))
+    fig.add_trace(go.Scatter3d(x=model.mu_t[:, 0], y=model.mu_t[:, 1], z=model.mu_t[:, 2],
+                               mode="lines", line=dict(color="red", width=5), name="rollout mean"))
+    fig.add_trace(go.Scatter3d(x=[model.y0_nom[0]], y=[model.y0_nom[1]], z=[model.y0_nom[2]],
+                               mode="markers", marker=dict(size=5, color="blue"), name="start"))
+    fig.add_trace(go.Scatter3d(x=[model.g_nom[0]], y=[model.g_nom[1]], z=[model.g_nom[2]],
+                               mode="markers", marker=dict(size=6, color="purple", symbol="diamond"), name="goal"))
+    fig.update_layout(
+        title=f"3D spatial geometry - {model.arm}",
+        scene=dict(xaxis_title="X [m]", yaxis_title="Y [m]", zaxis_title="Z [m]", aspectmode="data"),
+        legend=dict(itemsizing="constant"),
+    )
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_spatial3d_aligned.html")
+    fig.write_html(path, include_plotlyjs="cdn")
+    return [path]
+
+
+def _save_combined_3d_html(models: Dict[str, ArmModel], out_dir: str) -> List[str]:
+    try:
+        import plotly.graph_objects as go
+    except Exception:
+        return []
+    fig = go.Figure()
+    for arm, model in sorted(models.items()):
+        color = "blue" if arm == "left" else "red"
+        fig.add_trace(go.Scatter3d(x=model.mu_t[:, 0], y=model.mu_t[:, 1], z=model.mu_t[:, 2],
+                                   mode="lines", line=dict(color=color, width=5), name=f"{arm} mean"))
+        fig.add_trace(go.Scatter3d(x=[model.g_nom[0]], y=[model.g_nom[1]], z=[model.g_nom[2]],
+                                   mode="markers", marker=dict(size=6, color=color, symbol="diamond"),
+                                   name=f"{arm} goal"))
+    fig.update_layout(
+        title="Bimanual ProDMP mean trajectories",
+        scene=dict(xaxis_title="X [m]", yaxis_title="Y [m]", zaxis_title="Z [m]", aspectmode="data"),
+    )
+    path = os.path.join(out_dir, "prodmp_bimanual_combined_3d.html")
+    fig.write_html(path, include_plotlyjs="cdn")
+    return [path]
 
 
 def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig, show: bool = False) -> List[str]:
@@ -504,12 +590,13 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
     saved = []
     labels = ["X", "Y", "Z"]
     for arm, model in sorted(models.items()):
-        saved.append(_plot_covariance_mode_comparison(plt, model, out_dir))
-        saved.append(_plot_covariance_heatmap_comparison(plt, model, out_dir))
+        saved.extend(_plot_covariance_mode_comparison(plt, model, out_dir))
+        saved.extend(_plot_covariance_heatmap_comparison(plt, model, out_dir))
+        saved.extend(_plot_active_position_phase(plt, model, out_dir, cfg))
 
         # Active covariance position tube in time, kept as controller/debug plot.
         fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
-        fig.suptitle(f"Active ProDMP position tube - {arm} ({cfg.covariance_center})")
+        fig.suptitle(f"Active ProDMP position tube in time - {arm} ({cfg.covariance_center})")
         idx_crop = np.searchsorted(model.time, model.tau_demo, side="right")
         for d in range(3):
             for j, y in enumerate(model.raw_trajectories):
@@ -528,8 +615,7 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         axs[0].legend(fontsize=8)
         axs[-1].set_xlabel("time [s]")
         fig.tight_layout()
-        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_tube_pos_active_time.png")
-        fig.savefig(path, dpi=120); saved.append(path)
+        saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{arm}_tube_pos_active_time")))
 
         # Forcing validation for both modes.
         for mode_name, sigma_w in (("sample", model.sigma_w_sample_centered), ("dba", model.sigma_w_dba_centered)):
@@ -542,11 +628,11 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
                 axs[d].plot(model.s_phase, mu_f[:, d], color="red", lw=2)
                 axs[d].fill_between(model.s_phase, mu_f[:, d] - 2 * sigma_f[:, d],
                                     mu_f[:, d] + 2 * sigma_f[:, d], color="blue", alpha=0.2)
-                axs[d].invert_xaxis(); axs[d].grid(True, alpha=0.3); axs[d].set_ylabel(f"f {labels[d]}")
-            axs[-1].set_xlabel("phase s")
+                axs[d].grid(True, alpha=0.3)
+                axs[d].set_ylabel(f"f {labels[d]}")
+                _set_phase_axis(axs[d])
             fig.tight_layout()
-            path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_forcing_{mode_name}.png")
-            fig.savefig(path, dpi=120); saved.append(path)
+            saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{arm}_forcing_{mode_name}")))
 
         # 3D spatial.
         fig = plt.figure(figsize=(9, 8))
@@ -562,8 +648,8 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         ax.scatter(*model.g_nom, color="purple", s=60, label="goal")
         ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
         ax.legend(fontsize=8)
-        path = os.path.join(out_dir, f"prodmp_bimanual_{arm}_spatial3d_aligned.png")
-        fig.savefig(path, dpi=120); saved.append(path)
+        saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{arm}_spatial3d_aligned")))
+        saved.extend(_save_3d_html(model, out_dir))
 
     fig = plt.figure(figsize=(10, 8))
     ax = fig.add_subplot(111, projection="3d")
@@ -573,8 +659,8 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         ax.scatter(*model.g_nom, s=80, marker="*")
     ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
     ax.legend()
-    path = os.path.join(out_dir, "prodmp_bimanual_combined_3d.png")
-    fig.savefig(path, dpi=120); saved.append(path)
+    saved.extend(_save_report_figure(fig, os.path.join(out_dir, "prodmp_bimanual_combined_3d")))
+    saved.extend(_save_combined_3d_html(models, out_dir))
 
     if show:
         plt.show()
