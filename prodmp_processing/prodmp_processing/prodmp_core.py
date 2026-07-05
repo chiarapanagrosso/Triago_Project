@@ -26,14 +26,16 @@ Key equations implemented (numbers refer to the paper):
   * Rodrigues rotation (Eq. 7):      R = -I for theta = pi, else I + sin(t) S + (1-cos t) S^2
 
 IMPORTANT CONSISTENCY RULES:
-  1. The exact same basis (centres c_i, widths h_i, normalisation, AND phase
-     multiplier s) is used for encoding, covariance fitting, rollout, and
-     uncertainty propagation. No stage may use a different RBF definition.
-  2. The mean weights mu_w encode the NOMINAL forcing term f_d directly (no division
-     by the nominal displacement). Spatial generalisation is applied ONLY at rollout
-     time through the relative scalar gamma and the rotation R (paper convention).
-  3. Per-demonstration weights used for the covariance are expressed in the SAME
-     nominal frame by undoing each demo's own (gamma_i, R_i): f_d_i = (1/gamma_i) R_i^T f_i.
+  1. Rollout, forcing reconstruction, and uncertainty propagation use the normalised,
+     phase-multiplied basis Psi_i(s)=psi_i(s)s/sum_j psi_j(s).
+  2. The default solver='lwr' intentionally keeps the classic DMP locally weighted
+     regression formula. The alternative solver='normalized_lwr' is available only
+     as an explicit diagnostic; it is a diagonal approximation in the normalised
+     rollout basis and can strongly underfit when bases overlap.
+  3. The mean weights mu_w encode the NOMINAL forcing term f_d directly. Spatial
+     generalisation is applied ONLY at rollout time through gamma and R.
+  4. Per-demonstration covariance weights are expressed in the nominal frame by
+     undoing each demo's own (gamma_i, R_i): f_d_i = (1/gamma_i) R_i^T f_i.
 
 This module is pure NumPy and has no ROS dependency.
 """
@@ -47,7 +49,7 @@ import numpy as np
 
 
 def required_settle_time(alpha_s: float, tau: float, s_floor: float = 1e-4) -> float:
-    """Extra time (beyond tau) needed so the canonical phase decays below ``s_floor``."""
+    """Extra time beyond tau needed so canonical phase decays below ``s_floor``."""
     if alpha_s <= 0.0 or s_floor <= 0.0 or s_floor >= np.exp(-alpha_s):
         return 0.0
     return max(0.0, (tau / alpha_s) * np.log(np.exp(-alpha_s) / s_floor))
@@ -107,8 +109,8 @@ class ProDMP:
 
         diffs = np.diff(self.centers)
         h = np.zeros(N)
-        h[:N-1] = 1.0 / (diffs ** 2 + 1e-20)
-        h[N-1] = h[N-2] if N > 1 else 1.0
+        h[:N - 1] = 1.0 / (diffs ** 2 + 1e-20)
+        h[N - 1] = h[N - 2] if N > 1 else 1.0
         self.widths = h
         self.sigma = 1.0 / np.sqrt(h + 1e-20)
 
@@ -117,7 +119,7 @@ class ProDMP:
         return self.cfg.num_basis
 
     def phase(self, t: np.ndarray, tau: float) -> np.ndarray:
-        """Canonical phase s(t) = exp(-(alpha_s/tau) t), paper Eq. (3)."""
+        """Canonical phase s(t) = exp(-(alpha_s/tau)t), paper Eq. (3)."""
         return np.exp(-(self.cfg.alpha_s / tau) * np.asarray(t, dtype=float))
 
     def psi(self, s: np.ndarray) -> np.ndarray:
@@ -126,7 +128,7 @@ class ProDMP:
         return np.exp(-self.widths[None, :] * (s_col - self.centers[None, :]) ** 2)
 
     def basis(self, s: np.ndarray) -> np.ndarray:
-        """Phase-multiplied, normalised basis Psi(s), paper Eq. (8). Shape (N, K)."""
+        """Phase-multiplied, normalised rollout basis Psi(s). Shape (N, K)."""
         s_arr = np.atleast_1d(np.asarray(s, dtype=float))
         psi = self.psi(s_arr)
         denom = np.sum(psi, axis=1, keepdims=True)
@@ -135,7 +137,7 @@ class ProDMP:
 
     def inverse_dynamics(self, y: np.ndarray, ydot: np.ndarray, yddot: np.ndarray,
                          tau: float, goal: Optional[np.ndarray] = None) -> np.ndarray:
-        """Isolate the forcing term from a demonstrated trajectory (rearranged Eq. 4)."""
+        """Isolate forcing term from a demonstrated trajectory (rearranged Eq. 4)."""
         g = y[-1, :] if goal is None else np.asarray(goal, dtype=float)
         K = self.cfg.alpha_z * self.cfg.beta_z
         D = self.cfg.alpha_z
@@ -144,20 +146,24 @@ class ProDMP:
     def fit_weights(self, f_target: np.ndarray, s_phase: np.ndarray,
                     solver: str = "lwr", reg: float = 1e-2,
                     lwr_floor: float = 1e-3) -> np.ndarray:
-        """Fit weights so that ``basis(s) @ w.T`` reproduces ``f_target``.
+        """Fit weights for the forcing term.
 
         Args:
             f_target: forcing term, shape (N, D).
             s_phase: canonical phase per sample, shape (N,).
             solver:
-                "lwr"   -> diagonal / per-kernel regularised least-squares using
-                           the SAME normalised, phase-multiplied basis as rollout:
-                           w_i = sum_t Psi_i(s_t) f_t /
-                                 (sum_t Psi_i(s_t)^2 + eps).
-                "ridge" -> full-basis regularised least-squares on the same basis.
+                "lwr" -> classic DMP locally weighted regression:
+                    w_i = sum_t psi_i(s_t) s_t f_t /
+                          (sum_t psi_i(s_t) s_t^2 + eps).
+                    This is the default because the diagonal normalised-basis fit
+                    can severely underfit overlapping RBFs.
+                "normalized_lwr" -> experimental diagonal LS in rollout basis:
+                    w_i = sum_t Psi_i(s_t) f_t /
+                          (sum_t Psi_i(s_t)^2 + eps).
+                    Use only for diagnostics.
+                "ridge" -> full-basis regularised least-squares in the rollout basis.
             reg: ridge L2 penalty for solver='ridge'.
-            lwr_floor: relative denominator floor for solver='lwr'. The floor is
-                       scaled by max_i sum_t Psi_i(s_t)^2.
+            lwr_floor: relative denominator floor for LWR-style solvers.
         Returns:
             weights of shape (D, K).
         """
@@ -166,23 +172,31 @@ class ProDMP:
         D = f_target.shape[1]
         K = self.cfg.num_basis
         weights = np.zeros((D, K))
-        Psi = self.basis(s_phase)
 
         if solver == "lwr":
-            # Normalised-basis LWR/diagonal LS. This deliberately uses the exact
-            # same Phi/Psi columns used by rollout and covariance propagation.
+            psi = self.psi(s_phase)
+            s2 = s_phase ** 2
+            dens = psi.T @ s2
+            eps = float(lwr_floor) * (float(np.max(dens)) + 1e-12)
+            for i in range(K):
+                num = psi[:, i] * s_phase
+                den = float(dens[i]) + eps
+                weights[:, i] = (num @ f_target) / den
+        elif solver == "normalized_lwr":
+            Psi = self.basis(s_phase)
             dens = np.sum(Psi ** 2, axis=0)
             eps = float(lwr_floor) * (float(np.max(dens)) + 1e-12)
             for i in range(K):
                 den = float(dens[i]) + eps
                 weights[:, i] = (Psi[:, i] @ f_target) / den
         elif solver == "ridge":
+            Psi = self.basis(s_phase)
             scaled_reg = reg * max(1.0, K / 30.0)
             gram = Psi.T @ Psi + scaled_reg * np.eye(K)
             pinv = np.linalg.solve(gram, Psi.T)
             weights = (pinv @ f_target).T
         else:
-            raise ValueError(f"Unknown solver '{solver}' (expected 'lwr' or 'ridge').")
+            raise ValueError("Unknown solver '%s' (expected 'lwr', 'normalized_lwr', or 'ridge')." % solver)
 
         return weights
 
@@ -196,13 +210,13 @@ class ProDMP:
         return weights, s_phase
 
     def forcing(self, s_phase: np.ndarray, weights: np.ndarray) -> np.ndarray:
-        """Reconstruct the (nominal-frame) forcing term f_d(s) = Psi(s) @ w.T. Shape (N, D)."""
+        """Reconstruct the nominal-frame forcing term f_d(s) = Psi(s) @ w.T."""
         return self.basis(s_phase) @ np.asarray(weights, dtype=float).T
 
     @staticmethod
     def spatial_scaling(y0: np.ndarray, g: np.ndarray,
                         y0_d: np.ndarray, g_d: np.ndarray) -> Tuple[float, np.ndarray]:
-        """Relative magnitude scalar gamma and rotation R for goal generalisation (Eq. 5/6)."""
+        """Relative magnitude scalar gamma and rotation R for goal generalisation."""
         dir_d = np.asarray(g_d, dtype=float) - np.asarray(y0_d, dtype=float)
         dir_n = np.asarray(g, dtype=float) - np.asarray(y0, dtype=float)
         norm_d = np.linalg.norm(dir_d)
@@ -217,7 +231,7 @@ class ProDMP:
                 y0_d: Optional[np.ndarray] = None, g_d: Optional[np.ndarray] = None,
                 n_steps: Optional[int] = None, settle: float = 1.0
                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Integrate the transformation system forward (paper Eq. 4/9)."""
+        """Integrate the transformation system forward."""
         weights = np.asarray(weights, dtype=float)
         y0 = np.asarray(y0, dtype=float)
         g = np.asarray(g, dtype=float)
@@ -232,7 +246,6 @@ class ProDMP:
 
         K_gain = self.cfg.alpha_z * self.cfg.beta_z
         D_gain = self.cfg.alpha_z
-
         y = y0.copy()
         ydot = np.zeros(3)
         pos = np.zeros((n_steps, 3))
