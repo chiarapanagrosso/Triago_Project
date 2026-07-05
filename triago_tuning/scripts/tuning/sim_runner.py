@@ -262,7 +262,8 @@ class SimRunner:
                 try:
                     ev = self._popen(eval_cmd, log, env)
                     log.write(f"[sim_runner] evaluator pid={ev.pid}\n"); log.flush()
-                    ev_rc = self._wait(ev, eval_timeout)
+                    ev_rc = self._wait_for_completion(
+                        ev, run_json, eval_timeout, log)
                     if ev_rc is None:
                         status = "eval_timeout"
                         log.write(f"[sim_runner] evaluator exceeded {eval_timeout:.0f}s "
@@ -337,6 +338,40 @@ class SimRunner:
             return p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             return None
+
+    def _wait_for_completion(self, p: subprocess.Popen, run_json: str,
+                             timeout: float, log) -> Optional[int]:
+        """Poll for evaluator completion by checking both process exit and
+        output JSON file existence. Once the JSON file appears (evaluator has
+        written its results), give a short grace period for a clean exit, then
+        terminate the process if it is still running. This avoids blocking for
+        the full timeout when the evaluator has already finished its work."""
+        deadline = time.time() + timeout
+        poll_interval = 1.0  # seconds between checks
+        while time.time() < deadline:
+            rc = p.poll()
+            if rc is not None:
+                return rc
+            if os.path.exists(run_json):
+                # Output file exists: evaluator wrote results. Give it a short
+                # grace period to exit cleanly on its own.
+                log.write(f"[sim_runner] output JSON detected, waiting up to 3s "
+                         f"for evaluator to exit cleanly\n")
+                log.flush()
+                try:
+                    return p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    # Evaluator did not exit within grace period; terminate it.
+                    log.write("[sim_runner] evaluator did not exit within grace "
+                             "period -> terminating\n")
+                    log.flush()
+                    self._terminate_process_group(p, log, "evaluator (post-json)")
+                    # Return 0 since the evaluation completed successfully
+                    # (output was written).
+                    return 0
+            time.sleep(poll_interval)
+        # Full timeout expired without process exit or output file
+        return None
 
     @staticmethod
     def _group_alive(pgid: int) -> bool:

@@ -257,6 +257,7 @@ class Evaluator(Node):
             run["error"] = str(e)
             self._write(run)
         rclpy.shutdown()
+        sys.exit(0)
 
     def _phase_arrays(self, ph):
         b = self.buf[ph]
