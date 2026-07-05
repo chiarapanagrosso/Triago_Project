@@ -531,6 +531,11 @@ class GraspModuleManager:
         self._manifold_tick_counter += 1
         if self._manifold_tick_counter % self.manifold_update_every_n_ticks == 0:
             self._update_continuous_tracking()
+            # Publish pose updates for attached objects so the CBF tracks
+            # their position as they move with the arm. This ensures the
+            # object↔other-arm and object↔other-obstacle constraints remain
+            # geometrically correct while the arm is moving.
+            self._update_attached_object_poses()
         for arm in ('left', 'right'):
             state = self.state[arm]
             if state in (self.IDLE, self.HOLD, self.ATTACH, self.DETACH, self.ERROR):
@@ -919,7 +924,33 @@ class GraspModuleManager:
 
         return (shape_type, dims)
 
-    def _publish_grasp_state(self, arm: str, object_id: str, phase: int) -> None:
+    def _update_attached_object_poses(self) -> None:
+        """Publish pose updates for objects currently attached to an arm.
+
+        While an object is ATTACHED, the CBF needs its pose updated every cycle
+        so that the collision geometry (object vs other arm, object vs other
+        obstacles) stays correct as the grasping arm moves. The object moves
+        rigidly with the EE, so we approximate its current position as the EE
+        position of the holding arm.
+        """
+        for arm in ('left', 'right'):
+            candidate = self.attached[arm]
+            if candidate is None:
+                continue
+            # The object is rigidly attached to this arm's EE. Use the arm's
+            # current real position as the object's world position.
+            ee_position = getattr(self.manager, f'p_real_{arm}')
+            ee_orientation = getattr(self.manager, f'q_real_{arm}')
+            if ee_position is None or ee_orientation is None:
+                continue
+            # Publish an ATTACHED update with the current EE pose so the CBF
+            # moves the object geometry to the correct position.
+            self._publish_grasp_state(
+                arm, candidate.object_id, GraspStateUpdate.ATTACHED,
+                override_position=ee_position, override_orientation=ee_orientation)
+
+    def _publish_grasp_state(self, arm: str, object_id: str, phase: int,
+                             override_position=None, override_orientation=None) -> None:
         """Publish a GraspStateUpdate message to notify the CBF of a phase change.
 
         The CBF uses this to dynamically relax/restore collision pairs between
@@ -936,27 +967,37 @@ class GraspModuleManager:
         msg.shape_type = shape_type
         msg.shape_dimensions = dims
 
-        # Get object pose in base_footprint frame
-        object_config = self.registry.get(object_id, {})
-        model_name = str(object_config.get('gazebo_model', object_id)) if isinstance(object_config, dict) else object_id
-        state = self.model_states.get(model_name)
-        if state is not None:
-            pose = self._world_to_base_pose(*state)
-            if pose is not None:
-                position, orientation = pose
-                msg.object_position = [float(position[0]), float(position[1]), float(position[2])]
-                msg.object_orientation = [float(orientation[0]), float(orientation[1]),
-                                          float(orientation[2]), float(orientation[3])]
+        # Get object pose in base_footprint frame.
+        # If override_position/orientation is provided (e.g., for attached objects
+        # tracking the EE), use that directly instead of looking up model_states.
+        if override_position is not None and override_orientation is not None:
+            msg.object_position = [float(override_position[0]), float(override_position[1]),
+                                   float(override_position[2])]
+            msg.object_orientation = [float(override_orientation[0]), float(override_orientation[1]),
+                                      float(override_orientation[2]), float(override_orientation[3])]
+        else:
+            object_config = self.registry.get(object_id, {})
+            model_name = str(object_config.get('gazebo_model', object_id)) if isinstance(object_config, dict) else object_id
+            state = self.model_states.get(model_name)
+            if state is not None:
+                pose = self._world_to_base_pose(*state)
+                if pose is not None:
+                    position, orientation = pose
+                    msg.object_position = [float(position[0]), float(position[1]), float(position[2])]
+                    msg.object_orientation = [float(orientation[0]), float(orientation[1]),
+                                              float(orientation[2]), float(orientation[3])]
+                else:
+                    msg.object_position = [0.0, 0.0, 0.0]
+                    msg.object_orientation = [0.0, 0.0, 0.0, 1.0]
             else:
                 msg.object_position = [0.0, 0.0, 0.0]
                 msg.object_orientation = [0.0, 0.0, 0.0, 1.0]
-        else:
-            msg.object_position = [0.0, 0.0, 0.0]
-            msg.object_orientation = [0.0, 0.0, 0.0, 1.0]
 
         self.grasp_state_pub.publish(msg)
-        self.manager.get_logger().info(
-            f'[GraspState] Published: arm={arm}, object={object_id}, phase={phase}')
+        # Only log phase transitions, not periodic pose updates.
+        if override_position is None:
+            self.manager.get_logger().info(
+                f'[GraspState] Published: arm={arm}, object={object_id}, phase={phase}')
 
     def _publish_scene_visualization(self) -> None:
         """Publish configured Gazebo scene geometry and live candidate grasp frames."""

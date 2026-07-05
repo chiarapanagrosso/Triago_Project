@@ -1,10 +1,15 @@
 # ROS 2 parameters for gazebo_groundtruth_obstacles.py in the handover world.
 #
-# This is a TOGGLEABLE simulation stand-in for real perception: it publishes
-# the known Gazebo ground-truth static obstacles (picking table + placement
-# platform) on the same /perception/bounding_boxes topic that
-# tabletop_perception_node will eventually cover. Set enabled:=false to turn
-# it off once real perception (or another source) reports these obstacles.
+# Publishes ALL known obstacles (static tables + graspable objects) on
+# /perception/bounding_boxes so the CBF treats them as collision obstacles.
+#
+# Graspable objects (graspable: true) are automatically SUPPRESSED from
+# publication when the grasp module reports APPROACHING or ATTACHED for them.
+# The grasp module's GraspStateUpdate then takes over collision management
+# for that specific object in the CBF. When RELEASED, this node resumes
+# publishing it as an obstacle.
+#
+# Set enabled:=false to turn off entirely once real perception covers these.
 /**:
   ros__parameters:
     enabled: true
@@ -12,17 +17,52 @@
     model_states_topic: /model_states
     reference_frame: base_footprint
     bounding_boxes_topic: /perception/bounding_boxes
+    grasp_state_topic: /grasp_module/grasp_state
     publish_rate_hz: 5.0
     model_to_base_translation: [0.0, 0.0, 0.0]
     model_to_base_rpy: [0.0, 0.0, 0.0]
-    # Dimensions are FULL box side lengths [m], matching the SDF <box><size>
-    # (NOT half-extents), consistent with handover.world.
     obstacles_yaml: |
+      # --- STATIC OBSTACLES (tables, platforms) ---
       - gazebo_model: picking_table
         ns: table_bbox
         id: 0
+        shape: box
         dimensions: [0.6, 0.5, 0.7]
+        graspable: false
       - gazebo_model: placement_platform
         ns: table_bbox
         id: 1
+        shape: box
         dimensions: [0.30, 0.30, 0.60]
+        graspable: false
+      # --- GRASPABLE OBJECTS (suppressed during grasp) ---
+      - gazebo_model: red_cylinder
+        ns: obstacle_bbox
+        id: 10
+        shape: cylinder
+        dimensions: [0.04, 0.12]
+        graspable: true
+      - gazebo_model: blue_cylinder
+        ns: obstacle_bbox
+        id: 11
+        shape: cylinder
+        dimensions: [0.04, 0.12]
+        graspable: true
+      - gazebo_model: green_box
+        ns: obstacle_bbox
+        id: 12
+        shape: box
+        dimensions: [0.04, 0.04, 0.08]
+        graspable: true
+      - gazebo_model: yellow_cylinder
+        ns: obstacle_bbox
+        id: 13
+        shape: cylinder
+        dimensions: [0.05, 0.10]
+        graspable: true
+      - gazebo_model: orange_box
+        ns: obstacle_bbox
+        id: 14
+        shape: box
+        dimensions: [0.05, 0.03, 0.06]
+        graspable: true
