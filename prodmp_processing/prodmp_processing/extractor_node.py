@@ -39,6 +39,8 @@ class OfflineExtractorNode(Node):
         self.declare_parameter('dt', default_params.get('dt', 0.1))
         self.declare_parameter('num_basis', default_params.get('num_basis', 200))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
+        self.declare_parameter('weight_reg', float(default_params.get('weight_reg', 1e-2)))
+        self.declare_parameter('lwr_reg', float(default_params.get('lwr_reg', default_params.get('weight_reg', 1e-2))))
         self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.1)))
         self.declare_parameter('cov_floor', float(default_params.get('cov_floor', 1e-8)))
         # sample = shape variability around empirical aligned-demo weight mean.
@@ -58,6 +60,8 @@ class OfflineExtractorNode(Node):
         self.dt_val = self.get_parameter('dt').get_parameter_value().double_value
         self.NUM_BASIS = self.get_parameter('num_basis').get_parameter_value().integer_value
         self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
+        self.weight_reg = self.get_parameter('weight_reg').get_parameter_value().double_value
+        self.lwr_reg = self.get_parameter('lwr_reg').get_parameter_value().double_value
         self.cov_shrinkage = self.get_parameter('cov_shrinkage').get_parameter_value().double_value
         self.cov_floor = self.get_parameter('cov_floor').get_parameter_value().double_value
         self.covariance_center = self.get_parameter('covariance_center').get_parameter_value().string_value
@@ -75,6 +79,8 @@ class OfflineExtractorNode(Node):
             alpha_s=self.alpha_s_val,
             dt=self.dt_val,
             solver=self.solver,
+            weight_reg=self.weight_reg,
+            lwr_reg=self.lwr_reg,
             cov_shrinkage=self.cov_shrinkage,
             cov_floor=self.cov_floor,
             covariance_center=self.covariance_center,
@@ -82,6 +88,7 @@ class OfflineExtractorNode(Node):
         self.get_logger().info(
             f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, "
             f"alpha_s={self.alpha_s_val}, solver={self.solver}, "
+            f"weight_reg={self.weight_reg:.3e}, lwr_reg={self.lwr_reg:.3e}, "
             f"covariance_center={self.covariance_center}")
 
     def execute_extraction_pipeline(self):
