@@ -76,6 +76,36 @@ def _maybe_start_haption_server(context, *args, **kwargs):
     ]
 
 
+def _create_target_manager_node(context, *args, **kwargs):
+    """Create the target_manager node with world_sdf_path resolved at runtime.
+
+    This OpaqueFunction defers the SDF path computation so that CLI overrides
+    of world_name (e.g. world_name:=handover) are respected by the grasp module.
+    """
+    runtime_world_name = context.perform_substitution(LaunchConfiguration('world_name'))
+
+    try:
+        qp_controller_share = get_package_share_directory('triago_qp_controller')
+        runtime_world_sdf_path = os.path.join(qp_controller_share, 'worlds', runtime_world_name + '.world')
+    except LookupError:
+        runtime_world_sdf_path = ''
+
+    strategy = context.perform_substitution(LaunchConfiguration('strategy'))
+    workspace = context.perform_substitution(LaunchConfiguration('workspace'))
+    close_mode = 'hold' if strategy in ('keyboard', 'joypad') else 'latched'
+
+    return [Node(
+        package='triago_teleop_arms', executable='target_manager', name='target_manager',
+        output='screen', emulate_tty=True,
+        # workspace.enabled overrides the config YAML so operators can turn on
+        # reference clamping from the CLI without editing YAML (default false).
+        parameters=[LaunchConfiguration('config'),
+                    {'strategy': strategy, 'grippers.real.close_mode': close_mode,
+                     'workspace.enabled': workspace == 'true',
+                     'grasp_module.world_sdf_path': runtime_world_sdf_path}],
+    )]
+
+
 
 
 
@@ -83,19 +113,13 @@ def generate_launch_description():
     share = get_package_share_directory('triago_teleop_arms')
     haption_interface_share = get_package_share_directory('haption_interface')
 
-    # Compute world SDF path for grasp module auto-discovery.
-    try:
-        qp_controller_share = get_package_share_directory('triago_qp_controller')
-        _resolved_world_name = _default_world_name()
-        _world_sdf_path = os.path.join(qp_controller_share, 'worlds', _resolved_world_name + '.world')
-    except LookupError:
-        _world_sdf_path = ''
+    # The world SDF path for grasp module auto-discovery is now computed at
+    # runtime inside an OpaqueFunction to respect the CLI world_name override.
 
     # Map of world_name -> grasp config file. When the user passes
     # world_name:=handover (matching the simulation.launch.py arg), the
     # appropriate config is selected automatically. An explicit `config` arg
     # still overrides this mapping.
-    config_default = os.path.join(share, 'config', 'grasp_sim.yaml')
     joy_default = os.path.join(share, 'config', 'joypad.yaml')
     strategy = LaunchConfiguration('strategy')
     feedback = LaunchConfiguration('feedback')
@@ -106,14 +130,6 @@ def generate_launch_description():
     workspace = LaunchConfiguration('workspace')
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
-    ])
-    # Derive the gripper close behaviour from the input device so it always
-    # matches it: keyboard/joypad stream 'close' while the button is held ->
-    # 'hold' (incremental closure while pressed); the Haption (and rviz) use a
-    # click/toggle button -> 'latched' (one press closes until contact).
-    # (Unused while grippers.real.enabled is false, i.e. in this sim profile.)
-    close_mode = PythonExpression([
-        "'hold' if '", strategy, "' in ['keyboard', 'joypad'] else 'latched'"
     ])
 
     return LaunchDescription([
@@ -158,21 +174,11 @@ def generate_launch_description():
                               description='If true, enable teleop workspace reference clamping '
                                           '(workspace.enabled) on target_manager.'),
         Node(
-            package='triago_teleop_arms', executable='target_manager', name='target_manager',
-            output='screen', emulate_tty=True,
-            # workspace.enabled overrides the config YAML so operators can turn on
-            # reference clamping from the CLI without editing YAML (default false).
-            parameters=[LaunchConfiguration('config'),
-                        {'strategy': strategy, 'grippers.real.close_mode': close_mode,
-                         'workspace.enabled': ParameterValue(
-                             PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool),
-                         'grasp_module.world_sdf_path': _world_sdf_path}],
-        ),
-        Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
             parameters=[LaunchConfiguration('joy_config')],
             condition=IfCondition(PythonExpression(["'", strategy, "' == 'joypad'"])),
         ),
+        OpaqueFunction(function=_create_target_manager_node),
         OpaqueFunction(function=_maybe_start_haption_server),
         Node(
             package='haption_force_manager', executable='haption_force_router',
