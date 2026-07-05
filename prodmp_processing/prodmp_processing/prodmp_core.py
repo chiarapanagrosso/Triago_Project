@@ -25,10 +25,10 @@ Key equations implemented (numbers refer to the paper):
         R rotates n_d ONTO n (nominal direction -> new direction).
   * Rodrigues rotation (Eq. 7):      R = -I for theta = pi, else I + sin(t) S + (1-cos t) S^2
 
-IMPORTANT CONSISTENCY RULES (previously violated and now centralised here):
-  1. The exact same basis (centres c_i, widths h_i, AND the phase multiplier s) is
-     used for encoding (training) and for evaluation (rollout). No stage may use a
-     different RBF definition.
+IMPORTANT CONSISTENCY RULES:
+  1. The exact same basis (centres c_i, widths h_i, normalisation, AND phase
+     multiplier s) is used for encoding, covariance fitting, rollout, and
+     uncertainty propagation. No stage may use a different RBF definition.
   2. The mean weights mu_w encode the NOMINAL forcing term f_d directly (no division
      by the nominal displacement). Spatial generalisation is applied ONLY at rollout
      time through the relative scalar gamma and the rotation R (paper convention).
@@ -47,32 +47,14 @@ import numpy as np
 
 
 def required_settle_time(alpha_s: float, tau: float, s_floor: float = 1e-4) -> float:
-    """Extra time (beyond tau) needed so the canonical phase decays below ``s_floor``.
-
-    s(t) = exp(-(alpha_s/tau) * t)  =>  s(tau + T) = exp(-alpha_s) * exp(-(alpha_s/tau) * T)
-    Solve for the smallest T >= 0 such that s(tau + T) <= s_floor:
-        T = tau/alpha_s * ln( exp(-alpha_s) / s_floor )   (clamped to >= 0)
-
-    At t = tau the phase is exp(-alpha_s), not exactly 0 (e.g. ~0.018 for alpha_s=4),
-    so the forcing term - and therefore the position/velocity covariance driven by
-    the uncertain forcing weights - has not fully vanished yet. Because the basis
-    includes the explicit phase multiplier (Psi(s) = psi(s)*s/sum(psi)), waiting
-    until s <= s_floor drives the forcing-term variance below (s_floor)^2 relative
-    to its value at t=tau, which is what actually guarantees a tight goal-side
-    pinch of the covariance tube (see ProDMP.basis / Eq. 8). This is the principled
-    replacement for a hand-picked, dataset-independent "settle_time" constant.
-    """
+    """Extra time (beyond tau) needed so the canonical phase decays below ``s_floor``."""
     if alpha_s <= 0.0 or s_floor <= 0.0 or s_floor >= np.exp(-alpha_s):
         return 0.0
     return max(0.0, (tau / alpha_s) * np.log(np.exp(-alpha_s) / s_floor))
 
 
 def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
-    """Minimal-angle rotation matrix that rotates unit vector ``n_d`` onto ``n``.
-
-    Implements the Rodrigues formula of paper Eq. (7). For the degenerate
-    anti-parallel case (theta = pi) the paper prescribes R = -I.
-    """
+    """Minimal-angle rotation matrix that rotates unit vector ``n_d`` onto ``n``."""
     n_d = np.asarray(n_d, dtype=float)
     n = np.asarray(n, dtype=float)
     dot = float(np.clip(np.dot(n_d, n), -1.0, 1.0))
@@ -81,7 +63,6 @@ def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
     if np.isclose(theta, 0.0):
         return np.eye(3)
     if np.isclose(theta, np.pi):
-        # Paper Eq. (7): R = -I for an exact 180 degree direction reversal.
         return -np.eye(3)
 
     k = np.cross(n_d, n)
@@ -101,47 +82,36 @@ def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
 class ProDMPConfig:
     """Dynamical and basis hyper-parameters shared by every stage."""
 
-    alpha_z: float = 25.0          # transformation-system gain (K = alpha_z*beta_z, D = alpha_z)
-    alpha_s: float = 5.0           # canonical-system decay rate
-    num_basis: int = 500           # number of RBF kernels per dimension
-    basis_width: float = 1.0       # overlap factor scaling the kernel widths
-    dt: float = 0.01               # nominal integration timestep
+    alpha_z: float = 25.0
+    alpha_s: float = 5.0
+    num_basis: int = 500
+    basis_width: float = 1.0
+    dt: float = 0.01
 
     @property
     def beta_z(self) -> float:
-        return self.alpha_z / 4.0  # critical damping
+        return self.alpha_z / 4.0
 
 
 class ProDMP:
-    """Paper-faithful ProDMP math: basis, encoding (LWR), and rollout.
-
-    A single instance fixes the RBF centres/widths so that encoding and rollout
-    are guaranteed to use the identical basis.
-    """
+    """Paper-faithful ProDMP math: basis, encoding, and rollout."""
 
     def __init__(self, config: Optional[ProDMPConfig] = None, **kwargs) -> None:
         if config is None:
             config = ProDMPConfig(**kwargs)
         self.cfg = config
 
-        # RBF centres in phase space (paper Eq. 5):
-        #   c_i = exp(-alpha_s * i / (N-1)),  i = 0, ..., N-1
         N = config.num_basis
         idx = np.arange(N, dtype=float)
-        self.centers = np.exp(-config.alpha_s * idx / max(N - 1, 1))  # c_i, shape (K,)
+        self.centers = np.exp(-config.alpha_s * idx / max(N - 1, 1))
 
-        # RBF widths (paper Eq. 5, spacing-based):
-        #   h_i = (c_{i+1} - c_i)^{-2},  h_N = h_{N-1}
-        # This produces widths that are naturally proportional to the local spacing
-        # of the centres, giving uniform coverage across the phase range.
-        diffs = np.diff(self.centers)                                  # (N-1,) negative values
+        diffs = np.diff(self.centers)
         h = np.zeros(N)
-        h[:N-1] = 1.0 / (diffs ** 2 + 1e-20)                        # avoid div-by-zero
-        h[N-1] = h[N-2] if N > 1 else 1.0                           # h_N = h_{N-1}
-        self.widths = h                                               # h_i (inverse variance)
-        self.sigma = 1.0 / np.sqrt(h + 1e-20)                        # approx std-dev
+        h[:N-1] = 1.0 / (diffs ** 2 + 1e-20)
+        h[N-1] = h[N-2] if N > 1 else 1.0
+        self.widths = h
+        self.sigma = 1.0 / np.sqrt(h + 1e-20)
 
-    # ------------------------------------------------------------------ basis ---
     @property
     def num_basis(self) -> int:
         return self.cfg.num_basis
@@ -151,33 +121,21 @@ class ProDMP:
         return np.exp(-(self.cfg.alpha_s / tau) * np.asarray(t, dtype=float))
 
     def psi(self, s: np.ndarray) -> np.ndarray:
-        """Unnormalised Gaussian activations psi_i(s), shape (..., K).
-
-        psi_i(s) = exp(-h_i * (s - c_i)^2)  with h_i from the paper's Eq. 5.
-        """
-        s_col = np.atleast_1d(np.asarray(s, dtype=float))[:, None]    # (N, 1)
+        """Unnormalised Gaussian activations psi_i(s), shape (..., K)."""
+        s_col = np.atleast_1d(np.asarray(s, dtype=float))[:, None]
         return np.exp(-self.widths[None, :] * (s_col - self.centers[None, :]) ** 2)
 
     def basis(self, s: np.ndarray) -> np.ndarray:
-        """Phase-multiplied, normalised basis Psi(s), paper Eq. (8). Shape (N, K).
-
-        Psi_i(s) = psi_i(s) * s / sum_j psi_j(s)
-        """
+        """Phase-multiplied, normalised basis Psi(s), paper Eq. (8). Shape (N, K)."""
         s_arr = np.atleast_1d(np.asarray(s, dtype=float))
-        psi = self.psi(s_arr)                                         # (N, K)
+        psi = self.psi(s_arr)
         denom = np.sum(psi, axis=1, keepdims=True)
         denom = np.where(denom < 1e-12, 1e-12, denom)
         return (psi / denom) * s_arr[:, None]
 
-    # --------------------------------------------------------------- encoding ---
     def inverse_dynamics(self, y: np.ndarray, ydot: np.ndarray, yddot: np.ndarray,
                          tau: float, goal: Optional[np.ndarray] = None) -> np.ndarray:
-        """Isolate the forcing term from a demonstrated trajectory (rearranged Eq. 4).
-
-        f(t) = tau^2 y_ddot - K (g - y) + D tau y_dot,   with K = alpha_z beta_z, D = alpha_z.
-        No spatial (gamma, R) normalisation is applied here: this returns the forcing
-        term in the trajectory's own frame.
-        """
+        """Isolate the forcing term from a demonstrated trajectory (rearranged Eq. 4)."""
         g = y[-1, :] if goal is None else np.asarray(goal, dtype=float)
         K = self.cfg.alpha_z * self.cfg.beta_z
         D = self.cfg.alpha_z
@@ -186,18 +144,20 @@ class ProDMP:
     def fit_weights(self, f_target: np.ndarray, s_phase: np.ndarray,
                     solver: str = "lwr", reg: float = 1e-2,
                     lwr_floor: float = 1e-3) -> np.ndarray:
-        """Fit RBF weights so that basis(s) @ w.T reproduces ``f_target``.
+        """Fit weights so that ``basis(s) @ w.T`` reproduces ``f_target``.
 
         Args:
             f_target: forcing term, shape (N, D).
-            s_phase:  canonical phase per sample, shape (N,).
-            solver:   "lwr" (paper, per-kernel locally weighted regression) or
-                      "ridge" (regularised least squares on the full basis).
-            reg:      ridge L2 penalty (solver='ridge').
-            lwr_floor: relative Tikhonov floor added to each kernel's LWR
-                      denominator (solver='lwr'). Without it, goal-side kernels -
-                      whose support samples all have s -> 0, so sum psi_i s^2 -> 0 -
-                      get wildly large, noisy weights that inflate the covariance.
+            s_phase: canonical phase per sample, shape (N,).
+            solver:
+                "lwr"   -> diagonal / per-kernel regularised least-squares using
+                           the SAME normalised, phase-multiplied basis as rollout:
+                           w_i = sum_t Psi_i(s_t) f_t /
+                                 (sum_t Psi_i(s_t)^2 + eps).
+                "ridge" -> full-basis regularised least-squares on the same basis.
+            reg: ridge L2 penalty for solver='ridge'.
+            lwr_floor: relative denominator floor for solver='lwr'. The floor is
+                       scaled by max_i sum_t Psi_i(s_t)^2.
         Returns:
             weights of shape (D, K).
         """
@@ -206,31 +166,21 @@ class ProDMP:
         D = f_target.shape[1]
         K = self.cfg.num_basis
         weights = np.zeros((D, K))
+        Psi = self.basis(s_phase)
 
         if solver == "lwr":
-            # Classic Ijspeert/Schaal LWR with the phase `s` as the regressor:
-            #   w_i = sum_k psi_i(s_k) s_k f_k / (sum_k psi_i(s_k) s_k^2 + eps_i)
-            psi = self.psi(s_phase)                                   # (N, K)
-            s2 = s_phase ** 2
-            dens = psi.T @ s2                                         # (K,) per-kernel denom
-            eps = lwr_floor * (float(np.max(dens)) + 1e-12)          # relative floor
+            # Normalised-basis LWR/diagonal LS. This deliberately uses the exact
+            # same Phi/Psi columns used by rollout and covariance propagation.
+            dens = np.sum(Psi ** 2, axis=0)
+            eps = float(lwr_floor) * (float(np.max(dens)) + 1e-12)
             for i in range(K):
-                num = psi[:, i] * s_phase                             # (N,)
                 den = float(dens[i]) + eps
-                weights[:, i] = (num @ f_target) / den
+                weights[:, i] = (Psi[:, i] @ f_target) / den
         elif solver == "ridge":
-            Psi = self.basis(s_phase)                                 # (N, K)
-            # Scale the ridge penalty with the number of basis functions so the
-            # Gram matrix conditioning stays bounded as num_basis grows. Without
-            # this, the exponentially-spaced, normalised basis becomes near-singular
-            # for large K (adjacent kernels are nearly collinear after normalisation)
-            # and the fit produces ringing / huge weights. This is equivalent to
-            # choosing a prior precision proportional to K (more parameters -> more
-            # regularisation per parameter).
             scaled_reg = reg * max(1.0, K / 30.0)
             gram = Psi.T @ Psi + scaled_reg * np.eye(K)
-            pinv = np.linalg.solve(gram, Psi.T)                       # (K, N)
-            weights = (pinv @ f_target).T                             # (D, K)
+            pinv = np.linalg.solve(gram, Psi.T)
+            weights = (pinv @ f_target).T
         else:
             raise ValueError(f"Unknown solver '{solver}' (expected 'lwr' or 'ridge').")
 
@@ -249,15 +199,10 @@ class ProDMP:
         """Reconstruct the (nominal-frame) forcing term f_d(s) = Psi(s) @ w.T. Shape (N, D)."""
         return self.basis(s_phase) @ np.asarray(weights, dtype=float).T
 
-    # ---------------------------------------------------------------- rollout ---
     @staticmethod
     def spatial_scaling(y0: np.ndarray, g: np.ndarray,
                         y0_d: np.ndarray, g_d: np.ndarray) -> Tuple[float, np.ndarray]:
-        """Relative magnitude scalar gamma and rotation R for goal generalisation (Eq. 5/6).
-
-        gamma = ||g - y0|| / ||g_d - y0_d||  (RATIO, so the nominal case gives gamma = 1)
-        R rotates the nominal direction n_d ONTO the new direction n.
-        """
+        """Relative magnitude scalar gamma and rotation R for goal generalisation (Eq. 5/6)."""
         dir_d = np.asarray(g_d, dtype=float) - np.asarray(y0_d, dtype=float)
         dir_n = np.asarray(g, dtype=float) - np.asarray(y0, dtype=float)
         norm_d = np.linalg.norm(dir_d)
@@ -272,19 +217,7 @@ class ProDMP:
                 y0_d: Optional[np.ndarray] = None, g_d: Optional[np.ndarray] = None,
                 n_steps: Optional[int] = None, settle: float = 1.0
                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Integrate the transformation system forward (paper Eq. 4/9).
-
-        Args:
-            weights: nominal forcing weights mu_w, shape (D, K).
-            tau:     temporal scaling (use the trained duration to reproduce the nominal).
-            y0, g:   start and goal of the trajectory to generate.
-            y0_d, g_d: nominal start/goal the weights were trained on. If omitted, the
-                       requested (y0, g) are treated as nominal (gamma = 1, R = I).
-            n_steps: number of integration steps; defaults to (tau + settle)/dt + 1.
-            settle:  extra seconds integrated after tau so the attractor converges.
-        Returns:
-            (time, position[N,3], velocity[N,3]).
-        """
+        """Integrate the transformation system forward (paper Eq. 4/9)."""
         weights = np.asarray(weights, dtype=float)
         y0 = np.asarray(y0, dtype=float)
         g = np.asarray(g, dtype=float)
@@ -312,43 +245,23 @@ class ProDMP:
             t = k * dt
             time[k] = t
             s = float(np.exp(-(self.cfg.alpha_s / tau) * t))
-            f_d = (self.basis(np.array([s]))[0] @ weights.T)          # (3,) nominal forcing
-            f_real = gamma * (R @ f_d)                                # spatial generalisation
+            f_d = (self.basis(np.array([s]))[0] @ weights.T)
+            f_real = gamma * (R @ f_d)
             yddot = (K_gain * (g - y) - D_gain * tau * ydot + f_real) / (tau ** 2)
             ydot = ydot + yddot * dt
             y = y + ydot * dt
 
         return time, pos, vel
 
-
-    # ------------------------------------------------ linear-in-weights map ---
-    # The transformation system (Eq. 4) is a LINEAR time-varying ODE driven by a
-    # forcing term that is linear in the weights, so - for a fixed (y0, g, tau) in
-    # the nominal frame (gamma=1, R=I, where the Cartesian axes decouple) - the
-    # reproduced trajectory is an exact affine function of the weights:
-    #
-    #     y[:, d] = y_base[:, d] + P @ w[d]
-    #
-    # This gives a closed-form Gaussian position tube and exact ProMP-style
-    # via-point conditioning WITHOUT Monte-Carlo. (The MC path in
-    # validate_bimanual_prodmp.py remains valid for the fully generalised,
-    # rotation-coupled case; these methods are the fast/exact nominal-frame twin.)
-
     def position_basis(self, tau: float, n_steps: Optional[int] = None,
                        settle: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
-        """Return ``(time, P)`` with ``P`` of shape ``(n_steps, K)``.
-
-        ``P`` is the per-dimension linear response of the transformation system
-        (integrated with the SAME semi-implicit Euler scheme as :meth:`rollout`)
-        to a unit weight on each basis function, with ``y0 = g = 0`` so the
-        homogeneous part is zero and ``P`` isolates the forcing response.
-        """
+        """Return ``(time, P)`` with ``P`` of shape ``(n_steps, K)."""
         dt = self.cfg.dt
         if n_steps is None:
             n_steps = int((tau + settle) / dt) + 1
         t = np.arange(n_steps) * dt
         s = np.exp(-(self.cfg.alpha_s / tau) * t)
-        Psi = self.basis(s)                                        # (n_steps, K)
+        Psi = self.basis(s)
 
         K_gain = self.cfg.alpha_z * self.cfg.beta_z
         D_gain = self.cfg.alpha_z
@@ -358,7 +271,7 @@ class ProDMP:
         yd = np.zeros(Kb)
         for k in range(n_steps):
             P[k] = y
-            f = Psi[k]                                             # unit-weight forcing
+            f = Psi[k]
             ydd = (K_gain * (0.0 - y) - D_gain * tau * yd + f) / (tau ** 2)
             yd = yd + ydd * dt
             y = y + yd * dt
@@ -369,12 +282,7 @@ class ProDMP:
                                 n_steps: Optional[int] = None,
                                 settle: float = 0.0
                                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Closed-form Gaussian position tube in the nominal frame.
-
-        Returns ``(time, mu_t[N,3], sigma_t[N,3,3])`` where ``sigma_t`` is
-        diagonal (the axes decouple in the nominal frame). Equivalent to the
-        Monte-Carlo tube but exact and ~100x faster.
-        """
+        """Closed-form Gaussian position tube in the nominal frame."""
         mu_w = np.asarray(mu_w, dtype=float)
         sigma_w = np.asarray(sigma_w, dtype=float)
         dt = self.cfg.dt
@@ -397,12 +305,7 @@ class ProDMP:
                             tau: float, y0: np.ndarray, g: np.ndarray,
                             obs_sigma: float = 1e-3
                             ) -> Tuple[np.ndarray, np.ndarray]:
-        """Exact ProMP-style via-point conditioning of ``(mu_w, sigma_w)``.
-
-        Conditions the weight Gaussian so the mean trajectory passes through
-        ``y_star`` at time ``t_star`` (nominal frame). Returns the conditioned
-        ``(mu_w, sigma_w)``. Smaller ``obs_sigma`` => harder constraint.
-        """
+        """Exact ProMP-style via-point conditioning of ``(mu_w, sigma_w)``."""
         mu_w = np.array(mu_w, dtype=float)
         sigma_w = np.array(sigma_w, dtype=float)
         dt = self.cfg.dt
@@ -411,7 +314,7 @@ class ProDMP:
         _, y_base, _ = self.rollout(np.zeros_like(mu_w), tau, y0, g,
                                     y0_d=y0, g_d=g, n_steps=n_steps)
         idx = int(np.clip(round(t_star / dt), 0, len(t) - 1))
-        phi = P[idx]                                               # (K,)
+        phi = P[idx]
         var_obs = obs_sigma ** 2
 
         mu_new = mu_w.copy()
