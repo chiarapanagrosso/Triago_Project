@@ -3,11 +3,12 @@
 # Publishes ALL known obstacles (static tables + graspable objects) on
 # /perception/bounding_boxes so the CBF treats them as collision obstacles.
 #
+# The CBF registers each obstacle using marker.ns as the obstacle name.
+# The grasp module uses the same gazebo_model name as object_id.
+# -> Both systems use the same name -> direct match, no bridging.
+#
 # Graspable objects (graspable: true) are automatically SUPPRESSED from
 # publication when the grasp module reports APPROACHING or ATTACHED for them.
-# The grasp module's GraspStateUpdate then takes over collision management
-# for that specific object in the CBF. When RELEASED, this node resumes
-# publishing it as an obstacle.
 #
 # Set enabled:=false to turn off entirely once real perception covers these.
 /**:
@@ -21,50 +22,41 @@
     publish_rate_hz: 5.0
     model_to_base_translation: [0.0, 0.0, 0.0]
     model_to_base_rpy: [0.0, 0.0, 0.0]
+    # ns MUST equal the gazebo_model name so the CBF and grasp module
+    # refer to the same obstacle by the same identifier.
     obstacles_yaml: |
-      # --- STATIC OBSTACLES (tables, platforms) ---
       - gazebo_model: picking_table
-        ns: table_bbox
-        id: 0
+        ns: picking_table
         shape: box
         dimensions: [0.6, 0.5, 0.5]
         graspable: false
       - gazebo_model: placement_platform
-        ns: table_bbox
-        id: 1
+        ns: placement_platform
         shape: box
         dimensions: [0.30, 0.30, 0.60]
         graspable: false
-      # --- GRASPABLE OBJECTS (suppressed during grasp) ---
-      # ns MUST match the object_id used in grasp_module's GraspStateUpdate
-      # so the CBF can correlate them. The CBF names obstacles as "{ns}_{id}".
       - gazebo_model: red_cylinder
         ns: red_cylinder
-        id: 0
         shape: cylinder
         dimensions: [0.04, 0.12]
         graspable: true
       - gazebo_model: blue_cylinder
         ns: blue_cylinder
-        id: 0
         shape: cylinder
         dimensions: [0.04, 0.12]
         graspable: true
       - gazebo_model: green_box
         ns: green_box
-        id: 0
         shape: box
         dimensions: [0.04, 0.04, 0.08]
         graspable: true
       - gazebo_model: yellow_cylinder
         ns: yellow_cylinder
-        id: 0
         shape: cylinder
         dimensions: [0.05, 0.10]
         graspable: true
       - gazebo_model: orange_box
         ns: orange_box
-        id: 0
         shape: box
         dimensions: [0.05, 0.03, 0.06]
         graspable: true

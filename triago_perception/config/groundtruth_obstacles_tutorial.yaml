@@ -3,8 +3,9 @@
 # Publishes ALL known obstacles (work table + graspable cylinders) on
 # /perception/bounding_boxes so the CBF treats them as collision obstacles.
 #
-# Graspable objects (graspable: true) are automatically SUPPRESSED from
-# publication when the grasp module reports APPROACHING or ATTACHED for them.
+# The CBF registers each obstacle using marker.ns as the obstacle name.
+# The grasp module uses the same gazebo_model name as object_id.
+# -> Both systems use the same name -> direct match, no bridging.
 #
 # Set enabled:=false to turn off entirely once real perception covers these.
 /**:
@@ -19,23 +20,18 @@
     model_to_base_translation: [0.0, 0.0, 0.0]
     model_to_base_rpy: [0.0, 0.0, 0.0]
     obstacles_yaml: |
-      # --- STATIC OBSTACLES ---
       - gazebo_model: work_table
-        ns: table_bbox
-        id: 0
+        ns: work_table
         shape: box
         dimensions: [0.6, 0.5, 0.7]
         graspable: false
-      # --- GRASPABLE OBJECTS ---
       - gazebo_model: red_cylinder
         ns: red_cylinder
-        id: 0
         shape: cylinder
         dimensions: [0.04, 0.15]
         graspable: true
       - gazebo_model: blue_cylinder
         ns: blue_cylinder
-        id: 0
         shape: cylinder
         dimensions: [0.04, 0.15]
         graspable: true
