@@ -6,9 +6,17 @@ The CBF's obstacle interface is `/perception/bounding_boxes`
 `tabletop_perception_node` from a point cloud. That perception pipeline is
 still being developed, so this node injects the SAME message type but built
 from Gazebo ground truth (`/model_states`) instead of sensing: it looks up
-the configured static obstacles (e.g., tables, platforms) by their Gazebo
-model name, converts their pose into the QP/CBF reference frame, and
-publishes them as CUBE markers.
+the configured obstacles (tables, platforms, AND graspable objects) by their
+Gazebo model name, converts their pose into the QP/CBF reference frame, and
+publishes them as CUBE/CYLINDER markers.
+
+Grasp coordination:
+    This node subscribes to `/grasp_module/grasp_state` (GraspStateUpdate).
+    When an object transitions to APPROACHING or ATTACHED, this node STOPS
+    publishing it as an obstacle. The grasp module's GraspStateUpdate messages
+    then take over collision management for that specific object in the CBF
+    (relaxing gripper pairs during approach, removing arm pairs when attached).
+    When the object is RELEASED, this node resumes publishing it.
 
 This is a temporary, TOGGLEABLE crutch:
     - Set `enabled:=false` to turn this node off entirely once the real
@@ -21,6 +29,7 @@ Marker convention consumed by CBFConstructor::obstacleCallback
     - obstacle name = f"{marker.ns}_{marker.id}"
     - obstacle shape = Box with FULL side lengths (marker.scale.x/y/z),
       matching the CUBE marker convention (NOT half-extents).
+    - For CYLINDER: marker.scale.x = marker.scale.y = diameter, marker.scale.z = length
     - obstacle pose = marker.pose, expressed in marker.header.frame_id,
       which must match the CBF/QP reference frame (base_footprint).
 """
@@ -34,6 +43,7 @@ import yaml
 from gazebo_msgs.msg import ModelStates
 from rclpy.node import Node
 from scipy.spatial.transform import Rotation
+from triago_cbf_msgs.msg import GraspStateUpdate
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -48,18 +58,24 @@ class GazeboGroundTruthObstacles(Node):
         self.declare_parameter('model_states_topic', '/model_states')
         self.declare_parameter('reference_frame', 'base_footprint')
         self.declare_parameter('bounding_boxes_topic', '/perception/bounding_boxes')
+        self.declare_parameter('grasp_state_topic', '/grasp_module/grasp_state')
         self.declare_parameter('publish_rate_hz', 5.0)
         # Fixed transform from the Gazebo model origin of `robot_model` to
         # the QP/CBF reference frame, mirroring grasp_module's convention
         # (triago_teleop_arms/grasp_module_manager.py::_world_to_base_pose).
         self.declare_parameter('model_to_base_translation', [0.0, 0.0, 0.0])
         self.declare_parameter('model_to_base_rpy', [0.0, 0.0, 0.0])
-        # YAML list of static obstacles for the current world. Each entry:
+        # YAML list of obstacles for the current world. Each entry:
         #   gazebo_model: <string>   Gazebo model name to look up in /model_states
-        #   ns: <string>             Marker namespace (defaults to 'table_bbox')
+        #   ns: <string>             Marker namespace (defaults to 'obstacle_bbox')
         #   id: <int>                Marker id (defaults to list index)
-        #   dimensions: [sx, sy, sz] FULL box side lengths [m] (matches the SDF
-        #                            <box><size>, NOT half-extents)
+        #   shape: <string>          "box" or "cylinder" (defaults to "box")
+        #   dimensions: [...]        For box: [sx, sy, sz] FULL side lengths [m]
+        #                            For cylinder: [diameter, length]
+        #   graspable: <bool>        If true, this obstacle will be suppressed
+        #                            from publication when the grasp module
+        #                            reports APPROACHING or ATTACHED for it.
+        #                            (defaults to false)
         self.declare_parameter('obstacles_yaml', '')
 
         self.enabled = bool(self.get_parameter('enabled').value)
@@ -72,6 +88,12 @@ class GazeboGroundTruthObstacles(Node):
 
         self.obstacles = self._load_obstacles(str(self.get_parameter('obstacles_yaml').value))
         self.model_states: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+        # Track which graspable objects are currently being handled by the
+        # grasp module (APPROACHING or ATTACHED). These are EXCLUDED from
+        # publication — the grasp module's GraspStateUpdate takes over their
+        # collision management in the CBF directly.
+        self.suppressed_objects: set[str] = set()
 
         if not self.enabled:
             self.get_logger().info(
@@ -88,18 +110,23 @@ class GazeboGroundTruthObstacles(Node):
         model_states_topic = str(self.get_parameter('model_states_topic').value)
         self.create_subscription(ModelStates, model_states_topic, self._model_states_cb, 10)
 
+        # Subscribe to grasp state to suppress objects being grasped.
+        grasp_state_topic = str(self.get_parameter('grasp_state_topic').value)
+        self.create_subscription(GraspStateUpdate, grasp_state_topic, self._grasp_state_cb, 10)
+
         bbox_topic = str(self.get_parameter('bounding_boxes_topic').value)
         self.bbox_pub = self.create_publisher(MarkerArray, bbox_topic, 10)
 
         rate_hz = max(0.1, float(self.get_parameter('publish_rate_hz').value))
         self.timer = self.create_timer(1.0 / rate_hz, self._publish_obstacles)
 
+        n_graspable = sum(1 for o in self.obstacles if o.get('graspable', False))
+        n_static = len(self.obstacles) - n_graspable
         self.get_logger().info(
             f'gazebo_groundtruth_obstacles: ENABLED. Publishing '
-            f'{len(self.obstacles)} ground-truth obstacle(s) from Gazebo on '
-            f'"{bbox_topic}" at {rate_hz:.1f} Hz. This is a simulation-only '
-            f'stand-in for real perception; disable with enabled:=false '
-            f'once tabletop_perception_node covers these obstacles.')
+            f'{n_static} static + {n_graspable} graspable obstacle(s) from '
+            f'Gazebo on "{bbox_topic}" at {rate_hz:.1f} Hz. Graspable objects '
+            f'will be suppressed when grasp module reports APPROACHING/ATTACHED.')
 
     @staticmethod
     def _load_obstacles(raw_yaml: str) -> list[dict[str, Any]]:
@@ -121,6 +148,23 @@ class GazeboGroundTruthObstacles(Node):
                 [pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w],
                 dtype=float)
             self.model_states[name] = (position, orientation)
+
+    def _grasp_state_cb(self, msg: GraspStateUpdate) -> None:
+        """Track which objects the grasp module is handling."""
+        object_id = msg.object_id
+        if not object_id:
+            return
+
+        if msg.grasp_phase in (GraspStateUpdate.APPROACHING, GraspStateUpdate.ATTACHED):
+            if object_id not in self.suppressed_objects:
+                self.suppressed_objects.add(object_id)
+                self.get_logger().info(
+                    f'Suppressing obstacle "{object_id}" (grasp module handling it).')
+        elif msg.grasp_phase in (GraspStateUpdate.RELEASED, GraspStateUpdate.IDLE):
+            if object_id in self.suppressed_objects:
+                self.suppressed_objects.discard(object_id)
+                self.get_logger().info(
+                    f'Resuming obstacle "{object_id}" (grasp module released it).')
 
     def _world_to_base_pose(self, world_position, world_orientation):
         """Convert a Gazebo world pose into the QP/CBF reference frame."""
@@ -149,6 +193,21 @@ class GazeboGroundTruthObstacles(Node):
             model_name = str(obstacle.get('gazebo_model', ''))
             if not model_name:
                 continue
+
+            # Skip objects currently being handled by the grasp module.
+            # Match by gazebo_model name (same identifier used in grasp registry).
+            is_graspable = bool(obstacle.get('graspable', False))
+            if is_graspable and model_name in self.suppressed_objects:
+                # Publish DELETE marker so CBF removes the obstacle geometry.
+                del_marker = Marker()
+                del_marker.header.frame_id = self.reference_frame
+                del_marker.header.stamp = stamp
+                del_marker.ns = str(obstacle.get('ns', 'obstacle_bbox'))
+                del_marker.id = int(obstacle.get('id', index))
+                del_marker.action = Marker.DELETE
+                markers.markers.append(del_marker)
+                continue
+
             state = self.model_states.get(model_name)
             if state is None:
                 continue  # Model not spawned in this world (or not yet seen).
@@ -157,20 +216,19 @@ class GazeboGroundTruthObstacles(Node):
                 continue  # Robot not yet reported in /model_states.
             position, orientation = pose
 
+            shape = str(obstacle.get('shape', 'box')).lower()
             dimensions = obstacle.get('dimensions', None)
-            if not dimensions or len(dimensions) != 3:
+            if not dimensions:
                 self.get_logger().warn(
                     f"gazebo_groundtruth_obstacles: obstacle '{model_name}' is "
-                    "missing a valid 3-element 'dimensions' entry; skipping.",
-                    once=True)
+                    "missing 'dimensions' entry; skipping.", once=True)
                 continue
 
             marker = Marker()
             marker.header.frame_id = self.reference_frame
             marker.header.stamp = stamp
-            marker.ns = str(obstacle.get('ns', 'table_bbox'))
+            marker.ns = str(obstacle.get('ns', 'obstacle_bbox'))
             marker.id = int(obstacle.get('id', index))
-            marker.type = Marker.CUBE
             marker.action = Marker.ADD
             marker.pose.position.x = float(position[0])
             marker.pose.position.y = float(position[1])
@@ -179,9 +237,26 @@ class GazeboGroundTruthObstacles(Node):
             marker.pose.orientation.y = float(orientation[1])
             marker.pose.orientation.z = float(orientation[2])
             marker.pose.orientation.w = float(orientation[3])
-            # Full side lengths, matching the CBF's Box(sx, sy, sz) convention.
-            marker.scale.x, marker.scale.y, marker.scale.z = (float(d) for d in dimensions)
             marker.color.r, marker.color.g, marker.color.b, marker.color.a = 0.6, 0.3, 0.0, 0.35
+
+            if shape == 'cylinder':
+                marker.type = Marker.CYLINDER
+                # dimensions: [diameter, length]
+                if len(dimensions) >= 2:
+                    marker.scale.x = float(dimensions[0])  # diameter
+                    marker.scale.y = float(dimensions[0])  # diameter
+                    marker.scale.z = float(dimensions[1])  # length
+                else:
+                    continue
+            else:
+                # Default: box. dimensions: [sx, sy, sz] full side lengths
+                marker.type = Marker.CUBE
+                if len(dimensions) >= 3:
+                    marker.scale.x = float(dimensions[0])
+                    marker.scale.y = float(dimensions[1])
+                    marker.scale.z = float(dimensions[2])
+                else:
+                    continue
 
             markers.markers.append(marker)
 
