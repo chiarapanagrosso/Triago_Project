@@ -441,6 +441,250 @@ def _set_phase_axis(ax) -> None:
     ax.set_xlabel("aligned canonical phase s")
 
 
+def _aligned_view(model: ArmModel):
+    if model.aligned_trajectories is None or model.s_phase_aligned is None:
+        return None
+    n = min(len(model.s_phase_aligned), len(model.barycenter), len(model.time), model.aligned_trajectories.shape[1])
+    return model.s_phase_aligned[:n], model.aligned_trajectories[:, :n, :], model.barycenter[:n], model.mu_t[:n]
+
+
+def _calibration_metrics(model: ArmModel, sigma_t: np.ndarray, eps: float = 1e-9) -> dict | None:
+    view = _aligned_view(model)
+    if view is None:
+        return None
+    s, demos, bary, mu = view
+    n = len(s)
+    # Empirical spread around DBA, not around the sample mean. This directly checks
+    # whether demonstrations are spread around the nominal DBA trajectory.
+    demo_std = np.sqrt(np.sum((demos - bary[None, :, :]) ** 2, axis=0) / max(demos.shape[0] - 1, 1))
+    prodmp_std = np.sqrt(np.maximum(np.diagonal(sigma_t[:n], axis1=1, axis2=2), 0.0))
+    ratio = prodmp_std / (demo_std + eps)
+    inside = np.abs(demos - mu[None, :, :]) <= (2.0 * prodmp_std[None, :, :] + eps)
+    coverage_dim = np.mean(inside.reshape(-1, 3), axis=0)
+    coverage_all_axes = float(np.mean(np.all(inside, axis=2)))
+    log_ratio_rmse = np.sqrt(np.mean(np.log((prodmp_std + eps) / (demo_std + eps)) ** 2, axis=0))
+    return {
+        "s": s,
+        "demos": demos,
+        "barycenter": bary,
+        "mu": mu,
+        "demo_std": demo_std,
+        "prodmp_std": prodmp_std,
+        "ratio": ratio,
+        "coverage_dim": coverage_dim,
+        "coverage_all_axes": coverage_all_axes,
+        "log_ratio_rmse": log_ratio_rmse,
+    }
+
+
+def _write_coverage_summary(model: ArmModel, out_dir: str) -> List[str]:
+    labels = ["X", "Y", "Z"]
+    lines = [
+        f"Coverage and covariance calibration summary - {model.arm}",
+        "",
+        "Coverage is the fraction of DTW-aligned demo points inside the ProDMP mean ±2σ tube.",
+        "std ratio = ProDMP propagated std / empirical demo std around DBA.",
+        "Values near 1.0 mean the propagated weight distribution matches observed demo spread.",
+        "",
+    ]
+    for mode_name, sigma_t in (("sample", model.sigma_t_sample), ("dba", model.sigma_t_dba)):
+        metrics = _calibration_metrics(model, sigma_t)
+        if metrics is None:
+            continue
+        lines.append(f"[{mode_name} covariance]")
+        for d, label in enumerate(labels):
+            ratio = metrics["ratio"][:, d]
+            finite = ratio[np.isfinite(ratio)]
+            lines.append(
+                f"  {label}: coverage={100.0 * metrics['coverage_dim'][d]:6.2f}% | "
+                f"median std ratio={np.median(finite):7.3f} | "
+                f"p90 std ratio={np.percentile(finite, 90):7.3f} | "
+                f"log-ratio RMSE={metrics['log_ratio_rmse'][d]:7.3f}"
+            )
+        lines.append(f"  all XYZ inside simultaneously: {100.0 * metrics['coverage_all_axes']:6.2f}%")
+        lines.append("")
+    path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_coverage_summary.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+    return [path]
+
+
+def _plot_std_ratio_calibration(plt, model: ArmModel, out_dir: str) -> List[str]:
+    labels = ["X", "Y", "Z"]
+    modes = (("sample", model.sigma_t_sample), ("dba", model.sigma_t_dba))
+    saved = []
+    for mode_name, sigma_t in modes:
+        metrics = _calibration_metrics(model, sigma_t)
+        if metrics is None:
+            continue
+        s = metrics["s"]
+        fig, axs = plt.subplots(3, 2, figsize=(15, 10), sharex=True)
+        fig.suptitle(f"Covariance calibration against aligned demos - {model.arm} - {mode_name}")
+        for d, label in enumerate(labels):
+            axs[d, 0].plot(s, metrics["demo_std"][:, d] * 1000.0, color="black", lw=2, label="empirical demo std around DBA")
+            axs[d, 0].plot(s, metrics["prodmp_std"][:, d] * 1000.0, color="red", lw=2, label="propagated ProDMP std")
+            axs[d, 0].set_ylabel(f"{label} std [mm]")
+            axs[d, 0].grid(True, alpha=0.3)
+            _set_phase_axis(axs[d, 0])
+            if d == 0:
+                axs[d, 0].legend(fontsize=8)
+
+            ratio = np.clip(metrics["ratio"][:, d], 0.0, 10.0)
+            axs[d, 1].plot(s, ratio, color="purple", lw=2)
+            axs[d, 1].axhline(1.0, color="black", ls="--", lw=1, label="ideal ratio = 1" if d == 0 else "")
+            axs[d, 1].axhspan(0.5, 2.0, color="gray", alpha=0.15, label="0.5-2 acceptable band" if d == 0 else "")
+            axs[d, 1].set_ylabel(f"{label} std ratio")
+            axs[d, 1].grid(True, alpha=0.3)
+            _set_phase_axis(axs[d, 1])
+            if d == 0:
+                axs[d, 1].legend(fontsize=8)
+        fig.tight_layout(rect=(0, 0, 1, 0.94))
+        saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_std_ratio_calibration_{mode_name}")))
+    return saved
+
+
+def _plot_coverage_summary(plt, model: ArmModel, out_dir: str) -> List[str]:
+    labels = ["X", "Y", "Z", "XYZ"]
+    rows = []
+    for mode_name, sigma_t in (("sample", model.sigma_t_sample), ("dba", model.sigma_t_dba)):
+        metrics = _calibration_metrics(model, sigma_t)
+        if metrics is None:
+            continue
+        vals = list(100.0 * metrics["coverage_dim"]) + [100.0 * metrics["coverage_all_axes"]]
+        rows.append((mode_name, vals))
+    if not rows:
+        return []
+    x = np.arange(len(labels))
+    width = 0.35
+    fig, ax = plt.subplots(figsize=(9, 5))
+    for i, (mode_name, vals) in enumerate(rows):
+        ax.bar(x + (i - 0.5) * width, vals, width=width, label=mode_name)
+    ax.axhline(95.0, color="black", ls="--", lw=1, label="95% reference")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylim(0.0, 105.0)
+    ax.set_ylabel("demo points inside ±2σ tube [%]")
+    ax.set_title(f"ProDMP uncertainty coverage - {model.arm}")
+    ax.grid(True, axis="y", alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_coverage_summary"))
+
+
+def _plot_gaussian_phase_diagnostics(plt, model: ArmModel, out_dir: str) -> List[str]:
+    """Check whether trajectory residuals around DBA look Gaussian phase-wise.
+
+    This is not a proof that the global weight distribution is Gaussian. It checks
+    whether the induced Cartesian residuals y_i(s)-y_DBA(s), pooled over phase,
+    look close to a standard normal after normalization by empirical std(s).
+    """
+    try:
+        from scipy.stats import norm
+    except Exception:
+        return []
+    metrics = _calibration_metrics(model, model.sigma_t)
+    if metrics is None:
+        return []
+    labels = ["X", "Y", "Z"]
+    demos = metrics["demos"]
+    bary = metrics["barycenter"]
+    demo_std = metrics["demo_std"]
+    z = (demos - bary[None, :, :]) / (demo_std[None, :, :] + 1e-9)
+
+    fig, axs = plt.subplots(3, 2, figsize=(13, 11))
+    fig.suptitle(
+        f"Gaussianity diagnostic in trajectory space - {model.arm}\n"
+        "standardized residuals z=(aligned demo - DBA)/empirical std(s); few demos make this qualitative"
+    )
+    q_theory = None
+    for d, label in enumerate(labels):
+        zd = z[:, :, d].reshape(-1)
+        zd = zd[np.isfinite(zd)]
+        zd = zd[np.abs(zd) < 10.0]
+        axs[d, 0].hist(zd, bins=30, density=True, alpha=0.55, label="pooled residuals")
+        xs = np.linspace(-4.0, 4.0, 300)
+        axs[d, 0].plot(xs, norm.pdf(xs), color="black", lw=2, label="N(0,1)")
+        axs[d, 0].set_title(f"{label}: histogram")
+        axs[d, 0].set_xlabel("standardized residual")
+        axs[d, 0].set_ylabel("density")
+        axs[d, 0].grid(True, alpha=0.3)
+        if d == 0:
+            axs[d, 0].legend(fontsize=8)
+
+        zd_sorted = np.sort(zd)
+        p = (np.arange(1, len(zd_sorted) + 1) - 0.5) / max(len(zd_sorted), 1)
+        q_theory = norm.ppf(p)
+        axs[d, 1].scatter(q_theory, zd_sorted, s=8, alpha=0.55)
+        lim = float(max(3.0, np.max(np.abs(q_theory)), np.max(np.abs(zd_sorted)))) if len(zd_sorted) else 3.0
+        axs[d, 1].plot([-lim, lim], [-lim, lim], color="black", lw=1, ls="--")
+        axs[d, 1].set_xlim(-lim, lim)
+        axs[d, 1].set_ylim(-lim, lim)
+        axs[d, 1].set_title(f"{label}: normal Q-Q")
+        axs[d, 1].set_xlabel("theoretical normal quantile")
+        axs[d, 1].set_ylabel("empirical quantile")
+        axs[d, 1].grid(True, alpha=0.3)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_gaussianity_trajectory_residuals"))
+
+
+def _plot_weight_gaussian_pca_diagnostics(plt, model: ArmModel, out_dir: str) -> List[str]:
+    """Qualitative Gaussian check in weight space using principal covariance directions.
+
+    The raw weight vector is high-dimensional and M is usually small, so full
+    normality cannot be tested reliably. This plot projects demo weights onto the
+    first three covariance eigenvectors and compares standardized scores to N(0,1).
+    """
+    try:
+        from scipy.stats import norm
+    except Exception:
+        return []
+    labels = ["X", "Y", "Z"]
+    fig, axs = plt.subplots(3, 2, figsize=(13, 11))
+    fig.suptitle(
+        f"Gaussianity diagnostic in weight space - {model.arm}\n"
+        "PCA scores of demo weights; qualitative only when number of demos is small"
+    )
+    for d, label in enumerate(labels):
+        W = model.raw_weights[:, d, :]
+        center = model.mu_w[d]
+        cov = 0.5 * (model.sigma_w[d] + model.sigma_w[d].T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        order = np.argsort(eigvals)[::-1]
+        eigvals = eigvals[order]
+        eigvecs = eigvecs[:, order]
+        keep = eigvals > max(float(eigvals[0]) * 1e-9, 1e-12) if len(eigvals) else []
+        if np.sum(keep) == 0:
+            continue
+        k = min(3, int(np.sum(keep)))
+        scores = (W - center[None, :]) @ eigvecs[:, :k] / np.sqrt(eigvals[:k][None, :] + 1e-12)
+        pooled = scores.reshape(-1)
+        axs[d, 0].hist(pooled, bins=min(20, max(5, len(pooled) // 2)), density=True, alpha=0.55,
+                       label="PCA standardized scores")
+        xs = np.linspace(-4.0, 4.0, 300)
+        axs[d, 0].plot(xs, norm.pdf(xs), color="black", lw=2, label="N(0,1)")
+        axs[d, 0].set_title(f"{label}: first {k} PC scores")
+        axs[d, 0].set_xlabel("standardized weight score")
+        axs[d, 0].set_ylabel("density")
+        axs[d, 0].grid(True, alpha=0.3)
+        if d == 0:
+            axs[d, 0].legend(fontsize=8)
+
+        pooled = np.sort(pooled[np.isfinite(pooled)])
+        p = (np.arange(1, len(pooled) + 1) - 0.5) / max(len(pooled), 1)
+        q_theory = norm.ppf(p)
+        axs[d, 1].scatter(q_theory, pooled, s=18, alpha=0.75)
+        lim = float(max(3.0, np.max(np.abs(q_theory)), np.max(np.abs(pooled)))) if len(pooled) else 3.0
+        axs[d, 1].plot([-lim, lim], [-lim, lim], color="black", lw=1, ls="--")
+        axs[d, 1].set_xlim(-lim, lim)
+        axs[d, 1].set_ylim(-lim, lim)
+        axs[d, 1].set_title(f"{label}: normal Q-Q")
+        axs[d, 1].set_xlabel("theoretical normal quantile")
+        axs[d, 1].set_ylabel("empirical quantile")
+        axs[d, 1].grid(True, alpha=0.3)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_gaussianity_weight_pca"))
+
+
 def _plot_covariance_mode_comparison(plt, model: ArmModel, out_dir: str) -> List[str]:
     labels = ["X", "Y", "Z"]
     modes = [("sample-centered", model.sigma_t_sample), ("DBA-centered", model.sigma_t_dba)]
@@ -482,10 +726,8 @@ def _plot_covariance_heatmap_comparison(plt, model: ArmModel, out_dir: str) -> L
     vmax = max(float(np.max(model.sigma_w_sample_centered)), float(np.max(model.sigma_w_dba_centered)))
     vmin = min(float(np.min(model.sigma_w_sample_centered)), float(np.min(model.sigma_w_dba_centered)))
     for d in range(3):
-        for col, (title, sigma_w) in enumerate((
-            ("sample-centered", model.sigma_w_sample_centered),
-            ("DBA-centered", model.sigma_w_dba_centered),
-        )):
+        for col, (title, sigma_w) in enumerate((("sample-centered", model.sigma_w_sample_centered),
+                                                ("DBA-centered", model.sigma_w_dba_centered))):
             ax = axs[d, col]
             im = ax.imshow(sigma_w[d], cmap="viridis", origin="upper", aspect="auto", vmin=vmin, vmax=vmax)
             ax.set_title(f"{title} - {labels[d]}")
@@ -582,6 +824,11 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         saved.extend(_plot_covariance_mode_comparison(plt, model, out_dir))
         saved.extend(_plot_covariance_heatmap_comparison(plt, model, out_dir))
         saved.extend(_plot_active_position_phase(plt, model, out_dir, cfg))
+        saved.extend(_plot_std_ratio_calibration(plt, model, out_dir))
+        saved.extend(_plot_coverage_summary(plt, model, out_dir))
+        saved.extend(_write_coverage_summary(model, out_dir))
+        saved.extend(_plot_gaussian_phase_diagnostics(plt, model, out_dir))
+        saved.extend(_plot_weight_gaussian_pca_diagnostics(plt, model, out_dir))
 
         # Active covariance position tube in time, kept as controller/debug plot.
         fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
