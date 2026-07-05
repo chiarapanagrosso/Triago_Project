@@ -336,8 +336,13 @@ class GraspModuleManager:
                 'Grasp module enabled: awaiting Gazebo model states and link-attacher services.')
 
         # --- Continuous grasp manifold tracking state. -----------------------
-        self.feasibility_radius = float(
-            manager.param('grasp_module.feasibility_radius_m'))
+        # Grasp is allowed only when the EE pose error relative to the computed
+        # grasp pose is within these thresholds (replaces the old radius-of-action
+        # check around the object center).
+        self.grasp_position_threshold = float(
+            manager.param('grasp_module.grasp_position_threshold_m'))
+        self.grasp_orientation_threshold = float(
+            manager.param('grasp_module.grasp_orientation_threshold_rad'))
         self.manifold_update_every_n_ticks = max(1, int(
             manager.param('grasp_module.manifold_update_every_n_ticks')))
         self.manifold_height_margin = float(
@@ -761,13 +766,14 @@ class GraspModuleManager:
                 continue
 
             ee_position = getattr(self.manager, f'p_real_{arm}')
-            if ee_position is None:
+            ee_orientation = getattr(self.manager, f'q_real_{arm}')
+            if ee_position is None or ee_orientation is None:
                 self.continuous_tracking[arm] = None
                 self.continuous_feasible[arm] = False
                 continue
 
             best_result = None
-            best_distance = float('inf')
+            best_grasp_error = float('inf')
 
             for object_id, entries in self._manifolds.items():
                 object_config = self.registry.get(object_id)
@@ -784,17 +790,21 @@ class GraspModuleManager:
                 object_position, object_orientation = pose
 
                 for _, _, manifold in entries:
-                    if not manifold.is_feasible(
-                            ee_position, object_position, self.feasibility_radius,
-                            object_orientation=object_orientation):
-                        continue
-
                     pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
                         ee_position, object_position, object_orientation)
 
-                    dist = float(np.linalg.norm(ee_position - object_position))
-                    if dist < best_distance:
-                        best_distance = dist
+                    # Compute pose error: how far is the EE from the grasp pose?
+                    position_error = float(np.linalg.norm(ee_position - grasp_pos))
+                    orientation_error = float(
+                        (Rotation.from_quat(pregrasp_ori).inv()
+                         * Rotation.from_quat(ee_orientation)).magnitude())
+
+                    # Use combined weighted error as the selection metric
+                    # (lower = closer to a valid grasp configuration)
+                    combined_error = position_error + 0.1 * orientation_error
+
+                    if combined_error < best_grasp_error:
+                        best_grasp_error = combined_error
                         best_result = {
                             'object_id': object_id,
                             'model': model,
@@ -803,10 +813,21 @@ class GraspModuleManager:
                             'pregrasp_position': pregrasp_pos,
                             'pregrasp_orientation': pregrasp_ori,
                             'grasp_position': grasp_pos,
+                            'position_error': position_error,
+                            'orientation_error': orientation_error,
                         }
 
             self.continuous_tracking[arm] = best_result
-            self.continuous_feasible[arm] = best_result is not None
+            # Grasp is feasible ONLY if the EE pose error relative to the
+            # computed grasp pose is within thresholds. This replaces the old
+            # radius-of-action check around the object center.
+            if best_result is not None:
+                self.continuous_feasible[arm] = (
+                    best_result['position_error'] <= self.grasp_position_threshold
+                    and best_result['orientation_error'] <= self.grasp_orientation_threshold
+                )
+            else:
+                self.continuous_feasible[arm] = False
 
         # Publish visualization for the continuous tracking state.
         self._publish_continuous_tracking_visualization()
