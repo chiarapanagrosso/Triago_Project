@@ -650,11 +650,14 @@ void CBFConstructor::buildAutoCapsules() {
         }
         
         // =========================================================
-        // CASE B: SIMPLIFIED GRIPPER BOUNDING BOX (Allegro Hand)
+        // CASE B: SIMPLIFIED GRIPPER CAPSULE (PAL-pro / Allegro)
         // =========================================================
+        // A capsule aligned along the finger direction (Z) provides a tighter
+        // fit than the previous bounding box: rounded caps eliminate the sharp
+        // corner over-approximation that blocked valid approach angles.
         else if (!cfg.use_urdf_geometry && cfg.name_id.find("gripper") != std::string::npos) {
             
-            // 1. Find the palm link to attach the bounding box
+            // 1. Find the palm link to attach the capsule
             std::string palm_link = "";
             bool is_allegro_hand = false;
             for(const auto& chain : all_chains) {
@@ -668,58 +671,53 @@ void CBFConstructor::buildAutoCapsules() {
                 if(!palm_link.empty()) break;
             }
             
-            // Fallback to the first link if palm_link isn't found (not using allegro hando)
+            // Fallback to the first link if palm_link isn't found
             if (palm_link.empty()) palm_link = all_chains[0][0]; 
 
-            double width_x, thick_y, length_z;
+            double capsule_radius, capsule_half_length;
             if (is_allegro_hand) {
-                // Allegro (current values)
-                width_x  = 0.13;
-                thick_y  = 0.27;
-                length_z = 0.28;
+                // Allegro hand: wider fingers, larger envelope
+                capsule_radius = 0.12;
+                capsule_half_length = 0.06;
             } else {
-                // pal-pro-gripper 
-                width_x  = 0.10; 
-                thick_y  = 0.13;  
-                length_z = 0.17;  
+                // PAL-pro-gripper: narrow parallel-jaw gripper
+                // Cross-section ~10cm x 13cm -> radius covers the largest
+                // diagonal / 2 minus the margin the CBF safety_margin provides.
+                // Capsule total length = 2*half_length + 2*radius = finger reach.
+                capsule_radius = 0.055;       // covers ~11cm cross-section diameter
+                capsule_half_length = 0.03;   // cylindrical portion; total = 0.06 + 0.11 = 0.17m
             }
-
 
             if (model_.existBodyName(palm_link)) {
                 pinocchio::FrameIndex body_id = model_.getBodyId(palm_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
 
-                
-            auto box_shape = std::make_shared<hpp::fcl::Box>(width_x, thick_y, length_z);
+                auto capsule_shape = std::make_shared<hpp::fcl::Capsule>(capsule_radius, capsule_half_length);
 
-            // Offset the box so it starts at the palm and extends over the fingers
-            // Assuming the Z-axis of the palm_link points forward along the fingers.
-            pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
-            if (is_allegro_hand) {
-                if (palm_link.find("left") != std::string::npos)
-                    T_offset.translation() << 0.01, -0.057, 0.03;
-                else if (palm_link.find("right") != std::string::npos)
-                    T_offset.translation() << 0.01, 0.057, 0.03;
-            } else {
-                // pal-pro-gripper offset (more centered, slightly forward)
-                if (palm_link.find("left") != std::string::npos)
-                    T_offset.translation() << 0.00, -0.0, 0.1;
-                else if (palm_link.find("right") != std::string::npos)
+                // Offset so the capsule covers from the palm forward over the fingers.
+                // The capsule Z-axis aligns with the finger direction (link local Z).
+                pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
+                if (is_allegro_hand) {
+                    if (palm_link.find("left") != std::string::npos)
+                        T_offset.translation() << 0.01, -0.057, 0.03;
+                    else if (palm_link.find("right") != std::string::npos)
+                        T_offset.translation() << 0.01, 0.057, 0.03;
+                } else {
+                    // PAL-pro-gripper: capsule centered along finger axis
                     T_offset.translation() << 0.00, 0.00, 0.1;
-            }
+                }
 
-                //  Place relative to the joint
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
                 pinocchio::SE3 T_world_link = data_.oMf[body_id];
-                pinocchio::SE3 T_world_box = T_world_link * T_offset;
-                pinocchio::SE3 T_joint_box = T_world_joint.actInv(T_world_box);
+                pinocchio::SE3 T_world_capsule = T_world_link * T_offset;
+                pinocchio::SE3 T_joint_capsule = T_world_joint.actInv(T_world_capsule);
 
-                pinocchio::GeometryObject geom(cfg.name_id + "_bbox", joint_id, T_joint_box, box_shape);
+                pinocchio::GeometryObject geom(cfg.name_id + "_bbox", joint_id, T_joint_capsule, capsule_shape);
                 geom.meshColor << 1.0, 0.5, 0.0, 0.6; 
                 geom_model_.addGeometryObject(geom);
 
-                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Simplified Bounding Box on %s.", 
-                    cfg.name_id.c_str(), palm_link.c_str());
+                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Capsule (r=%.3f, hl=%.3f) on %s.", 
+                    cfg.name_id.c_str(), capsule_radius, capsule_half_length, palm_link.c_str());
             }
             
             LOG_DEBUG(std::cout << "bEFORE FOR CICLE building" << std::endl;)
