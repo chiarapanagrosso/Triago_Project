@@ -9,7 +9,8 @@ from launch.actions import (
     RegisterEventHandler, 
     SetEnvironmentVariable,
     TimerAction,
-    DeclareLaunchArgument
+    DeclareLaunchArgument,
+    OpaqueFunction
 )
 from launch.substitutions import LaunchConfiguration
 from launch.conditions import IfCondition
@@ -60,17 +61,9 @@ def generate_launch_description():
     with open(qp_controller_config_path, 'r') as config_file:
         qp_controller_params = yaml.safe_load(config_file)['qp_controller_node']['ros__parameters']
 
-    # Resolve world_name from the YAML at parse time (used for groundtruth obstacle config selection).
-    # The LaunchConfiguration('world_name') arg can still override this at runtime for Gazebo,
-    # but for the groundtruth node config we use the YAML value since it's a static file path.
-    resolved_world_name = str(qp_controller_params.get('world_name', 'tutorial'))
-
     # Resolve the groundtruth obstacles config path (single shared config).
     perception_share = get_package_share_directory('triago_perception')
     groundtruth_config_path = os.path.join(perception_share, 'config', GROUNDTRUTH_OBSTACLES_CONFIG)
-
-    # Compute the world SDF path for automatic obstacle discovery.
-    world_sdf_path = os.path.join(custom_worlds_path, resolved_world_name + '.world')
 
     set_gazebo_model_path = SetEnvironmentVariable(
         name='GAZEBO_MODEL_PATH', 
@@ -95,7 +88,6 @@ def generate_launch_description():
 
     world_name = LaunchConfiguration('world_name')
     start_base_stabilizer = LaunchConfiguration('start_base_stabilizer')
-    start_groundtruth_obstacles = LaunchConfiguration('start_groundtruth_obstacles')
 
     # 1. Start Gazebo Sim (This includes the PAL tuck_arm node)
     gazebo_sim = IncludeLaunchDescription(
@@ -228,17 +220,27 @@ def generate_launch_description():
 
     # Gazebo ground-truth obstacle publisher: a TOGGLEABLE simulation stand-in
     # for real perception. Publishes known Gazebo static obstacles (tables,
-    # platforms) on /perception/bounding_boxes — the same topic the CBF already
+    # platforms) on /perception/bounding_boxes -- the same topic the CBF already
     # subscribes to. Disable via start_groundtruth_obstacles:=false once real
     # perception covers these obstacles.
-    groundtruth_obstacles_node = Node(
-        package='triago_perception',
-        executable='gazebo_groundtruth_obstacles.py',
-        name='gazebo_groundtruth_obstacles',
-        output='screen',
-        parameters=[groundtruth_config_path, {'use_sim_time': True, 'world_sdf_path': world_sdf_path}],
-        condition=IfCondition(start_groundtruth_obstacles),
-    )
+    #
+    # The node is created via OpaqueFunction so that world_sdf_path is derived
+    # from the runtime-resolved LaunchConfiguration('world_name'), not the
+    # parse-time YAML default. This ensures CLI overrides like
+    # world_name:=handover are respected by the groundtruth obstacle publisher.
+    def _create_groundtruth_node(context, *args, **kwargs):
+        runtime_world_name = context.perform_substitution(LaunchConfiguration('world_name'))
+        runtime_world_sdf_path = os.path.join(custom_worlds_path, runtime_world_name + '.world')
+        return [Node(
+            package='triago_perception',
+            executable='gazebo_groundtruth_obstacles.py',
+            name='gazebo_groundtruth_obstacles',
+            output='screen',
+            parameters=[groundtruth_config_path, {'use_sim_time': True, 'world_sdf_path': runtime_world_sdf_path}],
+            condition=IfCondition(LaunchConfiguration('start_groundtruth_obstacles')),
+        )]
+
+    groundtruth_obstacles_action = OpaqueFunction(function=_create_groundtruth_node)
 
     # 5. Event Handlers for sequential logic
     
@@ -251,7 +253,7 @@ def generate_launch_description():
                 LogInfo(msg="Controllers switched successfully. Launching CBF and QP nodes..."),
                 cbf_node,
                 start_qp_action,
-                groundtruth_obstacles_node,
+                groundtruth_obstacles_action,
             ]
         )
     )
