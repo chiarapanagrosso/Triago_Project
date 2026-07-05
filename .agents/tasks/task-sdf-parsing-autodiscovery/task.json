@@ -1,0 +1,7 @@
+{
+  "task_id": "task-sdf-parsing-autodiscovery",
+  "task_description": "Implement SDF world file parsing at startup for both gazebo_groundtruth_obstacles.py and grasp_module_manager.py. Both nodes auto-discover objects from the .world SDF (static=obstacles, dynamic=graspable+obstacle). A single YAML config defines grasp strategies per shape type (cylinder, box) rather than per object. Eliminates duplication of dimensions/shapes across multiple config files by making the SDF the single source of truth.",
+  "status": "in_progress",
+  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003"],
+  "blocked_reason": null
+}

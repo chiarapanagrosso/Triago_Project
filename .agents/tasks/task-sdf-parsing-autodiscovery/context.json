@@ -1,0 +1,29 @@
+{
+  "project_type": "ROS 2 (Humble) workspace for bimanual TRIAGo robot - multi-package colcon build with C++ (ament_cmake) and Python (ament_python) packages",
+  "language": "Python (nodes being modified), C++ (CBF optimizer - not modified)",
+  "build_system": "colcon (ROS 2). Packages: triago_perception (ament_cmake with Python scripts installed via CMakeLists.txt), triago_teleop_arms (ament_python via setup.py), triago_qp_controller (ament_cmake with launch/config/worlds)",
+  "test_framework": "No existing test files found for these packages. pytest listed in setup.py tests_require for triago_teleop_arms.",
+  "build_command": "cd /projects/sandbox/Triago_Project && colcon build --packages-select triago_perception triago_teleop_arms triago_qp_controller (not feasible in INTEGRATIONS_ONLY network - no ROS 2 packages installed)",
+  "test_command": "Not feasible in INTEGRATIONS_ONLY network",
+  "verification_instructions": "AST validation (python3 -c 'import ast; ast.parse(open(...).read())') for Python files. YAML validation (python3 -c 'import yaml; yaml.safe_load(open(...).read())') for config files. XML validation for .world files. Structural code review for correctness.",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "Requires ROS 2 Humble with colcon, rclpy, gazebo_msgs, scipy, numpy, yaml, xml.etree.ElementTree. Not installable in INTEGRATIONS_ONLY sandbox.",
+  "environment_constraints": "INTEGRATIONS_ONLY network - no package installation, no colcon build, no Docker. Use AST validation for Python, YAML parsing for configs, XML parsing for world files. All verification must be static analysis.",
+  "contribution_requirements": "Push to main branch of chiarapanagrosso/Triago_Project on GitHub.",
+  "key_patterns": "1) grasp_module_manager.py loads registry from inline YAML string parameter (grasp_module.registry_yaml). 2) gazebo_groundtruth_obstacles.py loads obstacles from inline YAML string parameter (obstacles_yaml). 3) Both use gazebo model name as shared identifier for CBF/grasp coordination. 4) Launch files read world_name from qp_controller_sim.yaml and use PathJoinSubstitution to resolve world file path. 5) SDF world files use <model name='X'><static>true/false</static><link><collision><geometry><cylinder>/<box> patterns. 6) collision_shape in registry uses half-extents for CBF GraspStateUpdate msg. 7) visualization dimensions differ: cylinder=[radius, length], box=[sx, sy, sz] full side lengths.",
+  "relevant_files": [
+    "triago_perception/scripts/gazebo_groundtruth_obstacles.py",
+    "triago_teleop_arms/triago_teleop_arms/grasp_module_manager.py",
+    "triago_teleop_arms/config/grasp_sim.yaml",
+    "triago_teleop_arms/config/grasp_handover.yaml",
+    "triago_perception/config/groundtruth_obstacles_tutorial.yaml",
+    "triago_perception/config/groundtruth_obstacles_handover.yaml",
+    "triago_qp_controller/worlds/tutorial.world",
+    "triago_qp_controller/worlds/handover.world",
+    "triago_qp_controller/launch/simulation.launch.py",
+    "triago_teleop_arms/launch/teleop_arms_sim.launch.py",
+    "triago_qp_controller/config/qp_controller_sim.yaml",
+    "triago_cbf_msgs/msg/GraspStateUpdate.msg"
+  ],
+  "directory_structure": "triago_perception/ - CMake pkg with Python scripts in scripts/, config in config/. triago_teleop_arms/ - Python pkg with source in triago_teleop_arms/, config in config/, launch in launch/. triago_qp_controller/ - CMake pkg with worlds in worlds/, config in config/, launch in launch/."
+}
