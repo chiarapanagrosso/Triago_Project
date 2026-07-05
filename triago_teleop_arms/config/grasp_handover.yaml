@@ -155,142 +155,30 @@
     grasp_module.manifold_update_every_n_ticks: 10
     grasp_module.manifold_height_margin_m: 0.02
 
-    # ==========================================================================
-    # SCENE VISUALIZATION (static geometry from the handover world)
-    # ==========================================================================
-    grasp_module.scene_yaml: |
-      ground_plane:
-        gazebo_model: ground_plane
-        fallback_pose:
-          position: [0.0, 0.0, -0.01]
-          rpy: [0.0, 0.0, 0.0]
-        visualization:
-          shape: cube
-          dimensions: [4.0, 4.0, 0.02]
-          color: [0.35, 0.35, 0.35, 0.25]
-      picking_table:
-        gazebo_model: picking_table
-        fallback_pose:
-          position: [1.0, 0.0, 0.25]
-          rpy: [0.0, 0.0, 0.0]
-        visualization:
-          shape: cube
-          dimensions: [0.6, 0.5, 0.5]
-          color: [0.45, 0.25, 0.10, 0.70]
-      placement_platform:
-        gazebo_model: placement_platform
-        fallback_pose:
-          position: [0.80, 0.75, 0.30]
-          rpy: [0.0, 0.0, 0.0]
-        visualization:
-          shape: cube
-          dimensions: [0.30, 0.30, 0.60]
-          color: [0.50, 0.50, 0.50, 0.70]
-      placement_target:
-        gazebo_model: placement_target
-        fallback_pose:
-          position: [0.80, 0.75, 0.601]
-          rpy: [0.0, 0.0, 0.0]
-        visualization:
-          shape: cylinder
-          dimensions: [0.10, 0.003]
-          color: [0.0, 1.0, 0.0, 0.35]
+    # --- World SDF path (set by launch file) ---
+    grasp_module.world_sdf_path: ""
 
-    # ==========================================================================
-    # OBJECT REGISTRY (graspable objects in the handover world)
-    # ==========================================================================
-    # Each object defines:
-    #   - gazebo_model/link: for link-attacher
-    #   - visualization: for RViz display
-    #   - collision_shape: primitive shape + dimensions for CBF obstacle registration
-    #   - grasps: manifold configuration for continuous grasp tracking
-    #
-    # collision_shape is used by the grasp module to populate the GraspStateUpdate
-    # message sent to the CBF so it knows the object's bounding geometry.
-    # ==========================================================================
-    grasp_module.registry_yaml: |
-      red_cylinder:
-        gazebo_model: red_cylinder
-        gazebo_link: link
-        visualization:
-          shape: cylinder
-          dimensions: [0.02, 0.12]
-          color: [1.0, 0.0, 0.0, 0.65]
-        collision_shape:
-          type: cylinder
-          dimensions: [0.02, 0.06, 0.0]
-        grasps:
-          - name: lateral_ring
-            generator: cylinder_lateral
-            cylinder_axis_object: [0.0, 0.0, 1.0]
-            ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.02, 0.0, 0.0]
-            approach_axis_grasp: [1.0, 0.0, 0.0]
-      blue_cylinder:
-        gazebo_model: blue_cylinder
-        gazebo_link: link
-        visualization:
-          shape: cylinder
-          dimensions: [0.02, 0.12]
-          color: [0.0, 0.0, 1.0, 0.65]
-        collision_shape:
-          type: cylinder
-          dimensions: [0.02, 0.06, 0.0]
-        grasps:
-          - name: lateral_ring
-            generator: cylinder_lateral
-            cylinder_axis_object: [0.0, 0.0, 1.0]
-            ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.02, 0.0, 0.0]
-            approach_axis_grasp: [1.0, 0.0, 0.0]
-      green_box:
-        gazebo_model: green_box
-        gazebo_link: link
-        visualization:
-          shape: cube
-          dimensions: [0.04, 0.04, 0.08]
-          color: [0.0, 0.8, 0.0, 0.65]
-        collision_shape:
-          type: box
-          dimensions: [0.02, 0.02, 0.04]
-        grasps:
-          - name: lateral_ring
-            generator: cylinder_lateral
-            cylinder_axis_object: [0.0, 0.0, 1.0]
-            ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.02, 0.0, 0.0]
-            approach_axis_grasp: [1.0, 0.0, 0.0]
-      yellow_cylinder:
-        gazebo_model: yellow_cylinder
-        gazebo_link: link
-        visualization:
-          shape: cylinder
-          dimensions: [0.025, 0.10]
-          color: [1.0, 1.0, 0.0, 0.65]
-        collision_shape:
-          type: cylinder
-          dimensions: [0.025, 0.05, 0.0]
-        grasps:
-          - name: lateral_ring
-            generator: cylinder_lateral
-            cylinder_axis_object: [0.0, 0.0, 1.0]
-            ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.025, 0.0, 0.0]
-            approach_axis_grasp: [1.0, 0.0, 0.0]
-      orange_box:
-        gazebo_model: orange_box
-        gazebo_link: link
-        visualization:
-          shape: cube
-          dimensions: [0.05, 0.03, 0.06]
-          color: [1.0, 0.5, 0.0, 0.65]
-        collision_shape:
-          type: box
-          dimensions: [0.025, 0.015, 0.03]
-        grasps:
-          - name: lateral_ring
-            generator: cylinder_lateral
-            cylinder_axis_object: [0.0, 0.0, 1.0]
-            ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.025, 0.0, 0.0]
-            approach_axis_grasp: [1.0, 0.0, 0.0]
+    # --- Per-shape-type grasp strategies (world-agnostic) ---
+    grasp_module.grasp_strategies_yaml: |
+      grasp_strategies:
+        cylinder:
+          generator: cylinder_lateral
+          cylinder_axis_object: [0.0, 0.0, 1.0]
+          ee_z_direction_object: [0.0, 0.0, -1.0]
+          approach_axis_grasp: [1.0, 0.0, 0.0]
+          grasp_offset_radius_scale: 1.0
+        box:
+          generator: cylinder_lateral
+          cylinder_axis_object: [0.0, 0.0, 1.0]
+          ee_z_direction_object: [0.0, 0.0, -1.0]
+          approach_axis_grasp: [1.0, 0.0, 0.0]
+          grasp_offset_radius_scale: 1.0
+      visualization_defaults:
+        cylinder:
+          color: [0.7, 0.0, 0.0, 0.65]
+        box:
+          color: [0.0, 0.7, 0.0, 0.65]
+
+    # Backward-compatible empty inline registries (used only when world_sdf_path is empty).
+    grasp_module.registry_yaml: ""
+    grasp_module.scene_yaml: ""

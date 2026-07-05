@@ -181,6 +181,9 @@
     grasp_module.reference_frame: base_footprint
     grasp_module.visualization_topic: /grasp_module/markers
 
+    # --- Grasp-State notification topic (published to CBF) ---
+    grasp_module.grasp_state_topic: /grasp_module/grasp_state
+
     # --- Continuous grasp manifold parameters. --------------------------------
     # Radius around the object center within which continuous tracking engages.
     grasp_module.feasibility_radius_m: 0.25
@@ -190,76 +193,30 @@
     # grasp height range is derived as [-half_height + margin, +half_height - margin].
     grasp_module.manifold_height_margin_m: 0.02
 
-    # Gazebo model states contain poses, not collision/visual geometry.  These
-    # marker definitions recreate the tutorial scene in RViz, including the
-    # table that is relevant for approach collision awareness.
-    grasp_module.scene_yaml: |
-      ground_plane:
-        gazebo_model: ground_plane
-        fallback_pose:
-          position: [0.0, 0.0, -0.01]
-          rpy: [0.0, 0.0, 0.0]
-        visualization:
-          shape: cube
-          dimensions: [4.0, 4.0, 0.02]
-          color: [0.35, 0.35, 0.35, 0.25]
-      work_table:
-        gazebo_model: work_table
-        fallback_pose:
-          position: [1.0, 0.0, 0.35]
-          rpy: [0.0, 0.0, 0.0]
-        visualization:
-          shape: cube
-          dimensions: [0.6, 0.5, 0.7]
-          color: [0.45, 0.25, 0.10, 0.70]
-      placement_area:
-        gazebo_model: placement_area
-        fallback_pose:
-          position: [1.0, 0.0, 0.701]
-          rpy: [0.0, 0.0, 0.0]
-        visualization:
-          shape: cylinder
-          dimensions: [0.15, 0.002]  # radius [m], length [m]
-          color: [1.0, 1.0, 0.0, 0.35]
+    # --- World SDF path (set by launch file) ---
+    grasp_module.world_sdf_path: ""
 
-    # Each entry specifies a grasp pose T_object_grasp.  approach_axis_grasp
-    # points from pregrasp towards grasp, expressed in the grasp frame.
-    # These initial poses are for triago_qp_controller/worlds/tutorial.world
-    # and should be tuned against the actual pal-pro-gripper geometry.
-    grasp_module.registry_yaml: |
-      red_cylinder:
-        gazebo_model: red_cylinder
-        gazebo_link: link
-        visualization:
-          shape: cylinder
-          dimensions: [0.02, 0.15]  # radius [m], length [m]
-          color: [1.0, 0.0, 0.0, 0.65]
-        grasps:
-          - name: lateral_ring
-            # Generate lateral grasps around the cylinder.  The cylinder local
-            # Z is its longitudinal axis; runtime grasp selection uses the
-            # continuous manifold solver when the EE is in the feasibility zone.
-            generator: cylinder_lateral
-            cylinder_axis_object: [0.0, 0.0, 1.0]
-            # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
-            ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.02, 0.0, 0.0]
-            approach_axis_grasp: [1.0, 0.0, 0.0]
-      blue_cylinder:
-        gazebo_model: blue_cylinder
-        gazebo_link: link
-        visualization:
-          shape: cylinder
-          dimensions: [0.02, 0.15]  # radius [m], length [m]
-          color: [0.0, 0.0, 1.0, 0.65]
-        grasps:
-          - name: lateral_ring
-            # Generate lateral grasps around the cylinder.  The cylinder local
-            # Z is its longitudinal axis; runtime grasp selection uses the
-            # continuous manifold solver when the EE is in the feasibility zone.
-            generator: cylinder_lateral
-            cylinder_axis_object: [0.0, 0.0, 1.0]
-            # Keep EE X/Y lateral to the cylinder, with EE local +Z down.
-            ee_z_direction_object: [0.0, 0.0, -1.0]
-            position: [0.02, 0.0, 0.0]
-            approach_axis_grasp: [1.0, 0.0, 0.0]
+    # --- Per-shape-type grasp strategies (world-agnostic) ---
+    grasp_module.grasp_strategies_yaml: |
+      grasp_strategies:
+        cylinder:
+          generator: cylinder_lateral
+          cylinder_axis_object: [0.0, 0.0, 1.0]
+          ee_z_direction_object: [0.0, 0.0, -1.0]
+          approach_axis_grasp: [1.0, 0.0, 0.0]
+          grasp_offset_radius_scale: 1.0
+        box:
+          generator: cylinder_lateral
+          cylinder_axis_object: [0.0, 0.0, 1.0]
+          ee_z_direction_object: [0.0, 0.0, -1.0]
+          approach_axis_grasp: [1.0, 0.0, 0.0]
+          grasp_offset_radius_scale: 1.0
+      visualization_defaults:
+        cylinder:
+          color: [0.7, 0.0, 0.0, 0.65]
+        box:
+          color: [0.0, 0.7, 0.0, 0.65]
+
+    # Backward-compatible empty inline registries (used only when world_sdf_path is empty).
+    grasp_module.registry_yaml: ""
+    grasp_module.scene_yaml: ""

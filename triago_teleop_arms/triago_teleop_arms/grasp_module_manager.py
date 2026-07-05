@@ -20,6 +20,8 @@ from tf2_ros import TransformBroadcaster
 from triago_cbf_msgs.msg import GraspStateUpdate
 from visualization_msgs.msg import Marker, MarkerArray
 
+from .sdf_world_parser import parse_world_sdf
+
 
 @dataclass
 class GraspCandidate:
@@ -306,8 +308,8 @@ class GraspModuleManager:
             manager.param('grasp_module.model_to_base_translation'), dtype=float)
         self.model_to_base_rotation = Rotation.from_euler(
             'xyz', manager.param('grasp_module.model_to_base_rpy')).as_matrix()
-        self.registry = self._load_registry(str(manager.param('grasp_module.registry_yaml')))
-        self.scene_registry = self._load_registry(str(manager.param('grasp_module.scene_yaml')))
+        self.registry = self._load_registry_auto_or_manual(manager)
+        self.scene_registry = self._load_scene_auto_or_manual(manager)
         self.reference_frame = str(manager.param('grasp_module.reference_frame'))
 
         self.model_states_sub = manager.create_subscription(
@@ -407,6 +409,174 @@ class GraspModuleManager:
             self.manager.get_logger().error('grasp_module.registry_yaml must contain an object-id mapping.')
             return {}
         return registry
+
+    # =========================================================================
+    # SDF AUTO-DISCOVERY
+    # =========================================================================
+
+    def _load_registry_auto_or_manual(self, manager) -> dict[str, dict[str, Any]]:
+        """Load registry from SDF if world_sdf_path is set, else from inline YAML."""
+        world_sdf_path = str(manager.param('grasp_module.world_sdf_path'))
+        grasp_strategies_yaml = str(manager.param('grasp_module.grasp_strategies_yaml'))
+
+        if world_sdf_path.strip():
+            registry = self._build_registry_from_sdf(world_sdf_path, grasp_strategies_yaml)
+            manager.get_logger().info(
+                f'Grasp module: auto-discovered {len(registry)} graspable objects from SDF.')
+            return registry
+        # Backward compatibility: load from inline YAML parameter.
+        return self._load_registry(str(manager.param('grasp_module.registry_yaml')))
+
+    def _load_scene_auto_or_manual(self, manager) -> dict[str, dict[str, Any]]:
+        """Load scene from SDF if world_sdf_path is set, else from inline YAML."""
+        world_sdf_path = str(manager.param('grasp_module.world_sdf_path'))
+
+        if world_sdf_path.strip():
+            scene = self._build_scene_from_sdf(world_sdf_path)
+            manager.get_logger().info(
+                f'Grasp module: auto-discovered {len(scene)} scene objects from SDF.')
+            return scene
+        # Backward compatibility: load from inline YAML parameter.
+        return self._load_registry(str(manager.param('grasp_module.scene_yaml')))
+
+    @staticmethod
+    def _gazebo_material_to_color(material_name: str | None, shape_type: str) -> list[float]:
+        """Map a Gazebo material name to an RGBA color list."""
+        material_colors = {
+            'Red': [1.0, 0.0, 0.0, 0.65],
+            'Blue': [0.0, 0.0, 1.0, 0.65],
+            'Green': [0.0, 0.8, 0.0, 0.65],
+            'Yellow': [1.0, 1.0, 0.0, 0.65],
+            'Orange': [1.0, 0.5, 0.0, 0.65],
+            'Wood': [0.45, 0.25, 0.10, 0.70],
+            'Grey': [0.5, 0.5, 0.5, 0.70],
+        }
+        if material_name and material_name in material_colors:
+            return material_colors[material_name]
+        # Default by shape type
+        defaults = {'cylinder': [0.7, 0.0, 0.0, 0.65], 'box': [0.0, 0.7, 0.0, 0.65]}
+        return defaults.get(shape_type, [0.7, 0.7, 0.7, 0.65])
+
+    def _build_registry_from_sdf(self, sdf_path: str, strategies_yaml: str) -> dict[str, dict]:
+        """Build the grasp registry from SDF world file + shape-type strategies."""
+        try:
+            models = parse_world_sdf(sdf_path)
+        except Exception as e:
+            self.manager.get_logger().error(f'Failed to parse SDF: {e}')
+            return {}
+
+        # Parse strategies YAML
+        strategies = {}
+        if strategies_yaml.strip():
+            try:
+                data = yaml.safe_load(strategies_yaml)
+                strategies = data.get('grasp_strategies', {})
+            except yaml.YAMLError as e:
+                self.manager.get_logger().error(f'Invalid grasp_strategies_yaml: {e}')
+
+        registry = {}
+        for model in models:
+            if model['static']:
+                continue  # Static objects go to scene, not registry
+
+            shape = model['shape_type']
+            dims = model['dimensions']
+            strategy = strategies.get(shape, {})
+            if not strategy:
+                continue  # No strategy for this shape type
+
+            # Build visualization dimensions and collision shape
+            if shape == 'cylinder':
+                viz_dims = [dims['radius'], dims['length']]  # [radius, length] for cylinder marker
+                # Collision shape: [radius, half_length, 0]
+                collision_dims = [dims['radius'], dims['length'] / 2.0, 0.0]
+                collision_type = 'cylinder'
+                # Grasp offset = radius * scale
+                grasp_radius = dims['radius'] * float(strategy.get('grasp_offset_radius_scale', 1.0))
+            elif shape == 'box':
+                viz_dims = [dims['x'], dims['y'], dims['z']]  # [sx, sy, sz] full side lengths
+                # Collision shape: [half_x, half_y, half_z]
+                collision_dims = [dims['x'] / 2.0, dims['y'] / 2.0, dims['z'] / 2.0]
+                collision_type = 'box'
+                # Grasp offset = max(half_x, half_y) * scale
+                grasp_radius = max(dims['x'] / 2.0, dims['y'] / 2.0) * float(
+                    strategy.get('grasp_offset_radius_scale', 1.0))
+            else:
+                continue
+
+            # Determine color from material or defaults
+            color = self._gazebo_material_to_color(model.get('material_name'), shape)
+
+            # Visualization shape name convention: 'cylinder' for cylinders, 'cube' for boxes
+            viz_shape = 'cylinder' if shape == 'cylinder' else 'cube'
+
+            # Build the registry entry matching the format expected by the rest of the class
+            entry = {
+                'gazebo_model': model['model_name'],
+                'gazebo_link': model['link_name'],
+                'visualization': {
+                    'shape': viz_shape,
+                    'dimensions': viz_dims,
+                    'color': color,
+                },
+                'collision_shape': {
+                    'type': collision_type,
+                    'dimensions': collision_dims,
+                },
+                'grasps': [{
+                    'name': 'lateral_ring',
+                    'generator': strategy.get('generator', 'cylinder_lateral'),
+                    'cylinder_axis_object': strategy.get('cylinder_axis_object', [0.0, 0.0, 1.0]),
+                    'ee_z_direction_object': strategy.get('ee_z_direction_object', [0.0, 0.0, -1.0]),
+                    'position': [grasp_radius, 0.0, 0.0],
+                    'approach_axis_grasp': strategy.get('approach_axis_grasp', [1.0, 0.0, 0.0]),
+                }],
+            }
+            registry[model['model_name']] = entry
+
+        return registry
+
+    def _build_scene_from_sdf(self, sdf_path: str) -> dict[str, dict]:
+        """Build scene registry (static objects) from SDF world file."""
+        try:
+            models = parse_world_sdf(sdf_path)
+        except Exception as e:
+            self.manager.get_logger().error(f'Failed to parse SDF for scene: {e}')
+            return {}
+
+        scene = {}
+        for model in models:
+            if not model['static']:
+                continue  # Dynamic objects go to registry, not scene
+
+            shape = model['shape_type']
+            dims = model['dimensions']
+            color = self._gazebo_material_to_color(model.get('material_name'), shape)
+
+            if shape == 'cylinder':
+                viz_dims = [dims['radius'], dims['length']]
+                viz_shape = 'cylinder'
+            elif shape == 'box':
+                viz_dims = [dims['x'], dims['y'], dims['z']]
+                viz_shape = 'cube'
+            else:
+                continue
+
+            entry = {
+                'gazebo_model': model['model_name'],
+                'fallback_pose': {
+                    'position': [0.0, 0.0, 0.0],
+                    'rpy': [0.0, 0.0, 0.0],
+                },
+                'visualization': {
+                    'shape': viz_shape,
+                    'dimensions': viz_dims,
+                    'color': color,
+                },
+            }
+            scene[model['model_name']] = entry
+
+        return scene
 
     def _model_states_callback(self, msg: ModelStates) -> None:
         self.model_states.clear()
