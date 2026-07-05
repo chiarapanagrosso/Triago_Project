@@ -111,6 +111,7 @@ class RunnerConfig:
     # requires the CAPITALISED strings 'True'/'False' (not lowercase). gzserver
     # (the physics engine) always runs; only the visualisation window is toggled.
     show_gzclient: bool = False              # False -> no Gazebo GUI window
+    disable_camera: bool = True              # True -> pass camera_model:=no-camera (faster RTF)
     ros_setup: str = ""                      # optional: sourced before ros2 cmds
     repeats: int = 3                         # seeds per configuration
     ready_timeout: float = 150.0             # controller must appear within this
@@ -238,6 +239,8 @@ class SimRunner:
             f"ros2 launch {self.cfg.launch_pkg} {self.cfg.launch_file} "
             f"world_name:={self.cfg.world_name} gzclient:={gzclient_value}"
         )
+        if self.cfg.disable_camera:
+            launch_cmd += " camera_model:=no-camera"
         eval_cmd = (
             f"python3 {os.path.join(self.cfg.scripts_dir, 'evaluator_node.py')} "
             f"--scenario-file {scen} --out {self.cfg.output_dir} "

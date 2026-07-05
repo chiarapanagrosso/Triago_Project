@@ -27,6 +27,11 @@ run_rviz: false          # false -> skip RViz/visualizer (much faster; many runs
 show_gzclient: false     # false -> no Gazebo GUI window (same as `gzclient:=False` by hand);
                          # gzserver (physics) always runs, only the visualisation is toggled
 
+# Disable the camera (RealSense plugin) during tuning for faster Gazebo RTF.
+# Passes camera_model:=no-camera to the launch file, which prevents the heavy
+# depth-camera plugin from loading. Set to false if you need camera topics.
+disable_camera: true
+
 # Per-configuration evaluation
 repeats: 3               # seeds per configuration (beats Gazebo contact noise)
 ready_timeout: 150.0     # s: controller must publish /qp_debug/ee_real within this
