@@ -80,7 +80,7 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(DIRECTORY launch rviz worlds models config
+install(DIRECTORY launch rviz worlds config
   DESTINATION share/${PROJECT_NAME}
 )
 
