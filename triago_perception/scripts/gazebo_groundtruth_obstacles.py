@@ -44,6 +44,7 @@ from gazebo_msgs.msg import ModelStates
 from rclpy.node import Node
 from scipy.spatial.transform import Rotation
 from triago_cbf_msgs.msg import GraspStateUpdate
+from triago_teleop_arms.sdf_world_parser import parse_world_sdf
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -77,6 +78,7 @@ class GazeboGroundTruthObstacles(Node):
         #                            reports APPROACHING or ATTACHED for it.
         #                            (defaults to false)
         self.declare_parameter('obstacles_yaml', '')
+        self.declare_parameter('world_sdf_path', '')
 
         self.enabled = bool(self.get_parameter('enabled').value)
         self.robot_model = str(self.get_parameter('robot_model').value)
@@ -86,7 +88,7 @@ class GazeboGroundTruthObstacles(Node):
         self.model_to_base_rotation = Rotation.from_euler(
             'xyz', self.get_parameter('model_to_base_rpy').value).as_matrix()
 
-        self.obstacles = self._load_obstacles(str(self.get_parameter('obstacles_yaml').value))
+        self.obstacles = self._load_obstacles_auto()
         self.model_states: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
         # Track which graspable objects are currently being handled by the
@@ -104,8 +106,9 @@ class GazeboGroundTruthObstacles(Node):
 
         if not self.obstacles:
             self.get_logger().warn(
-                'gazebo_groundtruth_obstacles: enabled but obstacles_yaml is '
-                'empty for this world; nothing will be published.')
+                'gazebo_groundtruth_obstacles: enabled but no obstacles were '
+                'discovered (check world_sdf_path or obstacles_yaml); '
+                'nothing will be published.')
 
         model_states_topic = str(self.get_parameter('model_states_topic').value)
         self.create_subscription(ModelStates, model_states_topic, self._model_states_cb, 10)
@@ -139,6 +142,53 @@ class GazeboGroundTruthObstacles(Node):
         if not isinstance(data, list):
             return []
         return [entry for entry in data if isinstance(entry, dict)]
+
+    def _load_obstacles_auto(self) -> list[dict[str, Any]]:
+        """Load obstacles from SDF world file or fall back to obstacles_yaml."""
+        world_sdf_path = str(self.get_parameter('world_sdf_path').value)
+        if world_sdf_path:
+            self.get_logger().info(
+                f'Loading obstacles from SDF world file: {world_sdf_path}')
+            return self._build_obstacles_from_sdf(world_sdf_path)
+        # Backward compatibility: load from obstacles_yaml parameter.
+        obstacles_yaml = str(self.get_parameter('obstacles_yaml').value)
+        if obstacles_yaml.strip():
+            self.get_logger().warn(
+                'Using deprecated obstacles_yaml parameter. Prefer passing '
+                'world_sdf_path for automatic obstacle discovery.')
+        return self._load_obstacles(obstacles_yaml)
+
+    def _build_obstacles_from_sdf(self, sdf_path: str) -> list[dict[str, Any]]:
+        """Build obstacle list by parsing the SDF world file."""
+        try:
+            models = parse_world_sdf(sdf_path)
+        except Exception as e:
+            self.get_logger().error(f'Failed to parse SDF world file: {e}')
+            return []
+
+        obstacles = []
+        for model in models:
+            # All models from SDF are obstacles for the CBF.
+            # static=True -> never graspable, static=False -> graspable (suppressed during grasp)
+            entry: dict[str, Any] = {
+                'gazebo_model': model['model_name'],
+                'ns': model['model_name'],  # ns MUST equal gazebo_model for CBF/grasp coordination
+                'graspable': not model['static'],
+            }
+
+            dims = model['dimensions']
+            if model['shape_type'] == 'cylinder':
+                entry['shape'] = 'cylinder'
+                entry['dimensions'] = [dims['radius'] * 2.0, dims['length']]  # [diameter, length]
+            elif model['shape_type'] == 'box':
+                entry['shape'] = 'box'
+                entry['dimensions'] = [dims['x'], dims['y'], dims['z']]  # full side lengths
+            else:
+                continue  # skip unknown shapes
+
+            obstacles.append(entry)
+
+        return obstacles
 
     def _model_states_cb(self, msg: ModelStates) -> None:
         self.model_states.clear()

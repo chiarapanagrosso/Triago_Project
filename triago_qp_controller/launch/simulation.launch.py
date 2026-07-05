@@ -46,10 +46,10 @@ def _default_world_name():
 # /perception/bounding_boxes, the same topic the CBF already subscribes to.
 # Disable it (groundtruth_obstacles.enabled:=false) once real perception (or
 # another source) reports these obstacles instead.
-GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD = {
-    'tutorial': 'groundtruth_obstacles_tutorial.yaml',
-    'handover': 'groundtruth_obstacles_handover.yaml',
-}
+#
+# Object discovery is now automatic via SDF parsing (world_sdf_path parameter).
+# A single shared config file provides non-world-specific settings.
+GROUNDTRUTH_OBSTACLES_CONFIG = 'groundtruth_obstacles.yaml'
 
 
 def generate_launch_description():
@@ -65,11 +65,12 @@ def generate_launch_description():
     # but for the groundtruth node config we use the YAML value since it's a static file path.
     resolved_world_name = str(qp_controller_params.get('world_name', 'tutorial'))
 
-    # Resolve the groundtruth obstacles config path for the current world.
+    # Resolve the groundtruth obstacles config path (single shared config).
     perception_share = get_package_share_directory('triago_perception')
-    groundtruth_config_file = GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD.get(
-        resolved_world_name, GROUNDTRUTH_OBSTACLES_CONFIG_BY_WORLD['tutorial'])
-    groundtruth_config_path = os.path.join(perception_share, 'config', groundtruth_config_file)
+    groundtruth_config_path = os.path.join(perception_share, 'config', GROUNDTRUTH_OBSTACLES_CONFIG)
+
+    # Compute the world SDF path for automatic obstacle discovery.
+    world_sdf_path = os.path.join(custom_worlds_path, resolved_world_name + '.world')
 
     set_gazebo_model_path = SetEnvironmentVariable(
         name='GAZEBO_MODEL_PATH', 
@@ -235,7 +236,7 @@ def generate_launch_description():
         executable='gazebo_groundtruth_obstacles.py',
         name='gazebo_groundtruth_obstacles',
         output='screen',
-        parameters=[groundtruth_config_path, {'use_sim_time': True}],
+        parameters=[groundtruth_config_path, {'use_sim_time': True, 'world_sdf_path': world_sdf_path}],
         condition=IfCondition(start_groundtruth_obstacles),
     )
 
