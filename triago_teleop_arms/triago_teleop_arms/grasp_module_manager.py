@@ -20,7 +20,7 @@ from tf2_ros import TransformBroadcaster
 from triago_cbf_msgs.msg import GraspStateUpdate
 from visualization_msgs.msg import Marker, MarkerArray
 
-from .sdf_world_parser import parse_world_sdf
+from triago_perception.sdf_world_parser import parse_world_sdf
 
 
 @dataclass

@@ -24,6 +24,8 @@
   <depend>linkattacher_msgs</depend>
   <depend>triago_cbf_msgs</depend>
   <depend>ament_index_python</depend>
+  <!-- grasp_module_manager.py imports sdf_world_parser from triago_perception -->
+  <exec_depend>triago_perception</exec_depend>
   <!-- teleop_arms_sim.launch.py reads qp_controller_sim.yaml from this
        package's share directory to default world_name to the same value
        used by triago_qp_controller/launch/simulation.launch.py. -->

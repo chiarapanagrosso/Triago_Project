@@ -8,6 +8,7 @@
   <license>TODO: License declaration</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
 
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
@@ -28,7 +29,6 @@
   <!-- Runtime deps for gazebo_groundtruth_obstacles.py (sim-only perception stand-in) -->
   <exec_depend>gazebo_msgs</exec_depend>
   <exec_depend>triago_cbf_msgs</exec_depend>
-  <exec_depend>triago_teleop_arms</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
 
