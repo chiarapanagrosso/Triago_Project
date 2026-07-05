@@ -28,14 +28,14 @@
         graspable: false
       # --- GRASPABLE OBJECTS ---
       - gazebo_model: red_cylinder
-        ns: obstacle_bbox
-        id: 10
+        ns: red_cylinder
+        id: 0
         shape: cylinder
         dimensions: [0.04, 0.15]
         graspable: true
       - gazebo_model: blue_cylinder
-        ns: obstacle_bbox
-        id: 11
+        ns: blue_cylinder
+        id: 0
         shape: cylinder
         dimensions: [0.04, 0.15]
         graspable: true

@@ -34,15 +34,16 @@
     <include><uri>model://ground_plane</uri></include>
 
     <!-- ================================================================
-         PICKING TABLE: same dimensions as tutorial_world (0.6 x 0.5 x 0.7)
-         Same pose: centered at x=1.0, y=0, table top at z=0.70.
+         PICKING TABLE: same width/depth as tutorial_world (0.6 x 0.5)
+         but 20cm LOWER (height 0.5m instead of 0.7m).
+         Pose: x=1.0, y=0, z=0.25 (center), table top at z=0.50.
     ================================================================ -->
     <model name="picking_table">
       <static>true</static>
-      <pose>1.000 0.0 0.35 0 0 0</pose>
+      <pose>1.000 0.0 0.25 0 0 0</pose>
       <link name="link">
         <collision name="col">
-          <geometry><box><size>0.6 0.5 0.7</size></box></geometry>
+          <geometry><box><size>0.6 0.5 0.5</size></box></geometry>
           <surface>
             <contact>
               <ode>
@@ -56,7 +57,7 @@
           </surface>
         </collision>
         <visual name="vis">
-          <geometry><box><size>0.6 0.5 0.7</size></box></geometry>
+          <geometry><box><size>0.6 0.5 0.5</size></box></geometry>
           <material>
             <script>
               <uri>file://media/materials/scripts/gazebo.material</uri>
@@ -72,12 +73,12 @@
          hand-over. Positioned on the LEFT side (positive y), clearly
          separated from the picking table.
          Size: 0.30 x 0.30 x 0.60 (smaller, lower table).
-         Pose: x=0.80, y=0.55 (left of main table, with gap).
+         Pose: x=0.80, y=0.75 (further left, with gap from main table).
          Table top at z=0.60.
     ================================================================ -->
     <model name="placement_platform">
       <static>true</static>
-      <pose>0.80 0.55 0.30 0 0 0</pose>
+      <pose>0.80 0.75 0.30 0 0 0</pose>
       <link name="link">
         <collision name="col">
           <geometry><box><size>0.30 0.30 0.60</size></box></geometry>
@@ -108,7 +109,7 @@
     <!-- Placement target area indicator (green circle on top of platform) -->
     <model name="placement_target">
       <static>true</static>
-      <pose>0.80 0.55 0.601 0 0 0</pose>
+      <pose>0.80 0.75 0.601 0 0 0</pose>
       <link name="link">
         <visual name="vis">
           <geometry><cylinder><radius>0.10</radius><length>0.003</length></cylinder></geometry>
@@ -125,7 +126,7 @@
     <!-- ================================================================
          GRASPABLE OBJECTS: Multiple objects on the picking table.
          All are dynamic (graspable) with consistent contact physics.
-         Table top at z=0.70. Objects rest on top.
+         Table top at z=0.50. Objects rest on top.
 
          Object layout (seen from above, table center at x=1.0, y=0):
            - Red cylinder:    front-right  (x=0.80, y=-0.12)
@@ -138,7 +139,7 @@
     <!-- RED CYLINDER: radius=0.02m, height=0.12m -->
     <model name="red_cylinder">
       <static>false</static>
-      <pose>0.80 -0.12 0.76 0 0 0</pose>
+      <pose>0.80 -0.12 0.56 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -175,7 +176,7 @@
     <!-- BLUE CYLINDER: radius=0.02m, height=0.12m -->
     <model name="blue_cylinder">
       <static>false</static>
-      <pose>0.80 0.12 0.76 0 0 0</pose>
+      <pose>0.80 0.12 0.56 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -212,7 +213,7 @@
     <!-- GREEN BOX: 0.04 x 0.04 x 0.08m (tall box) -->
     <model name="green_box">
       <static>false</static>
-      <pose>1.10 0.0 0.74 0 0 0</pose>
+      <pose>1.10 0.0 0.54 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -249,7 +250,7 @@
     <!-- YELLOW CYLINDER: radius=0.025m, height=0.10m -->
     <model name="yellow_cylinder">
       <static>false</static>
-      <pose>1.10 0.15 0.75 0 0 0</pose>
+      <pose>1.10 0.15 0.55 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>
@@ -286,7 +287,7 @@
     <!-- ORANGE BOX: 0.05 x 0.03 x 0.06m (rectangular) -->
     <model name="orange_box">
       <static>false</static>
-      <pose>1.10 -0.15 0.73 0 0 0</pose>
+      <pose>1.10 -0.15 0.53 0 0 0</pose>
       <link name="link">
         <inertial>
           <pose>0 0 0 0 0 0</pose>

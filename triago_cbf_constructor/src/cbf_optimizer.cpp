@@ -2226,9 +2226,35 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
     Eigen::Quaterniond orientation(msg->object_orientation[3], msg->object_orientation[0],
                                     msg->object_orientation[1], msg->object_orientation[2]);
 
-    // If object not yet registered in the CBF geometry, add it
+    // If object not yet registered in the CBF geometry, add it.
+    // First check if it was already registered by obstacleCallback under the
+    // naming pattern "{object_id}_{id}" (e.g., "red_cylinder_0").
     if (world_objects_.find(object_id) == world_objects_.end()) {
-        addWorldObject(object_id, msg->shape_type, msg->shape_dimensions.data(), position, orientation);
+        // Search geom_model_ for a geometry whose name starts with object_id
+        bool found_in_geom_model = false;
+        for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+            const auto& name = geom_model_.geometryObjects[i].name;
+            if (name.find(object_id) == 0) {
+                // Found! Register it in world_objects_ so grasp-state logic can use it.
+                WorldObjectInfo info;
+                info.geom_index = i;
+                info.object_id = object_id;
+                info.shape_type = msg->shape_type;
+                info.dimensions[0] = msg->shape_dimensions[0];
+                info.dimensions[1] = msg->shape_dimensions[1];
+                info.dimensions[2] = msg->shape_dimensions[2];
+                world_objects_[object_id] = info;
+                found_in_geom_model = true;
+                RCLCPP_INFO(this->get_logger(),
+                    "[GraspState] Linked object '%s' to existing geometry '%s' (geom_id=%zu)",
+                    object_id.c_str(), name.c_str(), i);
+                break;
+            }
+        }
+        if (!found_in_geom_model) {
+            // Object not in geom_model_ at all — register it fresh
+            addWorldObject(object_id, msg->shape_type, msg->shape_dimensions.data(), position, orientation);
+        }
     } else {
         // Update pose of existing object
         updateWorldObjectPose(object_id, position, orientation);

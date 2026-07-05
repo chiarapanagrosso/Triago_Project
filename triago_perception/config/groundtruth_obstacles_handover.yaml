@@ -27,7 +27,7 @@
         ns: table_bbox
         id: 0
         shape: box
-        dimensions: [0.6, 0.5, 0.7]
+        dimensions: [0.6, 0.5, 0.5]
         graspable: false
       - gazebo_model: placement_platform
         ns: table_bbox
@@ -36,33 +36,35 @@
         dimensions: [0.30, 0.30, 0.60]
         graspable: false
       # --- GRASPABLE OBJECTS (suppressed during grasp) ---
+      # ns MUST match the object_id used in grasp_module's GraspStateUpdate
+      # so the CBF can correlate them. The CBF names obstacles as "{ns}_{id}".
       - gazebo_model: red_cylinder
-        ns: obstacle_bbox
-        id: 10
+        ns: red_cylinder
+        id: 0
         shape: cylinder
         dimensions: [0.04, 0.12]
         graspable: true
       - gazebo_model: blue_cylinder
-        ns: obstacle_bbox
-        id: 11
+        ns: blue_cylinder
+        id: 0
         shape: cylinder
         dimensions: [0.04, 0.12]
         graspable: true
       - gazebo_model: green_box
-        ns: obstacle_bbox
-        id: 12
+        ns: green_box
+        id: 0
         shape: box
         dimensions: [0.04, 0.04, 0.08]
         graspable: true
       - gazebo_model: yellow_cylinder
-        ns: obstacle_bbox
-        id: 13
+        ns: yellow_cylinder
+        id: 0
         shape: cylinder
         dimensions: [0.05, 0.10]
         graspable: true
       - gazebo_model: orange_box
-        ns: obstacle_bbox
-        id: 14
+        ns: orange_box
+        id: 0
         shape: box
         dimensions: [0.05, 0.03, 0.06]
         graspable: true
