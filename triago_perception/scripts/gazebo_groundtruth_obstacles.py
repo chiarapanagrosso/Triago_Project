@@ -26,7 +26,7 @@ This is a temporary, TOGGLEABLE crutch:
 
 Marker convention consumed by CBFConstructor::obstacleCallback
 (triago_cbf_constructor/src/cbf_optimizer.cpp):
-    - obstacle name = f"{marker.ns}_{marker.id}"
+    - obstacle name = marker.ns (the gazebo_model name)
     - obstacle shape = Box with FULL side lengths (marker.scale.x/y/z),
       matching the CUBE marker convention (NOT half-extents).
     - For CYLINDER: marker.scale.x = marker.scale.y = diameter, marker.scale.z = length
