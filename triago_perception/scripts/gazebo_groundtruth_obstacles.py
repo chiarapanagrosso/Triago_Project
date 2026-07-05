@@ -44,7 +44,7 @@ from gazebo_msgs.msg import ModelStates
 from rclpy.node import Node
 from scipy.spatial.transform import Rotation
 from triago_cbf_msgs.msg import GraspStateUpdate
-from triago_teleop_arms.sdf_world_parser import parse_world_sdf
+from triago_perception.sdf_world_parser import parse_world_sdf
 from visualization_msgs.msg import Marker, MarkerArray
 
 
