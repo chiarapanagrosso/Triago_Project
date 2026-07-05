@@ -4,17 +4,17 @@ validate_bimanual_prodmp.py
 
 Standalone validation/plotting script for the ProDMP extraction pipeline.
 
-The script loads defaults from ``prodmp_processing/config/prodmp_params.yaml``.
-Command-line arguments override YAML values only when explicitly provided.
+Defaults are loaded from ``prodmp_processing/config/prodmp_params.yaml`` and
+command-line arguments override YAML values only when explicitly provided.
 
-Validation flow per arm:
-  1. load demonstrations;
-  2. train ProDMPExtractor on the DBA barycenter;
-  3. compute both covariance modes from DTW-aligned padded demo weights:
-       sample-centered: Cov(w_i) around empirical mean w_bar;
-       DBA-centered:    E[(w_i - mu_w_DBA)(w_i - mu_w_DBA)^T];
-  4. propagate both covariances through the DMP rollout;
-  5. save .npz outputs and optional side-by-side diagnostic figures.
+Input/output handling is explicit:
+  --demo-dir       exact directory containing real demonstration CSVs
+  --out-dir        exact directory where validation outputs/plots are written
+  --no-synthetic   fail if no demos are found instead of generating mock data
+
+If --demo-dir/--out-dir are omitted, the legacy layout is used:
+  <data-dir>/bimanual_demos
+  <data-dir>/validation_output
 """
 
 from __future__ import annotations
@@ -64,6 +64,8 @@ class ValidationConfig:
     n_jobs: int = 1
     dtw_window: int = 0
     data_dir: str = os.path.join(_PKG_ROOT, "data")
+    demo_dir: str | None = None
+    out_dir: str | None = None
 
 
 @dataclass
@@ -153,9 +155,12 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         "n_jobs": args.jobs,
         "dtw_window": args.dtw_window,
         "data_dir": args.data_dir,
+        "demo_dir": args.demo_dir,
+        "out_dir": args.out_dir,
     }.items():
         if value is not None:
             setattr(cfg, attr, value)
+
     if cfg.covariance_center not in ("sample", "dba", "both"):
         raise ValueError("covariance_center must be one of: sample, dba, both")
     return cfg
@@ -225,6 +230,8 @@ def load_demo_csvs(demo_dir: str):
         if rows.size == 0:
             continue
         names = set(rows.dtype.names or [])
+        if "time" not in names:
+            continue
         t = np.atleast_1d(rows["time"]).astype(float)
         if {"left_x", "left_y", "left_z", "right_x", "right_y", "right_z"}.issubset(names):
             left = np.column_stack([rows["left_x"], rows["left_y"], rows["left_z"]]).astype(float)
@@ -253,15 +260,8 @@ def _core(cfg: ValidationConfig) -> CoreProDMP:
                                  num_basis=cfg.num_basis, basis_width=cfg.overlap, dt=cfg.dt))
 
 
-def _select_sigma(model: ArmModel, center: str) -> np.ndarray:
-    if center == "dba":
-        return model.sigma_w_dba_centered
-    return model.sigma_w_sample_centered
-
-
 def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], cfg: ValidationConfig) -> ArmModel:
     dataset = [(d["time"], d[arm]) for d in demos]
-    # Always compute both covariance modes for validation/plot comparison.
     extractor = ProDMPExtractor(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt,
                                 solver=cfg.solver, cov_shrinkage=cfg.cov_shrinkage,
                                 cov_floor=cfg.cov_floor, covariance_center="both")
@@ -404,15 +404,14 @@ def summarise(model: ArmModel) -> None:
         return float(np.max(np.sqrt(np.maximum(np.trace(sigma_t, axis1=1, axis2=2), 0.0))))
     def max_vel_std(sigma_dot_t):
         return float(np.max(np.sqrt(np.maximum(np.trace(sigma_dot_t, axis1=1, axis2=2), 0.0))))
-
     print(f"  Arm '{model.arm}':")
-    print(f"    tau_demo / tau_padded       : {model.tau_demo:.3f} / {model.tau_avg:.3f} s")
-    print(f"    start / goal                : {np.round(model.y0_nom,4).tolist()} -> {np.round(model.g_nom,4).tolist()}")
-    print(f"    ||w_bar-mu_w_DBA||/||mu_w|| : {model.sample_mean_mu_w_relative_bias:.3e}")
-    print(f"    tr Sigma_w sample / DBA     : {model.sample_centered_mean_trace:.3e} / {model.dba_centered_mean_trace:.3e}")
-    print(f"    max pos 1-sigma sample/DBA  : {max_pos_std(model.sigma_t_sample)*1000:.2f} / {max_pos_std(model.sigma_t_dba)*1000:.2f} mm")
-    print(f"    max vel 1-sigma sample/DBA  : {max_vel_std(model.sigma_dot_t_sample)*1000:.2f} / {max_vel_std(model.sigma_dot_t_dba)*1000:.2f} mm/s")
-    print(f"    final error                 : {np.linalg.norm(model.mu_t[-1]-model.g_nom)*1000:.2f} mm")
+    print(f"    tau_demo / tau_padded        : {model.tau_demo:.3f} / {model.tau_avg:.3f} s")
+    print(f"    start / goal                 : {np.round(model.y0_nom,4).tolist()} -> {np.round(model.g_nom,4).tolist()}")
+    print(f"    ||w_bar-mu_w_DBA||/||mu_w||  : {model.sample_mean_mu_w_relative_bias:.3e}")
+    print(f"    tr Sigma_w sample / DBA      : {model.sample_centered_mean_trace:.3e} / {model.dba_centered_mean_trace:.3e}")
+    print(f"    max pos 1-sigma sample/DBA   : {max_pos_std(model.sigma_t_sample)*1000:.2f} / {max_pos_std(model.sigma_t_dba)*1000:.2f} mm")
+    print(f"    max vel 1-sigma sample/DBA   : {max_vel_std(model.sigma_dot_t_sample)*1000:.2f} / {max_vel_std(model.sigma_dot_t_dba)*1000:.2f} mm/s")
+    print(f"    final error                  : {np.linalg.norm(model.mu_t[-1]-model.g_nom)*1000:.2f} mm")
 
 
 def reconstruct_forcing(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndarray):
@@ -428,7 +427,6 @@ def reconstruct_forcing(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndar
 
 
 def _save_report_figure(fig, path_without_ext: str, dpi: int = 150) -> List[str]:
-    """Save every validation figure as PNG and PDF for report use."""
     paths = []
     for ext in ("png", "pdf"):
         path = f"{path_without_ext}.{ext}"
@@ -438,24 +436,19 @@ def _save_report_figure(fig, path_without_ext: str, dpi: int = 150) -> List[str]
 
 
 def _set_phase_axis(ax) -> None:
-    """Canonical phase should be shown in motion order: s=1 at left, s=0 at right."""
+    """Canonical phase is shown in motion order: s=1 left, s=0 right."""
     ax.set_xlim(1.0, 0.0)
     ax.set_xlabel("aligned canonical phase s")
 
 
 def _plot_covariance_mode_comparison(plt, model: ArmModel, out_dir: str) -> List[str]:
     labels = ["X", "Y", "Z"]
-    modes = [
-        ("sample-centered", model.sigma_t_sample),
-        ("DBA-centered", model.sigma_t_dba),
-    ]
+    modes = [("sample-centered", model.sigma_t_sample), ("DBA-centered", model.sigma_t_dba)]
     fig, axs = plt.subplots(3, 2, figsize=(16, 10), sharex=True)
     fig.suptitle(
         f"Position covariance mode comparison - {model.arm}\n"
-        r"sample: $\Sigma=\mathrm{Cov}(w_i-\bar{w})$   vs   DBA: $\Sigma=E[(w_i-\mu_w^{DBA})(w_i-\mu_w^{DBA})^T]$"
+        r"sample: $\Sigma=\mathrm{Cov}(w_i-\bar{w})$  vs  DBA: $\Sigma=E[(w_i-\mu_w^{DBA})(w_i-\mu_w^{DBA})^T]$"
     )
-
-    # Phase-aligned plotting: use the aligned barycenter phase grid, not raw demo time.
     n = min(len(model.s_phase_aligned), len(model.barycenter), len(model.time))
     s = model.s_phase_aligned[:n]
     mu = model.mu_t[:n]
@@ -510,18 +503,19 @@ def _plot_active_position_phase(plt, model: ArmModel, out_dir: str, cfg: Validat
     fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
     fig.suptitle(f"Active ProDMP position tube in aligned phase - {model.arm} ({cfg.covariance_center})")
     for d in range(3):
+        ax = axs[d]
         if model.aligned_trajectories is not None:
             for j, y in enumerate(model.aligned_trajectories):
-                axs[d].plot(s, y[:n, d], color="gray", alpha=0.30, lw=0.8,
-                            label="DTW-aligned demos" if j == 0 and d == 0 else "")
-        axs[d].plot(s, model.barycenter[:n, d], color="green", lw=1.5, ls="--", label="DBA" if d == 0 else "")
+                ax.plot(s, y[:n, d], color="gray", alpha=0.30, lw=0.8,
+                        label="DTW-aligned demos" if j == 0 and d == 0 else "")
+        ax.plot(s, model.barycenter[:n, d], color="green", lw=1.5, ls="--", label="DBA" if d == 0 else "")
         std = np.sqrt(np.maximum(model.sigma_t[:n, d, d], 0.0))
-        axs[d].plot(s, model.mu_t[:n, d], color="red", lw=2, label="mean" if d == 0 else "")
-        axs[d].fill_between(s, model.mu_t[:n, d] - 2 * std, model.mu_t[:n, d] + 2 * std,
-                            color="blue", alpha=0.2, label="±2σ" if d == 0 else "")
-        axs[d].set_ylabel(f"{labels[d]} [m]")
-        axs[d].grid(True, alpha=0.3)
-        _set_phase_axis(axs[d])
+        ax.plot(s, model.mu_t[:n, d], color="red", lw=2, label="mean" if d == 0 else "")
+        ax.fill_between(s, model.mu_t[:n, d] - 2 * std, model.mu_t[:n, d] + 2 * std,
+                        color="blue", alpha=0.2, label="±2σ" if d == 0 else "")
+        ax.set_ylabel(f"{labels[d]} [m]")
+        ax.grid(True, alpha=0.3)
+        _set_phase_axis(ax)
     axs[0].legend(fontsize=8)
     fig.tight_layout()
     return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_tube_pos_active_phase"))
@@ -547,11 +541,9 @@ def _save_3d_html(model: ArmModel, out_dir: str) -> List[str]:
                                mode="markers", marker=dict(size=5, color="blue"), name="start"))
     fig.add_trace(go.Scatter3d(x=[model.g_nom[0]], y=[model.g_nom[1]], z=[model.g_nom[2]],
                                mode="markers", marker=dict(size=6, color="purple", symbol="diamond"), name="goal"))
-    fig.update_layout(
-        title=f"3D spatial geometry - {model.arm}",
-        scene=dict(xaxis_title="X [m]", yaxis_title="Y [m]", zaxis_title="Z [m]", aspectmode="data"),
-        legend=dict(itemsizing="constant"),
-    )
+    fig.update_layout(title=f"3D spatial geometry - {model.arm}",
+                      scene=dict(xaxis_title="X [m]", yaxis_title="Y [m]", zaxis_title="Z [m]", aspectmode="data"),
+                      legend=dict(itemsizing="constant"))
     path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_spatial3d_aligned.html")
     fig.write_html(path, include_plotlyjs="cdn")
     return [path]
@@ -568,12 +560,9 @@ def _save_combined_3d_html(models: Dict[str, ArmModel], out_dir: str) -> List[st
         fig.add_trace(go.Scatter3d(x=model.mu_t[:, 0], y=model.mu_t[:, 1], z=model.mu_t[:, 2],
                                    mode="lines", line=dict(color=color, width=5), name=f"{arm} mean"))
         fig.add_trace(go.Scatter3d(x=[model.g_nom[0]], y=[model.g_nom[1]], z=[model.g_nom[2]],
-                                   mode="markers", marker=dict(size=6, color=color, symbol="diamond"),
-                                   name=f"{arm} goal"))
-    fig.update_layout(
-        title="Bimanual ProDMP mean trajectories",
-        scene=dict(xaxis_title="X [m]", yaxis_title="Y [m]", zaxis_title="Z [m]", aspectmode="data"),
-    )
+                                   mode="markers", marker=dict(size=6, color=color, symbol="diamond"), name=f"{arm} goal"))
+    fig.update_layout(title="Bimanual ProDMP mean trajectories",
+                      scene=dict(xaxis_title="X [m]", yaxis_title="Y [m]", zaxis_title="Z [m]", aspectmode="data"))
     path = os.path.join(out_dir, "prodmp_bimanual_combined_3d.html")
     fig.write_html(path, include_plotlyjs="cdn")
     return [path]
@@ -634,7 +623,7 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
             fig.tight_layout()
             saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{arm}_forcing_{mode_name}")))
 
-        # 3D spatial.
+        # 3D spatial plot and HTML.
         fig = plt.figure(figsize=(9, 8))
         ax = fig.add_subplot(111, projection="3d")
         ax.set_title(f"3D spatial geometry - {arm}")
@@ -675,8 +664,15 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate/plot the ProDMP package for the bimanual task.")
     parser.add_argument("--config", default=_DEFAULT_YAML, help="Path to prodmp_params.yaml.")
-    parser.add_argument("--data-dir", default=None, help="Directory holding demo CSVs and validation outputs.")
-    parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate.")
+    parser.add_argument("--data-dir", default=None,
+                        help="Legacy data root. Defaults to package data/. Used only when --demo-dir or --out-dir are omitted.")
+    parser.add_argument("--demo-dir", default=None,
+                        help="Exact directory containing real demo CSVs. Overrides <data-dir>/bimanual_demos.")
+    parser.add_argument("--out-dir", default=None,
+                        help="Exact directory for .npz and plot outputs. Overrides <data-dir>/validation_output.")
+    parser.add_argument("--no-synthetic", action="store_true",
+                        help="Fail if no demo CSVs are found instead of generating synthetic demos.")
+    parser.add_argument("--num-demos", type=int, default=6, help="Number of synthetic demos to generate when allowed.")
     parser.add_argument("--alpha-z", type=float, default=None)
     parser.add_argument("--alpha-s", type=float, default=None)
     parser.add_argument("--num-basis", type=int, default=None)
@@ -692,21 +688,24 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--mc-samples", type=int, default=None)
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--dtw-window", type=int, default=None)
-    parser.add_argument("--regenerate", action="store_true", help="Force regeneration of synthetic demos.")
+    parser.add_argument("--regenerate", action="store_true", help="Force regeneration of synthetic demos when synthetic generation is allowed.")
     parser.add_argument("--plot", action="store_true", help="Render diagnostic figures.")
     parser.add_argument("--show", action="store_true", help="Display figures interactively; implies --plot.")
     args = parser.parse_args(argv)
 
     cfg = config_from_yaml_and_args(args)
     data_dir = os.path.abspath(cfg.data_dir)
-    demo_dir = os.path.join(data_dir, "bimanual_demos")
-    out_dir = os.path.join(data_dir, "validation_output")
+    demo_dir = os.path.abspath(cfg.demo_dir) if cfg.demo_dir else os.path.join(data_dir, "bimanual_demos")
+    out_dir = os.path.abspath(cfg.out_dir) if cfg.out_dir else os.path.join(data_dir, "validation_output")
 
     print("=" * 78)
     print("ProDMP BIMANUAL VALIDATION")
     print("=" * 78)
     print(f"Config file              : {args.config}")
     print(f"data_dir                 : {data_dir}")
+    print(f"demo_dir                 : {demo_dir}")
+    print(f"out_dir                  : {out_dir}")
+    print(f"synthetic fallback       : {'disabled' if args.no_synthetic else 'enabled'}")
     print(f"alpha_z/alpha_s          : {cfg.alpha_z} / {cfg.alpha_s}")
     print(f"num_basis/basis_width    : {cfg.num_basis} / {cfg.overlap}")
     print(f"dt / solver              : {cfg.dt} / {cfg.solver}")
@@ -714,7 +713,14 @@ def main(argv: List[str] | None = None) -> int:
     print(f"active covariance_center : {cfg.covariance_center} (plots compare sample vs DBA)")
 
     existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
+    if args.regenerate and args.no_synthetic:
+        print("ERROR: --regenerate requests synthetic data, but --no-synthetic disables synthetic generation.")
+        return 1
     if args.regenerate or not existing:
+        if args.no_synthetic:
+            print(f"ERROR: no demo CSVs found in {demo_dir} and --no-synthetic was set.")
+            print("       Pass --demo-dir pointing to your real CSV directory, or remove --no-synthetic for mock data.")
+            return 1
         print(f"\n[1/3] Generating {args.num_demos} synthetic bimanual demonstrations...")
         demos, taus = generate_bimanual_dataset(num_demos=args.num_demos, dt=cfg.dt)
         written = write_demo_csvs(demos, demo_dir)
