@@ -1,0 +1,25 @@
+# Grasp strategies per shape type. Applied to all dynamic objects of that shape
+# discovered in the SDF world file. This replaces per-object grasp configs.
+grasp_strategies:
+  cylinder:
+    generator: cylinder_lateral
+    cylinder_axis_object: [0.0, 0.0, 1.0]
+    ee_z_direction_object: [0.0, 0.0, -1.0]
+    approach_axis_grasp: [1.0, 0.0, 0.0]
+    # Grasp offset position[0] = radius * grasp_offset_radius_scale
+    grasp_offset_radius_scale: 1.0
+  box:
+    generator: cylinder_lateral
+    cylinder_axis_object: [0.0, 0.0, 1.0]
+    ee_z_direction_object: [0.0, 0.0, -1.0]
+    approach_axis_grasp: [1.0, 0.0, 0.0]
+    # Grasp offset position[0] = max(half_x, half_y) * grasp_offset_radius_scale
+    grasp_offset_radius_scale: 1.0
+
+# Default visualization colors per shape type (RGBA).
+# If a Gazebo material name is found in the SDF, it overrides these.
+visualization_defaults:
+  cylinder:
+    color: [0.7, 0.0, 0.0, 0.65]
+  box:
+    color: [0.0, 0.7, 0.0, 0.65]
