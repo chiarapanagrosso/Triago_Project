@@ -46,6 +46,16 @@ except Exception:  # pragma: no cover
     _HAVE_JOBLIB = False
 
 
+def _float_from_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "")
+    if raw == "":
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
 def _dtw_warping_path_python(traj_a: np.ndarray, traj_b: np.ndarray, dtw_window: int = None):
     n, m = len(traj_a), len(traj_b)
     D = np.full((n + 1, m + 1), np.inf)
@@ -117,7 +127,8 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
 class ProDMPExtractor:
     def __init__(self, alpha_z: float = 30.0, alpha_s: float = 1.5, dt: float = 0.01,
                  solver: str = 'ridge', cov_shrinkage: float = 0.05,
-                 cov_floor: float = 1e-8, covariance_center: str = "sample"):
+                 cov_floor: float = 1e-8, covariance_center: str = "sample",
+                 weight_reg: float = None, lwr_reg: float = None):
         """
         Args:
             covariance_center:
@@ -125,9 +136,20 @@ class ProDMPExtractor:
                 "dba"    -> return Sigma_w around DBA nominal weights mu_w.
                 "both"   -> compute both and return the sample-centered covariance
                             as sigma_w, while saving both variants in diagnostics.
+            weight_reg:
+                Explicit weight-fitting regularisation. For solver='ridge' this is
+                the global L2 penalty passed to ProDMP.fit_weights(reg=...). For
+                solver='lwr' it is used as the relative denominator floor unless
+                lwr_reg is explicitly provided. It can also be set through the
+                environment variable PRODMP_WEIGHT_REG for sweep scripts.
+            lwr_reg:
+                Optional LWR-specific relative denominator floor. Can also be set
+                through PRODMP_LWR_REG. If omitted, it defaults to weight_reg.
         """
         if covariance_center not in ("sample", "dba", "both"):
             raise ValueError("covariance_center must be one of: 'sample', 'dba', 'both'")
+        if solver not in ("lwr", "ridge"):
+            raise ValueError("solver must be one of: 'lwr', 'ridge'")
         self.alpha_z = alpha_z
         self.beta_z = alpha_z / 4.0
         self.alpha_s = alpha_s
@@ -136,6 +158,8 @@ class ProDMPExtractor:
         self.cov_shrinkage = float(cov_shrinkage)
         self.cov_floor = float(cov_floor)
         self.covariance_center = covariance_center
+        self.weight_reg = _float_from_env("PRODMP_WEIGHT_REG", 1e-2 if weight_reg is None else weight_reg)
+        self.lwr_reg = _float_from_env("PRODMP_LWR_REG", self.weight_reg if lwr_reg is None else lwr_reg)
         self.last_covariance_diagnostics = {}
         self.method = 'none'
 
@@ -268,7 +292,8 @@ class ProDMPExtractor:
         ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter_padded, smoothing=1e-4)
         f_avg = self._compute_inverse_dynamics(barycenter_padded, ydot_avg, yddot_avg,
                                                tau_padded, s_phase, self.method)
-        mu_w = core.fit_weights(f_avg, s_phase, solver=self.solver)
+        mu_w = core.fit_weights(f_avg, s_phase, solver=self.solver,
+                                reg=self.weight_reg, lwr_floor=self.lwr_reg)
         return mu_w, s_phase, f_avg, t_nom, tau_padded
 
     def _shrink_covariance(self, sigma_hat: np.ndarray, num_basis: int) -> np.ndarray:
@@ -283,16 +308,7 @@ class ProDMPExtractor:
                                     taus: List[float], barycenter: np.ndarray,
                                     mu_w: np.ndarray, num_basis: int,
                                     overlap_factor: float) -> Tuple[np.ndarray, np.ndarray]:
-        """Estimate Sigma_w from DTW-aligned, padded demonstration weights.
-
-        Computes both:
-            sample-centered shape covariance: deviation = w_i - w_bar
-            DBA-centered covariance:          deviation = w_i - mu_w_DBA
-
-        The returned sigma_w is selected by self.covariance_center. Both matrices
-        are available in self.last_covariance_diagnostics and are saved by
-        save_dataset().
-        """
+        """Estimate Sigma_w from DTW-aligned, padded demonstration weights."""
         M = len(cleaned_dataset)
         D = mu_w.shape[0]
         all_demo_weights = np.zeros((M, D, num_basis))
@@ -331,7 +347,8 @@ class ProDMPExtractor:
             R_i = compute_rotation_matrix(n_nom, n_i)
             f_canonical = ((1.0 / gamma_i) * (R_i.T @ f_demo.T)).T
 
-            all_demo_weights[i] = core.fit_weights(f_canonical, s_common, solver=self.solver)
+            all_demo_weights[i] = core.fit_weights(f_canonical, s_common, solver=self.solver,
+                                                   reg=self.weight_reg, lwr_floor=self.lwr_reg)
 
         w_bar = np.mean(all_demo_weights, axis=0)
         sigma_sample = np.zeros((D, num_basis, num_basis))
@@ -352,6 +369,9 @@ class ProDMPExtractor:
 
         self.last_covariance_diagnostics = {
             "covariance_center": selected,
+            "solver": self.solver,
+            "weight_reg": self.weight_reg,
+            "lwr_reg": self.lwr_reg,
             "demo_weight_mean": w_bar,
             "sigma_w_sample_centered": sigma_sample,
             "sigma_w_dba_centered": sigma_dba,
@@ -365,6 +385,7 @@ class ProDMPExtractor:
         rho = float(np.clip(self.cov_shrinkage, 0.0, 1.0))
         print(f"[COV] Estimated covariance from {M} DTW-aligned demo weight vectors; "
               f"center={selected}, shrinkage rho={rho:.3f}")
+        print(f"[FIT] solver={self.solver}, weight_reg={self.weight_reg:.3e}, lwr_reg={self.lwr_reg:.3e}")
         print(f"[COV] ||w_bar - mu_w_DBA|| / ||mu_w_DBA|| = {bias:.3e}; "
               f"mean trace(sample-centered)={sample_trace:.3e}, "
               f"mean trace(DBA-centered)={dba_trace:.3e}")
@@ -386,6 +407,9 @@ class ProDMPExtractor:
             'g_nom': g_nom,
             'mu_w': mu_w,
             'sigma_w': sigma_w,
+            'solver': self.solver,
+            'weight_reg': self.weight_reg,
+            'lwr_reg': self.lwr_reg,
             'covariance_center': self.last_covariance_diagnostics.get("covariance_center", self.covariance_center),
         }
         if raw_weights is not None:
