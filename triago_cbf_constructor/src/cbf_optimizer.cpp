@@ -681,11 +681,11 @@ void CBFConstructor::buildAutoCapsules() {
                 capsule_half_length = 0.06;
             } else {
                 // PAL-pro-gripper: narrow parallel-jaw gripper
-                // Cross-section ~10cm x 13cm -> radius covers the largest
-                // diagonal / 2 minus the margin the CBF safety_margin provides.
-                // Capsule total length = 2*half_length + 2*radius = finger reach.
-                capsule_radius = 0.055;       // covers ~11cm cross-section diameter
-                capsule_half_length = 0.03;   // cylindrical portion; total = 0.06 + 0.11 = 0.17m
+                // Capsule covers the closed fingers + palm housing.
+                // radius=0.065 covers the widest cross-section (finger span)
+                // half_length=0.035 gives total capsule length ~0.20m (covers fingertips)
+                capsule_radius = 0.065;
+                capsule_half_length = 0.035;
             }
 
             if (model_.existBodyName(palm_link)) {
@@ -704,7 +704,8 @@ void CBFConstructor::buildAutoCapsules() {
                         T_offset.translation() << 0.01, 0.057, 0.03;
                 } else {
                     // PAL-pro-gripper: capsule centered along finger axis
-                    T_offset.translation() << 0.00, 0.00, 0.1;
+                    // Slightly further forward (11cm) to cover fingertips fully
+                    T_offset.translation() << 0.00, 0.00, 0.11;
                 }
 
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
