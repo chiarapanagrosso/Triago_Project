@@ -190,6 +190,8 @@ class TargetManager(Node):
             'grasp_module.feasibility_radius_m': 0.25,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
+            'grasp_module.world_sdf_path': '',
+            'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',
             'grasp_module.scene_yaml': '',
             'safety.target_policy': 'disabled',

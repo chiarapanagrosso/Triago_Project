@@ -82,6 +82,15 @@ def _maybe_start_haption_server(context, *args, **kwargs):
 def generate_launch_description():
     share = get_package_share_directory('triago_teleop_arms')
     haption_interface_share = get_package_share_directory('haption_interface')
+
+    # Compute world SDF path for grasp module auto-discovery.
+    try:
+        qp_controller_share = get_package_share_directory('triago_qp_controller')
+        _resolved_world_name = _default_world_name()
+        _world_sdf_path = os.path.join(qp_controller_share, 'worlds', _resolved_world_name + '.world')
+    except LookupError:
+        _world_sdf_path = ''
+
     # Map of world_name -> grasp config file. When the user passes
     # world_name:=handover (matching the simulation.launch.py arg), the
     # appropriate config is selected automatically. An explicit `config` arg
@@ -156,7 +165,8 @@ def generate_launch_description():
             parameters=[LaunchConfiguration('config'),
                         {'strategy': strategy, 'grippers.real.close_mode': close_mode,
                          'workspace.enabled': ParameterValue(
-                             PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool)}],
+                             PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool),
+                         'grasp_module.world_sdf_path': _world_sdf_path}],
         ),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
