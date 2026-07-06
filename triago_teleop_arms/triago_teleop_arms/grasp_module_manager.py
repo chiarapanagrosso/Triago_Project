@@ -365,8 +365,9 @@ class DiscreteBoxGraspSolver:
             ee_y_top = ee_y_top / ee_y_top_norm
             rot_mat_top = np.column_stack([ee_x_top, ee_y_top, ee_z_top])
             grasp_ori_top = Rotation.from_matrix(rot_mat_top).as_quat()
-            # Pregrasp: above the object (along +Z_obj)
-            pregrasp_pos_top = grasp_pos + z_obj * self.pregrasp_distance
+            # Pregrasp: above the TOP FACE by pregrasp_distance
+            half_height_z = box_dimensions.get('z', 0.08) / 2.0
+            pregrasp_pos_top = grasp_pos + z_obj * (half_height_z + self.pregrasp_distance)
             results.append((pregrasp_pos_top, grasp_ori_top, grasp_pos))
 
         return results
@@ -384,11 +385,12 @@ class TopDownGraspSolver:
     and the grasp pose smoothly tracks it — no discrete jumps.
 
     Grasp position: object center (gripper closes symmetrically from above).
-    Pregrasp position: directly above the object by pregrasp_distance.
+    Pregrasp position: above the TOP FACE by pregrasp_distance (not above center).
     """
 
-    def __init__(self, pregrasp_distance: float) -> None:
+    def __init__(self, pregrasp_distance: float, half_height: float = 0.0) -> None:
         self.pregrasp_distance = pregrasp_distance
+        self.half_height = half_height  # half the object height along Z
 
     def solve(
         self,
@@ -440,8 +442,10 @@ class TopDownGraspSolver:
         rot_mat = np.column_stack([ee_x, ee_y, ee_z])
         grasp_ori = Rotation.from_matrix(rot_mat).as_quat()
 
-        # Pregrasp: directly above the object
-        pregrasp_pos = grasp_pos + z_obj * self.pregrasp_distance
+        # Pregrasp: above the TOP FACE by pregrasp_distance.
+        # top_face = object_center + z_obj * half_height
+        # pregrasp = top_face + z_obj * pregrasp_distance
+        pregrasp_pos = grasp_pos + z_obj * (self.half_height + self.pregrasp_distance)
 
         return pregrasp_pos, grasp_ori, grasp_pos
 
@@ -624,9 +628,23 @@ class GraspModuleManager:
                         self._box_solvers[object_id] = (object_config, solver, box_dims)
 
                 elif generator == 'top_down_only':
-                    # Top-down only (e.g. for cylinders): 4 orientations from above
+                    # Top-down only (e.g. for cylinders): continuous orientation from above
                     if object_id not in self._top_down_solvers:
-                        solver = TopDownGraspSolver(pregrasp_distance=self.pregrasp_distance)
+                        # Get half-height from the object dimensions
+                        collision_shape = object_config.get('collision_shape', {})
+                        collision_dims = collision_shape.get('dimensions', [0.02, 0.06, 0.0])
+                        viz = object_config.get('visualization', {})
+                        viz_dims = viz.get('dimensions', None)
+                        viz_shape = viz.get('shape', '').lower()
+                        if viz_shape == 'cylinder' and viz_dims and len(viz_dims) >= 2:
+                            obj_half_height = float(viz_dims[1]) / 2.0  # [radius, length]
+                        elif viz_dims and len(viz_dims) >= 3:
+                            obj_half_height = float(viz_dims[2]) / 2.0  # [x, y, z]
+                        else:
+                            obj_half_height = 0.06  # fallback
+                        solver = TopDownGraspSolver(
+                            pregrasp_distance=self.pregrasp_distance,
+                            half_height=obj_half_height)
                         self._top_down_solvers[object_id] = (object_config, solver)
 
     @staticmethod
