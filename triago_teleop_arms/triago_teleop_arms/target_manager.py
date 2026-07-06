@@ -187,6 +187,9 @@ class TargetManager(Node):
             'grasp_module.visualization_topic': '/grasp_module/markers',
             'grasp_module.grasp_state_topic': '/grasp_module/grasp_state',
             # --- Continuous grasp manifold parameters. -----------------------
+            # Pre-filter: only compute grasp poses for objects within this
+            # radius of the EE (saves CPU by skipping distant objects).
+            'grasp_module.manifold_activation_radius_m': 0.35,
             # Grasp is allowed when EE pose error relative to the computed
             # grasp pose is within these thresholds.
             'grasp_module.grasp_position_threshold_m': 0.05,
