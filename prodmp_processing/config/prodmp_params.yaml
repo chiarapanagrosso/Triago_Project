@@ -1,10 +1,10 @@
 shared_prodmp_params: &shared_params
-  # Current validation defaults used for the ProDMP evaluation/plots.
+  # Current reference values in active use for the right-arm extraction/rollout.
   alpha_z: 30.0
-  alpha_s: 1.5   # phase decay rate; s(tau) = exp(-alpha_s) (~0.22 here).
-  # Current bimanual validation setting. Re-run scripts/tune_prodmp_params.py if
+  alpha_s: 4.0   # phase decay rate; s(tau) = exp(-alpha_s) (~0.018 here).
+  # Current right-arm working setting. Re-run scripts/tune_prodmp_params.py if
   # the demonstrated task / typical duration changes significantly.
-  num_basis: 200
+  num_basis: 700
   basis_width: 1.0
   # Explicit regularisation during weight fitting, before covariance estimation.
   # For solver="ridge": global L2 penalty in the full-basis least-squares fit.
@@ -27,18 +27,26 @@ shared_prodmp_params: &shared_params
   # both:   compute/save both; the active sigma_w remains sample-centered.
   covariance_center: "dba"
   dt: 0.1
+  # Root data directory. Extraction writes to <data_dir>/<arm>/<output_filename>_<arm>.npz
+  # and the reference generator loads from that SAME per-arm subfolder layout.
   data_dir: "/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"
   output_filename: "prodmp_extracted_data"
+  # Only the right arm has recorded demonstrations right now. Left is intentionally
+  # NOT run: extractor_node.py falls back to a SYNTHETIC dataset if fewer than 3
+  # demo_<arm>_*.csv files are found for the configured arm, so extracting/launching
+  # with arm: left here (with no left demos present) would silently train and
+  # deploy a fake, non-recorded trajectory instead of failing loudly.
+  arm: "right"
 
 prodmp_offline_extractor:
   ros__parameters:
     <<: *shared_params
     solver: "lwr"   # paper-exact locally weighted regression; matches Eq. 5 formulation.
     num_mc_samples: 100
-    # Arm to train and folder with its recorded demonstrations. Left and right
-    # arms are recorded and trained SEPARATELY. The trained model is saved as
-    # "<output_filename>_<arm>.npz". If demo_dir is empty, "<data_dir>/demos" is used.
-    arm: "left"
+    # Folder with the recorded demonstrations for the configured arm (demo_right_*.csv).
+    # If demo_dir is empty, "<data_dir>/bimanual_demos" is used; rename/point this at
+    # your actual right-arm-only demo folder (e.g. right_demos) instead of relying on
+    # that default, since bimanual_demos historically implied both arms are present.
     demo_dir: ""
     # DBA acceleration (both optional, graceful fallback if the libs are absent):
     #   n_jobs: parallel workers for the per-demo DTW (needs joblib; -1 = all cores)
@@ -59,9 +67,12 @@ prodmp_offline_extractor:
 prodmp_reference_generator:
   ros__parameters:
     <<: *shared_params
-    # Arm this generator drives; loads "<output_filename>_<arm>.npz" and publishes
-    # on /qp/target_state/<arm>.
-    arm: "left"
+    # Arm this generator drives (inherited as "right" from shared_prodmp_params
+    # above); loads <data_dir>/<arm>/<output_filename>_<arm>.npz and publishes on
+    # /qp/target_state/<arm>. Do NOT override this back to "left" here: there is
+    # no recorded left-arm data, and prodmp_reference_generator.py raises
+    # FileNotFoundError if the corresponding .npz is missing (it does not fall
+    # back to synthetic data the way the offline extractor does).
     # Reproduce the trained nominal goal by default. Set use_nominal_goal:false and
     # provide goal:[x,y,z] (e.g. from perception) to generalise to a new target.
     use_nominal_goal: true
@@ -82,7 +93,9 @@ prodmp_reference_generator:
 prodmp_data_recorder:
   ros__parameters:
     # Record ONE arm at a time (run a separate instance for left and right).
-    arm: "left"
+    # Defaults to "right" to match the rest of this file, since that is the
+    # only arm with recorded demonstrations right now.
+    arm: "right"
     output_dir: "/tmp/prodmp_demos"
     state_topic: "/qp_debug/ee_real"
     auto_stop_duration: 0.0   # > 0 auto-stops a take after N seconds (0 = manual)
