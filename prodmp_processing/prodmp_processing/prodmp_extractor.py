@@ -534,7 +534,18 @@ class ProDMPExtractor:
                      tau_avg: float, nominal_pts: Tuple[np.ndarray, np.ndarray],
                      mu_w: np.ndarray, sigma_w: np.ndarray,
                      raw_weights: np.ndarray = None, taus: List[float] = None,
-                     raw_dataset: list = None):
+                     raw_dataset: list = None,
+                     orientation_data: dict = None):
+        """Save extracted ProDMP model to a compressed .npz file.
+
+        Args:
+            orientation_data: optional dict with orientation DMP arrays:
+                - 'mu_w_ori': (3, num_basis) mean orientation weights
+                - 'sigma_w_ori': (3, num_basis, num_basis) orientation covariance
+                - 'q0_nom': (4,) reference quaternion (x,y,z,w)
+                - 'g_ori_nom': (3,) goal rotation vector relative to q0_nom
+                - 'barycenter_ori': (N, 3) orientation barycenter in rotvec space
+        """
         filepath = f"{filename}.npz"
         y0_nom, g_nom = nominal_pts
 
@@ -566,6 +577,12 @@ class ProDMPExtractor:
         if raw_dataset is not None:
             save_dict['raw_t'] = np.array([d[0] for d in raw_dataset], dtype=object)
             save_dict['raw_y'] = np.array([d[1] for d in raw_dataset], dtype=object)
+
+        # Orientation DMP data
+        if orientation_data is not None:
+            for key, val in orientation_data.items():
+                if val is not None:
+                    save_dict[key] = val
 
         np.savez_compressed(filepath, **save_dict)
         print(f"[IO] Model successfully saved to {filepath}")
@@ -605,7 +622,142 @@ def generate_human_like_dataset(num_demos=6,
     return trajectories, tau_list
 
 
-def load_demonstrations_from_csv(directory: str, arm: str = None) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float]]:
+def ensure_quaternion_continuity(quats: np.ndarray) -> np.ndarray:
+    """Ensure temporal continuity of a quaternion sequence by flipping signs.
+
+    Quaternions q and -q represent the same rotation. When recording data,
+    sign flips between consecutive samples cause discontinuities that break
+    downstream processing (rotation vector conversion, smoothing, DTW).
+    This function detects sign flips (dot(q_prev, q_curr) < 0) and negates
+    q_curr to keep the sequence in the same hemisphere.
+
+    Args:
+        quats: (N, 4) array of quaternions in (x, y, z, w) convention.
+
+    Returns:
+        (N, 4) array with consistent sign (same rotation, no flips).
+    """
+    quats = np.array(quats, dtype=float)
+    for i in range(1, len(quats)):
+        if np.dot(quats[i - 1], quats[i]) < 0.0:
+            quats[i] = -quats[i]
+    return quats
+
+
+def _quat_multiply(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Multiply two quaternions in (x, y, z, w) convention."""
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q2
+    return np.array([
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    ])
+
+
+def _quat_conjugate(q: np.ndarray) -> np.ndarray:
+    """Conjugate (inverse for unit quaternions) in (x, y, z, w) convention."""
+    return np.array([-q[0], -q[1], -q[2], q[3]])
+
+
+def _quat_to_rotvec(q: np.ndarray) -> np.ndarray:
+    """Convert a single unit quaternion (x, y, z, w) to a rotation vector (3,).
+
+    The rotation vector rv has direction = rotation axis, magnitude = rotation
+    angle (radians). Uses the logarithmic map: rv = 2 * atan2(||v||, w) * v/||v||
+    where v = (x, y, z).
+    """
+    q = np.asarray(q, dtype=float)
+    # Ensure w >= 0 for shorter-path convention
+    if q[3] < 0.0:
+        q = -q
+    v = q[:3]
+    w = q[3]
+    sin_half = np.linalg.norm(v)
+    if sin_half < 1e-10:
+        # Small angle: rv ~ 2 * v (Taylor expansion of atan2)
+        return 2.0 * v
+    angle = 2.0 * np.arctan2(sin_half, w)
+    return (angle / sin_half) * v
+
+
+def _rotvec_to_quat(rv: np.ndarray) -> np.ndarray:
+    """Convert a rotation vector (3,) to a unit quaternion (x, y, z, w).
+
+    Inverse of _quat_to_rotvec: exponential map.
+    """
+    rv = np.asarray(rv, dtype=float)
+    angle = np.linalg.norm(rv)
+    if angle < 1e-10:
+        # Small angle: q ~ (rv/2, 1) normalized
+        return np.array([rv[0] / 2.0, rv[1] / 2.0, rv[2] / 2.0, 1.0])
+    half = angle / 2.0
+    axis = rv / angle
+    s = np.sin(half)
+    return np.array([axis[0] * s, axis[1] * s, axis[2] * s, np.cos(half)])
+
+
+def quaternions_to_relative_rotvec(quats: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Convert an Nx4 quaternion trajectory to Nx3 rotation vectors relative to quats[0].
+
+    Each rotation vector rv(t) = log(q0_inv * q(t)), so rv(0) = [0,0,0] by
+    construction. This representation is smooth when the total rotation is
+    well below pi (180 degrees).
+
+    Args:
+        quats: (N, 4) quaternions in (x, y, z, w) convention. Should already
+               have sign continuity enforced.
+
+    Returns:
+        (rotvecs, q0) where rotvecs is (N, 3) and q0 is the reference
+        quaternion (4,).
+    """
+    quats = np.asarray(quats, dtype=float)
+    q0 = quats[0].copy()
+    q0_inv = _quat_conjugate(q0)
+    N = len(quats)
+    rotvecs = np.zeros((N, 3))
+    for i in range(N):
+        q_rel = _quat_multiply(q0_inv, quats[i])
+        rotvecs[i] = _quat_to_rotvec(q_rel)
+    return rotvecs, q0
+
+
+def rotvec_to_quaternion(rv: np.ndarray, q0: np.ndarray) -> np.ndarray:
+    """Convert a rotation vector back to a quaternion given the reference q0.
+
+    q_out = q0 * exp(rv)
+
+    Args:
+        rv: (3,) rotation vector in the relative frame.
+        q0: (4,) reference quaternion (x, y, z, w).
+
+    Returns:
+        (4,) quaternion (x, y, z, w).
+    """
+    q_rel = _rotvec_to_quat(rv)
+    return _quat_multiply(q0, q_rel)
+
+
+def load_demonstrations_from_csv(directory: str, arm: str = None,
+                                 load_orientation: bool = False
+                                 ) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float], ...]:
+    """Load demonstrations from CSV files.
+
+    Args:
+        directory: path to the directory containing CSV files.
+        arm: if provided, only load files matching 'demo_{arm}_*.csv'.
+        load_orientation: if True, also return quaternion data from the CSVs.
+
+    Returns:
+        If load_orientation is False (default):
+            (dataset, taus) where dataset is List[(t, y_pos)] with y_pos shape (N,3).
+        If load_orientation is True:
+            (dataset, taus, ori_dataset) where ori_dataset is List[np.ndarray]
+            with each entry shape (N, 4) in (x, y, z, w) convention, or None
+            entries for demos that lack quaternion columns.
+    """
     import glob as _glob
     # Defensive: glob.glob() does NOT expand a leading "~", unlike an interactive
     # shell. If demo_dir/data_dir was passed as e.g. "-p demo_dir:=~/foo/bar" (a
@@ -619,6 +771,7 @@ def load_demonstrations_from_csv(directory: str, arm: str = None) -> Tuple[List[
     paths = sorted(_glob.glob(pattern))
     dataset: List[Tuple[np.ndarray, np.ndarray]] = []
     taus: List[float] = []
+    ori_dataset: List[np.ndarray] = []
     for path in paths:
         rows = np.genfromtxt(path, delimiter=',', names=True)
         if rows.size == 0:
@@ -629,6 +782,16 @@ def load_demonstrations_from_csv(directory: str, arm: str = None) -> Tuple[List[
             continue
         dataset.append((t, y))
         taus.append(float(t[-1]))
+        if load_orientation:
+            names = set(rows.dtype.names or [])
+            if {'quat_x', 'quat_y', 'quat_z', 'quat_w'}.issubset(names):
+                q = np.column_stack([rows['quat_x'], rows['quat_y'],
+                                     rows['quat_z'], rows['quat_w']]).astype(float)
+                ori_dataset.append(q)
+            else:
+                ori_dataset.append(None)
+    if load_orientation:
+        return dataset, taus, ori_dataset
     return dataset, taus
 
 

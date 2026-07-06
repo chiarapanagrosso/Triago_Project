@@ -9,7 +9,8 @@ import yaml
 # Import your custom module
 from prodmp_processing.prodmp_extractor import (
     ProDMPExtractor, generate_human_like_dataset, load_demonstrations_from_csv,
-    trim_leading_dwell)
+    trim_leading_dwell, ensure_quaternion_continuity, quaternions_to_relative_rotvec,
+    _quat_conjugate, _quat_multiply, _quat_to_rotvec)
 from ament_index_python.packages import get_package_share_directory
 
 
@@ -117,7 +118,8 @@ class OfflineExtractorNode(Node):
     def execute_extraction_pipeline(self):
         try:
             demo_dir = self.demo_dir if self.demo_dir else os.path.join(self.data_dir, 'bimanual_demos')
-            dataset, taus = load_demonstrations_from_csv(demo_dir, arm=self.arm)
+            result = load_demonstrations_from_csv(demo_dir, arm=self.arm, load_orientation=True)
+            dataset, taus, ori_dataset = result
             if len(dataset) >= 3:
                 self.get_logger().info(
                     f"Loaded {len(dataset)} recorded '{self.arm}' demonstrations from {demo_dir}.")
@@ -127,13 +129,26 @@ class OfflineExtractorNode(Node):
                     "falling back to the synthetic generator.")
                 dataset, taus = generate_human_like_dataset(
                     num_demos=6, start_pt=np.array([0., 0., 0.]), goal_pt=np.array([1.0, 1.0, 1.0]))
+                ori_dataset = None
+
+            # Check if orientation data is available for all demos
+            has_orientation = (ori_dataset is not None and
+                               len(ori_dataset) == len(dataset) and
+                               all(q is not None for q in ori_dataset))
 
             if self.trim_dwell:
                 self.get_logger().info('Trimming leading static dwell segment per demo...')
-                dataset, taus, _ = trim_leading_dwell(
+                dataset, taus, trim_report = trim_leading_dwell(
                     dataset, taus,
                     speed_threshold=self.dwell_speed_threshold,
                     min_hold=self.dwell_min_hold, verbose=True)
+                # Also trim orientation data to match position trimming
+                if has_orientation:
+                    trimmed_ori = []
+                    for k, report_entry in enumerate(trim_report):
+                        onset_idx = report_entry["onset_index"]
+                        trimmed_ori.append(ori_dataset[k][onset_idx:])
+                    ori_dataset = trimmed_ori
 
             self.get_logger().info('Applying spatial filtering (Savitzky-Golay)...')
             cleaned_dataset = self.extractor.preprocess_dataset(dataset)
@@ -150,6 +165,93 @@ class OfflineExtractorNode(Node):
             print("5. PATH 2: Extracting covariance from DTW-aligned demo weights...")
             sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(
                 cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
+
+            # ----- Orientation DMP extraction (parallel 3-DOF system) -----
+            orientation_data = None
+            if has_orientation:
+                self.get_logger().info(
+                    'Orientation data available: extracting orientation DMP '
+                    '(rotation-vector representation)...')
+                # Step 1: Ensure quaternion continuity and convert to relative
+                # rotation vectors per demo (relative to each demo's q0).
+                ori_rotvec_dataset = []
+                q0s = []
+                for k, quats_k in enumerate(ori_dataset):
+                    quats_k = ensure_quaternion_continuity(quats_k)
+                    rotvecs_k, q0_k = quaternions_to_relative_rotvec(quats_k)
+                    # Build a (t, y_ori) tuple using the same time vector as position
+                    t_k = dataset[k][0]
+                    # After trimming, lengths should match; defensive slice
+                    n_min = min(len(t_k), len(rotvecs_k))
+                    ori_rotvec_dataset.append((t_k[:n_min], rotvecs_k[:n_min]))
+                    q0s.append(q0_k)
+
+                # Step 2: Use average q0 across demos as the nominal reference
+                # frame for orientation (average quaternion via normalized mean).
+                q0_stack = np.array(q0s)
+                q0_mean = q0_stack.mean(axis=0)
+                q0_nom = q0_mean / (np.linalg.norm(q0_mean) + 1e-12)
+
+                # Re-express all orientation demos relative to q0_nom for
+                # consistency (so the learned DMP lives in one common frame).
+                ori_rotvec_dataset_common = []
+                for k, quats_k in enumerate(ori_dataset):
+                    quats_k = ensure_quaternion_continuity(quats_k)
+                    # Re-compute relative to q0_nom
+                    q0_inv = _quat_conjugate(q0_nom)
+                    t_k = dataset[k][0]
+                    n_min = min(len(t_k), len(quats_k))
+                    rotvecs_common = np.zeros((n_min, 3))
+                    for i in range(n_min):
+                        q_rel = _quat_multiply(q0_inv, quats_k[i])
+                        rotvecs_common[i] = _quat_to_rotvec(q_rel)
+                    ori_rotvec_dataset_common.append((t_k[:n_min], rotvecs_common))
+
+                # Step 3: Preprocess (Savitzky-Golay smoothing) the rotation
+                # vector trajectories the same way as position.
+                cleaned_ori = self.extractor.preprocess_dataset(ori_rotvec_dataset_common)
+
+                # Step 4: Run DBA on orientation rotation-vector trajectories.
+                self.get_logger().info(
+                    'Running DTW/DBA on orientation (rotation-vector) data...')
+                barycenter_ori, tau_avg_ori = self.extractor.run_dba(
+                    cleaned_ori, taus, max_iter=20, epsilon=1e-5,
+                    dtw_window=(self.dtw_window or None), n_jobs=self.n_jobs)
+
+                # Step 5: Extract nominal orientation weights on the DBA barycenter.
+                self.get_logger().info(
+                    'Extracting orientation DMP weights from DBA barycenter...')
+                mu_w_ori, s_phase_ori, _, _, tau_padded_ori = \
+                    self.extractor.extract_mean_weight_dba(
+                        barycenter_ori, tau_avg_ori, self.NUM_BASIS, self.overlap)
+
+                # Step 6: Extract orientation covariance from aligned demo weights.
+                self.get_logger().info(
+                    'Extracting orientation covariance from aligned demos...')
+                sigma_w_ori, raw_weights_ori = \
+                    self.extractor.extract_covariance_raw_data(
+                        cleaned_ori, taus, barycenter_ori, mu_w_ori,
+                        self.NUM_BASIS, self.overlap)
+
+                # The goal rotation vector is the last point of the barycenter
+                g_ori_nom = barycenter_ori[-1].copy()
+
+                orientation_data = {
+                    'mu_w_ori': mu_w_ori,
+                    'sigma_w_ori': sigma_w_ori,
+                    'q0_nom': q0_nom,
+                    'g_ori_nom': g_ori_nom,
+                    'barycenter_ori': barycenter_ori,
+                    'raw_weights_ori': raw_weights_ori,
+                }
+                self.get_logger().info(
+                    f'Orientation DMP extracted: q0_nom={np.round(q0_nom, 4)}, '
+                    f'g_ori_nom (rotvec)={np.round(g_ori_nom, 4)} '
+                    f'(norm={np.linalg.norm(g_ori_nom)*180.0/np.pi:.1f} deg)')
+            else:
+                self.get_logger().info(
+                    'No orientation data found in demos; skipping orientation DMP.')
+
             # Save under a per-arm subfolder: <data_dir>/<arm>/<output_filename>_<arm>.npz.
             # prodmp_reference_generator.py loads from this same layout.
             arm_dir = os.path.join(self.data_dir, self.arm)
@@ -160,7 +262,8 @@ class OfflineExtractorNode(Node):
             self.get_logger().info('Saving data to .npz format...')
             nominal_pts = (barycenter[0, :], barycenter[-1, :])
             self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_padded, 
-                           nominal_pts, mu_w, sigma_w, raw_weights, taus, cleaned_dataset)
+                           nominal_pts, mu_w, sigma_w, raw_weights, taus, cleaned_dataset,
+                           orientation_data=orientation_data)
             
             self.get_logger().info(f"SUCCESS: Extraction complete. Saved to {save_path}.npz")
 
