@@ -435,10 +435,9 @@ class TopDownGraspSolver:
         R_obj = Rotation.from_quat(object_orientation).as_matrix()
         z_obj = R_obj[:, 2]  # object vertical axis (cylinder axis)
 
-        # Grasp position: near the top face, NOT the object center.
-        # Reaching the center of a tall object requires descending deep into
-        # the CBF safety zone, which is often blocked by the table/other
-        # obstacles. Offset = 60% of the way from center to top face.
+        # Grasp position: slightly below the top face (not at center).
+        # This avoids the gripper having to reach deep into the CBF zone.
+        # Offset = half_height * 0.3 above center (70% of the way up from center to top).
         grasp_pos = object_position + z_obj * (self.half_height * 0.6)
 
         # EE X must point down (-Z_obj) for a top-down approach.
