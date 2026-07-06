@@ -30,6 +30,7 @@ setup(
             'prodmp_visualizer = prodmp_processing.prodmp_visualizer:main',
             'validate_prodmp_extraction = prodmp_processing.validate_prodmp_extraction:main',
             'data_recorder_node = prodmp_processing.data_recorder_node:main',
+            'prodmp_arbitrator = prodmp_processing.arbitrator_node:main',
         ],
     },
 )
