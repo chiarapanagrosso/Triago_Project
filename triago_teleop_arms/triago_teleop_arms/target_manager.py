@@ -190,10 +190,13 @@ class TargetManager(Node):
             # Pre-filter: only compute grasp poses for objects within this
             # radius of the EE (saves CPU by skipping distant objects).
             'grasp_module.manifold_activation_radius_m': 0.35,
-            # Grasp is allowed when EE pose error relative to the computed
-            # grasp pose is within these thresholds.
+            # Hysteresis thresholds for GRASP READY:
+            # ENTER = must cross these to become feasible (tighter)
+            # STAY = once feasible, remains so until these are exceeded (looser)
             'grasp_module.grasp_position_threshold_m': 0.10,
             'grasp_module.grasp_orientation_threshold_rad': 0.6,
+            'grasp_module.grasp_position_threshold_stay_m': 0.15,
+            'grasp_module.grasp_orientation_threshold_stay_rad': 0.8,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
             'grasp_module.world_sdf_path': '',

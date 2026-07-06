@@ -153,9 +153,13 @@
     # --- Continuous grasp manifold parameters ---
     # Pre-filter: only compute grasp poses for objects within this radius.
     grasp_module.manifold_activation_radius_m: 0.35
-    # Grasp is allowed when EE pose error to the computed grasp pose is within:
+    # Hysteresis thresholds for GRASP READY:
+    # ENTER = tighter (must cross to become feasible)
     grasp_module.grasp_position_threshold_m: 0.10
     grasp_module.grasp_orientation_threshold_rad: 0.6
+    # STAY = looser (once feasible, remains until these are exceeded)
+    grasp_module.grasp_position_threshold_stay_m: 0.15
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.8
     grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
 

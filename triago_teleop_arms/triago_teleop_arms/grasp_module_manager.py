@@ -457,12 +457,18 @@ class GraspModuleManager:
         # of the EE (saves CPU by skipping distant objects).
         self.manifold_activation_radius = float(
             manager.param('grasp_module.manifold_activation_radius_m'))
-        # Grasp is allowed only when the EE pose error relative to the computed
-        # grasp pose is within these thresholds.
-        self.grasp_position_threshold = float(
+        # Hysteresis thresholds for GRASP READY:
+        # - ENTER: tighter thresholds to become feasible (must cross these)
+        # - STAY: looser thresholds to remain feasible (once inside, stays until these are exceeded)
+        # This prevents oscillation at the boundary when the EE is noisy.
+        self.grasp_position_threshold_enter = float(
             manager.param('grasp_module.grasp_position_threshold_m'))
-        self.grasp_orientation_threshold = float(
+        self.grasp_orientation_threshold_enter = float(
             manager.param('grasp_module.grasp_orientation_threshold_rad'))
+        self.grasp_position_threshold_stay = float(
+            manager.param('grasp_module.grasp_position_threshold_stay_m'))
+        self.grasp_orientation_threshold_stay = float(
+            manager.param('grasp_module.grasp_orientation_threshold_stay_rad'))
         self.manifold_update_every_n_ticks = max(1, int(
             manager.param('grasp_module.manifold_update_every_n_ticks')))
         self.manifold_height_margin = float(
@@ -1030,13 +1036,23 @@ class GraspModuleManager:
 
             self.continuous_tracking[arm] = best_result
             # Grasp is feasible ONLY if the EE pose error relative to the
-            # computed grasp pose is within thresholds. This replaces the old
-            # radius-of-action check around the object center.
+            # computed grasp pose is within thresholds.
+            # HYSTERESIS: use tighter thresholds to ENTER feasibility, looser to STAY.
             if best_result is not None:
-                self.continuous_feasible[arm] = (
-                    best_result['position_error'] <= self.grasp_position_threshold
-                    and best_result['orientation_error'] <= self.grasp_orientation_threshold
-                )
+                pos_err = best_result['position_error']
+                ori_err = best_result['orientation_error']
+                if self.continuous_feasible[arm]:
+                    # Already feasible — use STAY thresholds (looser)
+                    self.continuous_feasible[arm] = (
+                        pos_err <= self.grasp_position_threshold_stay
+                        and ori_err <= self.grasp_orientation_threshold_stay
+                    )
+                else:
+                    # Not yet feasible — use ENTER thresholds (tighter)
+                    self.continuous_feasible[arm] = (
+                        pos_err <= self.grasp_position_threshold_enter
+                        and ori_err <= self.grasp_orientation_threshold_enter
+                    )
             else:
                 self.continuous_feasible[arm] = False
 
