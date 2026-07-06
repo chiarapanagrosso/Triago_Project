@@ -348,13 +348,20 @@ class DiscreteBoxGraspSolver:
 
             results.append((pregrasp_pos, grasp_ori, grasp_pos))
 
-        # --- Top face ---
-        # Approach from above: EE X points down (-Z_obj), EE Z points along -Y_obj
-        ee_x_top = -z_obj   # EE X points down toward the object
-        ee_z_top = -y_obj   # EE Z perpendicular to approach (arbitrary choice)
-        ee_y_top = np.cross(ee_z_top, ee_x_top)
-        ee_y_top_norm = np.linalg.norm(ee_y_top)
-        if ee_y_top_norm > 1e-6:
+        # --- Top face (4 equivalent orientations) ---
+        # Approach from above: EE X points down (-Z_obj).
+        # EE Z can point along any of the 4 directions perpendicular to the
+        # approach axis: +X_obj, -X_obj, +Y_obj, -Y_obj. All are valid.
+        # We generate all 4 so the tracking loop picks the closest to the
+        # current EE orientation.
+        ee_x_top = -z_obj  # EE X points down toward the object
+        top_z_candidates = [x_obj, -x_obj, y_obj, -y_obj]
+
+        for ee_z_top in top_z_candidates:
+            ee_y_top = np.cross(ee_z_top, ee_x_top)
+            ee_y_top_norm = np.linalg.norm(ee_y_top)
+            if ee_y_top_norm < 1e-6:
+                continue
             ee_y_top = ee_y_top / ee_y_top_norm
             rot_mat_top = np.column_stack([ee_x_top, ee_y_top, ee_z_top])
             grasp_ori_top = Rotation.from_matrix(rot_mat_top).as_quat()
