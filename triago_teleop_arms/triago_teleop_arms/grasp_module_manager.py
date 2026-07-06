@@ -770,6 +770,20 @@ class GraspModuleManager:
                         'height_offset': height_offset,
                     })
 
+                elif generator == 'discrete_box':
+                    # Discrete box solver: 4 lateral + 4 top-down = 8 poses
+                    grasps.append({
+                        'name': f'discrete_box_{len(grasps)}',
+                        'generator': 'discrete_box',
+                    })
+
+                elif generator == 'top_down_only':
+                    # Top-down only (continuous): approach from above, any wrist rotation
+                    grasps.append({
+                        'name': f'top_down_only_{len(grasps)}',
+                        'generator': 'top_down_only',
+                    })
+
             entry = {
                 'gazebo_model': model['model_name'],
                 'gazebo_link': model['link_name'],
