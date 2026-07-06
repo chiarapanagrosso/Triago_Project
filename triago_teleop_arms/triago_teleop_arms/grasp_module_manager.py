@@ -279,8 +279,13 @@ class DiscreteBoxGraspSolver:
     the lowest EE pose error.
     """
 
-    def __init__(self, pregrasp_distance: float) -> None:
+    def __init__(self, pregrasp_distance: float, top_down_pregrasp_distance: float | None = None) -> None:
         self.pregrasp_distance = pregrasp_distance
+        # Small offset used only for the 4 top-down poses. Defaults to
+        # pregrasp_distance for backward compatibility if not provided.
+        self.top_down_pregrasp_distance = (
+            top_down_pregrasp_distance if top_down_pregrasp_distance is not None
+            else pregrasp_distance)
 
     def solve(
         self,
@@ -359,7 +364,7 @@ class DiscreteBoxGraspSolver:
         # center of a tall object requires the gripper to descend deep into
         # the CBF safety zone, which the table/other-obstacle barrier often
         # prevents. Instead, grasp near the TOP FACE (offset up from center),
-        # matching the same "70% toward the top" convention as the cylinder
+        # matching the same "60% toward the top" convention as the cylinder
         # top-down solver (TopDownGraspSolver).
         half_height_z = box_dimensions.get('z', 0.08) / 2.0
         grasp_pos_top = object_position + z_obj * (half_height_z * 0.6)
@@ -375,8 +380,11 @@ class DiscreteBoxGraspSolver:
             ee_y_top = ee_y_top / ee_y_top_norm
             rot_mat_top = np.column_stack([ee_x_top, ee_y_top, ee_z_top])
             grasp_ori_top = Rotation.from_matrix(rot_mat_top).as_quat()
-            # Pregrasp: above the TOP FACE by pregrasp_distance
-            pregrasp_pos_top = object_position + z_obj * (half_height_z + self.pregrasp_distance)
+            # Pregrasp: computed relative to object_position (the object
+            # CENTER), not chained on top of grasp_pos_top. Same convention
+            # as TopDownGraspSolver, avoiding any compounding with the
+            # top-face shift applied to grasp_pos_top.
+            pregrasp_pos_top = object_position + z_obj * self.top_down_pregrasp_distance
             results.append((pregrasp_pos_top, grasp_ori_top, grasp_pos_top))
 
         return results
@@ -393,11 +401,18 @@ class TopDownGraspSolver:
     This means the operator can approach from above with ANY wrist rotation
     and the grasp pose smoothly tracks it — no discrete jumps.
 
-    Grasp position: object center (gripper closes symmetrically from above).
-    Pregrasp position: above the TOP FACE by pregrasp_distance (not above center).
+    Grasp position: shifted up from object center toward the top face (60% of
+    half_height), to stay reachable within the CBF safety zone.
+    Pregrasp position: object CENTER + pregrasp_distance along the object's
+    vertical axis. Computed independently from grasp_pos (not chained on top
+    of it) to avoid compounding the top-face shift with the pregrasp offset.
     """
 
     def __init__(self, pregrasp_distance: float, half_height: float = 0.0) -> None:
+        # pregrasp_distance here is an ABSOLUTE offset above the object
+        # CENTER (object_position), computed independently from the grasp
+        # pose — not chained on top of it. This avoids any compounding
+        # between the grasp-pose top-face shift and the pregrasp offset.
         self.pregrasp_distance = pregrasp_distance
         self.half_height = half_height  # half the object height along Z
 
@@ -455,10 +470,12 @@ class TopDownGraspSolver:
         rot_mat = np.column_stack([ee_x, ee_y, ee_z])
         grasp_ori = Rotation.from_matrix(rot_mat).as_quat()
 
-        # Pregrasp: above the TOP FACE by pregrasp_distance.
-        # top_face = object_center + z_obj * half_height
-        # pregrasp = top_face + z_obj * pregrasp_distance
-        pregrasp_pos = grasp_pos + z_obj * (self.half_height + self.pregrasp_distance)
+        # Pregrasp: computed relative to object_position (the object CENTER),
+        # exactly like DiscreteBoxGraspSolver's top-down poses, instead of
+        # chaining on top of the already-shifted grasp_pos. This avoids any
+        # compounding between the grasp-pose top-face shift and the pregrasp
+        # offset.
+        pregrasp_pos = object_position + z_obj * self.pregrasp_distance
 
         return pregrasp_pos, grasp_ori, grasp_pos
 
@@ -499,6 +516,13 @@ class GraspModuleManager:
             'right': str(manager.param('grasp_module.right.ee_link')),
         }
         self.pregrasp_distance = float(manager.param('grasp_module.pregrasp_distance_m'))
+        # Top-down pregrasp offset above the grasp pose. Kept smaller than the
+        # lateral pregrasp_distance because the grasp pose for top-down grasps
+        # is already shifted up (toward the top face) to stay clear of the CBF
+        # zone — stacking the full lateral offset on top of that shift pushes
+        # the pregrasp unnecessarily high above the object.
+        self.top_down_pregrasp_distance = float(
+            manager.param('grasp_module.top_down_pregrasp_distance_m'))
         self.lift_distance = float(manager.param('grasp_module.lift_distance_m'))
         self.position_tolerance = float(manager.param('grasp_module.position_tolerance_m'))
         self.orientation_tolerance = float(manager.param('grasp_module.orientation_tolerance_rad'))
@@ -637,7 +661,9 @@ class GraspModuleManager:
                         'z': collision_dims[2] * 2.0,
                     }
                     if object_id not in self._box_solvers:
-                        solver = DiscreteBoxGraspSolver(pregrasp_distance=self.pregrasp_distance)
+                        solver = DiscreteBoxGraspSolver(
+                            pregrasp_distance=self.pregrasp_distance,
+                            top_down_pregrasp_distance=self.top_down_pregrasp_distance)
                         self._box_solvers[object_id] = (object_config, solver, box_dims)
 
                 elif generator == 'top_down_only':
@@ -656,7 +682,7 @@ class GraspModuleManager:
                         else:
                             obj_half_height = 0.06  # fallback
                         solver = TopDownGraspSolver(
-                            pregrasp_distance=self.pregrasp_distance,
+                            pregrasp_distance=self.top_down_pregrasp_distance,
                             half_height=obj_half_height)
                         self._top_down_solvers[object_id] = (object_config, solver)
 

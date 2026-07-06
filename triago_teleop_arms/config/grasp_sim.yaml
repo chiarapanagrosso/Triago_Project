@@ -155,6 +155,9 @@
     grasp_module.right.ee_link: arm_right_7_link
 
     grasp_module.pregrasp_distance_m: 0.08
+    # Small absolute offset above the object center used only for top-down
+    # grasp poses (cylinder top-down and box top-down faces).
+    grasp_module.top_down_pregrasp_distance_m: 0.05
     grasp_module.lift_distance_m: 0.08
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     # /model_states poses are in Gazebo world; QP targets are expressed in
