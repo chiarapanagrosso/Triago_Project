@@ -409,30 +409,33 @@ class TopDownGraspSolver:
         # EE X must point down (-Z_obj) for a top-down approach.
         ee_x = -z_obj
 
-        # For the ZY plane orientation, project the current EE's Z axis onto the
-        # plane perpendicular to the approach axis (ee_x). This gives a continuous
-        # tracking of the operator's wrist rotation.
+        # For the ZY plane orientation, project the current EE's Y axis onto the
+        # plane perpendicular to the approach axis (ee_x). Using Y instead of Z
+        # because when the gripper points down, EE Z can be nearly parallel to
+        # the approach axis (both along world Z), which makes the Z projection
+        # degenerate. EE Y (the finger-opening direction) is always perpendicular
+        # to the approach when the gripper is correctly oriented for top-down.
         R_ee = Rotation.from_quat(ee_orientation).as_matrix()
-        ee_z_current = R_ee[:, 2]  # current EE Z in world frame
+        ee_y_current = R_ee[:, 1]  # current EE Y in world frame
 
         # Remove the component along the approach axis
-        ee_z_proj = ee_z_current - np.dot(ee_z_current, ee_x) * ee_x
-        ee_z_proj_norm = np.linalg.norm(ee_z_proj)
+        ee_y_proj = ee_y_current - np.dot(ee_y_current, ee_x) * ee_x
+        ee_y_proj_norm = np.linalg.norm(ee_y_proj)
 
-        if ee_z_proj_norm < 1e-6:
-            # Degenerate: EE Z is parallel to approach axis. Use object X as fallback.
-            ee_z_proj = R_obj[:, 0]
+        if ee_y_proj_norm < 1e-6:
+            # Degenerate: EE Y is parallel to approach axis. Use object X as fallback.
+            ee_y_proj = R_obj[:, 0]
         else:
-            ee_z_proj = ee_z_proj / ee_z_proj_norm
+            ee_y_proj = ee_y_proj / ee_y_proj_norm
 
-        # Build orthonormal frame: EE X = down, EE Z = projected, EE Y = Z cross X
-        ee_z = ee_z_proj
-        ee_y = np.cross(ee_z, ee_x)
-        ee_y_norm = np.linalg.norm(ee_y)
-        if ee_y_norm < 1e-6:
-            ee_y = R_obj[:, 1]
+        # Build orthonormal frame: EE X = down, EE Y = projected, EE Z = X cross Y
+        ee_y = ee_y_proj
+        ee_z = np.cross(ee_x, ee_y)
+        ee_z_norm = np.linalg.norm(ee_z)
+        if ee_z_norm < 1e-6:
+            ee_z = R_obj[:, 1]
         else:
-            ee_y = ee_y / ee_y_norm
+            ee_z = ee_z / ee_z_norm
 
         rot_mat = np.column_stack([ee_x, ee_y, ee_z])
         grasp_ori = Rotation.from_matrix(rot_mat).as_quat()
