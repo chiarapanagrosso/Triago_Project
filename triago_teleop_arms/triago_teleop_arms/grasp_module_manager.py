@@ -903,6 +903,10 @@ class GraspModuleManager:
         candidate = None
         if self.continuous_feasible[arm] and self.continuous_tracking[arm] is not None:
             tracked = self.continuous_tracking[arm]
+            self.manager.get_logger().info(
+                f'{arm} grasp triggered: feasible=True, object={tracked["object_id"]}, '
+                f'pos_err={tracked.get("position_error", -1):.3f}, '
+                f'ori_err={tracked.get("orientation_error", -1):.3f}')
             candidate = GraspCandidate(
                 object_id=tracked['object_id'],
                 grasp_name='continuous_manifold',
@@ -917,7 +921,10 @@ class GraspModuleManager:
                 f'{arm} using continuous manifold pose for {candidate.object_id}.')
 
         if candidate is None:
-            self.manager.get_logger().info(f'No configured object is close enough to {arm}; closing fingers only.')
+            self.manager.get_logger().info(
+                f'No configured object is close enough to {arm}; closing fingers only. '
+                f'(feasible={self.continuous_feasible[arm]}, '
+                f'tracking={self.continuous_tracking[arm] is not None})')
             self.manager._command_gripper_fingers(arm, 'close')
             return True
 
@@ -1239,6 +1246,15 @@ class GraspModuleManager:
             if tracked is not None:
                 # Show the pre-grasp pose (primary tracked/visualized pose).
                 position = tracked['pregrasp_position']
+                orientation = tracked['pregrasp_orientation']
+
+                # DEBUG: Log when feasible but visualization is about to show it
+                if self.continuous_feasible[arm] and not in_transaction:
+                    self.manager.get_logger().info(
+                        f'[VIZ] {arm}: GRASP READY for {tracked.get("object_id", "?")} '
+                        f'pos_err={tracked.get("position_error", -1):.3f} '
+                        f'ori_err={tracked.get("orientation_error", -1):.3f}',
+                        throttle_duration_sec=2.0)
                 orientation = tracked['pregrasp_orientation']
 
                 # Gripper-like visualization (CUBE markers, gold/yellow color).
