@@ -98,6 +98,16 @@ prodmp_reference_generator:
     rviz_tube_samples: 30     # number of translucent spheres drawn along the tube
     rviz_sigma_scale: 2.0     # tube radius in standard deviations (2.0 ~= 95% band)
 
+prodmp_arbitrator:
+  ros__parameters:
+    <<: *shared_params
+    rate_hz: 200.0
+    human_input_timeout_s: 0.2
+    q: 15.0
+    T_f: 20
+    C_R_min: -5.0
+    C_R_max: 5.0
+
 prodmp_data_recorder:
   ros__parameters:
     # Record ONE arm at a time (run a separate instance for left and right).
