@@ -170,17 +170,13 @@
     grasp_module.grasp_strategies_yaml: |
       grasp_strategies:
         cylinder:
-          generator: cylinder_lateral
-          cylinder_axis_object: [0.0, 0.0, 1.0]
-          ee_z_direction_object: [0.0, 0.0, -1.0]
-          approach_axis_grasp: [1.0, 0.0, 0.0]
-          grasp_offset_radius_scale: 1.0
+          - generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]
+            grasp_offset_radius_scale: 0.0
         box:
-          generator: cylinder_lateral
-          cylinder_axis_object: [0.0, 0.0, 1.0]
-          ee_z_direction_object: [0.0, 0.0, -1.0]
-          approach_axis_grasp: [1.0, 0.0, 0.0]
-          grasp_offset_radius_scale: 1.0
+          - generator: discrete_box
       visualization_defaults:
         cylinder:
           color: [0.7, 0.0, 0.0, 0.65]
