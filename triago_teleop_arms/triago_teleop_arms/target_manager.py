@@ -192,8 +192,8 @@ class TargetManager(Node):
             'grasp_module.manifold_activation_radius_m': 0.35,
             # Grasp is allowed when EE pose error relative to the computed
             # grasp pose is within these thresholds.
-            'grasp_module.grasp_position_threshold_m': 0.05,
-            'grasp_module.grasp_orientation_threshold_rad': 0.3,
+            'grasp_module.grasp_position_threshold_m': 0.10,
+            'grasp_module.grasp_orientation_threshold_rad': 0.6,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
             'grasp_module.world_sdf_path': '',
