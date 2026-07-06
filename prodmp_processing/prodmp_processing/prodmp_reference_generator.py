@@ -439,6 +439,45 @@ class ProDMPReferenceGenerator(Node):
                                    z=float(self.current_goal[2]))
         self._static_markers += [start, goal]
 
+        # Orientation arrows along the planned path (if orientation DMP exists).
+        # Each arrow shows the z-axis of the end-effector frame at that point,
+        # giving a visual sense of how the tool orientation evolves along the motion.
+        if self.has_orientation:
+            n_arrows = min(15, max(5, len(pos_plan) // 20))
+            arrow_idxs = np.linspace(0, len(pos_plan) - 1, n_arrows).astype(int)
+            # Pre-rollout orientation along the planned path (same integration as timer_callback)
+            ori_rvs = np.zeros((len(pos_plan), 3))
+            rv = np.zeros(3)
+            rv_dot = np.zeros(3)
+            K_g = self.alpha_z * self.beta_z
+            D_g = self.alpha_z
+            for k in range(len(pos_plan)):
+                ori_rvs[k] = rv
+                t_k = k * self.dt_val
+                s_k = float(np.exp(-(self.alpha_s / self.tau) * t_k))
+                f_o = self.core.basis(np.array([s_k]))[0] @ self.mu_w_ori.T
+                rv_dd = (K_g * (self.current_g_ori - rv)
+                         - D_g * self.tau * rv_dot + f_o) / (self.tau ** 2)
+                rv_dot = rv_dot + rv_dd * self.dt_val
+                rv = rv + rv_dot * self.dt_val
+
+            arrow_len = 0.08  # meters
+            for j, idx in enumerate(arrow_idxs):
+                q = rotvec_to_quaternion(ori_rvs[idx], self.q0_nom)
+                arrow = self._marker(100 + j, Marker.ARROW, (0.008, 0.016, 0.0),
+                                     (0.9, 0.2, 0.2, 0.9))
+                arrow.pose.position = Point(x=float(pos_plan[idx][0]),
+                                            y=float(pos_plan[idx][1]),
+                                            z=float(pos_plan[idx][2]))
+                # Arrow orientation = EE orientation (quaternion xyzw -> geometry_msgs xyzw)
+                arrow.pose.orientation.x = float(q[0])
+                arrow.pose.orientation.y = float(q[1])
+                arrow.pose.orientation.z = float(q[2])
+                arrow.pose.orientation.w = float(q[3])
+                # Arrow length via scale.x
+                arrow.scale.x = arrow_len
+                self._static_markers.append(arrow)
+
         # +/-k sigma uncertainty tube: translucent spheres whose diameter tracks
         # the learned position std along the motion.
         if self.sigma_w is not None:
