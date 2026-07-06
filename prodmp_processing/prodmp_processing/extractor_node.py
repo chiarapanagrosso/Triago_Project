@@ -8,7 +8,8 @@ import yaml
 
 # Import your custom module
 from prodmp_processing.prodmp_extractor import (
-    ProDMPExtractor, generate_human_like_dataset, load_demonstrations_from_csv)
+    ProDMPExtractor, generate_human_like_dataset, load_demonstrations_from_csv,
+    trim_leading_dwell)
 from ament_index_python.packages import get_package_share_directory
 
 
@@ -51,6 +52,14 @@ class OfflineExtractorNode(Node):
         self.declare_parameter('demo_dir', default_params.get('demo_dir', ''))
         self.declare_parameter('n_jobs', default_params.get('n_jobs', 1))
         self.declare_parameter('dtw_window', default_params.get('dtw_window', 0))
+        # Trim the variable-length leading static "dwell" segment (e.g. holding
+        # the tool before reaching) from each demo BEFORE DTW/DBA/derivatives.
+        # See prodmp_extractor.trim_leading_dwell for why this must happen first.
+        self.declare_parameter('trim_dwell', default_params.get('trim_dwell', True))
+        self.declare_parameter('dwell_speed_threshold',
+                               float(default_params.get('dwell_speed_threshold', 0.005)))
+        self.declare_parameter('dwell_min_hold',
+                               float(default_params.get('dwell_min_hold', 0.15)))
         
         self.data_dir = self.get_parameter('data_dir').get_parameter_value().string_value
         self.filename_val = self.get_parameter('filename_val').get_parameter_value().string_value
@@ -69,6 +78,9 @@ class OfflineExtractorNode(Node):
         self.demo_dir = self.get_parameter('demo_dir').get_parameter_value().string_value
         self.n_jobs = self.get_parameter('n_jobs').get_parameter_value().integer_value
         self.dtw_window = self.get_parameter('dtw_window').get_parameter_value().integer_value
+        self.trim_dwell = self.get_parameter('trim_dwell').get_parameter_value().bool_value
+        self.dwell_speed_threshold = self.get_parameter('dwell_speed_threshold').get_parameter_value().double_value
+        self.dwell_min_hold = self.get_parameter('dwell_min_hold').get_parameter_value().double_value
 
         if not os.path.exists(self.data_dir):
             os.makedirs(self.data_dir)
@@ -104,7 +116,14 @@ class OfflineExtractorNode(Node):
                     "falling back to the synthetic generator.")
                 dataset, taus = generate_human_like_dataset(
                     num_demos=6, start_pt=np.array([0., 0., 0.]), goal_pt=np.array([1.0, 1.0, 1.0]))
-            
+
+            if self.trim_dwell:
+                self.get_logger().info('Trimming leading static dwell segment per demo...')
+                dataset, taus, _ = trim_leading_dwell(
+                    dataset, taus,
+                    speed_threshold=self.dwell_speed_threshold,
+                    min_hold=self.dwell_min_hold, verbose=True)
+
             self.get_logger().info('Applying spatial filtering (Savitzky-Golay)...')
             cleaned_dataset = self.extractor.preprocess_dataset(dataset)
             

@@ -45,6 +45,16 @@ prodmp_offline_extractor:
     #   dtw_window: Sakoe-Chiba band in samples (0 = unconstrained)
     n_jobs: 1
     dtw_window: 0
+    # Trim the variable-length leading static "dwell" segment (e.g. holding the
+    # tool before reaching) from each demo BEFORE DTW/DBA/derivative computation.
+    # See prodmp_processing/prodmp_extractor.py::trim_leading_dwell for rationale:
+    # an untrimmed, per-demo-variable dwell (i) makes DTW alignment degenerate
+    # over the static region and (ii) inflates the pooled mean duration used as
+    # a shared clock, both of which show up as spurious early-phase forcing
+    # variance in Sigma_w that does not reflect real demonstrated variability.
+    trim_dwell: true
+    dwell_speed_threshold: 0.005  # m/s; recorded dwell noise is ~1e-5 m/s.
+    dwell_min_hold: 0.15          # seconds; filters single-sample jitter spikes.
 
 prodmp_reference_generator:
   ros__parameters:
