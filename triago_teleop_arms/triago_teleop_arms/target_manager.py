@@ -582,6 +582,21 @@ class TargetManager(Node):
             return self.real_gripper.request(side, action, source)
         return self.grasp_module.request_gripper(side, action, source)
 
+    def is_gripper_closed(self, side):
+        """Return the ACTUAL physical gripper state for the active backend.
+
+        Input strategies (Haption, RViz, joypad, keyboard, ...) MUST call this
+        before toggling their open/close intent, instead of maintaining a
+        locally-cached flag. A flag that flips unconditionally on every button
+        press desynchronizes from reality whenever a grasp/close attempt fails
+        partway through (e.g. a PREGRASP/FINAL_APPROACH timeout in simulation,
+        or a real-gripper close that never made contact) -- the fingers never
+        actually closed, so the next press must send 'close' again, not 'open'.
+        """
+        if self.real_gripper.enabled:
+            return self.real_gripper.is_gripper_closed(side)
+        return self.grasp_module.is_gripper_closed(side)
+
     def _command_gripper_position(self, side, position, duration_s):
         """Publish a low-level finger trajectory to an arbitrary joint position.
 
