@@ -517,11 +517,6 @@ class GraspModuleManager:
                     if object_id not in self._box_solvers:
                         solver = DiscreteBoxGraspSolver(pregrasp_distance=self.pregrasp_distance)
                         self._box_solvers[object_id] = (object_config, solver, box_dims)
-                    height_range=height_range,
-                )
-                if object_id not in self._manifolds:
-                    self._manifolds[object_id] = []
-                self._manifolds[object_id].append((object_id, object_config, manifold))
 
     @staticmethod
     def _unit_vector(values: Any) -> np.ndarray:

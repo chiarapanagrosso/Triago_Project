@@ -31,22 +31,22 @@
     <include><uri>model://ground_plane</uri></include>
 
     <!-- ================================================================
-         PICKING TABLE: 0.6 x 0.5 x 0.5 (height 0.5m, top at z=0.50)
-         10cm closer to the robot: x=0.90 (was x=1.0)
+         PICKING TABLE: 0.4 x 0.5 x 0.5 (height 0.5m, top at z=0.50)
+         10cm closer to the robot: x=0.80 (was x=0.90)
     ================================================================ -->
     <model name="picking_table">
       <static>true</static>
-      <pose>0.900 0.0 0.25 0 0 0</pose>
+      <pose>0.800 0.0 0.25 0 0 0</pose>
       <link name="link">
         <collision name="col">
-          <geometry><box><size>0.6 0.5 0.5</size></box></geometry>
+          <geometry><box><size>0.4 0.5 0.5</size></box></geometry>
           <surface>
             <contact><ode><kp>100000</kp><kd>20</kd><max_vel>0.2</max_vel><min_depth>0.001</min_depth></ode></contact>
             <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
           </surface>
         </collision>
         <visual name="vis">
-          <geometry><box><size>0.6 0.5 0.5</size></box></geometry>
+          <geometry><box><size>0.4 0.5 0.5</size></box></geometry>
           <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
         </visual>
       </link>
@@ -76,13 +76,13 @@
 
     <!-- ================================================================
          GRASPABLE OBJECTS on the picking table.
-         Table center at x=0.90, y=0. Table top at z=0.50.
-         Table extends: x=[0.60, 1.20], y=[-0.25, 0.25]
+         Table center at x=0.80, y=0. Table top at z=0.50.
+         Table extends: x=[0.60, 1.00], y=[-0.25, 0.25]
 
          Layout (8 objects):
            Front row (x=0.72): 3 objects spread across y
-           Middle row (x=0.90): 2 objects on the sides
-           Back row (x=1.08): 3 objects spread across y
+           Middle row (x=0.80): 3 objects on the sides
+           Back row (x=0.92): 3 objects spread across y
     ================================================================ -->
 
     <!-- FRONT ROW -->
@@ -102,18 +102,18 @@
       </link>
     </model>
 
-    <model name="blue_cylinder">
+    <model name="orange_box">
       <static>false</static>
-      <pose>0.72 0.0 0.56 0 0 0</pose>
+      <pose>0.72 0.00 0.53 0 0 0</pose>
       <link name="link">
-        <inertial><mass>0.15</mass><inertia><ixx>0.000198</ixx><iyy>0.000198</iyy><izz>0.000030</izz></inertia></inertial>
+        <inertial><mass>0.18</mass><inertia><ixx>0.000068</ixx><iyy>0.000092</iyy><izz>0.000051</izz></inertia></inertial>
         <collision name="col">
-          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
+          <geometry><box><size>0.05 0.03 0.06</size></box></geometry>
           <surface><contact><ode><soft_cfm>0.001</soft_cfm><soft_erp>0.2</soft_erp><kp>5000</kp><kd>50</kd><max_vel>0.1</max_vel><min_depth>0.001</min_depth></ode></contact><friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction></surface>
         </collision>
         <visual name="vis">
-          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
-          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
+          <geometry><box><size>0.05 0.03 0.06</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Orange</name></script></material>
         </visual>
       </link>
     </model>
@@ -137,7 +137,7 @@
     <!-- MIDDLE ROW -->
     <model name="green_box">
       <static>false</static>
-      <pose>0.90 -0.18 0.54 0 0 0</pose>
+      <pose>0.80 -0.18 0.54 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.20</mass><inertia><ixx>0.000117</ixx><iyy>0.000117</iyy><izz>0.000027</izz></inertia></inertial>
         <collision name="col">
@@ -151,26 +151,44 @@
       </link>
     </model>
 
-    <model name="orange_box">
+    <model name="black_box">
       <static>false</static>
-      <pose>0.90 0.18 0.53 0 0 0</pose>
+      <pose>0.80 0.18 0.53 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.18</mass><inertia><ixx>0.000068</ixx><iyy>0.000092</iyy><izz>0.000051</izz></inertia></inertial>
         <collision name="col">
-          <geometry><box><size>0.05 0.03 0.06</size></box></geometry>
+          <geometry><box><size>0.03 0.05 0.05</size></box></geometry>
           <surface><contact><ode><soft_cfm>0.001</soft_cfm><soft_erp>0.2</soft_erp><kp>5000</kp><kd>50</kd><max_vel>0.1</max_vel><min_depth>0.001</min_depth></ode></contact><friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction></surface>
         </collision>
         <visual name="vis">
-          <geometry><box><size>0.05 0.03 0.06</size></box></geometry>
-          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Orange</name></script></material>
+          <geometry><box><size>0.03 0.05 0.05</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Black</name></script></material>
         </visual>
       </link>
     </model>
 
+    <model name="blue_cylinder">
+      <static>false</static>
+      <pose>0.80 0.0 0.56 0 0 0</pose>
+      <link name="link">
+        <inertial><mass>0.15</mass><inertia><ixx>0.000198</ixx><iyy>0.000198</iyy><izz>0.000030</izz></inertia></inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
+          <surface><contact><ode><soft_cfm>0.001</soft_cfm><soft_erp>0.2</soft_erp><kp>5000</kp><kd>50</kd><max_vel>0.1</max_vel><min_depth>0.001</min_depth></ode></contact><friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction></surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.02</radius><length>0.12</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+
+
     <!-- BACK ROW -->
     <model name="yellow_cylinder">
       <static>false</static>
-      <pose>1.08 -0.12 0.55 0 0 0</pose>
+      <pose>0.92 -0.12 0.55 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.18</mass><inertia><ixx>0.000178</ixx><iyy>0.000178</iyy><izz>0.000056</izz></inertia></inertial>
         <collision name="col">
@@ -186,7 +204,7 @@
 
     <model name="purple_box">
       <static>false</static>
-      <pose>1.08 0.0 0.54 0 0 0</pose>
+      <pose>0.92 0.0 0.54 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.20</mass><inertia><ixx>0.000117</ixx><iyy>0.000117</iyy><izz>0.000027</izz></inertia></inertial>
         <collision name="col">
@@ -202,7 +220,7 @@
 
     <model name="turquoise_cylinder">
       <static>false</static>
-      <pose>1.08 0.12 0.56 0 0 0</pose>
+      <pose>0.92 0.12 0.56 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.15</mass><inertia><ixx>0.000198</ixx><iyy>0.000198</iyy><izz>0.000030</izz></inertia></inertial>
         <collision name="col">

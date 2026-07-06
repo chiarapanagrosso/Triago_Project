@@ -35,8 +35,8 @@
     grippers.real.enabled: false
 
     safety.target_policy: disabled
-    safety.max_position_error_m: 0.10
-    safety.max_orientation_error_rad: 0.15
+    safety.max_position_error_m: 0.5
+    safety.max_orientation_error_rad: 0.5
 
     visualization.enabled: true
     visualization.frame_id: base_footprint
