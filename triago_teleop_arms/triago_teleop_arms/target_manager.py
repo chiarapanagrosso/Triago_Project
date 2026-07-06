@@ -165,6 +165,11 @@ class TargetManager(Node):
             'grasp_module.left.ee_link': 'gripper_left_base_link',
             'grasp_module.right.ee_link': 'gripper_right_base_link',
             'grasp_module.pregrasp_distance_m': 0.08,
+            # Small absolute offset above the object CENTER used only for
+            # top-down grasp poses (cylinder top-down and box top-down faces).
+            # Kept smaller than pregrasp_distance_m since the grasp pose for
+            # top-down approaches is already shifted toward the top face.
+            'grasp_module.top_down_pregrasp_distance_m': 0.05,
             'grasp_module.lift_distance_m': 0.12,
             'grasp_module.table_normal': [0.0, 0.0, 1.0],
             # Transform from the Gazebo model origin to the QP base frame.
