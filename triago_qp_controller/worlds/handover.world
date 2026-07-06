@@ -104,7 +104,7 @@
 
     <model name="orange_box">
       <static>false</static>
-      <pose>0.72 0.00 0.53 0 0 0</pose>
+      <pose>0.72 0.15 0.53 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.18</mass><inertia><ixx>0.000068</ixx><iyy>0.000092</iyy><izz>0.000051</izz></inertia></inertial>
         <collision name="col">
@@ -117,10 +117,10 @@
         </visual>
       </link>
     </model>
-
+<!-- 
     <model name="white_cylinder">
       <static>false</static>
-      <pose>0.72 0.15 0.56 0 0 0</pose>
+      <pose>0.72 0.00 0.56 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.15</mass><inertia><ixx>0.000198</ixx><iyy>0.000198</iyy><izz>0.000030</izz></inertia></inertial>
         <collision name="col">
@@ -132,10 +132,10 @@
           <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/White</name></script></material>
         </visual>
       </link>
-    </model>
+    </model> -->
 
     <!-- MIDDLE ROW -->
-    <model name="green_box">
+    <!-- <model name="green_box">
       <static>false</static>
       <pose>0.80 -0.18 0.54 0 0 0</pose>
       <link name="link">
@@ -149,11 +149,11 @@
           <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Green</name></script></material>
         </visual>
       </link>
-    </model>
+    </model> -->
 
     <model name="black_box">
       <static>false</static>
-      <pose>0.80 0.18 0.53 0 0 0</pose>
+      <pose>0.80 0.00 0.53 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.18</mass><inertia><ixx>0.000068</ixx><iyy>0.000092</iyy><izz>0.000051</izz></inertia></inertial>
         <collision name="col">
@@ -167,7 +167,7 @@
       </link>
     </model>
 
-    <model name="blue_cylinder">
+    <!-- <model name="blue_cylinder">
       <static>false</static>
       <pose>0.80 0.0 0.56 0 0 0</pose>
       <link name="link">
@@ -181,14 +181,14 @@
           <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
         </visual>
       </link>
-    </model>
+    </model> -->
 
 
 
     <!-- BACK ROW -->
-    <model name="yellow_cylinder">
+    <!-- <model name="yellow_cylinder">
       <static>false</static>
-      <pose>0.92 -0.12 0.55 0 0 0</pose>
+      <pose>0.92 -0.00 0.55 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.18</mass><inertia><ixx>0.000178</ixx><iyy>0.000178</iyy><izz>0.000056</izz></inertia></inertial>
         <collision name="col">
@@ -200,11 +200,11 @@
           <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Yellow</name></script></material>
         </visual>
       </link>
-    </model>
+    </model> -->
 
     <model name="purple_box">
       <static>false</static>
-      <pose>0.92 0.0 0.54 0 0 0</pose>
+      <pose>0.92 -0.12 0.54 0 0 0</pose>
       <link name="link">
         <inertial><mass>0.20</mass><inertia><ixx>0.000117</ixx><iyy>0.000117</iyy><izz>0.000027</izz></inertia></inertial>
         <collision name="col">
