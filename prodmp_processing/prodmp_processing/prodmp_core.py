@@ -200,7 +200,18 @@ class ProDMP:
         return time, pos, vel
 
     def position_basis(self, tau: float, n_steps: Optional[int] = None,
-                       settle: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
+                       settle: float = 0.0) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Linear response bases P(t), Pdot(t) for the zero-initial-condition,
+        zero-goal transformation system driven by the forcing basis alone.
+
+        For ANY fixed tau/y0/g, position(t) and velocity(t) are each an affine
+        function of the weight vector w: position(t) = y_base(t) + P(t) @ w and
+        velocity(t) = ydot_base(t) + Pdot(t) @ w, where y_base/ydot_base is the
+        zero-weight rollout (see rollout(np.zeros_like(w), ...)). This affine
+        property is what makes Gaussian covariance propagation through P/Pdot
+        exact in closed form (see trajectory_distribution/velocity_distribution)
+        rather than an approximation requiring Monte Carlo sampling.
+        """
         dt = self.cfg.dt
         if n_steps is None:
             n_steps = int((tau + settle) / dt) + 1
@@ -212,15 +223,17 @@ class ProDMP:
         D_gain = self.cfg.alpha_z
         Kb = self.cfg.num_basis
         P = np.zeros((n_steps, Kb))
+        Pdot = np.zeros((n_steps, Kb))
         y = np.zeros(Kb)
         yd = np.zeros(Kb)
         for k in range(n_steps):
             P[k] = y
+            Pdot[k] = yd
             f = Psi[k]
             ydd = (K_gain * (0.0 - y) - D_gain * tau * yd + f) / (tau ** 2)
             yd = yd + ydd * dt
             y = y + yd * dt
-        return t, P
+        return t, P, Pdot
 
     def trajectory_distribution(self, mu_w: np.ndarray, sigma_w: np.ndarray,
                                 y0: np.ndarray, g: np.ndarray, tau: float,
@@ -232,7 +245,7 @@ class ProDMP:
         dt = self.cfg.dt
         if n_steps is None:
             n_steps = int((tau + settle) / dt) + 1
-        t, P = self.position_basis(tau, n_steps=n_steps)
+        t, P, _ = self.position_basis(tau, n_steps=n_steps)
         _, y_base, _ = self.rollout(np.zeros_like(mu_w), tau, y0, g,
                                     y0_d=y0, g_d=g, n_steps=n_steps)
         N = len(t)
@@ -244,6 +257,34 @@ class ProDMP:
             sigma_t[:, d, d] = np.clip(var, 0.0, None)
         return t, mu_t, sigma_t
 
+    def velocity_distribution(self, mu_w: np.ndarray, sigma_w: np.ndarray,
+                              y0: np.ndarray, g: np.ndarray, tau: float,
+                              n_steps: Optional[int] = None,
+                              settle: float = 0.0
+                              ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Exact closed-form velocity mean/covariance for w ~ N(mu_w, sigma_w).
+
+        Companion to trajectory_distribution, using the velocity response basis
+        Pdot from position_basis instead of the position basis P. No sampling:
+        see position_basis for the affine argument that makes this exact.
+        """
+        mu_w = np.asarray(mu_w, dtype=float)
+        sigma_w = np.asarray(sigma_w, dtype=float)
+        dt = self.cfg.dt
+        if n_steps is None:
+            n_steps = int((tau + settle) / dt) + 1
+        t, _, Pdot = self.position_basis(tau, n_steps=n_steps)
+        _, _, ydot_base = self.rollout(np.zeros_like(mu_w), tau, y0, g,
+                                       y0_d=y0, g_d=g, n_steps=n_steps)
+        N = len(t)
+        mu_dot_t = np.zeros((N, 3))
+        sigma_dot_t = np.zeros((N, 3, 3))
+        for d in range(3):
+            mu_dot_t[:, d] = ydot_base[:, d] + Pdot @ mu_w[d]
+            var = np.einsum("ni,ij,nj->n", Pdot, sigma_w[d], Pdot)
+            sigma_dot_t[:, d, d] = np.clip(var, 0.0, None)
+        return t, mu_dot_t, sigma_dot_t
+
     def condition_via_point(self, mu_w: np.ndarray, sigma_w: np.ndarray,
                             t_star: float, y_star: np.ndarray,
                             tau: float, y0: np.ndarray, g: np.ndarray,
@@ -253,7 +294,7 @@ class ProDMP:
         sigma_w = np.array(sigma_w, dtype=float)
         dt = self.cfg.dt
         n_steps = int(tau / dt) + 1
-        t, P = self.position_basis(tau, n_steps=n_steps)
+        t, P, _ = self.position_basis(tau, n_steps=n_steps)
         _, y_base, _ = self.rollout(np.zeros_like(mu_w), tau, y0, g,
                                     y0_d=y0, g_d=g, n_steps=n_steps)
         idx = int(np.clip(round(t_star / dt), 0, len(t) - 1))
