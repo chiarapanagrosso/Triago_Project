@@ -266,7 +266,7 @@ def trim_leading_dwell(dataset: List[Tuple[np.ndarray, np.ndarray]],
 class ProDMPExtractor:
     def __init__(self, alpha_z: float = 30.0, alpha_s: float = 1.5, dt: float = 0.01,
                  solver: str = 'ridge', cov_shrinkage: float = 0.05,
-                 cov_floor: float = 1e-8, covariance_center: str = "sample",
+                 cov_floor: float = 1e-8, covariance_center: str = "dba",
                  weight_reg: float = None, lwr_reg: float = None):
         """
         Args:
