@@ -1066,6 +1066,30 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         ax.plot(model.mu_t[:, 0], model.mu_t[:, 1], model.mu_t[:, 2], color="red", lw=2, label="mean")
         ax.scatter(*model.y0_nom, color="blue", s=60, label="start")
         ax.scatter(*model.g_nom, color="purple", s=60, label="goal")
+
+        # Orientation arrows along the mean trajectory (if orientation DMP exists).
+        # Each arrow shows the z-axis of the EE frame, giving a visual sense of
+        # how tool orientation evolves along the motion.
+        if model.mu_t_ori is not None and model.q0_nom is not None:
+            from prodmp_extractor import rotvec_to_quaternion as _rv2q  # type: ignore
+            n_arrows = min(12, max(4, len(model.mu_t) // 30))
+            arrow_idxs = np.linspace(0, len(model.mu_t_ori) - 1, n_arrows).astype(int)
+            arrow_len = 0.06
+            for idx in arrow_idxs:
+                pos_i = model.mu_t[min(idx, len(model.mu_t) - 1)]
+                rv_i = model.mu_t_ori[idx]
+                q_i = _rv2q(rv_i, model.q0_nom)
+                # Convert quaternion to z-axis direction (the "tool" direction)
+                # z_axis = R @ [0,0,1], where R is the rotation matrix from q
+                x, y_q, z, w = q_i
+                # Rotation matrix third column (z-axis in world frame):
+                zx = 2.0 * (x * z + w * y_q)
+                zy = 2.0 * (y_q * z - w * x)
+                zz = 1.0 - 2.0 * (x * x + y_q * y_q)
+                ax.quiver(pos_i[0], pos_i[1], pos_i[2],
+                          zx * arrow_len, zy * arrow_len, zz * arrow_len,
+                          color="red", alpha=0.8, arrow_length_ratio=0.3, linewidth=1.5)
+
         ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
         ax.legend(fontsize=8)
         saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{arm}_spatial3d_aligned")))
