@@ -39,6 +39,11 @@ try:
 except ImportError:  # pragma: no cover - standalone execution fallback
     from prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 
+try:
+    from prodmp_processing.prodmp_extractor import rotvec_to_quaternion
+except ImportError:  # pragma: no cover - standalone execution fallback
+    from prodmp_extractor import rotvec_to_quaternion
+
 
 class ProDMPReferenceGenerator(Node):
     def __init__(self):
@@ -61,6 +66,9 @@ class ProDMPReferenceGenerator(Node):
         self.start_quat = np.array([0.0, 0.0, 0.0, 1.0])
         self.current_pos = np.zeros(3)
         self.current_vel = np.zeros(3)
+        # Orientation DMP state (rotation-vector space)
+        self.current_ori_rv = np.zeros(3)   # rotation vector relative to q0_nom
+        self.current_ori_rv_dot = np.zeros(3)
         self.gamma = 1.0
         self.R = np.eye(3)
         self.tau = float(self.tau_avg)   # temporal scaling (no spurious doubling)
@@ -186,10 +194,29 @@ class ProDMPReferenceGenerator(Node):
         self.tau_avg = float(data['tau_avg'])     # use the trained duration directly
         self.y0_nom = data['y0_nom']
         self.g_nom = data['g_nom']
+
+        # Orientation DMP data (optional - not all models have it)
+        self.has_orientation = ('mu_w_ori' in data.files and 'q0_nom' in data.files
+                                and 'g_ori_nom' in data.files)
+        if self.has_orientation:
+            self.mu_w_ori = data['mu_w_ori']
+            self.sigma_w_ori = data['sigma_w_ori'] if 'sigma_w_ori' in data.files else None
+            self.q0_nom = data['q0_nom']
+            self.g_ori_nom = data['g_ori_nom']
+            ori_info = (f", orientation DMP loaded: q0_nom={np.round(self.q0_nom, 4)}, "
+                        f"g_ori_nom norm={np.linalg.norm(self.g_ori_nom)*180.0/np.pi:.1f} deg")
+        else:
+            self.mu_w_ori = None
+            self.sigma_w_ori = None
+            self.q0_nom = None
+            self.g_ori_nom = None
+            ori_info = ", no orientation DMP"
+
         self.get_logger().info(
             f"Loaded ProDMP model from {file_path}: tau_avg={self.tau_avg:.2f}s, "
             f"start={np.round(self.y0_nom, 3)}, goal={np.round(self.g_nom, 3)}"
-            f"{'' if self.sigma_w is not None else ' (no sigma_w -> no uncertainty tube)'}")
+            f"{'' if self.sigma_w is not None else ' (no sigma_w -> no uncertainty tube)'}"
+            f"{ori_info}")
 
     # --------------------------------------------------------------- runtime ---
     def ee_callback(self, msg: QpState):
@@ -220,6 +247,9 @@ class ProDMPReferenceGenerator(Node):
 
         self.current_pos = np.copy(self.start_pos)
         self.current_vel = np.zeros(3)
+        # Initialize orientation DMP state: rv=0 by construction (relative to q0_nom)
+        self.current_ori_rv = np.zeros(3)
+        self.current_ori_rv_dot = np.zeros(3)
         self.t = 0.0
         self.initialized = True
         if self.publish_rviz:
@@ -246,6 +276,16 @@ class ProDMPReferenceGenerator(Node):
         self.current_vel = self.current_vel + yddot * self.dt_val
         self.current_pos = self.current_pos + self.current_vel * self.dt_val
 
+        # Orientation DMP integration (same phase, same tau, no spatial scaling).
+        # DMP dynamics: tau^2 * rv_ddot = K*(g_ori - rv) - D*tau*rv_dot + f_ori(s)
+        if self.has_orientation:
+            f_ori = self.core.basis(np.array([s]))[0] @ self.mu_w_ori.T  # (3,)
+            rv_ddot = (K_gain * (self.g_ori_nom - self.current_ori_rv)
+                       - D_gain * self.tau * self.current_ori_rv_dot
+                       + f_ori) / (self.tau ** 2)
+            self.current_ori_rv_dot = self.current_ori_rv_dot + rv_ddot * self.dt_val
+            self.current_ori_rv = self.current_ori_rv + self.current_ori_rv_dot * self.dt_val
+
         if self.t < self.tau + self.settle_time:
             self.t += self.dt_val
 
@@ -267,10 +307,18 @@ class ProDMPReferenceGenerator(Node):
         msg.pose.position.x = float(self.current_pos[0])
         msg.pose.position.y = float(self.current_pos[1])
         msg.pose.position.z = float(self.current_pos[2])
-        msg.pose.orientation.x = float(self.start_quat[0])
-        msg.pose.orientation.y = float(self.start_quat[1])
-        msg.pose.orientation.z = float(self.start_quat[2])
-        msg.pose.orientation.w = float(self.start_quat[3])
+        # Orientation: use DMP-generated quaternion if available, else hold initial.
+        if self.has_orientation:
+            q_out = rotvec_to_quaternion(self.current_ori_rv, self.q0_nom)
+            msg.pose.orientation.x = float(q_out[0])
+            msg.pose.orientation.y = float(q_out[1])
+            msg.pose.orientation.z = float(q_out[2])
+            msg.pose.orientation.w = float(q_out[3])
+        else:
+            msg.pose.orientation.x = float(self.start_quat[0])
+            msg.pose.orientation.y = float(self.start_quat[1])
+            msg.pose.orientation.z = float(self.start_quat[2])
+            msg.pose.orientation.w = float(self.start_quat[3])
         msg.twist.linear.x = float(self.current_vel[0])
         msg.twist.linear.y = float(self.current_vel[1])
         msg.twist.linear.z = float(self.current_vel[2])
