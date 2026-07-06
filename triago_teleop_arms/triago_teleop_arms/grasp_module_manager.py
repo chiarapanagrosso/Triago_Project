@@ -406,7 +406,10 @@ class TopDownGraspSolver:
         R_obj = Rotation.from_quat(object_orientation).as_matrix()
         z_obj = R_obj[:, 2]  # object vertical axis (cylinder axis)
 
-        grasp_pos = object_position.copy()
+        # Grasp position: slightly below the top face (not at center).
+        # This avoids the gripper having to reach deep into the CBF zone.
+        # Offset = half_height * 0.3 above center (70% of the way up from center to top).
+        grasp_pos = object_position + z_obj * (self.half_height * 0.3)
 
         # EE X must point down (-Z_obj) for a top-down approach.
         ee_x = -z_obj
@@ -1497,15 +1500,17 @@ class GraspModuleManager:
         The arm retreats to the pregrasp position (away from the object) while
         keeping the CBF gripper<->object pair relaxed to avoid an immediate
         collision violation.
+
+        NOTE: The gripper was never closed during a failed grasp attempt, so
+        we do NOT open it here (it's already open). This prevents the Haption
+        button toggle from getting out of sync — the next press will correctly
+        send 'close' (retry) rather than 'open'.
         """
         candidate = self.context[arm]
         self.manager.get_logger().warn(
             f'{arm} grasp transaction aborting: {reason}. Retreating to pregrasp.')
 
-        # Open the gripper during retreat
-        self.manager._command_gripper_fingers(arm, 'open')
-
-        # Set the retreat target to the pregrasp position (where we came from)
+        # Set retreat target to the pregrasp position (where we came from)
         if candidate is not None:
             self.retreat_target[arm] = candidate.pregrasp_position.copy()
         else:
@@ -1551,7 +1556,9 @@ class GraspModuleManager:
 
     def _abort_motion(self, arm: str) -> None:
         self.context[arm] = None
-        self.manager._command_gripper_fingers(arm, 'open')
+        # NOTE: do NOT open the gripper here — if the grasp never reached CLOSE
+        # state, the gripper is already open. Opening again would desync the
+        # Haption button toggle (next press would send 'open' instead of 'close').
         if self.attached[arm] is None:
             self.state[arm] = self.IDLE
             self.manager.release_motion(arm, 'grasp_module')
