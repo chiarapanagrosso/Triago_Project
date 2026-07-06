@@ -373,11 +373,15 @@ class DiscreteBoxGraspSolver:
 
 
 class TopDownGraspSolver:
-    """Computes 4 top-down grasp poses for any object (cylinder or box).
+    """Computes continuous top-down grasp poses for cylindrical objects.
 
     Approach from above: EE local X points down (-Z_object).
-    EE Z can be any of +-X_obj, +-Y_obj (4 equivalent rotations).
-    The tracking loop picks the one closest to the current EE orientation.
+    The orientation around the approach axis (wrist rotation) is CONTINUOUS:
+    it tracks the current EE orientation projected onto the plane perpendicular
+    to the approach axis, giving the closest valid top-down orientation.
+
+    This means the operator can approach from above with ANY wrist rotation
+    and the grasp pose smoothly tracks it — no discrete jumps.
 
     Grasp position: object center (gripper closes symmetrically from above).
     Pregrasp position: directly above the object by pregrasp_distance.
@@ -388,40 +392,55 @@ class TopDownGraspSolver:
 
     def solve(
         self,
+        ee_position: np.ndarray,
+        ee_orientation: np.ndarray,
         object_position: np.ndarray,
         object_orientation: np.ndarray,
-    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Compute 4 top-down grasp poses.
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute the continuous top-down grasp pose closest to the current EE.
 
-        Returns list of (pregrasp_position, grasp_orientation_quat, grasp_position).
+        Returns (pregrasp_position, grasp_orientation_quat, grasp_position).
         """
         R_obj = Rotation.from_quat(object_orientation).as_matrix()
-        x_obj = R_obj[:, 0]
-        y_obj = R_obj[:, 1]
-        z_obj = R_obj[:, 2]
+        z_obj = R_obj[:, 2]  # object vertical axis (cylinder axis)
 
         grasp_pos = object_position.copy()
-        results = []
 
-        # EE X points down (toward object from above)
-        ee_x_top = -z_obj
+        # EE X must point down (-Z_obj) for a top-down approach.
+        ee_x = -z_obj
 
-        # 4 equivalent orientations for the ZY plane
-        top_z_candidates = [x_obj, -x_obj, y_obj, -y_obj]
+        # For the ZY plane orientation, project the current EE's Z axis onto the
+        # plane perpendicular to the approach axis (ee_x). This gives a continuous
+        # tracking of the operator's wrist rotation.
+        R_ee = Rotation.from_quat(ee_orientation).as_matrix()
+        ee_z_current = R_ee[:, 2]  # current EE Z in world frame
 
-        for ee_z_top in top_z_candidates:
-            ee_y_top = np.cross(ee_z_top, ee_x_top)
-            ee_y_top_norm = np.linalg.norm(ee_y_top)
-            if ee_y_top_norm < 1e-6:
-                continue
-            ee_y_top = ee_y_top / ee_y_top_norm
-            rot_mat_top = np.column_stack([ee_x_top, ee_y_top, ee_z_top])
-            grasp_ori_top = Rotation.from_matrix(rot_mat_top).as_quat()
-            # Pregrasp: above the object
-            pregrasp_pos_top = grasp_pos + z_obj * self.pregrasp_distance
-            results.append((pregrasp_pos_top, grasp_ori_top, grasp_pos))
+        # Remove the component along the approach axis
+        ee_z_proj = ee_z_current - np.dot(ee_z_current, ee_x) * ee_x
+        ee_z_proj_norm = np.linalg.norm(ee_z_proj)
 
-        return results
+        if ee_z_proj_norm < 1e-6:
+            # Degenerate: EE Z is parallel to approach axis. Use object X as fallback.
+            ee_z_proj = R_obj[:, 0]
+        else:
+            ee_z_proj = ee_z_proj / ee_z_proj_norm
+
+        # Build orthonormal frame: EE X = down, EE Z = projected, EE Y = Z cross X
+        ee_z = ee_z_proj
+        ee_y = np.cross(ee_z, ee_x)
+        ee_y_norm = np.linalg.norm(ee_y)
+        if ee_y_norm < 1e-6:
+            ee_y = R_obj[:, 1]
+        else:
+            ee_y = ee_y / ee_y_norm
+
+        rot_mat = np.column_stack([ee_x, ee_y, ee_z])
+        grasp_ori = Rotation.from_matrix(rot_mat).as_quat()
+
+        # Pregrasp: directly above the object
+        pregrasp_pos = grasp_pos + z_obj * self.pregrasp_distance
+
+        return pregrasp_pos, grasp_ori, grasp_pos
 
 
 class GraspModuleManager:
@@ -1112,28 +1131,29 @@ class GraspModuleManager:
                 if distance_to_object > self.manifold_activation_radius:
                     continue
 
-                candidates = solver.solve(object_position, object_orientation)
+                # Continuous top-down: returns single best pose tracking current EE rotation
+                pregrasp_pos, grasp_ori, grasp_pos = solver.solve(
+                    ee_position, ee_orientation, object_position, object_orientation)
 
-                for pregrasp_pos, grasp_ori, grasp_pos in candidates:
-                    position_error = float(np.linalg.norm(ee_position - grasp_pos))
-                    orientation_error = float(
-                        (Rotation.from_quat(grasp_ori).inv()
-                         * Rotation.from_quat(ee_orientation)).magnitude())
-                    combined_error = position_error + 0.1 * orientation_error
+                position_error = float(np.linalg.norm(ee_position - grasp_pos))
+                orientation_error = float(
+                    (Rotation.from_quat(grasp_ori).inv()
+                     * Rotation.from_quat(ee_orientation)).magnitude())
+                combined_error = position_error + 0.1 * orientation_error
 
-                    if combined_error < best_grasp_error:
-                        best_grasp_error = combined_error
-                        best_result = {
-                            'object_id': object_id,
-                            'model': model,
-                            'link': link,
-                            'object_position': object_position,
-                            'pregrasp_position': pregrasp_pos,
-                            'pregrasp_orientation': grasp_ori,
-                            'grasp_position': grasp_pos,
-                            'position_error': position_error,
-                            'orientation_error': orientation_error,
-                        }
+                if combined_error < best_grasp_error:
+                    best_grasp_error = combined_error
+                    best_result = {
+                        'object_id': object_id,
+                        'model': model,
+                        'link': link,
+                        'object_position': object_position,
+                        'pregrasp_position': pregrasp_pos,
+                        'pregrasp_orientation': grasp_ori,
+                        'grasp_position': grasp_pos,
+                        'position_error': position_error,
+                        'orientation_error': orientation_error,
+                    }
 
             self.continuous_tracking[arm] = best_result
             # Grasp is feasible ONLY if the EE pose error relative to the
