@@ -519,6 +519,16 @@ class GraspModuleManager:
         self.grasp_state_pub = manager.create_publisher(
             GraspStateUpdate, grasp_state_topic, 10)
 
+        # --- Grasp error publisher (for live debugging/plotting) ---
+        # Publishes Float64MultiArray: [pos_error, ori_error, feasible, object_found]
+        # per arm on /grasp_module/error/<arm>
+        from std_msgs.msg import Float64MultiArray
+        self._float64_multi_array_msg_type = Float64MultiArray
+        self.grasp_error_pub = {
+            'left': manager.create_publisher(Float64MultiArray, '/grasp_module/error/left', 10),
+            'right': manager.create_publisher(Float64MultiArray, '/grasp_module/error/right', 10),
+        }
+
         if self.enabled:
             manager.get_logger().info(
                 'Grasp module enabled: awaiting Gazebo model states and link-attacher services.')
@@ -1191,6 +1201,19 @@ class GraspModuleManager:
             else:
                 self.continuous_feasible[arm] = False
 
+            # Publish grasp error for live debugging/plotting.
+            error_msg = self._float64_multi_array_msg_type()
+            if best_result is not None:
+                error_msg.data = [
+                    best_result['position_error'],
+                    best_result['orientation_error'],
+                    1.0 if self.continuous_feasible[arm] else 0.0,
+                    1.0,  # object found within activation radius
+                ]
+            else:
+                error_msg.data = [0.0, 0.0, 0.0, 0.0]  # no object in range
+            self.grasp_error_pub[arm].publish(error_msg)
+
         # Publish visualization for the continuous tracking state.
         self._publish_continuous_tracking_visualization()
 
@@ -1491,6 +1514,7 @@ class GraspModuleManager:
 
     def _abort_motion(self, arm: str) -> None:
         self.context[arm] = None
+        self.manager._command_gripper_fingers(arm, 'open')
         if self.attached[arm] is None:
             self.state[arm] = self.IDLE
             self.manager.release_motion(arm, 'grasp_module')
