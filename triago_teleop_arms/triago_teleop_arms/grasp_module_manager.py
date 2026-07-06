@@ -383,6 +383,7 @@ class GraspModuleManager:
     LIFT = 'LIFT'
     HOLD = 'HOLD'
     DETACH = 'DETACH'
+    ABORT_RETREAT = 'ABORT_RETREAT'
     ERROR = 'ERROR'
 
     def __init__(self, manager):
@@ -395,6 +396,12 @@ class GraspModuleManager:
         self.attached: dict[str, GraspCandidate | None] = {'left': None, 'right': None}
         self.deadline = {'left': 0.0, 'right': 0.0}
         self.close_ready_time = {'left': 0.0, 'right': 0.0}
+
+        # Abort-retreat state: when a grasp fails mid-approach, the arm retreats
+        # along the reverse approach axis before restoring CBF collision pairs.
+        self.retreat_start_time: dict[str, float] = {'left': 0.0, 'right': 0.0}
+        self.retreat_duration = 2.0  # seconds to retreat (at pregrasp_distance/retreat_duration speed)
+        self.retreat_target: dict[str, np.ndarray | None] = {'left': None, 'right': None}
 
         self.ee_links = {
             'left': str(manager.param('grasp_module.left.ee_link')),
@@ -871,8 +878,11 @@ class GraspModuleManager:
             state = self.state[arm]
             if state in (self.IDLE, self.HOLD, self.ATTACH, self.DETACH, self.ERROR):
                 continue
+            if state == self.ABORT_RETREAT:
+                self._tick_abort_retreat(arm)
+                continue
             if self.manager.now_seconds() > self.deadline[arm]:
-                self._fail(arm, f'{state} timed out. {self._target_error_summary(arm)}')
+                self._initiate_retreat(arm, f'{state} timed out. {self._target_error_summary(arm)}')
                 continue
             candidate = self.context[arm]
             if state == self.PREGRASP and self._pose_reached(arm, candidate.pregrasp_position, candidate.grasp_orientation):
@@ -1269,6 +1279,65 @@ class GraspModuleManager:
         self.manager._command_gripper_fingers(arm, 'open')
         self.manager.release_motion(arm, 'grasp_module')
 
+    def _initiate_retreat(self, arm: str, reason: str) -> None:
+        """Start an abort-retreat: back out along the reverse approach axis.
+
+        Called on timeout or failure during PREGRASP/FINAL_APPROACH/CLOSE.
+        The arm retreats to the pregrasp position (away from the object) while
+        keeping the CBF gripper<->object pair relaxed to avoid an immediate
+        collision violation.
+        """
+        candidate = self.context[arm]
+        self.manager.get_logger().warn(
+            f'{arm} grasp transaction aborting: {reason}. Retreating to pregrasp.')
+
+        # Open the gripper during retreat
+        self.manager._command_gripper_fingers(arm, 'open')
+
+        # Set the retreat target to the pregrasp position (where we came from)
+        if candidate is not None:
+            self.retreat_target[arm] = candidate.pregrasp_position.copy()
+        else:
+            # Fallback: just move up
+            current_pos = getattr(self.manager, f'p_real_{arm}')
+            if current_pos is not None:
+                self.retreat_target[arm] = current_pos + self.table_normal * self.pregrasp_distance
+            else:
+                self.retreat_target[arm] = None
+
+        self.retreat_start_time[arm] = self.manager.now_seconds()
+        self.state[arm] = self.ABORT_RETREAT
+
+        # Command the retreat motion (move to pregrasp position)
+        if self.retreat_target[arm] is not None and candidate is not None:
+            self.manager.set_goal_pose(
+                arm, *self.retreat_target[arm], *candidate.grasp_orientation,
+                duration_s=self.retreat_duration, source='grasp_module')
+
+    def _tick_abort_retreat(self, arm: str) -> None:
+        """Advance the abort-retreat phase. Once complete, restore CBF and go to IDLE."""
+        elapsed = self.manager.now_seconds() - self.retreat_start_time[arm]
+        candidate = self.context[arm]
+
+        # Check if retreat is complete (time elapsed or position reached)
+        retreat_done = elapsed >= self.retreat_duration
+        if not retreat_done and self.retreat_target[arm] is not None:
+            actual_pos = getattr(self.manager, f'p_real_{arm}')
+            if actual_pos is not None:
+                dist = float(np.linalg.norm(actual_pos - self.retreat_target[arm]))
+                retreat_done = dist < 0.02  # close enough
+
+        if retreat_done:
+            self.manager.get_logger().info(
+                f'{arm} abort-retreat complete. Restoring CBF collision pairs.')
+            # Now safe to restore CBF pairs (arm is clear of the object)
+            if candidate is not None:
+                self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.RELEASED)
+            self.context[arm] = None
+            self.state[arm] = self.IDLE
+            self.retreat_target[arm] = None
+            self.manager.release_motion(arm, 'grasp_module')
+
     def _abort_motion(self, arm: str) -> None:
         self.context[arm] = None
         if self.attached[arm] is None:
@@ -1277,13 +1346,9 @@ class GraspModuleManager:
 
     def _fail(self, arm: str, message: str) -> None:
         self.manager.get_logger().error(f'{arm} grasp transaction failed: {message}')
-        # On failure, notify CBF to restore collision pairs if we were approaching
-        candidate = self.context[arm]
-        if candidate is not None:
-            self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.RELEASED)
-        self.context[arm] = None
-        self.state[arm] = self.ERROR
-        self.manager.release_motion(arm, 'grasp_module')
+        # Initiate a controlled retreat (back to pregrasp) instead of just stopping.
+        # The retreat keeps CBF pairs relaxed until the arm is clear.
+        self._initiate_retreat(arm, message)
 
     # =========================================================================
     # GRASP-STATE NOTIFICATION (CBF collision pair management)
