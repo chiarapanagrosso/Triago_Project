@@ -65,7 +65,13 @@ class OfflineExtractorNode(Node):
         self.declare_parameter('dwell_min_hold',
                                float(default_params.get('dwell_min_hold', 0.15)))
         
-        self.data_dir = self.get_parameter('data_dir').get_parameter_value().string_value
+        # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by bash
+        # (tilde expansion only applies at the start of a shell word, and here
+        # the word starts with "data_dir:="), so a literal "~" would otherwise
+        # reach os.path.exists()/os.makedirs()/glob() unexpanded and silently
+        # fail to match any files.
+        self.data_dir = os.path.expanduser(
+            self.get_parameter('data_dir').get_parameter_value().string_value)
         self.output_filename = self.get_parameter('output_filename').get_parameter_value().string_value
         self.alpha_val = self.get_parameter('alpha_z').get_parameter_value().double_value
         self.alpha_s_val = self.get_parameter('alpha_s').get_parameter_value().double_value
@@ -79,7 +85,8 @@ class OfflineExtractorNode(Node):
         self.cov_floor = self.get_parameter('cov_floor').get_parameter_value().double_value
         self.covariance_center = self.get_parameter('covariance_center').get_parameter_value().string_value
         self.arm = self.get_parameter('arm').get_parameter_value().string_value
-        self.demo_dir = self.get_parameter('demo_dir').get_parameter_value().string_value
+        self.demo_dir = os.path.expanduser(
+            self.get_parameter('demo_dir').get_parameter_value().string_value)
         self.n_jobs = self.get_parameter('n_jobs').get_parameter_value().integer_value
         self.dtw_window = self.get_parameter('dtw_window').get_parameter_value().integer_value
         self.trim_dwell = self.get_parameter('trim_dwell').get_parameter_value().bool_value

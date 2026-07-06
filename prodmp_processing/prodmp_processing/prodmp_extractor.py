@@ -607,6 +607,14 @@ def generate_human_like_dataset(num_demos=6,
 
 def load_demonstrations_from_csv(directory: str, arm: str = None) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float]]:
     import glob as _glob
+    # Defensive: glob.glob() does NOT expand a leading "~", unlike an interactive
+    # shell. If demo_dir/data_dir was passed as e.g. "-p demo_dir:=~/foo/bar" (a
+    # mid-word "~" that bash itself would not expand either, since tilde
+    # expansion only applies at the start of a shell word), this silently
+    # matched 0 files and triggered the synthetic-data fallback instead of an
+    # error. Expanding here makes an unexpanded "~" work regardless of how the
+    # path was supplied (CLI override, YAML, or launch argument).
+    directory = os.path.expanduser(directory)
     pattern = os.path.join(directory, f"demo_{arm}_*.csv" if arm else "*.csv")
     paths = sorted(_glob.glob(pattern))
     dataset: List[Tuple[np.ndarray, np.ndarray]] = []
