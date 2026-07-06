@@ -741,8 +741,7 @@ def rotvec_to_quaternion(rv: np.ndarray, q0: np.ndarray) -> np.ndarray:
 
 
 def load_demonstrations_from_csv(directory: str, arm: str = None,
-                                 load_orientation: bool = False
-                                 ) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float], ...]:
+                                 load_orientation: bool = False):
     """Load demonstrations from CSV files.
 
     Args:
