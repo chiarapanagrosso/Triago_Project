@@ -933,8 +933,11 @@ class GraspModuleManager:
         """
         for arm in ('left', 'right'):
             # Freeze tracking during an active grasp transaction: do not
-            # recompute the pre-grasp pose while the arm is executing.
+            # recompute the pre-grasp pose while the arm is executing or holding.
             if self.state[arm] != self.IDLE:
+                # Arm is busy (grasping, holding, retreating) — no grasp pose needed.
+                self.continuous_tracking[arm] = None
+                self.continuous_feasible[arm] = False
                 continue
 
             ee_position = getattr(self.manager, f'p_real_{arm}')
