@@ -33,7 +33,11 @@ class OfflineExtractorNode(Node):
             self.get_logger().warn(f"Config file not found at {default_yaml_path}. Using hardcoded defaults.")
 
         self.declare_parameter('data_dir', default_params.get('data_dir', '/tmp/prodmp_data'))
-        self.declare_parameter('filename_val', default_params.get('filename_val', 'prodmp_extracted_data'))
+        # NOTE: this key MUST be 'output_filename' to match prodmp_reference_generator.py
+        # and the shared_prodmp_params YAML anchor. It was previously declared as
+        # 'filename_val', which does not exist as a key in prodmp_params.yaml, so a
+        # YAML edit to output_filename silently had no effect on extraction.
+        self.declare_parameter('output_filename', default_params.get('output_filename', 'prodmp_extracted_data'))
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 30.0))
         self.declare_parameter('alpha_s', default_params.get('alpha_s', 1.5))
         self.declare_parameter('solver', default_params.get('solver', 'lwr'))
@@ -62,7 +66,7 @@ class OfflineExtractorNode(Node):
                                float(default_params.get('dwell_min_hold', 0.15)))
         
         self.data_dir = self.get_parameter('data_dir').get_parameter_value().string_value
-        self.filename_val = self.get_parameter('filename_val').get_parameter_value().string_value
+        self.output_filename = self.get_parameter('output_filename').get_parameter_value().string_value
         self.alpha_val = self.get_parameter('alpha_z').get_parameter_value().double_value
         self.alpha_s_val = self.get_parameter('alpha_s').get_parameter_value().double_value
         self.solver = self.get_parameter('solver').get_parameter_value().string_value
@@ -139,8 +143,13 @@ class OfflineExtractorNode(Node):
             print("5. PATH 2: Extracting covariance from DTW-aligned demo weights...")
             sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(
                 cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
-            save_path = os.path.join(self.data_dir, f"{self.filename_val}_{self.arm}")
-            
+            # Save under a per-arm subfolder: <data_dir>/<arm>/<output_filename>_<arm>.npz.
+            # prodmp_reference_generator.py loads from this same layout.
+            arm_dir = os.path.join(self.data_dir, self.arm)
+            if not os.path.exists(arm_dir):
+                os.makedirs(arm_dir)
+            save_path = os.path.join(arm_dir, f"{self.output_filename}_{self.arm}")
+
             self.get_logger().info('Saving data to .npz format...')
             nominal_pts = (barycenter[0, :], barycenter[-1, :])
             self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_padded, 

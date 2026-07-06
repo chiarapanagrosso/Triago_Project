@@ -47,7 +47,9 @@ class ProDMPReferenceGenerator(Node):
         self.load_yaml_parameters()
 
         # Load the learned model and build the ProDMP core with the SAME parameters.
-        npz_path = os.path.join(self.data_dir, f"{self.filename_val}_{self.arm}.npz")
+        # Matches the per-arm subfolder layout written by extractor_node.py:
+        # <data_dir>/<arm>/<output_filename>_<arm>.npz
+        npz_path = os.path.join(self.data_dir, self.arm, f"{self.filename_val}_{self.arm}.npz")
         self.load_prodmp_model(npz_path)
         self.core = ProDMP(ProDMPConfig(
             alpha_z=self.alpha_z, alpha_s=self.alpha_s,
@@ -123,7 +125,11 @@ class ProDMPReferenceGenerator(Node):
         self.declare_parameter('num_basis', int(default_params.get('num_basis', 500)))
         self.declare_parameter('basis_width', float(default_params.get('basis_width', 1.0)))
         # Which arm this instance drives and where its reference is published.
-        self.declare_parameter('arm', 'left')
+        # NOTE: previously hardcoded to 'left' here, unlike every other parameter in
+        # this function, so a YAML edit to arm: right had NO effect on this node
+        # (it was always overridden back to 'left' at declare_parameter time,
+        # unless a launch-file/CLI override was passed explicitly).
+        self.declare_parameter('arm', default_params.get('arm', 'left'))
         # Target goal for generalisation. Empty -> reproduce the trained nominal goal.
         self.declare_parameter('goal', [0.0, 0.0, 0.0])
         self.declare_parameter('use_nominal_goal', True)
