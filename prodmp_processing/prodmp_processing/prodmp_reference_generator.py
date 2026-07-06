@@ -150,7 +150,11 @@ class ProDMPReferenceGenerator(Node):
         self.declare_parameter('rviz_sigma_scale', 2.0)   # tube radius in sigmas (2 -> ~95%)
 
         gp = self.get_parameter
-        self.data_dir = gp('data_dir').get_parameter_value().string_value
+        # expanduser() defensively: a literal "~" (e.g. from a hand-edited YAML
+        # value, or "-p data_dir:=~/foo" which bash itself would not expand
+        # mid-word) would otherwise reach os.path.join()/os.path.exists()
+        # unexpanded and fail to find the trained model.
+        self.data_dir = os.path.expanduser(gp('data_dir').get_parameter_value().string_value)
         self.filename_val = gp('output_filename').get_parameter_value().string_value
         self.alpha_z = gp('alpha_z').get_parameter_value().double_value
         self.alpha_s = gp('alpha_s').get_parameter_value().double_value
