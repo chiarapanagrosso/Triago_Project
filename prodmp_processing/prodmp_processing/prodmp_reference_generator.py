@@ -40,9 +40,11 @@ except ImportError:  # pragma: no cover - standalone execution fallback
     from prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 
 try:
-    from prodmp_processing.prodmp_extractor import rotvec_to_quaternion
+    from prodmp_processing.prodmp_extractor import (
+        rotvec_to_quaternion, _quat_conjugate, _quat_multiply, _quat_to_rotvec)
 except ImportError:  # pragma: no cover - standalone execution fallback
-    from prodmp_extractor import rotvec_to_quaternion
+    from prodmp_extractor import (
+        rotvec_to_quaternion, _quat_conjugate, _quat_multiply, _quat_to_rotvec)
 
 
 class ProDMPReferenceGenerator(Node):
@@ -138,8 +140,14 @@ class ProDMPReferenceGenerator(Node):
         # (it was always overridden back to 'left' at declare_parameter time,
         # unless a launch-file/CLI override was passed explicitly).
         self.declare_parameter('arm', default_params.get('arm', 'left'))
-        # Target goal for generalisation. Empty -> reproduce the trained nominal goal.
-        self.declare_parameter('goal', [0.0, 0.0, 0.0])
+        # Target goal for generalisation. When use_nominal_goal is false, these
+        # override the trained nominal goal with a user/perception-provided one.
+        # goal_position: [x, y, z] in meters (base_footprint frame).
+        # goal_orientation: [qx, qy, qz, qw] unit quaternion. The orientation DMP
+        #   goal is recomputed as log(q0_nom_inv * goal_orientation) so the learned
+        #   orientation shape is preserved while converging to the new target.
+        self.declare_parameter('goal_position', [0.0, 0.0, 0.0])
+        self.declare_parameter('goal_orientation', [0.0, 0.0, 0.0, 0.0])
         self.declare_parameter('use_nominal_goal', True)
         # If True, also scale time by gamma (paper sets tau = gamma); default keeps
         # the trained duration so the nominal task is reproduced exactly.
@@ -170,7 +178,10 @@ class ProDMPReferenceGenerator(Node):
         self.num_basis = gp('num_basis').get_parameter_value().integer_value
         self.overlap = gp('basis_width').get_parameter_value().double_value
         self.arm = gp('arm').get_parameter_value().string_value
-        self.goal_param = np.array(gp('goal').get_parameter_value().double_array_value, dtype=float)
+        self.goal_position_param = np.array(
+            gp('goal_position').get_parameter_value().double_array_value, dtype=float)
+        self.goal_orientation_param = np.array(
+            gp('goal_orientation').get_parameter_value().double_array_value, dtype=float)
         self.use_nominal_goal = gp('use_nominal_goal').get_parameter_value().bool_value
         self.temporal_scaling_with_gamma = gp('temporal_scaling_with_gamma').get_parameter_value().bool_value
         self.settle_time_param = gp('settle_time').get_parameter_value().double_value
@@ -229,10 +240,13 @@ class ProDMPReferenceGenerator(Node):
                                     pose.orientation.z, pose.orientation.w])
 
         # Choose the goal: trained nominal goal, or a user/perception-provided one.
-        if self.use_nominal_goal or self.goal_param.shape[0] != 3 or np.allclose(self.goal_param, 0.0):
+        # Position goal
+        if (self.use_nominal_goal
+                or self.goal_position_param.shape[0] != 3
+                or np.allclose(self.goal_position_param, 0.0)):
             self.current_goal = np.array(self.g_nom, dtype=float)
         else:
-            self.current_goal = self.goal_param.copy()
+            self.current_goal = self.goal_position_param.copy()
 
         # Spatial generalisation (paper Eq. 5/6) computed by the shared core, so the
         # rotation direction (nominal -> current) and the relative magnitude gamma
@@ -250,13 +264,39 @@ class ProDMPReferenceGenerator(Node):
         # Initialize orientation DMP state: rv=0 by construction (relative to q0_nom)
         self.current_ori_rv = np.zeros(3)
         self.current_ori_rv_dot = np.zeros(3)
+
+        # Orientation goal: if a custom goal_orientation quaternion is provided
+        # (and use_nominal_goal is false), recompute g_ori as log(q0_nom_inv * q_goal_new).
+        # The forcing term f_ori(s) still encodes the learned shape; only the
+        # attractor target changes, so the system converges to the new orientation.
+        if self.has_orientation:
+            if (not self.use_nominal_goal
+                    and self.goal_orientation_param.shape[0] == 4
+                    and not np.allclose(self.goal_orientation_param, 0.0)):
+                # Normalize the provided quaternion defensively
+                q_goal_new = self.goal_orientation_param.copy()
+                q_goal_new = q_goal_new / (np.linalg.norm(q_goal_new) + 1e-12)
+                # Compute new orientation goal in rotation-vector space relative to q0_nom
+                q0_inv = _quat_conjugate(self.q0_nom)
+                q_rel = _quat_multiply(q0_inv, q_goal_new)
+                self.current_g_ori = _quat_to_rotvec(q_rel)
+                self.get_logger().info(
+                    f"Orientation goal overridden: q_goal={np.round(q_goal_new, 4)}, "
+                    f"g_ori_new (rotvec)={np.round(self.current_g_ori, 4)} "
+                    f"(norm={np.linalg.norm(self.current_g_ori)*180.0/np.pi:.1f} deg)")
+            else:
+                self.current_g_ori = np.array(self.g_ori_nom, dtype=float)
+        else:
+            self.current_g_ori = np.zeros(3)
         self.t = 0.0
         self.initialized = True
         if self.publish_rviz:
             self._build_static_markers()
             self._travelled = []
         self.get_logger().info(
-            f"EE captured for arm '{self.arm}'. gamma={self.gamma:.3f}, goal={np.round(self.current_goal, 3)}, "
+            f"EE captured for arm '{self.arm}'. gamma={self.gamma:.3f}, "
+            f"goal_pos={np.round(self.current_goal, 3)}, "
+            f"goal_ori_rv_norm={np.linalg.norm(self.current_g_ori)*180.0/np.pi:.1f} deg, "
             f"tau={self.tau:.2f}s, settle_time={self.settle_time:.2f}s. Starting ProDMP execution.")
 
     def timer_callback(self):
@@ -280,7 +320,7 @@ class ProDMPReferenceGenerator(Node):
         # DMP dynamics: tau^2 * rv_ddot = K*(g_ori - rv) - D*tau*rv_dot + f_ori(s)
         if self.has_orientation:
             f_ori = self.core.basis(np.array([s]))[0] @ self.mu_w_ori.T  # (3,)
-            rv_ddot = (K_gain * (self.g_ori_nom - self.current_ori_rv)
+            rv_ddot = (K_gain * (self.current_g_ori - self.current_ori_rv)
                        - D_gain * self.tau * self.current_ori_rv_dot
                        + f_ori) / (self.tau ** 2)
             self.current_ori_rv_dot = self.current_ori_rv_dot + rv_ddot * self.dt_val

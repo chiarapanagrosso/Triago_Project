@@ -75,9 +75,16 @@ prodmp_reference_generator:
     # FileNotFoundError if the corresponding .npz is missing (it does not fall
     # back to synthetic data the way the offline extractor does).
     # Reproduce the trained nominal goal by default. Set use_nominal_goal:false and
-    # provide goal:[x,y,z] (e.g. from perception) to generalise to a new target.
+    # provide goal_position:[x,y,z] and/or goal_orientation:[qx,qy,qz,qw] (unit
+    # quaternion) to generalise to a new target pose.
+    # Position: the learned motion shape is rotated/scaled (Eq. 5/6) to reach the
+    #   new position while preserving the spatial profile.
+    # Orientation: the learned orientation shape is preserved; only the attractor
+    #   target changes (g_ori_new = log(q0_nom_inv * goal_orientation)), so the
+    #   system converges to the new orientation with the same intermediate profile.
     use_nominal_goal: true
-    goal: [0.0, 0.0, 0.0]
+    goal_position: [0.0, 0.0, 0.0]
+    goal_orientation: [0.0, 0.0, 0.0, 0.0]  # [qx, qy, qz, qw]; all-zero = use nominal
     temporal_scaling_with_gamma: false
     # -1 = auto-compute via prodmp_core.required_settle_time(alpha_s, tau, s_floor),
     # which GUARANTEES the canonical phase has decayed far enough for the goal-side
