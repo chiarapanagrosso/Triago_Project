@@ -336,9 +336,12 @@ class GraspModuleManager:
                 'Grasp module enabled: awaiting Gazebo model states and link-attacher services.')
 
         # --- Continuous grasp manifold tracking state. -----------------------
+        # Pre-filter: only compute grasp poses for objects within this radius
+        # of the EE (saves CPU by skipping distant objects).
+        self.manifold_activation_radius = float(
+            manager.param('grasp_module.manifold_activation_radius_m'))
         # Grasp is allowed only when the EE pose error relative to the computed
-        # grasp pose is within these thresholds (replaces the old radius-of-action
-        # check around the object center).
+        # grasp pose is within these thresholds.
         self.grasp_position_threshold = float(
             manager.param('grasp_module.grasp_position_threshold_m'))
         self.grasp_orientation_threshold = float(
@@ -352,8 +355,9 @@ class GraspModuleManager:
         self.continuous_feasible: dict[str, bool] = {'left': False, 'right': False}
 
         # Build ContinuousGraspManifold instances from registry entries that
-        # use the cylinder_lateral generator.
+        # use the cylinder_lateral generator. Also store top_down grasp configs.
         self._manifolds: dict[str, list[tuple[str, dict, ContinuousGraspManifold]]] = {}
+        self._top_down_grasps: dict[str, list[dict]] = {}
         for object_id, object_config in self.registry.items():
             if not isinstance(object_config, dict):
                 continue
@@ -370,25 +374,40 @@ class GraspModuleManager:
                 height_range = (0.0, 0.0)
 
             for grasp in object_config.get('grasps', []):
-                if grasp.get('generator') != 'cylinder_lateral':
-                    continue
-                try:
-                    cylinder_axis = self._unit_vector(
-                        grasp.get('cylinder_axis_object', [0.0, 0.0, 1.0]))
-                    ee_z_direction = self._unit_vector(
-                        grasp.get('ee_z_direction_object', cylinder_axis))
-                    approach_axis = self._unit_vector(
-                        grasp.get('approach_axis_grasp', [1.0, 0.0, 0.0]))
-                    grasp_offset = np.asarray(
-                        grasp.get('position', [0.0, 0.0, 0.0]), dtype=float)
-                except (TypeError, ValueError):
-                    continue
-                manifold = ContinuousGraspManifold(
-                    cylinder_axis_object=cylinder_axis,
-                    ee_z_direction_object=ee_z_direction,
-                    grasp_offset=grasp_offset,
-                    approach_axis_grasp=approach_axis,
-                    pregrasp_distance=self.pregrasp_distance,
+                generator = grasp.get('generator', '')
+
+                if generator == 'cylinder_lateral':
+                    try:
+                        cylinder_axis = self._unit_vector(
+                            grasp.get('cylinder_axis_object', [0.0, 0.0, 1.0]))
+                        ee_z_direction = self._unit_vector(
+                            grasp.get('ee_z_direction_object', cylinder_axis))
+                        approach_axis = self._unit_vector(
+                            grasp.get('approach_axis_grasp', [1.0, 0.0, 0.0]))
+                        grasp_offset = np.asarray(
+                            grasp.get('position', [0.0, 0.0, 0.0]), dtype=float)
+                    except (TypeError, ValueError):
+                        continue
+                    manifold = ContinuousGraspManifold(
+                        cylinder_axis_object=cylinder_axis,
+                        ee_z_direction_object=ee_z_direction,
+                        grasp_offset=grasp_offset,
+                        approach_axis_grasp=approach_axis,
+                        pregrasp_distance=self.pregrasp_distance,
+                        height_range=height_range,
+                    )
+                    if object_id not in self._manifolds:
+                        self._manifolds[object_id] = []
+                    self._manifolds[object_id].append((object_id, object_config, manifold))
+
+                elif generator == 'top_down':
+                    # Top-down grasp: approach from above, grasp at top face center.
+                    if object_id not in self._top_down_grasps:
+                        self._top_down_grasps[object_id] = []
+                    self._top_down_grasps[object_id].append({
+                        'object_config': object_config,
+                        'height_offset': float(grasp.get('height_offset', 0.0)),
+                    })
                     height_range=height_range,
                 )
                 if object_id not in self._manifolds:
@@ -486,36 +505,69 @@ class GraspModuleManager:
 
             shape = model['shape_type']
             dims = model['dimensions']
-            strategy = strategies.get(shape, {})
-            if not strategy:
+            shape_strategies = strategies.get(shape, [])
+            # Support both old format (single dict) and new format (list of dicts)
+            if isinstance(shape_strategies, dict):
+                shape_strategies = [shape_strategies]
+            if not shape_strategies:
                 continue  # No strategy for this shape type
 
             # Build visualization dimensions and collision shape
             if shape == 'cylinder':
-                viz_dims = [dims['radius'], dims['length']]  # [radius, length] for cylinder marker
-                # Collision shape: [radius, half_length, 0]
+                viz_dims = [dims['radius'], dims['length']]
                 collision_dims = [dims['radius'], dims['length'] / 2.0, 0.0]
                 collision_type = 'cylinder'
-                # Grasp offset = radius * scale
-                grasp_radius = dims['radius'] * float(strategy.get('grasp_offset_radius_scale', 1.0))
             elif shape == 'box':
-                viz_dims = [dims['x'], dims['y'], dims['z']]  # [sx, sy, sz] full side lengths
-                # Collision shape: [half_x, half_y, half_z]
+                viz_dims = [dims['x'], dims['y'], dims['z']]
                 collision_dims = [dims['x'] / 2.0, dims['y'] / 2.0, dims['z'] / 2.0]
                 collision_type = 'box'
-                # Grasp offset = max(half_x, half_y) * scale
-                grasp_radius = max(dims['x'] / 2.0, dims['y'] / 2.0) * float(
-                    strategy.get('grasp_offset_radius_scale', 1.0))
             else:
                 continue
 
-            # Determine color from material or defaults
             color = self._gazebo_material_to_color(model.get('material_name'), shape)
-
-            # Visualization shape name convention: 'cylinder' for cylinders, 'cube' for boxes
             viz_shape = 'cylinder' if shape == 'cylinder' else 'cube'
 
-            # Build the registry entry matching the format expected by the rest of the class
+            # Build grasp entries from all strategies for this shape
+            grasps = []
+            for strategy in shape_strategies:
+                generator = strategy.get('generator', 'cylinder_lateral')
+
+                if generator == 'cylinder_lateral':
+                    # Lateral approach: grasp_radius determines the radial offset
+                    if shape == 'cylinder':
+                        grasp_radius = dims['radius'] * float(
+                            strategy.get('grasp_offset_radius_scale', 0.0))
+                    else:
+                        grasp_radius = max(dims['x'] / 2.0, dims['y'] / 2.0) * float(
+                            strategy.get('grasp_offset_radius_scale', 0.0))
+
+                    grasps.append({
+                        'name': f'lateral_{len(grasps)}',
+                        'generator': 'cylinder_lateral',
+                        'cylinder_axis_object': strategy.get('cylinder_axis_object', [0.0, 0.0, 1.0]),
+                        'ee_z_direction_object': strategy.get('ee_z_direction_object', [0.0, 0.0, -1.0]),
+                        'position': [grasp_radius, 0.0, 0.0],
+                        'approach_axis_grasp': strategy.get('approach_axis_grasp', [1.0, 0.0, 0.0]),
+                    })
+
+                elif generator == 'top_down':
+                    # Top-down approach: grasp at the top face center, approach from above.
+                    # The grasp height offset is half the object height (top face).
+                    if shape == 'box':
+                        height_offset = dims['z'] / 2.0
+                    elif shape == 'cylinder':
+                        height_offset = dims['length'] / 2.0
+                    else:
+                        height_offset = 0.0
+
+                    grasps.append({
+                        'name': f'top_down_{len(grasps)}',
+                        'generator': 'top_down',
+                        'ee_z_direction_object': strategy.get('ee_z_direction_object', [0.0, 0.0, -1.0]),
+                        'approach_axis_object': strategy.get('approach_axis_object', [0.0, 0.0, -1.0]),
+                        'height_offset': height_offset,
+                    })
+
             entry = {
                 'gazebo_model': model['model_name'],
                 'gazebo_link': model['link_name'],
@@ -528,14 +580,7 @@ class GraspModuleManager:
                     'type': collision_type,
                     'dimensions': collision_dims,
                 },
-                'grasps': [{
-                    'name': 'lateral_ring',
-                    'generator': strategy.get('generator', 'cylinder_lateral'),
-                    'cylinder_axis_object': strategy.get('cylinder_axis_object', [0.0, 0.0, 1.0]),
-                    'ee_z_direction_object': strategy.get('ee_z_direction_object', [0.0, 0.0, -1.0]),
-                    'position': [grasp_radius, 0.0, 0.0],
-                    'approach_axis_grasp': strategy.get('approach_axis_grasp', [1.0, 0.0, 0.0]),
-                }],
+                'grasps': grasps,
             }
             registry[model['model_name']] = entry
 
@@ -789,6 +834,11 @@ class GraspModuleManager:
                     continue
                 object_position, object_orientation = pose
 
+                # Pre-filter: skip objects too far from the EE (saves CPU).
+                distance_to_object = float(np.linalg.norm(ee_position - object_position))
+                if distance_to_object > self.manifold_activation_radius:
+                    continue
+
                 for _, _, manifold in entries:
                     pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
                         ee_position, object_position, object_orientation)
@@ -801,6 +851,57 @@ class GraspModuleManager:
 
                     # Use combined weighted error as the selection metric
                     # (lower = closer to a valid grasp configuration)
+                    combined_error = position_error + 0.1 * orientation_error
+
+                    if combined_error < best_grasp_error:
+                        best_grasp_error = combined_error
+                        best_result = {
+                            'object_id': object_id,
+                            'model': model,
+                            'link': link,
+                            'object_position': object_position,
+                            'pregrasp_position': pregrasp_pos,
+                            'pregrasp_orientation': pregrasp_ori,
+                            'grasp_position': grasp_pos,
+                            'position_error': position_error,
+                            'orientation_error': orientation_error,
+                        }
+
+            # Also check top-down grasps for box objects.
+            for object_id, td_entries in self._top_down_grasps.items():
+                object_config = self.registry.get(object_id)
+                if object_config is None or not isinstance(object_config, dict):
+                    continue
+                model = str(object_config.get('gazebo_model', object_id))
+                link = str(object_config.get('gazebo_link', 'link'))
+                state = self.model_states.get(model)
+                if state is None:
+                    continue
+                pose = self._world_to_base_pose(*state)
+                if pose is None:
+                    continue
+                object_position, object_orientation = pose
+
+                distance_to_object = float(np.linalg.norm(ee_position - object_position))
+                if distance_to_object > self.manifold_activation_radius:
+                    continue
+
+                for td_config in td_entries:
+                    height_offset = td_config['height_offset']
+                    # Top-down grasp pose: directly above the object center,
+                    # at the top face, EE Z pointing down.
+                    object_rotation = Rotation.from_quat(object_orientation).as_matrix()
+                    grasp_pos = object_position + object_rotation @ np.array([0.0, 0.0, height_offset])
+                    # Pregrasp: offset above the grasp position
+                    pregrasp_pos = grasp_pos + np.array([0.0, 0.0, self.pregrasp_distance])
+                    # Orientation: EE Z pointing down (identity with Z flipped)
+                    grasp_rotation = Rotation.from_euler('x', np.pi)  # flip Z down
+                    pregrasp_ori = grasp_rotation.as_quat()
+
+                    position_error = float(np.linalg.norm(ee_position - grasp_pos))
+                    orientation_error = float(
+                        (Rotation.from_quat(pregrasp_ori).inv()
+                         * Rotation.from_quat(ee_orientation)).magnitude())
                     combined_error = position_error + 0.1 * orientation_error
 
                     if combined_error < best_grasp_error:
