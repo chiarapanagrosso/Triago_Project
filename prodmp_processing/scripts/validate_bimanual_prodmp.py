@@ -38,7 +38,11 @@ if _PKG_MODULE_DIR not in sys.path:
     sys.path.insert(0, _PKG_MODULE_DIR)
 
 try:
-    from prodmp_extractor import ProDMPExtractor, trim_leading_dwell  # type: ignore
+    from prodmp_extractor import (  # type: ignore
+        ProDMPExtractor, trim_leading_dwell,
+        ensure_quaternion_continuity, quaternions_to_relative_rotvec,
+        _quat_conjugate, _quat_multiply, _quat_to_rotvec,
+    )
     from prodmp_core import ProDMP as CoreProDMP, ProDMPConfig as CoreConfig, required_settle_time  # type: ignore
 except Exception as exc:  # pragma: no cover
     raise ImportError(f"Could not import ProDMP modules from {_PKG_MODULE_DIR}: {exc}") from exc
@@ -114,6 +118,16 @@ class ArmModel:
     sigma_dot_t_sample: np.ndarray = field(default=None)
     sigma_t_dba: np.ndarray = field(default=None)
     sigma_dot_t_dba: np.ndarray = field(default=None)
+    # Orientation DMP fields (rotation-vector representation)
+    mu_w_ori: np.ndarray = field(default=None)
+    sigma_w_ori: np.ndarray = field(default=None)
+    barycenter_ori: np.ndarray = field(default=None)
+    q0_nom: np.ndarray = field(default=None)
+    g_ori_nom: np.ndarray = field(default=None)
+    mu_t_ori: np.ndarray = field(default=None)
+    sigma_t_ori: np.ndarray = field(default=None)
+    aligned_trajectories_ori: np.ndarray = field(default=None)
+    raw_weights_ori: np.ndarray = field(default=None)
 
 
 def _yaml_params(path: str) -> dict:
@@ -268,7 +282,27 @@ def load_demo_csvs(demo_dir: str):
             continue
         if len(t) < 5:
             continue
-        demos.append({"time": t, "left": left, "right": right})
+        demo: Dict[str, np.ndarray] = {"time": t, "left": left, "right": right}
+        # Load quaternion data if available (bimanual format)
+        if {"left_quat_x", "left_quat_y", "left_quat_z", "left_quat_w"}.issubset(names):
+            demo["left_quat"] = np.column_stack([
+                rows["left_quat_x"], rows["left_quat_y"],
+                rows["left_quat_z"], rows["left_quat_w"]]).astype(float)
+        if {"right_quat_x", "right_quat_y", "right_quat_z", "right_quat_w"}.issubset(names):
+            demo["right_quat"] = np.column_stack([
+                rows["right_quat_x"], rows["right_quat_y"],
+                rows["right_quat_z"], rows["right_quat_w"]]).astype(float)
+        # Single-arm format quaternion columns
+        if {"quat_x", "quat_y", "quat_z", "quat_w"}.issubset(names):
+            q = np.column_stack([
+                rows["quat_x"], rows["quat_y"],
+                rows["quat_z"], rows["quat_w"]]).astype(float)
+            basename = os.path.basename(path).lower()
+            if "right" in basename:
+                demo["right_quat"] = q
+            else:
+                demo["left_quat"] = q
+        demos.append(demo)
         taus.append(float(t[-1]))
     return demos, taus
 
@@ -283,26 +317,36 @@ def _core(cfg: ValidationConfig) -> CoreProDMP:
 
 def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], cfg: ValidationConfig) -> ArmModel:
     dataset = [(d["time"], d[arm]) for d in demos]
+
+    # Check whether quaternion data is available for this arm
+    quat_key = f"{arm}_quat"
+    has_orientation = all(quat_key in d for d in demos)
+
     if cfg.trim_dwell:
-        dataset, taus, _ = trim_leading_dwell(
+        dataset, taus_trimmed, trim_report = trim_leading_dwell(
             dataset, taus, speed_threshold=cfg.dwell_speed_threshold,
             min_hold=cfg.dwell_min_hold, verbose=True)
+    else:
+        taus_trimmed = list(taus)
+        trim_report = [{"onset_index": 0} for _ in demos]
+
     extractor = ProDMPExtractor(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt,
                                 solver=cfg.solver, cov_shrinkage=cfg.cov_shrinkage,
                                 cov_floor=cfg.cov_floor, covariance_center="both")
     cleaned = extractor.preprocess_dataset(dataset)
-    barycenter, tau_demo = extractor.run_dba(cleaned, taus, max_iter=20, epsilon=1e-5,
+    barycenter, tau_demo = extractor.run_dba(cleaned, taus_trimmed, max_iter=20, epsilon=1e-5,
                                              dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs)
     mu_w, s_phase, _, _, tau_padded = extractor.extract_mean_weight_dba(
         barycenter, tau_demo, cfg.num_basis, cfg.overlap)
     _, raw_weights = extractor.extract_covariance_raw_data(
-        cleaned, taus, barycenter, mu_w, cfg.num_basis, cfg.overlap)
+        cleaned, taus_trimmed, barycenter, mu_w, cfg.num_basis, cfg.overlap)
     diag = extractor.last_covariance_diagnostics
     sigma_sample = diag["sigma_w_sample_centered"]
     sigma_dba = diag["sigma_w_dba_centered"]
     active_center = "sample" if cfg.covariance_center == "both" else cfg.covariance_center
     sigma_w = sigma_sample if active_center == "sample" else sigma_dba
-    return ArmModel(
+
+    model = ArmModel(
         arm=arm, mu_w=mu_w, sigma_w=sigma_w,
         sigma_w_sample_centered=sigma_sample,
         sigma_w_dba_centered=sigma_dba,
@@ -318,6 +362,63 @@ def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], c
         sample_centered_mean_trace=float(diag.get("sample_centered_mean_trace", 0.0)),
         dba_centered_mean_trace=float(diag.get("dba_centered_mean_trace", 0.0)),
     )
+
+    # --- Orientation DMP (rotation-vector representation) ---
+    if has_orientation:
+        # Apply the same trim as position (use onset_index from trim_report)
+        ori_quats = []
+        for i, d in enumerate(demos):
+            q = d[quat_key].copy()
+            onset_idx = trim_report[i]["onset_index"]
+            q = q[onset_idx:]
+            q = ensure_quaternion_continuity(q)
+            ori_quats.append(q)
+
+        # Compute average q0_nom from all demos' initial quaternions (mean then normalize)
+        q0_all = np.array([q[0] for q in ori_quats])
+        # Ensure all initial quaternions are in the same hemisphere before averaging
+        for i in range(1, len(q0_all)):
+            if np.dot(q0_all[0], q0_all[i]) < 0.0:
+                q0_all[i] = -q0_all[i]
+        q0_nom = np.mean(q0_all, axis=0)
+        q0_nom = q0_nom / np.linalg.norm(q0_nom)
+
+        # Express each demo as rotation vectors relative to q0_nom
+        q0_inv = _quat_conjugate(q0_nom)
+        ori_dataset = []
+        for i, q in enumerate(ori_quats):
+            t_trim = dataset[i][0]  # trimmed time from position
+            N = min(len(t_trim), len(q))
+            rotvecs = np.zeros((N, 3))
+            for k in range(N):
+                q_rel = _quat_multiply(q0_inv, q[k])
+                rotvecs[k] = _quat_to_rotvec(q_rel)
+            ori_dataset.append((t_trim[:N], rotvecs))
+
+        # Run the same DMP pipeline on orientation rotation vectors
+        ori_extractor = ProDMPExtractor(
+            alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt,
+            solver=cfg.solver, cov_shrinkage=cfg.cov_shrinkage,
+            cov_floor=cfg.cov_floor, covariance_center="both")
+        ori_cleaned = ori_extractor.preprocess_dataset(ori_dataset)
+        ori_barycenter, _ = ori_extractor.run_dba(
+            ori_cleaned, taus_trimmed, max_iter=20, epsilon=1e-5,
+            dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs)
+        ori_mu_w, _, _, _, _ = ori_extractor.extract_mean_weight_dba(
+            ori_barycenter, tau_demo, cfg.num_basis, cfg.overlap)
+        ori_sigma_w, ori_raw_weights = ori_extractor.extract_covariance_raw_data(
+            ori_cleaned, taus_trimmed, ori_barycenter, ori_mu_w, cfg.num_basis, cfg.overlap)
+        ori_diag = ori_extractor.last_covariance_diagnostics
+
+        model.mu_w_ori = ori_mu_w
+        model.sigma_w_ori = ori_sigma_w
+        model.barycenter_ori = ori_barycenter
+        model.q0_nom = q0_nom
+        model.g_ori_nom = ori_barycenter[-1].copy()
+        model.raw_weights_ori = ori_raw_weights
+        model.aligned_trajectories_ori = ori_diag.get("aligned_trajectories")
+
+    return model
 
 
 def propagate_covariance_closed_form(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndarray):
@@ -354,6 +455,19 @@ def evaluate_model(model: ArmModel, cfg: ValidationConfig) -> ArmModel:
         model.sigma_t = model.sigma_t_sample
         model.sigma_dot_t = model.sigma_dot_t_sample
         model.sigma_w = model.sigma_w_sample_centered
+
+    # Orientation covariance propagation (if orientation model exists)
+    if model.mu_w_ori is not None:
+        settle = cfg.settle if cfg.settle >= 0.0 else required_settle_time(cfg.alpha_s, model.tau_avg, cfg.s_floor)
+        n_steps = int((model.tau_avg + settle) / cfg.dt) + 1
+        core = _core(cfg)
+        y0_ori = np.zeros(3)
+        g_ori = model.g_ori_nom
+        _, mu_t_ori, sigma_t_ori = core.trajectory_distribution(
+            model.mu_w_ori, model.sigma_w_ori, y0_ori, g_ori, model.tau_avg, n_steps=n_steps)
+        model.mu_t_ori = mu_t_ori
+        model.sigma_t_ori = sigma_t_ori
+
     return model
 
 
@@ -426,6 +540,15 @@ def summarise(model: ArmModel) -> None:
     print(f"    max pos 1-sigma sample/DBA   : {max_pos_std(model.sigma_t_sample)*1000:.2f} / {max_pos_std(model.sigma_t_dba)*1000:.2f} mm")
     print(f"    max vel 1-sigma sample/DBA   : {max_vel_std(model.sigma_dot_t_sample)*1000:.2f} / {max_vel_std(model.sigma_dot_t_dba)*1000:.2f} mm/s")
     print(f"    final error                  : {np.linalg.norm(model.mu_t[-1]-model.g_nom)*1000:.2f} mm")
+    # Orientation summary
+    if model.mu_t_ori is not None and model.g_ori_nom is not None:
+        ori_goal_error_rad = float(np.linalg.norm(model.mu_t_ori[-1] - model.g_ori_nom))
+        ori_goal_error_deg = np.degrees(ori_goal_error_rad)
+        max_ori_std_rad = float(np.max(np.sqrt(np.maximum(
+            np.trace(model.sigma_t_ori, axis1=1, axis2=2), 0.0))))
+        max_ori_std_deg = np.degrees(max_ori_std_rad)
+        print(f"    ori goal error               : {ori_goal_error_deg:.3f} deg")
+        print(f"    max ori 1-sigma              : {max_ori_std_deg:.3f} deg")
 
 
 def reconstruct_forcing(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndarray):
@@ -824,6 +947,52 @@ def _save_combined_3d_html(models: Dict[str, ArmModel], out_dir: str) -> List[st
     return [path]
 
 
+def _plot_orientation_phase(plt, model: ArmModel, out_dir: str, cfg: ValidationConfig) -> List[str]:
+    """Plot orientation DMP tube in aligned phase (rx, ry, rz in degrees)."""
+    if model.mu_t_ori is None or model.sigma_t_ori is None:
+        return []
+    labels = ["rx", "ry", "rz"]
+    # Use s_phase_aligned for aligned-phase view
+    n = min(len(model.s_phase_aligned) if model.s_phase_aligned is not None else len(model.mu_t_ori),
+            len(model.barycenter_ori) if model.barycenter_ori is not None else len(model.mu_t_ori),
+            len(model.mu_t_ori))
+    if model.s_phase_aligned is not None:
+        s = model.s_phase_aligned[:n]
+    else:
+        # Fallback: generate phase from time
+        s = np.exp(-(cfg.alpha_s / model.tau_avg) * model.time[:n])
+
+    fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
+    fig.suptitle(f"Orientation DMP tube in aligned phase - {model.arm}")
+    for d in range(3):
+        ax = axs[d]
+        # Plot aligned demo trajectories
+        if model.aligned_trajectories_ori is not None:
+            for j, y in enumerate(model.aligned_trajectories_ori):
+                n_demo = min(n, y.shape[0])
+                ax.plot(s[:n_demo], np.degrees(y[:n_demo, d]), color="gray", alpha=0.30, lw=0.8,
+                        label="DTW-aligned demos" if j == 0 and d == 0 else "")
+        # Plot DBA barycenter
+        if model.barycenter_ori is not None:
+            ax.plot(s, np.degrees(model.barycenter_ori[:n, d]), color="green", lw=1.5, ls="--",
+                    label="DBA" if d == 0 else "")
+        # Plot rollout mean
+        ax.plot(s, np.degrees(model.mu_t_ori[:n, d]), color="red", lw=2,
+                label="mean" if d == 0 else "")
+        # Plot +/- 2 sigma band
+        std = np.sqrt(np.maximum(model.sigma_t_ori[:n, d, d], 0.0))
+        ax.fill_between(s,
+                        np.degrees(model.mu_t_ori[:n, d] - 2 * std),
+                        np.degrees(model.mu_t_ori[:n, d] + 2 * std),
+                        color="blue", alpha=0.2, label="\u00b12\u03c3" if d == 0 else "")
+        ax.set_ylabel(f"{labels[d]} [deg]")
+        ax.grid(True, alpha=0.3)
+        _set_phase_axis(ax)
+    axs[0].legend(fontsize=8)
+    fig.tight_layout()
+    return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_tube_ori_phase"))
+
+
 def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig, show: bool = False) -> List[str]:
     import matplotlib
     if not show:
@@ -838,6 +1007,7 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         saved.extend(_plot_covariance_mode_comparison(plt, model, out_dir))
         saved.extend(_plot_covariance_heatmap_comparison(plt, model, out_dir))
         saved.extend(_plot_active_position_phase(plt, model, out_dir, cfg))
+        saved.extend(_plot_orientation_phase(plt, model, out_dir, cfg))
         saved.extend(_plot_std_ratio_calibration(plt, model, out_dir))
         saved.extend(_plot_coverage_summary(plt, model, out_dir))
         saved.extend(_write_coverage_summary(model, out_dir))
