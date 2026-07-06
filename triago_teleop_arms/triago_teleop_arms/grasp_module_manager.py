@@ -262,6 +262,109 @@ class ContinuousGraspManifold:
         return True
 
 
+class DiscreteBoxGraspSolver:
+    """Computes 5 discrete grasp poses for a box object.
+
+    A box can be grasped from 5 directions:
+      - 4 lateral faces (approach along +-X_object, +-Y_object)
+      - 1 top face (approach along -Z_object, i.e., from above)
+
+    For each face:
+      - Grasp position: object center (gripper closes symmetrically)
+      - Pregrasp position: offset outward along the approach direction
+      - EE orientation: local X points toward the object center (approach direction),
+        local Z perpendicular to the face (for lateral) or pointing along Y_object (for top)
+
+    The solver returns all 5 poses. The tracking loop picks the one with
+    the lowest EE pose error.
+    """
+
+    def __init__(self, pregrasp_distance: float) -> None:
+        self.pregrasp_distance = pregrasp_distance
+
+    def solve(
+        self,
+        object_position: np.ndarray,
+        object_orientation: np.ndarray,
+        box_dimensions: dict,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Compute all 5 discrete grasp poses for a box.
+
+        Parameters
+        ----------
+        object_position : np.ndarray (3,)
+            Object center in base frame.
+        object_orientation : np.ndarray (4,) xyzw quaternion
+            Object orientation in base frame.
+        box_dimensions : dict with keys 'x', 'y', 'z'
+            Full side lengths of the box.
+
+        Returns
+        -------
+        list of (pregrasp_position, grasp_orientation_quat, grasp_position)
+            5 candidate grasp poses in the base frame.
+        """
+        R_obj = Rotation.from_quat(object_orientation).as_matrix()
+
+        # Object frame axes in the world/base frame
+        x_obj = R_obj[:, 0]  # object local X
+        y_obj = R_obj[:, 1]  # object local Y
+        z_obj = R_obj[:, 2]  # object local Z
+
+        # Grasp position is always the object center
+        grasp_pos = object_position.copy()
+
+        results = []
+
+        # --- 4 lateral faces ---
+        # Each approach direction is one of +-X_obj, +-Y_obj.
+        # EE local X = approach direction (toward object center from outside)
+        # EE local Z = along the box vertical (Z_obj) for lateral grasps
+        lateral_approaches = [
+            (+x_obj, 'face_+x'),
+            (-x_obj, 'face_-x'),
+            (+y_obj, 'face_+y'),
+            (-y_obj, 'face_-y'),
+        ]
+
+        for approach_dir, _name in lateral_approaches:
+            # EE X = -approach_dir (local X points toward object, approach comes FROM outside)
+            ee_x = -approach_dir
+            # EE Z = along the box's vertical axis (Z_obj), pointing up
+            ee_z = z_obj
+            # EE Y = Z cross X (right-hand rule)
+            ee_y = np.cross(ee_z, ee_x)
+            ee_y_norm = np.linalg.norm(ee_y)
+            if ee_y_norm < 1e-6:
+                continue  # degenerate (approach parallel to Z)
+            ee_y = ee_y / ee_y_norm
+
+            # Build rotation matrix [ee_x | ee_y | ee_z] as columns
+            rot_mat = np.column_stack([ee_x, ee_y, ee_z])
+            grasp_ori = Rotation.from_matrix(rot_mat).as_quat()
+
+            # Pregrasp: offset along approach_dir (away from object)
+            pregrasp_pos = grasp_pos + approach_dir * self.pregrasp_distance
+
+            results.append((pregrasp_pos, grasp_ori, grasp_pos))
+
+        # --- Top face ---
+        # Approach from above: EE X points down (-Z_obj), EE Z points along -Y_obj
+        ee_x_top = -z_obj   # EE X points down toward the object
+        ee_z_top = -y_obj   # EE Z perpendicular to approach (arbitrary choice)
+        ee_y_top = np.cross(ee_z_top, ee_x_top)
+        ee_y_top_norm = np.linalg.norm(ee_y_top)
+        if ee_y_top_norm > 1e-6:
+            ee_y_top = ee_y_top / ee_y_top_norm
+            rot_mat_top = np.column_stack([ee_x_top, ee_y_top, ee_z_top])
+            grasp_ori_top = Rotation.from_matrix(rot_mat_top).as_quat()
+            # Pregrasp: above the object (along +Z_obj)
+            pregrasp_pos_top = grasp_pos + z_obj * self.pregrasp_distance
+            results.append((pregrasp_pos_top, grasp_ori_top, grasp_pos))
+
+        return results
+
+
 class GraspModuleManager:
     """Execute select, approach, close, attach, lift, and release operations."""
 
@@ -355,9 +458,10 @@ class GraspModuleManager:
         self.continuous_feasible: dict[str, bool] = {'left': False, 'right': False}
 
         # Build ContinuousGraspManifold instances from registry entries that
-        # use the cylinder_lateral generator. Also store top_down grasp configs.
+        # use the cylinder_lateral generator. Also store DiscreteBoxGraspSolver
+        # for box objects.
         self._manifolds: dict[str, list[tuple[str, dict, ContinuousGraspManifold]]] = {}
-        self._top_down_grasps: dict[str, list[dict]] = {}
+        self._box_solvers: dict[str, tuple[dict, DiscreteBoxGraspSolver, dict]] = {}
         for object_id, object_config in self.registry.items():
             if not isinstance(object_config, dict):
                 continue
@@ -400,14 +504,19 @@ class GraspModuleManager:
                         self._manifolds[object_id] = []
                     self._manifolds[object_id].append((object_id, object_config, manifold))
 
-                elif generator == 'top_down':
-                    # Top-down grasp: approach from above, grasp at top face center.
-                    if object_id not in self._top_down_grasps:
-                        self._top_down_grasps[object_id] = []
-                    self._top_down_grasps[object_id].append({
-                        'object_config': object_config,
-                        'height_offset': float(grasp.get('height_offset', 0.0)),
-                    })
+                elif generator == 'top_down' or generator == 'discrete_box':
+                    # Box objects: use the DiscreteBoxGraspSolver (5 faces)
+                    # Store the box dimensions from the collision_shape
+                    collision_shape = object_config.get('collision_shape', {})
+                    collision_dims = collision_shape.get('dimensions', [0.02, 0.02, 0.04])
+                    box_dims = {
+                        'x': collision_dims[0] * 2.0,  # half -> full
+                        'y': collision_dims[1] * 2.0,
+                        'z': collision_dims[2] * 2.0,
+                    }
+                    if object_id not in self._box_solvers:
+                        solver = DiscreteBoxGraspSolver(pregrasp_distance=self.pregrasp_distance)
+                        self._box_solvers[object_id] = (object_config, solver, box_dims)
                     height_range=height_range,
                 )
                 if object_id not in self._manifolds:
@@ -867,11 +976,8 @@ class GraspModuleManager:
                             'orientation_error': orientation_error,
                         }
 
-            # Also check top-down grasps for box objects.
-            for object_id, td_entries in self._top_down_grasps.items():
-                object_config = self.registry.get(object_id)
-                if object_config is None or not isinstance(object_config, dict):
-                    continue
+            # Also check discrete box grasps (5 faces: 4 lateral + 1 top).
+            for object_id, (object_config, solver, box_dims) in self._box_solvers.items():
                 model = str(object_config.get('gazebo_model', object_id))
                 link = str(object_config.get('gazebo_link', 'link'))
                 state = self.model_states.get(model)
@@ -886,21 +992,13 @@ class GraspModuleManager:
                 if distance_to_object > self.manifold_activation_radius:
                     continue
 
-                for td_config in td_entries:
-                    height_offset = td_config['height_offset']
-                    # Top-down grasp pose: directly above the object center,
-                    # at the top face, EE Z pointing down.
-                    object_rotation = Rotation.from_quat(object_orientation).as_matrix()
-                    grasp_pos = object_position + object_rotation @ np.array([0.0, 0.0, height_offset])
-                    # Pregrasp: offset above the grasp position
-                    pregrasp_pos = grasp_pos + np.array([0.0, 0.0, self.pregrasp_distance])
-                    # Orientation: EE Z pointing down (identity with Z flipped)
-                    grasp_rotation = Rotation.from_euler('x', np.pi)  # flip Z down
-                    pregrasp_ori = grasp_rotation.as_quat()
+                # Compute all 5 discrete grasp poses for this box
+                candidates = solver.solve(object_position, object_orientation, box_dims)
 
+                for pregrasp_pos, grasp_ori, grasp_pos in candidates:
                     position_error = float(np.linalg.norm(ee_position - grasp_pos))
                     orientation_error = float(
-                        (Rotation.from_quat(pregrasp_ori).inv()
+                        (Rotation.from_quat(grasp_ori).inv()
                          * Rotation.from_quat(ee_orientation)).magnitude())
                     combined_error = position_error + 0.1 * orientation_error
 
@@ -912,7 +1010,7 @@ class GraspModuleManager:
                             'link': link,
                             'object_position': object_position,
                             'pregrasp_position': pregrasp_pos,
-                            'pregrasp_orientation': pregrasp_ori,
+                            'pregrasp_orientation': grasp_ori,
                             'grasp_position': grasp_pos,
                             'position_error': position_error,
                             'orientation_error': orientation_error,

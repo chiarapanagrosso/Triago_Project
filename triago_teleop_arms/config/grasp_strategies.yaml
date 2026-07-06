@@ -13,17 +13,11 @@ grasp_strategies:
       # symmetrically around the object.
       grasp_offset_radius_scale: 0.0
   box:
-    - generator: cylinder_lateral
-      cylinder_axis_object: [0.0, 0.0, 1.0]
-      ee_z_direction_object: [0.0, 0.0, -1.0]
-      approach_axis_grasp: [1.0, 0.0, 0.0]
-      # Lateral grasp at the box center
-      grasp_offset_radius_scale: 0.0
-    - generator: top_down
-      # Top-down grasp: approach from above, EE Z pointing down.
-      # The grasp position is at the top face center of the box.
-      ee_z_direction_object: [0.0, 0.0, -1.0]
-      approach_axis_object: [0.0, 0.0, -1.0]
+    - generator: discrete_box
+      # 5 discrete grasp poses (4 lateral faces + 1 top face).
+      # EE local X = approach direction (toward object center).
+      # The solver automatically evaluates all 5 and picks the closest
+      # to the current EE configuration.
 
 # Default visualization colors per shape type (RGBA).
 # If a Gazebo material name is found in the SDF, it overrides these.
