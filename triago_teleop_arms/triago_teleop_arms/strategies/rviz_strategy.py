@@ -127,15 +127,13 @@ class RVizStrategy(InputStrategy):
                 feedback.pose.position.z
             )
         elif feedback.event_type == InteractiveMarkerFeedback.BUTTON_CLICK:
-            
-            # Read current state
-            current_state = self.gripper_states[arm]
-            
-            # Flip the state
-            new_state = 'close' if current_state == 'open' else 'open'
-            
-            # Save the new state
+
+            # Query the ACTUAL gripper state instead of a locally-cached toggle,
+            # so a failed grasp attempt (fingers never closed) doesn't leave the
+            # next click sending 'open' for a gripper that's still open.
+            is_closed = self.manager.is_gripper_closed(arm)
+            new_state = 'open' if is_closed else 'close'
             self.gripper_states[arm] = new_state
-            
+
             # Execute the movement
             self.manager.request_gripper(arm, new_state, source='rviz')

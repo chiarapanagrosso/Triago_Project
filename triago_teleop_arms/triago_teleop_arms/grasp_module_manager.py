@@ -939,6 +939,25 @@ class GraspModuleManager:
         base_rotation = base_world_rotation @ Rotation.from_quat(world_orientation).as_matrix()
         return base_position, Rotation.from_matrix(base_rotation).as_quat()
 
+    def is_gripper_closed(self, arm: str) -> bool:
+        """Return the ACTUAL physical gripper state, not a locally-cached toggle.
+
+        Input strategies (Haption, RViz, ...) must consult this instead of
+        maintaining their own open/closed flag. A flag that flips
+        unconditionally on every button press gets out of sync whenever a
+        grasp attempt fails (e.g. PREGRASP/FINAL_APPROACH times out and the
+        fingers never actually closed) -- the next press would then send
+        'open' for a gripper that was never closed.
+
+        True only once an object is actually attached (HOLD state or the
+        LIFT phase right after a successful ATTACH); False in every other
+        state, including all abort/retreat/error paths where the fingers
+        never closed on anything.
+        """
+        if arm not in ('left', 'right'):
+            return False
+        return self.attached[arm] is not None
+
     def request_gripper(self, arm: str, command: str, source: str = 'unknown') -> bool:
         """Handle a generic peripheral request to open or close an arm gripper."""
         if arm not in ('left', 'right') or command not in ('open', 'close'):
