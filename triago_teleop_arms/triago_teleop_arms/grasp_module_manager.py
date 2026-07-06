@@ -354,6 +354,16 @@ class DiscreteBoxGraspSolver:
         # approach axis: +X_obj, -X_obj, +Y_obj, -Y_obj. All are valid.
         # We generate all 4 so the tracking loop picks the closest to the
         # current EE orientation.
+        #
+        # Grasp position for top-down is NOT the object center: reaching the
+        # center of a tall object requires the gripper to descend deep into
+        # the CBF safety zone, which the table/other-obstacle barrier often
+        # prevents. Instead, grasp near the TOP FACE (offset up from center),
+        # matching the same "70% toward the top" convention as the cylinder
+        # top-down solver (TopDownGraspSolver).
+        half_height_z = box_dimensions.get('z', 0.08) / 2.0
+        grasp_pos_top = object_position + z_obj * (half_height_z * 0.6)
+
         ee_x_top = -z_obj  # EE X points down toward the object
         top_z_candidates = [x_obj, -x_obj, y_obj, -y_obj]
 
@@ -366,9 +376,8 @@ class DiscreteBoxGraspSolver:
             rot_mat_top = np.column_stack([ee_x_top, ee_y_top, ee_z_top])
             grasp_ori_top = Rotation.from_matrix(rot_mat_top).as_quat()
             # Pregrasp: above the TOP FACE by pregrasp_distance
-            half_height_z = box_dimensions.get('z', 0.08) / 2.0
-            pregrasp_pos_top = grasp_pos + z_obj * (half_height_z + self.pregrasp_distance)
-            results.append((pregrasp_pos_top, grasp_ori_top, grasp_pos))
+            pregrasp_pos_top = object_position + z_obj * (half_height_z + self.pregrasp_distance)
+            results.append((pregrasp_pos_top, grasp_ori_top, grasp_pos_top))
 
         return results
 
@@ -406,10 +415,11 @@ class TopDownGraspSolver:
         R_obj = Rotation.from_quat(object_orientation).as_matrix()
         z_obj = R_obj[:, 2]  # object vertical axis (cylinder axis)
 
-        # Grasp position: slightly below the top face (not at center).
-        # This avoids the gripper having to reach deep into the CBF zone.
-        # Offset = half_height * 0.3 above center (70% of the way up from center to top).
-        grasp_pos = object_position + z_obj * (self.half_height * 0.3)
+        # Grasp position: near the top face, NOT the object center.
+        # Reaching the center of a tall object requires descending deep into
+        # the CBF safety zone, which is often blocked by the table/other
+        # obstacles. Offset = 60% of the way from center to top face.
+        grasp_pos = object_position + z_obj * (self.half_height * 0.6)
 
         # EE X must point down (-Z_obj) for a top-down approach.
         ee_x = -z_obj
