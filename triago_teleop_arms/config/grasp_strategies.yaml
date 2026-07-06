@@ -12,11 +12,14 @@ grasp_strategies:
       # Grasp target at the object CENTER (0.0) so the gripper closes
       # symmetrically around the object.
       grasp_offset_radius_scale: 0.0
+    - generator: top_down_only
+      # Top-down grasp: approach from above, EE X pointing down.
+      # 4 equivalent orientations for the ZY plane (any wrist rotation works).
   box:
     - generator: discrete_box
-      # 5 discrete grasp poses (4 lateral faces + 1 top face).
+      # 4 lateral faces + 4 top-down orientations = 8 poses.
       # EE local X = approach direction (toward object center).
-      # The solver automatically evaluates all 5 and picks the closest
+      # The solver automatically evaluates all 8 and picks the closest
       # to the current EE configuration.
 
 # Default visualization colors per shape type (RGBA).

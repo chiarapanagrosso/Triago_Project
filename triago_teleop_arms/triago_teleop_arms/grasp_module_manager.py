@@ -372,6 +372,58 @@ class DiscreteBoxGraspSolver:
         return results
 
 
+class TopDownGraspSolver:
+    """Computes 4 top-down grasp poses for any object (cylinder or box).
+
+    Approach from above: EE local X points down (-Z_object).
+    EE Z can be any of +-X_obj, +-Y_obj (4 equivalent rotations).
+    The tracking loop picks the one closest to the current EE orientation.
+
+    Grasp position: object center (gripper closes symmetrically from above).
+    Pregrasp position: directly above the object by pregrasp_distance.
+    """
+
+    def __init__(self, pregrasp_distance: float) -> None:
+        self.pregrasp_distance = pregrasp_distance
+
+    def solve(
+        self,
+        object_position: np.ndarray,
+        object_orientation: np.ndarray,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Compute 4 top-down grasp poses.
+
+        Returns list of (pregrasp_position, grasp_orientation_quat, grasp_position).
+        """
+        R_obj = Rotation.from_quat(object_orientation).as_matrix()
+        x_obj = R_obj[:, 0]
+        y_obj = R_obj[:, 1]
+        z_obj = R_obj[:, 2]
+
+        grasp_pos = object_position.copy()
+        results = []
+
+        # EE X points down (toward object from above)
+        ee_x_top = -z_obj
+
+        # 4 equivalent orientations for the ZY plane
+        top_z_candidates = [x_obj, -x_obj, y_obj, -y_obj]
+
+        for ee_z_top in top_z_candidates:
+            ee_y_top = np.cross(ee_z_top, ee_x_top)
+            ee_y_top_norm = np.linalg.norm(ee_y_top)
+            if ee_y_top_norm < 1e-6:
+                continue
+            ee_y_top = ee_y_top / ee_y_top_norm
+            rot_mat_top = np.column_stack([ee_x_top, ee_y_top, ee_z_top])
+            grasp_ori_top = Rotation.from_matrix(rot_mat_top).as_quat()
+            # Pregrasp: above the object
+            pregrasp_pos_top = grasp_pos + z_obj * self.pregrasp_distance
+            results.append((pregrasp_pos_top, grasp_ori_top, grasp_pos))
+
+        return results
+
+
 class GraspModuleManager:
     """Execute select, approach, close, attach, lift, and release operations."""
 
@@ -479,9 +531,10 @@ class GraspModuleManager:
 
         # Build ContinuousGraspManifold instances from registry entries that
         # use the cylinder_lateral generator. Also store DiscreteBoxGraspSolver
-        # for box objects.
+        # for box objects and TopDownGraspSolver for top-down grasps.
         self._manifolds: dict[str, list[tuple[str, dict, ContinuousGraspManifold]]] = {}
         self._box_solvers: dict[str, tuple[dict, DiscreteBoxGraspSolver, dict]] = {}
+        self._top_down_solvers: dict[str, tuple[dict, TopDownGraspSolver]] = {}
         for object_id, object_config in self.registry.items():
             if not isinstance(object_config, dict):
                 continue
@@ -525,7 +578,7 @@ class GraspModuleManager:
                     self._manifolds[object_id].append((object_id, object_config, manifold))
 
                 elif generator == 'top_down' or generator == 'discrete_box':
-                    # Box objects: use the DiscreteBoxGraspSolver (5 faces)
+                    # Box objects: use the DiscreteBoxGraspSolver (4 lateral + 4 top)
                     # Store the box dimensions from the collision_shape
                     collision_shape = object_config.get('collision_shape', {})
                     collision_dims = collision_shape.get('dimensions', [0.02, 0.02, 0.04])
@@ -537,6 +590,12 @@ class GraspModuleManager:
                     if object_id not in self._box_solvers:
                         solver = DiscreteBoxGraspSolver(pregrasp_distance=self.pregrasp_distance)
                         self._box_solvers[object_id] = (object_config, solver, box_dims)
+
+                elif generator == 'top_down_only':
+                    # Top-down only (e.g. for cylinders): 4 orientations from above
+                    if object_id not in self._top_down_solvers:
+                        solver = TopDownGraspSolver(pregrasp_distance=self.pregrasp_distance)
+                        self._top_down_solvers[object_id] = (object_config, solver)
 
     @staticmethod
     def _unit_vector(values: Any) -> np.ndarray:
@@ -1015,6 +1074,45 @@ class GraspModuleManager:
 
                 # Compute all 5 discrete grasp poses for this box
                 candidates = solver.solve(object_position, object_orientation, box_dims)
+
+                for pregrasp_pos, grasp_ori, grasp_pos in candidates:
+                    position_error = float(np.linalg.norm(ee_position - grasp_pos))
+                    orientation_error = float(
+                        (Rotation.from_quat(grasp_ori).inv()
+                         * Rotation.from_quat(ee_orientation)).magnitude())
+                    combined_error = position_error + 0.1 * orientation_error
+
+                    if combined_error < best_grasp_error:
+                        best_grasp_error = combined_error
+                        best_result = {
+                            'object_id': object_id,
+                            'model': model,
+                            'link': link,
+                            'object_position': object_position,
+                            'pregrasp_position': pregrasp_pos,
+                            'pregrasp_orientation': grasp_ori,
+                            'grasp_position': grasp_pos,
+                            'position_error': position_error,
+                            'orientation_error': orientation_error,
+                        }
+
+            # Also check top-down grasps (for cylinders and any object with top_down_only).
+            for object_id, (object_config, solver) in self._top_down_solvers.items():
+                model = str(object_config.get('gazebo_model', object_id))
+                link = str(object_config.get('gazebo_link', 'link'))
+                state = self.model_states.get(model)
+                if state is None:
+                    continue
+                pose = self._world_to_base_pose(*state)
+                if pose is None:
+                    continue
+                object_position, object_orientation = pose
+
+                distance_to_object = float(np.linalg.norm(ee_position - object_position))
+                if distance_to_object > self.manifold_activation_radius:
+                    continue
+
+                candidates = solver.solve(object_position, object_orientation)
 
                 for pregrasp_pos, grasp_ori, grasp_pos in candidates:
                     position_error = float(np.linalg.norm(ee_position - grasp_pos))
