@@ -72,7 +72,6 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--covariance-center", default="both", choices=["sample", "dba", "both"])
     parser.add_argument("--settle", type=float, default=None)
     parser.add_argument("--s-floor", type=float, default=None)
-    parser.add_argument("--mc-samples", type=int, default=None)
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--dtw-window", type=int, default=None)
     args = parser.parse_args(argv)
@@ -108,7 +107,6 @@ def main(argv: List[str] | None = None) -> int:
             _append_opt(run_args, "--cov-floor", args.cov_floor)
             _append_opt(run_args, "--settle", args.settle)
             _append_opt(run_args, "--s-floor", args.s_floor)
-            _append_opt(run_args, "--mc-samples", args.mc_samples)
             _append_opt(run_args, "--jobs", args.jobs)
             _append_opt(run_args, "--dtw-window", args.dtw_window)
 

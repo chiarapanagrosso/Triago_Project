@@ -43,6 +43,20 @@ try:
 except Exception as exc:  # pragma: no cover
     raise ImportError(f"Could not import ProDMP modules from {_PKG_MODULE_DIR}: {exc}") from exc
 
+# NOTE: this validation script previously propagated Sigma_w to Cartesian
+# position/velocity covariance via Monte Carlo sampling (draw many w_i ~
+# N(mu_w, Sigma_w), roll each out through the nonlinear ODE integrator, then
+# take the empirical covariance of the resulting trajectories). That is
+# unnecessary: for FIXED tau/y0/g, position(t) and velocity(t) are each an
+# affine function of the weight vector w (see prodmp_core.ProDMP.position_basis
+# docstring), so a Gaussian pushed through an affine map has an EXACT
+# closed-form covariance. ProDMP.trajectory_distribution/velocity_distribution
+# compute that closed form directly; no sampling, no seed, no approximation
+# error, and no per-run variance in the reported numbers. All Monte Carlo
+# sampling code (sample_weights/propagate_covariance and --mc-samples) has
+# been removed; see ProDMP.trajectory_distribution and
+# ProDMP.velocity_distribution in prodmp_core.py for the replacement.
+
 ARMS: Tuple[str, str] = ("left", "right")
 CSV_HEADER: List[str] = ["time", "left_x", "left_y", "left_z", "right_x", "right_y", "right_z"]
 
@@ -60,7 +74,6 @@ class ValidationConfig:
     covariance_center: str = "sample"
     settle: float = -1.0
     s_floor: float = 1e-4
-    mc_samples: int = 200
     n_jobs: int = 1
     dtw_window: int = 0
     trim_dwell: bool = True
@@ -157,7 +170,6 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         "covariance_center": args.covariance_center,
         "settle": args.settle,
         "s_floor": args.s_floor,
-        "mc_samples": args.mc_samples,
         "n_jobs": args.jobs,
         "dtw_window": args.dtw_window,
         "trim_dwell": (False if args.no_trim_dwell else (True if args.trim_dwell else None)),
@@ -308,42 +320,31 @@ def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], c
     )
 
 
-def sample_weights(mu_w: np.ndarray, sigma_w: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    sample = np.zeros_like(mu_w)
-    for d in range(mu_w.shape[0]):
-        cov = 0.5 * (sigma_w[d] + sigma_w[d].T) + np.eye(sigma_w.shape[-1]) * 1e-9
-        sample[d] = rng.multivariate_normal(mu_w[d], cov)
-    return sample
+def propagate_covariance_closed_form(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndarray):
+    """Exact position/velocity mean and covariance for w ~ N(mu_w, sigma_w).
 
-
-def propagate_covariance(model: ArmModel, cfg: ValidationConfig, sigma_w: np.ndarray, seed: int = 7):
+    Replaces the previous Monte Carlo estimate (draw samples, roll each out,
+    take the empirical covariance) with the closed-form linear-Gaussian
+    propagation in ProDMP.trajectory_distribution/velocity_distribution. See
+    the note near the top of this file and prodmp_core.ProDMP.position_basis
+    for why this is exact rather than approximate.
+    """
     settle = cfg.settle if cfg.settle >= 0.0 else required_settle_time(cfg.alpha_s, model.tau_avg, cfg.s_floor)
     n_steps = int((model.tau_avg + settle) / cfg.dt) + 1
     core = _core(cfg)
-    time, mu_t, mu_dot_t = core.rollout(model.mu_w, model.tau_avg, model.y0_nom, model.g_nom,
-                                        y0_d=model.y0_nom, g_d=model.g_nom, n_steps=n_steps)
-    rng = np.random.default_rng(seed)
-    pos_samples = np.zeros((cfg.mc_samples, n_steps, 3))
-    vel_samples = np.zeros((cfg.mc_samples, n_steps, 3))
-    for k in range(cfg.mc_samples):
-        w = sample_weights(model.mu_w, sigma_w, rng)
-        _, p, v = core.rollout(w, model.tau_avg, model.y0_nom, model.g_nom,
-                               y0_d=model.y0_nom, g_d=model.g_nom, n_steps=n_steps)
-        pos_samples[k] = p
-        vel_samples[k] = v
-    sigma_t = np.zeros((n_steps, 3, 3))
-    sigma_dot_t = np.zeros((n_steps, 3, 3))
-    for i in range(n_steps):
-        sigma_t[i] = np.cov(pos_samples[:, i, :], rowvar=False)
-        sigma_dot_t[i] = np.cov(vel_samples[:, i, :], rowvar=False)
+    time, mu_t, sigma_t = core.trajectory_distribution(
+        model.mu_w, sigma_w, model.y0_nom, model.g_nom, model.tau_avg, n_steps=n_steps)
+    _, mu_dot_t, sigma_dot_t = core.velocity_distribution(
+        model.mu_w, sigma_w, model.y0_nom, model.g_nom, model.tau_avg, n_steps=n_steps)
     return time, mu_t, mu_dot_t, sigma_t, sigma_dot_t
 
 
-def evaluate_model(model: ArmModel, cfg: ValidationConfig, seed: int = 7) -> ArmModel:
-    model.time, model.mu_t, model.mu_dot_t, model.sigma_t_sample, model.sigma_dot_t_sample = propagate_covariance(
-        model, cfg, model.sigma_w_sample_centered, seed=seed)
-    _, _, _, model.sigma_t_dba, model.sigma_dot_t_dba = propagate_covariance(
-        model, cfg, model.sigma_w_dba_centered, seed=seed)
+def evaluate_model(model: ArmModel, cfg: ValidationConfig) -> ArmModel:
+    (model.time, model.mu_t, model.mu_dot_t,
+     model.sigma_t_sample, model.sigma_dot_t_sample) = propagate_covariance_closed_form(
+        model, cfg, model.sigma_w_sample_centered)
+    _, _, _, model.sigma_t_dba, model.sigma_dot_t_dba = propagate_covariance_closed_form(
+        model, cfg, model.sigma_w_dba_centered)
     active_center = "sample" if cfg.covariance_center == "both" else cfg.covariance_center
     if active_center == "dba":
         model.sigma_t = model.sigma_t_dba
@@ -945,7 +946,6 @@ def main(argv: List[str] | None = None) -> int:
                         help="Active covariance mode for saved sigma_w; plots always compare sample vs DBA.")
     parser.add_argument("--settle", type=float, default=None)
     parser.add_argument("--s-floor", type=float, default=None)
-    parser.add_argument("--mc-samples", type=int, default=None)
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--dtw-window", type=int, default=None)
     parser.add_argument("--trim-dwell", action="store_true",
