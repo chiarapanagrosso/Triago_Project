@@ -5,6 +5,7 @@ shared_prodmp_params: &shared_params
   # Current right-arm working setting. Re-run scripts/tune_prodmp_params.py if
   # the demonstrated task / typical duration changes significantly.
   num_basis: 700
+
   basis_width: 1.0
   # Explicit regularisation during weight fitting, before covariance estimation.
   # For solver="ridge": global L2 penalty in the full-basis least-squares fit.
@@ -15,7 +16,7 @@ shared_prodmp_params: &shared_params
   # Optional LWR-specific relative denominator floor. Larger values damp kernels
   # with weak support and reduce unstable weights/covariance. Keep equal to
   # weight_reg for one-parameter sweeps unless you need separate LWR tuning.
-  lwr_reg: 1.0e-2
+  lwr_reg: 1.0e-1
   # Covariance regularisation for Sigma_w, interpreted as a data-scaled shrinkage
   # intensity rho in [0, 1]: Sigma = (1-rho)*S + rho*(trace(S)/K)*I + floor*I.
   # rho=0.1 is the value used by validate_bimanual_prodmp.py during evaluation.

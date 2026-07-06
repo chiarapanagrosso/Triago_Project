@@ -51,8 +51,8 @@ class OfflineExtractorNode(Node):
         # sample = shape variability around empirical aligned-demo weight mean.
         # dba = covariance around DBA nominal weights. both computes/saves both,
         # with active sigma_w sample-centered.
-        self.declare_parameter('covariance_center', default_params.get('covariance_center', 'sample'))
-        self.declare_parameter('arm', default_params.get('arm', 'left'))
+        self.declare_parameter('covariance_center', default_params.get('covariance_center', 'dba'))
+        self.declare_parameter('arm', default_params.get('arm', 'right'))
         self.declare_parameter('demo_dir', default_params.get('demo_dir', ''))
         self.declare_parameter('n_jobs', default_params.get('n_jobs', 1))
         self.declare_parameter('dtw_window', default_params.get('dtw_window', 0))

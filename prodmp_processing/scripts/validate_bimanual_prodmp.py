@@ -65,13 +65,13 @@ CSV_HEADER: List[str] = ["time", "left_x", "left_y", "left_z", "right_x", "right
 class ValidationConfig:
     alpha_z: float = 30.0
     alpha_s: float = 1.5
-    num_basis: int = 200
+    num_basis: int = 500
     overlap: float = 1.0
     dt: float = 0.1
     solver: str = "lwr"
     cov_shrinkage: float = 0.1
     cov_floor: float = 1e-8
-    covariance_center: str = "sample"
+    covariance_center: str = "dba"
     settle: float = -1.0
     s_floor: float = 1e-4
     n_jobs: int = 1
