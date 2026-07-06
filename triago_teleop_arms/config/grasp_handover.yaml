@@ -175,6 +175,7 @@
             ee_z_direction_object: [0.0, 0.0, -1.0]
             approach_axis_grasp: [1.0, 0.0, 0.0]
             grasp_offset_radius_scale: 0.0
+          - generator: top_down_only
         box:
           - generator: discrete_box
       visualization_defaults:
