@@ -3,6 +3,8 @@ prodmp_extractor.py
 
 Offline extraction pipeline for rotation-based Probabilistic Dynamic Movement
 Primitives (ProDMP). The module processes recorded demonstrations to:
+0. trim the variable-length leading static "dwell" segment from each demo,
+   BEFORE any DTW/DBA/derivative computation (see trim_leading_dwell);
 1. compute a temporally aligned geometric mean trajectory with DTW/DBA;
 2. pad the mean trajectory at the goal so the learned DMP reaches zero terminal
    velocity instead of overshooting after the forcing term vanishes;
@@ -122,6 +124,143 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
         padded_dataset.append((t_new, y_new))
         padded_taus.append(t_new[-1])
     return padded_dataset, padded_taus
+
+
+def detect_motion_onset(t: np.ndarray, y: np.ndarray,
+                        speed_threshold: float = 0.005,
+                        min_hold: float = 0.15,
+                        max_onset_fraction: float = 0.9) -> int:
+    """Return the index of the first sample where sustained motion begins.
+
+    Speed is estimated with a simple finite difference on the raw (pre-Savgol)
+    position, independently of the spline/Butterworth derivative pipeline used
+    later for inverse dynamics. This keeps onset detection decoupled from the
+    per-demo tau/derivative machinery it exists to protect.
+
+    A single-sample speed spike (sensor jitter) does not trigger onset; the
+    speed must stay above ``speed_threshold`` for at least ``min_hold``
+    seconds. If no such sustained motion is found, or the detected onset is
+    implausibly late (beyond ``max_onset_fraction`` of the recording), this
+    falls back to index 0 (no trim) rather than risk discarding real motion.
+
+    Args:
+        t: (N,) strictly-increasing timestamps in seconds.
+        y: (N, D) positions.
+        speed_threshold: minimum Cartesian speed [m/s] considered "moving".
+            Recorded dwell noise is O(1e-5) m/s in the collected demos, and
+            human reach speeds are O(0.1-1) m/s, so the default has ample
+            margin on both sides.
+        min_hold: seconds the speed must remain above threshold to count as
+            the real onset, filtering out single-sample jitter spikes.
+        max_onset_fraction: safety cap; an onset detected past this fraction
+            of the trajectory is treated as a detection failure.
+
+    Returns:
+        Index into ``t``/``y`` of the first sample belonging to the sustained
+        motion (0 if no reliable onset is found).
+    """
+    n = len(t)
+    if n < 3:
+        return 0
+
+    dt = np.diff(t)
+    positive = dt[dt > 0]
+    fallback_dt = float(np.median(positive)) if positive.size > 0 else 1.0
+    dt = np.where(dt > 0, dt, fallback_dt)
+
+    disp = np.diff(y, axis=0)
+    speed = np.linalg.norm(disp, axis=1) / dt  # speed[i] covers [t[i], t[i+1]]
+    above = speed > speed_threshold
+
+    i = 0
+    n_speed = len(above)
+    while i < n_speed:
+        if not above[i]:
+            i += 1
+            continue
+        j = i
+        hold = 0.0
+        while j < n_speed and above[j]:
+            hold += dt[j]
+            j += 1
+            if hold >= min_hold:
+                if i > int(max_onset_fraction * n):
+                    return 0
+                return i
+        i = j
+    return 0
+
+
+def trim_leading_dwell(dataset: List[Tuple[np.ndarray, np.ndarray]],
+                       taus: List[float],
+                       speed_threshold: float = 0.005,
+                       min_hold: float = 0.15,
+                       verbose: bool = True) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float], List[dict]]:
+    """Remove the variable-length static "dwell" segment at the start of each demo.
+
+    Recorded demonstrations typically start with the hand held still (e.g.
+    holding the tool before reaching) for a duration that varies substantially
+    across takes. Left untrimmed, this dwell:
+      * makes DTW alignment near-degenerate over the static region (any dwell
+        sample matches any other dwell sample equally well), which smears the
+        dwell-to-reach transition across inconsistent aligned-phase indices
+        across demos;
+      * inflates the population-mean duration used everywhere downstream as a
+        single shared clock, so the assumed timing diverges most from each
+        demo's real timing right at the dwell/reach boundary.
+
+    This function must run BEFORE preprocess_dataset/run_dba/derivative
+    computation, on a per-demo basis, using each demo's own timestamps only
+    (no pooling across demos), so the correction it provides is not itself
+    contaminated by the pooled-tau issue it is meant to prevent.
+
+    Timestamps are re-based to start at 0 after trimming, so the returned
+    ``taus[i]`` is the trimmed demo's own true reach duration.
+
+    Args:
+        dataset: list of (t, y) raw per-demo arrays, one per demonstration.
+        taus: original per-demo durations (t[-1] for each demo), same order
+            and length as ``dataset``. Only used for the diagnostic report.
+        speed_threshold: forwarded to detect_motion_onset.
+        min_hold: forwarded to detect_motion_onset.
+        verbose: print a per-demo before/after summary (dwell duration
+            removed, resulting trimmed duration) so the effect of trimming is
+            directly visible.
+
+    Returns:
+        (trimmed_dataset, trimmed_taus, report) where report is a list of
+        per-demo dicts with keys: onset_index, dwell_s, original_tau,
+        trimmed_tau.
+    """
+    trimmed_dataset, trimmed_taus, report = [], [], []
+    for k, (t, y) in enumerate(dataset):
+        onset_idx = detect_motion_onset(t, y, speed_threshold=speed_threshold, min_hold=min_hold)
+        t_trim = t[onset_idx:] - t[onset_idx]
+        y_trim = y[onset_idx:]
+        original_tau = float(taus[k]) if k < len(taus) else float(t[-1])
+        dwell_s = float(t[onset_idx] - t[0])
+        trimmed_tau = float(t_trim[-1])
+        trimmed_dataset.append((t_trim, y_trim))
+        trimmed_taus.append(trimmed_tau)
+        report.append({
+            "onset_index": onset_idx,
+            "dwell_s": dwell_s,
+            "original_tau": original_tau,
+            "trimmed_tau": trimmed_tau,
+        })
+        if verbose:
+            print(f"[TRIM] demo {k}: dwell={dwell_s:.3f}s removed "
+                  f"(onset_idx={onset_idx}), tau {original_tau:.3f}s -> {trimmed_tau:.3f}s")
+    if verbose and report:
+        dwells = [r["dwell_s"] for r in report]
+        taus_before = [r["original_tau"] for r in report]
+        taus_after = [r["trimmed_tau"] for r in report]
+        print(f"[TRIM] dwell range: {min(dwells):.3f}s - {max(dwells):.3f}s "
+              f"(spread {max(dwells) - min(dwells):.3f}s)")
+        print(f"[TRIM] tau spread before: {max(taus_before) - min(taus_before):.3f}s "
+              f"(mean {np.mean(taus_before):.3f}s) -> after: "
+              f"{max(taus_after) - min(taus_after):.3f}s (mean {np.mean(taus_after):.3f}s)")
+    return trimmed_dataset, trimmed_taus, report
 
 
 class ProDMPExtractor:

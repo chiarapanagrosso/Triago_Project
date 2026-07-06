@@ -38,7 +38,7 @@ if _PKG_MODULE_DIR not in sys.path:
     sys.path.insert(0, _PKG_MODULE_DIR)
 
 try:
-    from prodmp_extractor import ProDMPExtractor  # type: ignore
+    from prodmp_extractor import ProDMPExtractor, trim_leading_dwell  # type: ignore
     from prodmp_core import ProDMP as CoreProDMP, ProDMPConfig as CoreConfig, required_settle_time  # type: ignore
 except Exception as exc:  # pragma: no cover
     raise ImportError(f"Could not import ProDMP modules from {_PKG_MODULE_DIR}: {exc}") from exc
@@ -63,6 +63,9 @@ class ValidationConfig:
     mc_samples: int = 200
     n_jobs: int = 1
     dtw_window: int = 0
+    trim_dwell: bool = True
+    dwell_speed_threshold: float = 0.005
+    dwell_min_hold: float = 0.15
     data_dir: str = os.path.join(_PKG_ROOT, "data")
     demo_dir: str | None = None
     out_dir: str | None = None
@@ -136,6 +139,9 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         s_floor=_as_float(params, "s_floor", ValidationConfig.s_floor),
         n_jobs=_as_int(params, "n_jobs", ValidationConfig.n_jobs),
         dtw_window=_as_int(params, "dtw_window", ValidationConfig.dtw_window),
+        trim_dwell=bool(params.get("trim_dwell", ValidationConfig.trim_dwell)),
+        dwell_speed_threshold=_as_float(params, "dwell_speed_threshold", ValidationConfig.dwell_speed_threshold),
+        dwell_min_hold=_as_float(params, "dwell_min_hold", ValidationConfig.dwell_min_hold),
         data_dir=str(params.get("data_dir", ValidationConfig.data_dir)),
     )
 
@@ -154,6 +160,9 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         "mc_samples": args.mc_samples,
         "n_jobs": args.jobs,
         "dtw_window": args.dtw_window,
+        "trim_dwell": (False if args.no_trim_dwell else (True if args.trim_dwell else None)),
+        "dwell_speed_threshold": args.dwell_speed_threshold,
+        "dwell_min_hold": args.dwell_min_hold,
         "data_dir": args.data_dir,
         "demo_dir": args.demo_dir,
         "out_dir": args.out_dir,
@@ -262,6 +271,10 @@ def _core(cfg: ValidationConfig) -> CoreProDMP:
 
 def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], cfg: ValidationConfig) -> ArmModel:
     dataset = [(d["time"], d[arm]) for d in demos]
+    if cfg.trim_dwell:
+        dataset, taus, _ = trim_leading_dwell(
+            dataset, taus, speed_threshold=cfg.dwell_speed_threshold,
+            min_hold=cfg.dwell_min_hold, verbose=True)
     extractor = ProDMPExtractor(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt,
                                 solver=cfg.solver, cov_shrinkage=cfg.cov_shrinkage,
                                 cov_floor=cfg.cov_floor, covariance_center="both")
@@ -935,6 +948,16 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--mc-samples", type=int, default=None)
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--dtw-window", type=int, default=None)
+    parser.add_argument("--trim-dwell", action="store_true",
+                        help="Trim the leading static dwell segment per demo before "
+                             "DTW/DBA/derivatives (default from YAML, true unless overridden).")
+    parser.add_argument("--no-trim-dwell", action="store_true",
+                        help="Disable dwell trimming (use the raw, untrimmed demos), "
+                             "useful for an A/B comparison against --trim-dwell.")
+    parser.add_argument("--dwell-speed-threshold", type=float, default=None,
+                        help="Cartesian speed [m/s] above which a demo is considered moving.")
+    parser.add_argument("--dwell-min-hold", type=float, default=None,
+                        help="Seconds speed must stay above threshold to count as real onset.")
     parser.add_argument("--regenerate", action="store_true", help="Force regeneration of synthetic demos when synthetic generation is allowed.")
     parser.add_argument("--plot", action="store_true", help="Render diagnostic figures.")
     parser.add_argument("--show", action="store_true", help="Display figures interactively; implies --plot.")
@@ -958,6 +981,8 @@ def main(argv: List[str] | None = None) -> int:
     print(f"dt / solver              : {cfg.dt} / {cfg.solver}")
     print(f"cov_shrinkage/cov_floor  : {cfg.cov_shrinkage} / {cfg.cov_floor}")
     print(f"active covariance_center : {cfg.covariance_center} (plots compare sample vs DBA)")
+    print(f"trim_dwell               : {cfg.trim_dwell} "
+          f"(speed_threshold={cfg.dwell_speed_threshold} m/s, min_hold={cfg.dwell_min_hold} s)")
 
     existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
     if args.regenerate and args.no_synthetic:
