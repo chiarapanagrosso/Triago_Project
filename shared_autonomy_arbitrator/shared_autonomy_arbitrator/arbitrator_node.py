@@ -199,6 +199,11 @@ class SharedAutonomyArbitrator(Node):
         self.M_Da_ang = 0.0  # Running average of angular Mahalanobis distance
         self.alpha_ang = 1.0  # Angular authority weight (1 = full autonomy)
 
+        # Phase (progress) state: continuous index into the trajectory arrays,
+        # strictly non-decreasing, advanced by the human's tangential velocity.
+        self.phase_idx = 0.0
+        self._n_traj = self.mu_t.shape[0]
+
         # Integrated pose state -- seeded from EE on first valid tick, then
         # evolved purely from the blended velocity (see _timer_callback).
         self._integrated_pos = None   # (3,) or None before init
@@ -229,6 +234,13 @@ class SharedAutonomyArbitrator(Node):
         self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
         self.pub_C_H_ang = self.create_publisher(Float64, '/arbitrator/C_H_ang', 10)
         self.pub_j_star = self.create_publisher(Float64, '/arbitrator/j_star', 10)
+
+        # Phase-locked guidance target (mu(s), mu_dot(s)) + confidence->gain
+        # scalars, consumed by the haption_force_manager trajectory_guidance
+        # strategy to render the spring-damper pull on the handle.
+        self.pub_guidance = self.create_publisher(QpTarget, self.guidance_target_topic, 10)
+        self.pub_gain_lin = self.create_publisher(Float64, '/arbitrator/guidance_gain_lin', 10)
+        self.pub_gain_ang = self.create_publisher(Float64, '/arbitrator/guidance_gain_ang', 10)
 
         # Timer at the configured rate
         timer_period = 1.0 / self.rate_hz
@@ -304,6 +316,36 @@ class SharedAutonomyArbitrator(Node):
         # summing, since the two are not naturally on the same scale.
         self.declare_parameter('orientation_weight', 1.0)
 
+        # --- Phase coupling (progress variable) ---------------------------
+        # The phase is a monotone progress index along the learned trajectory
+        # that advances as the operator moves ALONG the path tangent. This
+        # replaces the instantaneous (jumpy, non-monotone) nearest-point
+        # search: the target point mu(s) and its velocity mu_dot(s) now evolve
+        # smoothly with the operator's intent.
+        #   phase_gain: scales the phase-advance rate. With arc-length
+        #     normalisation ON it is dimensionless (1.0 => phase advances by the
+        #     exact fraction of path length the operator traversed); with it OFF
+        #     it has units of index/meter.
+        #   phase_arclength_normalize: divide the tangential advance by the
+        #     local spatial step ||mu[j+1]-mu[j]|| so phase tracks fraction of
+        #     path traversed regardless of the trajectory's speed profile.
+        self.declare_parameter('phase_gain', 1.0)
+        self.declare_parameter('phase_arclength_normalize', True)
+
+        # --- Guidance / arbitration mode ----------------------------------
+        # 'haptic_only'        : the QP just follows the human's target
+        #                        (pass-through); guidance is felt ONLY through
+        #                        the Haption handle via the guidance target +
+        #                        confidence gain published below.
+        # 'haptic_and_blending': ALSO apply the confidence-based velocity blend
+        #                        to the QP command (the original behaviour),
+        #                        on top of the haptic guidance.
+        self.declare_parameter('guidance_mode', 'haptic_only')
+        # Guidance target (phase-locked mu(s)/mu_dot(s)) consumed by the
+        # haption_force_manager trajectory_guidance strategy. '' -> derived
+        # below as /arbitrator/guidance_target/<arm>.
+        self.declare_parameter('guidance_target_topic', '')
+
         gp = self.get_parameter
         # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by
         # bash (tilde expansion only applies at the start of a shell word),
@@ -338,6 +380,17 @@ class SharedAutonomyArbitrator(Node):
         self.C_R_ang_min = gp('C_R_ang_min').get_parameter_value().double_value
         self.C_R_ang_max = gp('C_R_ang_max').get_parameter_value().double_value
         self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
+
+        self.phase_gain = gp('phase_gain').get_parameter_value().double_value
+        self.phase_arclength_normalize = gp('phase_arclength_normalize').get_parameter_value().bool_value
+        self.guidance_mode = str(gp('guidance_mode').get_parameter_value().string_value).strip().lower()
+        if self.guidance_mode not in ('haptic_only', 'haptic_and_blending'):
+            self.get_logger().warn(
+                f"Unknown guidance_mode '{self.guidance_mode}'; expected 'haptic_only' or "
+                f"'haptic_and_blending'. Falling back to 'haptic_only'.")
+            self.guidance_mode = 'haptic_only'
+        guidance_target_topic = gp('guidance_target_topic').get_parameter_value().string_value
+        self.guidance_target_topic = guidance_target_topic or f'/arbitrator/guidance_target/{self.arm}'
 
     def _load_model(self, file_path: str):
         """Load the ProDMP .npz model file (position, plus orientation if present)."""
@@ -536,9 +589,79 @@ class SharedAutonomyArbitrator(Node):
             q_new /= n
         return q_new
 
+    def _advance_phase(self, v_human_linear: np.ndarray, human_active: bool):
+        """Advance the monotone progress phase by the human's tangential motion.
+
+        The phase is a continuous index into the trajectory arrays. At the
+        current index j we take the local tangent t_hat = normalize(mu[j+1]-mu[j])
+        and the local spatial step ds_local = ||mu[j+1]-mu[j]||. The phase
+        advances by the human's velocity component ALONG that tangent:
+
+            without normalisation: d(phase) = phase_gain * <v_human, t_hat> * dt
+            with    normalisation: d(phase) = phase_gain * <v_human, t_hat> / ds_local * dt
+
+        Strictly forward: the tangential component is clamped at >= 0, so the
+        phase never rewinds (per the chosen 'test strictly forward' setting).
+        Phase holds when the human is idle.
+        """
+        if not human_active:
+            return
+        j = int(round(self.phase_idx))
+        j = max(0, min(self._n_traj - 2, j))  # need j+1 for the tangent
+        seg = self.mu_t[j + 1] - self.mu_t[j]
+        ds_local = float(np.linalg.norm(seg))
+        if ds_local < 1e-9:
+            return  # degenerate (stationary segment) — don't advance
+        t_hat = seg / ds_local
+        v_tan = float(np.dot(v_human_linear, t_hat))
+        v_tan = max(0.0, v_tan)  # strictly forward
+        if self.phase_arclength_normalize:
+            d_phase = self.phase_gain * (v_tan / ds_local) * self._dt_loop
+        else:
+            d_phase = self.phase_gain * v_tan * self._dt_loop
+        self.phase_idx = min(float(self._n_traj - 1), self.phase_idx + d_phase)
+
+    @staticmethod
+    def _normalize_confidence(C_R: float, C_R_min: float, C_R_max: float) -> float:
+        """Linear map of robot confidence C_R to a guidance gain in [0, 1].
+
+        High C_R (low trajectory variance -> robot confident) -> gain near 1
+        (firm haptic pull); low C_R (high variance) -> gain near 0 (soft/free).
+        """
+        if C_R_max <= C_R_min:
+            return 0.0
+        g = (C_R - C_R_min) / (C_R_max - C_R_min)
+        return float(max(0.0, min(1.0, g)))
+
+    @staticmethod
+    def _rotvec_to_quat(rv: np.ndarray) -> np.ndarray:
+        """Rotation vector (3,) -> unit quaternion (x, y, z, w)."""
+        angle = float(np.linalg.norm(rv))
+        if angle < 1e-12:
+            return np.array([0.0, 0.0, 0.0, 1.0])
+        axis = rv / angle
+        half = angle * 0.5
+        s = np.sin(half)
+        return np.array([axis[0] * s, axis[1] * s, axis[2] * s, np.cos(half)])
+
+    def _guidance_quaternion(self, j_star: int) -> np.ndarray:
+        """Absolute orientation target at phase j_star, as a quaternion (xyzw).
+
+        mu_t_ori[j] is a rotation vector RELATIVE to the model reference q0_nom
+        (same convention as _ee_callback: q_rel = q0_nom^-1 * q_current, so
+        q_absolute = q0_nom * exp(rv)). Falls back to the current EE orientation
+        (or identity) when no orientation model is available.
+        """
+        if self.has_orientation and self.mu_t_ori is not None:
+            q_rel = self._rotvec_to_quat(self.mu_t_ori[j_star])
+            return _quat_multiply(self.q0_nom, q_rel)
+        if self.ee_quaternion is not None:
+            return self.ee_quaternion
+        return np.array([0.0, 0.0, 0.0, 1.0])
+
     def _timer_callback(self):
         """Main arbitration loop running at rate_hz."""
-        # Need EE position to compute nearest point and Mahalanobis distance.
+        # Need EE position to compute the phase and the Mahalanobis distance.
         # v_prodmp comes from the precomputed trajectory velocity table at j*.
         if self.ee_position is None:
             return
@@ -553,12 +676,32 @@ class SharedAutonomyArbitrator(Node):
         x_r = self.ee_position
         rv_r = self.ee_rotvec if self.has_orientation else None
 
-        # Step 1: Find closest point on mean trajectory using the COMBINED
-        # position+orientation metric. Both channels use this SAME j_star.
-        j_star = self._find_nearest_point(x_r, rv_r)
-
         # Check if human input is active (shared by both channels)
         human_active = self._is_human_input_active()
+
+        # Extract the human's commanded velocity up front — it drives BOTH the
+        # phase advance and (later) the velocity blend.
+        if human_active and self.human_target is not None:
+            v_human_linear = np.array([
+                self.human_target.twist.linear.x,
+                self.human_target.twist.linear.y,
+                self.human_target.twist.linear.z])
+            v_human_angular = np.array([
+                self.human_target.twist.angular.x,
+                self.human_target.twist.angular.y,
+                self.human_target.twist.angular.z])
+        else:
+            v_human_linear = np.zeros(3)
+            v_human_angular = np.zeros(3)
+
+        # Step 1: Advance the PHASE (progress index) using the human's
+        # tangential velocity, then read the shared point j_star off it.
+        # This replaces the instantaneous nearest-point search: the phase is
+        # monotone (strictly forward) and evolves smoothly with the operator's
+        # progress along the learned path, so mu(s)/mu_dot(s) don't jump.
+        self._advance_phase(v_human_linear, human_active)
+        j_star = int(round(self.phase_idx))
+        j_star = max(0, min(self._n_traj - 1, j_star))
 
         # --------------------------------------------------------------
         # Linear (position) channel
@@ -622,56 +765,88 @@ class SharedAutonomyArbitrator(Node):
         else:
             v_prodmp_angular = np.zeros(3)
 
-        if human_active and self.human_target is not None:
-            v_human_linear = np.array([
-                self.human_target.twist.linear.x,
-                self.human_target.twist.linear.y,
-                self.human_target.twist.linear.z])
-            v_human_angular = np.array([
-                self.human_target.twist.angular.x,
-                self.human_target.twist.angular.y,
-                self.human_target.twist.angular.z])
-        else:
-            v_human_linear = np.zeros(3)
-            v_human_angular = np.zeros(3)
-
         v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
         v_cmd_angular = self.alpha_ang * v_prodmp_angular + (1.0 - self.alpha_ang) * v_human_angular
 
-        # --- Integrate blended velocity to obtain target pose --------------
-        # Seed the integrator from the current EE pose on first valid tick.
-        if self._integrated_pos is None:
-            self._integrated_pos = self.ee_position.copy()
-            self._integrated_quat = self.ee_quaternion.copy() if self.ee_quaternion is not None else np.array([0.0, 0.0, 0.0, 1.0])
-            self.get_logger().info("Velocity integrator seeded from current EE state.")
+        # --------------------------------------------------------------
+        # Publish the phase-locked GUIDANCE TARGET for the haptic layer.
+        # This is mu(s)/mu_dot(s) at the current phase index, plus a
+        # confidence->gain scalar per channel (LINEAR mapping of C_R to
+        # [0, 1]). The haption_force_manager trajectory_guidance strategy
+        # multiplies its configured max stiffness by this gain, so the pull
+        # onto the path is firm in low-variance (confident) regions and soft
+        # where the demos disagreed. This is published in BOTH guidance modes.
+        # --------------------------------------------------------------
+        gain_lin = self._normalize_confidence(C_R_lin, self.C_R_lin_min, self.C_R_lin_max)
+        gain_ang = (self._normalize_confidence(C_R_ang, self.C_R_ang_min, self.C_R_ang_max)
+                    if self.has_orientation else 0.0)
 
-        # Position: simple Euler integration
-        self._integrated_pos = self._integrated_pos + v_cmd_linear * self._dt_loop
+        mu_pos = self.mu_t[j_star]
+        q_guid = self._guidance_quaternion(j_star)
+        guidance_msg = QpTarget()
+        guidance_msg.header.stamp = self.get_clock().now().to_msg()
+        guidance_msg.header.frame_id = "base_footprint"
+        guidance_msg.pose.position.x = float(mu_pos[0])
+        guidance_msg.pose.position.y = float(mu_pos[1])
+        guidance_msg.pose.position.z = float(mu_pos[2])
+        guidance_msg.pose.orientation.x = float(q_guid[0])
+        guidance_msg.pose.orientation.y = float(q_guid[1])
+        guidance_msg.pose.orientation.z = float(q_guid[2])
+        guidance_msg.pose.orientation.w = float(q_guid[3])
+        guidance_msg.twist.linear.x = float(v_prodmp_linear[0])
+        guidance_msg.twist.linear.y = float(v_prodmp_linear[1])
+        guidance_msg.twist.linear.z = float(v_prodmp_linear[2])
+        guidance_msg.twist.angular.x = float(v_prodmp_angular[0])
+        guidance_msg.twist.angular.y = float(v_prodmp_angular[1])
+        guidance_msg.twist.angular.z = float(v_prodmp_angular[2])
+        guidance_msg.duration = self.tau_avg
+        self.pub_guidance.publish(guidance_msg)
+        self._publish_float(self.pub_gain_lin, gain_lin)
+        self._publish_float(self.pub_gain_ang, gain_ang)
 
-        # Orientation: integrate angular velocity as quaternion exponential
-        #   dq = exp(w * dt / 2) represented as quaternion, then q_new = dq * q_old
-        self._integrated_quat = self._integrate_quaternion(
-            self._integrated_quat, v_cmd_angular, self._dt_loop)
+        # --------------------------------------------------------------
+        # QP command output.
+        #  * haptic_only        : the QP follows the human's raw target; the
+        #                         operator keeps full command authority and
+        #                         only FEELS the guidance through the handle.
+        #  * haptic_and_blending: additionally integrate the confidence-blended
+        #                         velocity into the QP target (original path).
+        # --------------------------------------------------------------
+        if self.guidance_mode == 'haptic_and_blending':
+            # Seed the integrator from the current EE pose on first valid tick.
+            if self._integrated_pos is None:
+                self._integrated_pos = self.ee_position.copy()
+                self._integrated_quat = (self.ee_quaternion.copy()
+                                         if self.ee_quaternion is not None
+                                         else np.array([0.0, 0.0, 0.0, 1.0]))
+                self.get_logger().info("Velocity integrator seeded from current EE state.")
 
-        # Publish blended target
-        blended_msg = QpTarget()
-        blended_msg.header.stamp = self.get_clock().now().to_msg()
-        blended_msg.header.frame_id = "base_footprint"
-        blended_msg.pose.position.x = float(self._integrated_pos[0])
-        blended_msg.pose.position.y = float(self._integrated_pos[1])
-        blended_msg.pose.position.z = float(self._integrated_pos[2])
-        blended_msg.pose.orientation.x = float(self._integrated_quat[0])
-        blended_msg.pose.orientation.y = float(self._integrated_quat[1])
-        blended_msg.pose.orientation.z = float(self._integrated_quat[2])
-        blended_msg.pose.orientation.w = float(self._integrated_quat[3])
-        blended_msg.twist.linear.x = float(v_cmd_linear[0])
-        blended_msg.twist.linear.y = float(v_cmd_linear[1])
-        blended_msg.twist.linear.z = float(v_cmd_linear[2])
-        blended_msg.twist.angular.x = float(v_cmd_angular[0])
-        blended_msg.twist.angular.y = float(v_cmd_angular[1])
-        blended_msg.twist.angular.z = float(v_cmd_angular[2])
-        blended_msg.duration = self.tau_avg
-        self.pub_blended.publish(blended_msg)
+            self._integrated_pos = self._integrated_pos + v_cmd_linear * self._dt_loop
+            self._integrated_quat = self._integrate_quaternion(
+                self._integrated_quat, v_cmd_angular, self._dt_loop)
+
+            blended_msg = QpTarget()
+            blended_msg.header.stamp = self.get_clock().now().to_msg()
+            blended_msg.header.frame_id = "base_footprint"
+            blended_msg.pose.position.x = float(self._integrated_pos[0])
+            blended_msg.pose.position.y = float(self._integrated_pos[1])
+            blended_msg.pose.position.z = float(self._integrated_pos[2])
+            blended_msg.pose.orientation.x = float(self._integrated_quat[0])
+            blended_msg.pose.orientation.y = float(self._integrated_quat[1])
+            blended_msg.pose.orientation.z = float(self._integrated_quat[2])
+            blended_msg.pose.orientation.w = float(self._integrated_quat[3])
+            blended_msg.twist.linear.x = float(v_cmd_linear[0])
+            blended_msg.twist.linear.y = float(v_cmd_linear[1])
+            blended_msg.twist.linear.z = float(v_cmd_linear[2])
+            blended_msg.twist.angular.x = float(v_cmd_angular[0])
+            blended_msg.twist.angular.y = float(v_cmd_angular[1])
+            blended_msg.twist.angular.z = float(v_cmd_angular[2])
+            blended_msg.duration = self.tau_avg
+            self.pub_blended.publish(blended_msg)
+        else:
+            # haptic_only: pass the human's target straight to the QP.
+            if self.human_target is not None:
+                self.pub_blended.publish(self.human_target)
 
         # Publish debug topics
         self._publish_float(self.pub_alpha_lin, self.alpha_lin)

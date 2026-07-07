@@ -27,6 +27,24 @@
     feedback.pose_error.linear_stiffness_n_per_m: 30.0
     feedback.pose_error.angular_stiffness_nm_per_rad: 1.0
 
+    # Trajectory guidance (feedback:=trajectory_guidance): virtual spring-damper
+    # pulling the handle toward the phase-locked ProDMP point mu(s) published by
+    # the shared_autonomy_arbitrator. The stiffness is scaled per-tick by the
+    # arbitrator's confidence gain in [0,1] (/arbitrator/guidance_gain_lin,
+    # _ang), so the values below are the MAXIMUM (full-confidence) stiffness.
+    # Kept at the same safe level as pose_error since both feed the same
+    # max_force_n / router.max_force_n clamps.
+    feedback.trajectory_guidance.linear_stiffness_n_per_m: 30.0
+    feedback.trajectory_guidance.angular_stiffness_nm_per_rad: 1.0
+    feedback.trajectory_guidance.linear_damping_ns_per_m: 0.0
+    feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.0
+
+    # Guidance target (mu(s)/mu_dot(s)) + confidence gains from the arbitrator.
+    feedback.topics.guidance_target_left: /arbitrator/guidance_target/left
+    feedback.topics.guidance_target_right: /arbitrator/guidance_target/right
+    feedback.topics.guidance_gain_lin: /arbitrator/guidance_gain_lin
+    feedback.topics.guidance_gain_ang: /arbitrator/guidance_gain_ang
+
     feedback.workspace_boundaries.force_gain: 5.0
     feedback.workspace_boundaries.torque_gain: 1.0
     feedback.workspace_boundaries.lpf_alpha: 0.4
