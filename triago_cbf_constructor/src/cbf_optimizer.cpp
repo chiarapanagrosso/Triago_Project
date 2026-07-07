@@ -2293,15 +2293,16 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
 
             if (other_arm_holds_object) {
                 // Handover: the object is still held by `other_arm` while `arm`
-                // (the receiver) approaches it. The two grippers will end up
-                // touching at the object -- relax gripper<->gripper collision
+                // (the receiver) approaches it. The two end-effectors will end
+                // up touching at the object -- relax the end-effector<->
+                // end-effector collision pairs (gripper + wrist of both arms)
                 // for the duration of the transfer so the CBF does not treat
                 // the approach as an imminent self-collision.
                 RCLCPP_INFO(this->get_logger(),
                     "[GraspState] Handover detected: %s approaching '%s' held by %s. "
-                    "Relaxing gripper<->gripper collision pair.",
+                    "Relaxing end-effector collision pairs.",
                     arm.c_str(), object_id.c_str(), other_arm.c_str());
-                relaxGripperGripperPair(other_arm, arm, object_id);
+                relaxHandoverContactPairs(other_arm, arm, object_id);
             }
             break;
 
@@ -2322,11 +2323,12 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
             // Object released by `arm`: restore the collision pairs that were
             // relaxed/removed for THIS arm's interaction with the object. If
             // this release is the tail end of a handover (the other arm now
-            // holds the object), also restore the gripper<->gripper pair that
-            // was relaxed for the transfer -- the giver has retreated clear by
-            // the time this is published (see grasp_module_manager.py).
+            // holds the object), also restore the end-effector<->end-effector
+            // pairs that were relaxed for the transfer -- the giver has
+            // retreated clear by the time this is published (see
+            // grasp_module_manager.py).
             restoreObjectCollisionPairs(arm, object_id);
-            restoreGripperGripperPair(object_id);
+            restoreHandoverContactPairs(object_id);
             arm_grasp_states_[arm].phase = 0;
             arm_grasp_states_[arm].object_id = "";
             break;
@@ -2593,31 +2595,60 @@ void CBFConstructor::restoreObjectCollisionPairs(const std::string& arm, const s
 // HANDOVER-SPECIFIC COLLISION MANAGEMENT
 // =========================================================================
 
-void CBFConstructor::relaxGripperGripperPair(const std::string& giver, const std::string& receiver,
-                                             const std::string& object_id) {
+std::vector<size_t> CBFConstructor::getHandoverContactGeomIndices(const std::string& arm) const {
+    // The end-effector contact region of an arm = its gripper plus its wrist.
+    // Both the gripper capsule ("<side>_gripper_bbox") and the wrist capsules
+    // ("<side>_wrist..." / "wrist_<side>...") carry the side substring, so we
+    // match on side AND (gripper|wrist). Arm links (arm_<side>_*) are excluded
+    // so the forearms keep their inter-arm collision protection.
+    std::vector<size_t> indices;
+    const std::string side = (arm == "left") ? "left" : "right";
+    const std::string side_alt = (arm == "left") ? "gripper_left" : "gripper_right";
+    const std::string wrist_alt = (arm == "left") ? "wrist_left" : "wrist_right";
+
+    for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+        const auto& name = geom_model_.geometryObjects[i].name;
+        const bool is_side = (name.find(side) != std::string::npos)
+            || (name.find(side_alt) != std::string::npos)
+            || (name.find(wrist_alt) != std::string::npos);
+        const bool is_end_effector = (name.find("gripper") != std::string::npos)
+            || (name.find("wrist") != std::string::npos);
+        if (is_side && is_end_effector) {
+            indices.push_back(i);
+        }
+    }
+    return indices;
+}
+
+void CBFConstructor::relaxHandoverContactPairs(const std::string& giver, const std::string& receiver,
+                                               const std::string& object_id) {
     std::lock_guard<std::mutex> lock(geom_mutex_);
 
-    if (handover_gripper_pairs_.find(object_id) != handover_gripper_pairs_.end()) {
+    if (handover_contact_pairs_.find(object_id) != handover_contact_pairs_.end()) {
         // Already relaxed for this object's handover -- avoid double-removal.
         return;
     }
 
-    std::vector<size_t> giver_gripper = getGripperGeomIndices(giver);
-    std::vector<size_t> receiver_gripper = getGripperGeomIndices(receiver);
+    std::vector<size_t> giver_ee = getHandoverContactGeomIndices(giver);
+    std::vector<size_t> receiver_ee = getHandoverContactGeomIndices(receiver);
 
     std::vector<pinocchio::CollisionPair> pairs_to_remove;
     std::vector<pinocchio::CollisionPair> remaining_pairs;
     remaining_pairs.reserve(geom_model_.collisionPairs.size());
 
     for (const auto& pair : geom_model_.collisionPairs) {
-        bool first_is_giver = std::find(giver_gripper.begin(), giver_gripper.end(), pair.first) != giver_gripper.end();
-        bool second_is_giver = std::find(giver_gripper.begin(), giver_gripper.end(), pair.second) != giver_gripper.end();
-        bool first_is_receiver = std::find(receiver_gripper.begin(), receiver_gripper.end(), pair.first) != receiver_gripper.end();
-        bool second_is_receiver = std::find(receiver_gripper.begin(), receiver_gripper.end(), pair.second) != receiver_gripper.end();
+        const bool first_is_giver = std::find(giver_ee.begin(), giver_ee.end(), pair.first) != giver_ee.end();
+        const bool second_is_giver = std::find(giver_ee.begin(), giver_ee.end(), pair.second) != giver_ee.end();
+        const bool first_is_receiver = std::find(receiver_ee.begin(), receiver_ee.end(), pair.first) != receiver_ee.end();
+        const bool second_is_receiver = std::find(receiver_ee.begin(), receiver_ee.end(), pair.second) != receiver_ee.end();
 
-        bool is_giver_receiver_pair = (first_is_giver && second_is_receiver) || (first_is_receiver && second_is_giver);
+        // Remove any pair that connects the giver's end-effector region to the
+        // receiver's end-effector region (gripper<->gripper, gripper<->wrist,
+        // wrist<->wrist).
+        const bool is_cross_ee_pair = (first_is_giver && second_is_receiver)
+            || (first_is_receiver && second_is_giver);
 
-        if (is_giver_receiver_pair) {
+        if (is_cross_ee_pair) {
             pairs_to_remove.push_back(pair);
         } else {
             remaining_pairs.push_back(pair);
@@ -2625,21 +2656,26 @@ void CBFConstructor::relaxGripperGripperPair(const std::string& giver, const std
     }
 
     if (!pairs_to_remove.empty()) {
-        handover_gripper_pairs_[object_id] = pairs_to_remove;
+        handover_contact_pairs_[object_id] = pairs_to_remove;
         geom_model_.collisionPairs = remaining_pairs;
         geom_data_ = pinocchio::GeometryData(geom_model_);
 
         RCLCPP_INFO(this->get_logger(),
-            "[GraspState] HANDOVER: Relaxed %zu collision pairs between %s gripper and %s gripper for '%s'.",
+            "[GraspState] HANDOVER: Relaxed %zu end-effector collision pairs between %s and %s for '%s'.",
             pairs_to_remove.size(), giver.c_str(), receiver.c_str(), object_id.c_str());
+    } else {
+        RCLCPP_WARN(this->get_logger(),
+            "[GraspState] HANDOVER: No end-effector collision pairs found to relax between %s and %s "
+            "for '%s' (check gripper/wrist geometry naming).",
+            giver.c_str(), receiver.c_str(), object_id.c_str());
     }
 }
 
-void CBFConstructor::restoreGripperGripperPair(const std::string& object_id) {
+void CBFConstructor::restoreHandoverContactPairs(const std::string& object_id) {
     std::lock_guard<std::mutex> lock(geom_mutex_);
 
-    auto it = handover_gripper_pairs_.find(object_id);
-    if (it == handover_gripper_pairs_.end() || it->second.empty()) {
+    auto it = handover_contact_pairs_.find(object_id);
+    if (it == handover_contact_pairs_.end() || it->second.empty()) {
         return;
     }
 
@@ -2648,12 +2684,12 @@ void CBFConstructor::restoreGripperGripperPair(const std::string& object_id) {
     }
 
     size_t restored_count = it->second.size();
-    handover_gripper_pairs_.erase(it);
+    handover_contact_pairs_.erase(it);
 
     geom_data_ = pinocchio::GeometryData(geom_model_);
 
     RCLCPP_INFO(this->get_logger(),
-        "[GraspState] HANDOVER: Restored %zu gripper<->gripper collision pairs for '%s'. Total pairs: %zu.",
+        "[GraspState] HANDOVER: Restored %zu end-effector collision pairs for '%s'. Total pairs: %zu.",
         restored_count, object_id.c_str(), geom_model_.collisionPairs.size());
 }
 

@@ -1035,12 +1035,31 @@ class GraspModuleManager:
         if not self.manager.claim_motion(arm, 'grasp_module'):
             return False
         self.context[arm] = candidate
-        self._send_pose_goal(arm, candidate.pregrasp_position, candidate.grasp_orientation,
-                             self.approach_duration, self.pregrasp_timeout, self.PREGRASP)
-        # Notify CBF: we are APPROACHING this object (relax gripper<->object collision)
+        # Notify CBF FIRST so it relaxes the gripper<->object collision (and, for
+        # a handover, the end-effector<->end-effector pairs) before the arm
+        # starts moving into the object.
         self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.APPROACHING)
-        self.manager.get_logger().info(
-            f'{arm} selected {candidate.object_id} (score={candidate.score:.3f}); moving to pregrasp.')
+
+        if candidate.grasp_name == 'continuous_manifold':
+            # The operator has already brought the EE onto the grasp pose -- that
+            # is exactly what "GRASP READY" means. Retreating to the pregrasp pose
+            # and re-approaching would produce a slow, wide back-and-forth motion
+            # for no benefit. Skip PREGRASP and do a single short final approach
+            # that snaps the EE onto the exact grasp pose, then close.
+            self._send_pose_goal(arm, candidate.grasp_position, candidate.grasp_orientation,
+                                 self.final_approach_duration, self.final_approach_timeout,
+                                 self.FINAL_APPROACH)
+            self.manager.get_logger().info(
+                f'{arm} GRASP READY for {candidate.object_id}: skipping pregrasp, '
+                f'final approach directly to the grasp pose.')
+        else:
+            # Discrete / far candidate (fallback): keep the staged pregrasp ->
+            # final-approach behaviour.
+            self._send_pose_goal(arm, candidate.pregrasp_position, candidate.grasp_orientation,
+                                 self.approach_duration, self.pregrasp_timeout, self.PREGRASP)
+            self.manager.get_logger().info(
+                f'{arm} selected {candidate.object_id} (score={candidate.score:.3f}); '
+                f'moving to pregrasp.')
         return True
 
     def _request_open(self, arm: str) -> bool:
