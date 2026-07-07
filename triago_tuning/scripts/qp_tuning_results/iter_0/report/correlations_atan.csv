@@ -1,8 +1,0 @@
-param,free.pos_rmse,free.ori_rmse,free.settle,free.final_pos,free.vel_rmse,free.cmd_jerk_rms,free.cmd_reversals_per_s,collide.cbf_min,collide.cmd_reversals_per_s,collide.cbf_mult_reversals_per_s,collide.slack_max,collide.stall_frac,score
-clf_k_gamma1_pos,-0.894,0.889,,,,0.968,0.502,-0.884,0.986,0.558,1.000,,-0.997
-clf_k_gamma1_rot,0.545,-0.872,,,,0.223,-0.915,0.606,-0.768,0.256,0.884,,0.884
-clf_k_gamma2_pos,-0.590,0.058,,,,0.126,-0.239,-0.885,0.882,-0.491,0.848,,-0.338
-clf_k_gamma2_rot,0.203,-0.383,,,,-0.536,-0.041,0.868,-0.682,-0.111,0.480,,0.956
-eps_err,-0.774,-0.418,,,,-0.733,-0.018,-0.957,0.640,-0.004,0.998,-0.604,-0.977
-weight_damping,-0.033,-0.002,,,,-0.434,-0.557,0.635,-0.945,-0.734,0.984,0.906,0.936
-weight_slack_pos,-0.801,0.921,,,,-0.006,0.873,-0.899,0.719,0.272,0.991,,-0.991
