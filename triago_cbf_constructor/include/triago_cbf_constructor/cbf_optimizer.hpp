@@ -130,9 +130,24 @@ private:
     // self-collide with the grasping arm.
     void configureAttachedObjectPairs(const std::string& arm, const std::string& object_id);
 
-    // Restores all collision pairs for a released object (it becomes a full
-    // world obstacle again for both arms).
-    void restoreObjectCollisionPairs(const std::string& object_id);
+    // Restores the collision pairs removed for ``arm``'s interaction with
+    // ``object_id`` (both the approach-phase gripper<->object relax and the
+    // attach-phase arm<->object removal). Called when ``arm`` releases the
+    // object -- either a normal release or the "giver" side of a handover.
+    void restoreObjectCollisionPairs(const std::string& arm, const std::string& object_id);
+
+    // --- Handover-specific collision management. ---------------------------
+    // During a handover, the receiving arm's gripper must be allowed to get
+    // physically close to the giving arm's gripper (they both need to be at
+    // the object at the same time). Relaxes the collision pair(s) between the
+    // two grippers for the duration of the handover.
+    void relaxGripperGripperPair(const std::string& giver, const std::string& receiver,
+                                 const std::string& object_id);
+
+    // Restores the gripper<->gripper collision pair(s) relaxed for a handover
+    // of ``object_id`` once the giver has physically retreated clear of the
+    // receiver. No-op if no handover relaxation is on record for this object.
+    void restoreGripperGripperPair(const std::string& object_id);
 
     // Helper: Identifies which geometry indices belong to a given arm's gripper.
     std::vector<size_t> getGripperGeomIndices(const std::string& arm) const;
@@ -293,8 +308,21 @@ private:
     std::map<std::string, ArmGraspState> arm_grasp_states_;
 
     // Stores the set of collision pairs that were REMOVED during approach/attach
-    // so they can be restored upon release. Keyed by object_id.
+    // so they can be restored upon release. Keyed by "<object_id>@<arm>" so
+    // that, during a handover, the giver's and receiver's removed pairs for
+    // the SAME object are tracked independently (only the releasing arm's
+    // pairs are restored, not the arm that is still holding the object).
     std::map<std::string, std::vector<pinocchio::CollisionPair>> removed_pairs_;
+
+    // Helper: build the compound key used by removed_pairs_.
+    static std::string objectArmKey(const std::string& object_id, const std::string& arm) {
+        return object_id + "@" + arm;
+    }
+
+    // Stores the gripper<->gripper collision pair(s) relaxed for a handover in
+    // progress, keyed by object_id (only one handover per object at a time).
+    // Restored once the giver has retreated clear of the receiver.
+    std::map<std::string, std::vector<pinocchio::CollisionPair>> handover_gripper_pairs_;
 
     // The full set of collision pairs after initial defineCollisionPairs().
     // Used as a baseline for restoring pairs after release.

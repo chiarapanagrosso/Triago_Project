@@ -35,6 +35,11 @@ class GraspCandidate:
     grasp_orientation: np.ndarray
     pregrasp_position: np.ndarray
     score: float
+    # When set to 'left'/'right', this grasp targets an object currently held
+    # by that arm -- i.e. it is a HANDOVER, not a pick from the table. The
+    # grasp module then runs the handover attach/detach/retreat sequence
+    # instead of the normal attach/lift. None for an ordinary pick.
+    held_by: str | None = None
 
 
 class ContinuousGraspManifold:
@@ -492,6 +497,11 @@ class GraspModuleManager:
     HOLD = 'HOLD'
     DETACH = 'DETACH'
     ABORT_RETREAT = 'ABORT_RETREAT'
+    # Handover: the giver arm backs out along its approach axis after the
+    # object has been transferred to the receiver, then restores its CBF
+    # collision pairs. Mechanically similar to ABORT_RETREAT but semantically
+    # a success path (the giver's fingers were closed and are opened here).
+    HANDOVER_DEPART = 'HANDOVER_DEPART'
     ERROR = 'ERROR'
 
     def __init__(self, manager):
@@ -982,8 +992,18 @@ class GraspModuleManager:
         candidate = None
         if self.continuous_feasible[arm] and self.continuous_tracking[arm] is not None:
             tracked = self.continuous_tracking[arm]
+            # Is the target object currently held by the OTHER arm? If so this
+            # is a handover, not a pick from the table.
+            held_by = self._object_holder(tracked['object_id'])
+            if held_by == arm:
+                # Shouldn't happen (a holding arm is not IDLE and so is not
+                # tracking), but guard against handing an object to itself.
+                self.manager.get_logger().warn(
+                    f'{arm} already holds {tracked["object_id"]}; ignoring self-handover.')
+                held_by = None
             self.manager.get_logger().info(
                 f'{arm} grasp triggered: feasible=True, object={tracked["object_id"]}, '
+                f'held_by={held_by}, '
                 f'pos_err={tracked.get("position_error", -1):.3f}, '
                 f'ori_err={tracked.get("orientation_error", -1):.3f}')
             candidate = GraspCandidate(
@@ -995,9 +1015,14 @@ class GraspModuleManager:
                 grasp_orientation=tracked['pregrasp_orientation'],
                 pregrasp_position=tracked['pregrasp_position'],
                 score=0.0,
+                held_by=held_by,
             )
-            self.manager.get_logger().info(
-                f'{arm} using continuous manifold pose for {candidate.object_id}.')
+            if held_by is not None:
+                self.manager.get_logger().info(
+                    f'{arm} initiating HANDOVER of {candidate.object_id} from {held_by}.')
+            else:
+                self.manager.get_logger().info(
+                    f'{arm} using continuous manifold pose for {candidate.object_id}.')
 
         if candidate is None:
             self.manager.get_logger().info(
@@ -1074,6 +1099,9 @@ class GraspModuleManager:
                 continue
             if state == self.ABORT_RETREAT:
                 self._tick_abort_retreat(arm)
+                continue
+            if state == self.HANDOVER_DEPART:
+                self._tick_handover_departure(arm)
                 continue
             if self.manager.now_seconds() > self.deadline[arm]:
                 self._initiate_retreat(arm, f'{state} timed out. {self._target_error_summary(arm)}')
@@ -1522,8 +1550,26 @@ class GraspModuleManager:
             return
         candidate = self.context[arm]
         self.attached[arm] = candidate
-        # Notify CBF: object is now ATTACHED to this arm
+        # Notify CBF: object is now ATTACHED to this arm (the receiver).
         self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.ATTACHED)
+
+        if candidate.held_by is not None and candidate.held_by != arm:
+            # HANDOVER: the object is now attached to the receiver (this arm)
+            # AND still to the giver. Detach it from the giver, then have the
+            # giver retreat and restore its collision pairs. The receiver does
+            # NOT lift -- the object is already in mid-air -- it goes straight
+            # to HOLD.
+            giver = candidate.held_by
+            self.manager.get_logger().info(
+                f'{arm} attached {candidate.object_id}; detaching it from giver {giver}.')
+            self._handover_detach_giver(giver, arm, candidate)
+            self.state[arm] = self.HOLD
+            self.manager.release_motion(arm, 'grasp_module')
+            self.manager.get_logger().info(
+                f'{arm} is now holding {candidate.object_id} (received via handover).')
+            return
+
+        # Normal pick: lift the object off the surface.
         current_position = getattr(self.manager, f'p_real_{arm}').copy()
         lift_position = current_position + self.table_normal * self.lift_distance
         self._send_pose_goal(arm, lift_position, candidate.grasp_orientation,
@@ -1547,6 +1593,133 @@ class GraspModuleManager:
         self.state[arm] = self.IDLE
         self.manager._command_gripper_fingers(arm, 'open')
         self.manager.release_motion(arm, 'grasp_module')
+
+    def _object_holder(self, object_id: str) -> str | None:
+        """Return the arm ('left'/'right') currently holding ``object_id``, else None.
+
+        The grasp module is the sole owner of the attach/detach transactions,
+        so ``self.attached`` is an authoritative record of which arm holds
+        which object -- no query to the Gazebo link-attacher plugin is needed.
+        """
+        for arm in ('left', 'right'):
+            held = self.attached[arm]
+            if held is not None and held.object_id == object_id:
+                return arm
+        return None
+
+    def _handover_detach_giver(self, giver: str, receiver: str,
+                               candidate: GraspCandidate) -> None:
+        """Detach the handed-over object from the giver's end-effector.
+
+        Called from the receiver's ``_attach_done`` once the object has been
+        attached to the receiver. Issues a DetachLink for the giver's EE; the
+        completion callback then starts the giver's retreat. The giver is left
+        in DETACH (skipped by ``tick``) until the service returns.
+        """
+        if not self.detach_client.service_is_ready():
+            self.manager.get_logger().error(
+                'Handover: detach service unavailable; giver still holds the object '
+                '(it is now attached to BOTH arms). Aborting giver retreat.')
+            return
+        request = DetachLink.Request()
+        # link1 is the giver's EE; link2/model2 are the object's (from candidate).
+        self._fill_link_request(request, giver, candidate)
+        self.state[giver] = self.DETACH
+        self.detach_client.call_async(request).add_done_callback(
+            lambda future, g=giver, c=candidate: self._handover_detach_done(g, c, future))
+
+    def _handover_detach_done(self, giver: str, candidate: GraspCandidate, future) -> None:
+        """Giver detach completed: mark the giver empty and start its retreat."""
+        try:
+            response = future.result()
+        except Exception as error:
+            self.manager.get_logger().error(
+                f'Handover detach from {giver} failed: {error}. Giver keeps holding.')
+            self.state[giver] = self.HOLD
+            return
+        if not response.success:
+            self.manager.get_logger().error(
+                f'Handover detach from {giver} rejected: {response.message}. Giver keeps holding.')
+            self.state[giver] = self.HOLD
+            return
+        # The giver no longer holds the object (its fingers may still be
+        # closed; they are opened as the retreat begins).
+        self.attached[giver] = None
+        self._initiate_handover_departure(giver, candidate)
+
+    def _initiate_handover_departure(self, giver: str, candidate: GraspCandidate) -> None:
+        """Back the (now empty) giver arm out along its approach axis.
+
+        The retreat target is computed from the giver's CURRENT pose (not the
+        stale table-relative pregrasp) by stepping back along the gripper's
+        local +X approach axis. On completion (:meth:`_tick_handover_departure`)
+        the giver publishes RELEASED, which restores its object collision pairs
+        and the gripper<->gripper pair relaxed for the transfer.
+        """
+        current_pos = getattr(self.manager, f'p_real_{giver}')
+        current_quat = getattr(self.manager, f'q_real_{giver}')
+
+        # Take control of the giver arm (released to teleop when it entered
+        # HOLD) so we can command the retreat.
+        if not self.manager.claim_motion(giver, 'grasp_module'):
+            self.manager.get_logger().warn(
+                f'Handover: could not claim {giver} for retreat; restoring CBF and going IDLE.')
+            self.manager._command_gripper_fingers(giver, 'open')
+            self._publish_grasp_state(giver, candidate.object_id, GraspStateUpdate.RELEASED)
+            self.context[giver] = None
+            self.state[giver] = self.IDLE
+            return
+
+        # Open the now-empty gripper as it backs away.
+        self.manager._command_gripper_fingers(giver, 'open')
+
+        if current_pos is None or current_quat is None:
+            # No pose feedback: skip the motion, just restore CBF and idle.
+            self._publish_grasp_state(giver, candidate.object_id, GraspStateUpdate.RELEASED)
+            self.context[giver] = None
+            self.state[giver] = self.IDLE
+            self.manager.release_motion(giver, 'grasp_module')
+            return
+
+        rotation = Rotation.from_quat(current_quat).as_matrix()
+        # Gripper local +X points toward the object (the approach direction);
+        # retreat is the reverse, by one pregrasp distance.
+        approach_dir_world = rotation[:, 0]
+        self.retreat_target[giver] = current_pos - approach_dir_world * self.pregrasp_distance
+        self.retreat_start_time[giver] = self.manager.now_seconds()
+        # Keep the giver's own candidate context so RELEASED is published for
+        # the correct object_id when the retreat completes.
+        self.context[giver] = candidate
+        self.state[giver] = self.HANDOVER_DEPART
+        self.manager.set_goal_pose(
+            giver, *self.retreat_target[giver], *current_quat,
+            duration_s=self.retreat_duration, source='grasp_module')
+        self.manager.get_logger().info(
+            f'{giver} retreating after handover of {candidate.object_id}.')
+
+    def _tick_handover_departure(self, giver: str) -> None:
+        """Advance the giver's post-handover retreat; restore CBF when clear."""
+        elapsed = self.manager.now_seconds() - self.retreat_start_time[giver]
+        candidate = self.context[giver]
+
+        retreat_done = elapsed >= self.retreat_duration
+        if not retreat_done and self.retreat_target[giver] is not None:
+            actual_pos = getattr(self.manager, f'p_real_{giver}')
+            if actual_pos is not None:
+                dist = float(np.linalg.norm(actual_pos - self.retreat_target[giver]))
+                retreat_done = dist < 0.02
+
+        if retreat_done:
+            self.manager.get_logger().info(
+                f'{giver} handover departure complete. Restoring CBF collision pairs.')
+            # RELEASED restores the giver's object pairs AND (on the CBF side)
+            # the gripper<->gripper pair relaxed for the transfer.
+            if candidate is not None:
+                self._publish_grasp_state(giver, candidate.object_id, GraspStateUpdate.RELEASED)
+            self.context[giver] = None
+            self.state[giver] = self.IDLE
+            self.retreat_target[giver] = None
+            self.manager.release_motion(giver, 'grasp_module')
 
     def _initiate_retreat(self, arm: str, reason: str) -> None:
         """Start an abort-retreat: back out along the reverse approach axis.
