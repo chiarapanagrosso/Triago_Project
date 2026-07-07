@@ -487,8 +487,10 @@ class SharedAutonomyArbitrator(Node):
 
         # Only blend when active arm matches configured arm
         if self.active_arm is not None and self.active_arm != self.arm:
-            # Not our arm - pass through ProDMP target unmodified
-            self.pub_blended.publish(self.prodmp_target)
+            # Not our arm — pass through the human's target unmodified (if
+            # available), otherwise the ProDMP target as a safe fallback.
+            passthrough = self.human_target if self.human_target is not None else self.prodmp_target
+            self.pub_blended.publish(passthrough)
             return
 
         x_r = self.ee_position
@@ -515,7 +517,10 @@ class SharedAutonomyArbitrator(Node):
             C_Hs_lin = self._scale_C_H(C_H_lin)
             self.alpha_lin = self._compute_alpha(C_Rs_lin, C_Hs_lin)
         else:
-            self.alpha_lin = 1.0
+            # No human input → alpha=0 means blended output IS the human's
+            # desired target (pose+twist) passed through unmodified. No ProDMP
+            # contribution, so the arm only moves if the operator commands it.
+            self.alpha_lin = 0.0
             self.M_Da_lin = 0.0
             C_H_lin = 0.0
 
@@ -535,15 +540,15 @@ class SharedAutonomyArbitrator(Node):
                 C_Hs_ang = self._scale_C_H(C_H_ang)
                 self.alpha_ang = self._compute_alpha(C_Rs_ang, C_Hs_ang)
             else:
-                self.alpha_ang = 1.0
+                self.alpha_ang = 0.0
                 self.M_Da_ang = 0.0
                 C_H_ang = 0.0
         else:
-            # No orientation model - hold orientation at full ProDMP autonomy
-            # (matches the previous "orientation held constant" behavior).
+            # No orientation model — no ProDMP orientation guidance available.
+            # alpha_ang = 0 always → human angular command passed through unmodified.
             C_R_ang = 0.0
             C_H_ang = 0.0
-            self.alpha_ang = 1.0
+            self.alpha_ang = 0.0
 
         # --------------------------------------------------------------
         # Step 8: Blend velocities, then INTEGRATE to get the target pose.
