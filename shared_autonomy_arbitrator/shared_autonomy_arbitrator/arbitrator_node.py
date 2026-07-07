@@ -212,6 +212,11 @@ class SharedAutonomyArbitrator(Node):
         # strictly non-decreasing, advanced by the human's tangential velocity.
         self.phase_idx = 0.0
         self._n_traj = self.mu_t.shape[0]
+        # Goal-distance phase state: initial EE position (y_0) captured at the
+        # first tick, and the initial distance to the goal (d_0). Used by the
+        # 'goal_distance' phase method.
+        self._y0_capture = None
+        self._d0_goal = None
 
         # Integrated pose state -- seeded from EE on first valid tick, then
         # evolved purely from the blended velocity (see _timer_callback).
@@ -257,6 +262,13 @@ class SharedAutonomyArbitrator(Node):
         # varied. This is the covariance-dependent stiffness the operator wants.
         self.pub_stiffness_scale_lin = self.create_publisher(
             Vector3, '/arbitrator/guidance_stiffness_scale_lin', 10)
+        # Per-axis ANGULAR stiffness scale in [0,1] from the orientation
+        # covariance at the current phase, same idea as the linear one. Keeps
+        # the torque soft where the demonstrated orientation varied, which
+        # (together with angular damping) prevents the oscillation seen when a
+        # uniformly-stiff orientation spring is driven by small twists.
+        self.pub_stiffness_scale_ang = self.create_publisher(
+            Vector3, '/arbitrator/guidance_stiffness_scale_ang', 10)
 
         # Timer at the configured rate
         timer_period = 1.0 / self.rate_hz
@@ -348,6 +360,18 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('phase_gain', 1.0)
         self.declare_parameter('phase_arclength_normalize', True)
 
+        # Phase estimation method:
+        #   'goal_distance' (default): estimate progress from the CURRENT
+        #       distance to the goal relative to the initial distance (Cai &
+        #       Liu 2023, Eq. 3): time-to-go t = ||y_s - y_g|| / ||y_0 - y_g|| * T,
+        #       progress = 1 - t/T, index = progress * T / dt. This maps the
+        #       operator's spatial position directly to the trajectory point and
+        #       is naturally robust to pauses (position unchanged -> phase held),
+        #       unlike accumulating the tangential velocity.
+        #   'tangent_projection': the previous method (advance a monotone phase
+        #       by the human's tangential velocity).
+        self.declare_parameter('phase_method', 'goal_distance')
+
         # --- Guidance / arbitration mode ----------------------------------
         # 'haptic_only'        : the QP just follows the human's target
         #                        (pass-through); guidance is felt ONLY through
@@ -367,6 +391,10 @@ class SharedAutonomyArbitrator(Node):
         # Var >> sigma_ref^2 -> ~0 (compliant). Set this near the trajectory's
         # typical positional spread so the tube tightens where demos agreed.
         self.declare_parameter('stiffness_sigma_ref_m', 0.02)
+        # Reference orientation std-dev [rad] for the ANGULAR covariance->
+        # stiffness map (same form as the linear one, using the orientation
+        # rotation-vector covariance).
+        self.declare_parameter('stiffness_sigma_ref_rad', 0.2)
 
         gp = self.get_parameter
         # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by
@@ -405,6 +433,12 @@ class SharedAutonomyArbitrator(Node):
 
         self.phase_gain = gp('phase_gain').get_parameter_value().double_value
         self.phase_arclength_normalize = gp('phase_arclength_normalize').get_parameter_value().bool_value
+        self.phase_method = str(gp('phase_method').get_parameter_value().string_value).strip().lower()
+        if self.phase_method not in ('goal_distance', 'tangent_projection'):
+            self.get_logger().warn(
+                f"Unknown phase_method '{self.phase_method}'; expected 'goal_distance' or "
+                f"'tangent_projection'. Falling back to 'goal_distance'.")
+            self.phase_method = 'goal_distance'
         self.guidance_mode = str(gp('guidance_mode').get_parameter_value().string_value).strip().lower()
         if self.guidance_mode not in ('haptic_only', 'haptic_and_blending'):
             self.get_logger().warn(
@@ -414,6 +448,7 @@ class SharedAutonomyArbitrator(Node):
         guidance_target_topic = gp('guidance_target_topic').get_parameter_value().string_value
         self.guidance_target_topic = guidance_target_topic or f'/arbitrator/guidance_target/{self.arm}'
         self.stiffness_sigma_ref = gp('stiffness_sigma_ref_m').get_parameter_value().double_value
+        self.stiffness_sigma_ref_ang = gp('stiffness_sigma_ref_rad').get_parameter_value().double_value
 
     def _load_model(self, file_path: str):
         """Load the ProDMP .npz model file (position, plus orientation if present)."""
@@ -643,6 +678,38 @@ class SharedAutonomyArbitrator(Node):
             q_new /= n
         return q_new
 
+    def _compute_phase_index(self, x_r: np.ndarray, v_human_linear: np.ndarray,
+                             human_active: bool) -> int:
+        """Return the trajectory index j_star for the current phase.
+
+        'goal_distance' (Cai & Liu 2023, Eq. 3): estimate the time-to-go from
+        the current distance to the goal relative to the initial distance,
+            t_togo = ||y_s - y_g|| / ||y_0 - y_g|| * T,
+        then progress = 1 - t_togo/T and index = progress * T / dt. This maps
+        the operator's spatial position directly onto the learned trajectory
+        and is robust to pauses. y_0 is captured on the first tick; y_g is the
+        learned goal g_nom; T is tau_avg.
+
+        'tangent_projection': advance a monotone phase by the human's
+        tangential velocity (the previous method).
+        """
+        if self.phase_method == 'tangent_projection':
+            self._advance_phase(v_human_linear, human_active)
+            return max(0, min(self._n_traj - 1, int(round(self.phase_idx))))
+
+        # goal_distance
+        if self._y0_capture is None:
+            self._y0_capture = x_r.copy()
+            self._d0_goal = float(np.linalg.norm(self._y0_capture - self.g_nom))
+        d0 = self._d0_goal if (self._d0_goal is not None and self._d0_goal > 1e-6) else 1e-6
+        d_now = float(np.linalg.norm(x_r - self.g_nom))
+        ratio = max(0.0, min(1.0, d_now / d0))          # 1 at start, 0 at goal
+        progress = 1.0 - ratio                           # 0 at start, 1 at goal
+        # Map progress to the nominal-duration index (tau_avg / dt); the tail
+        # beyond that index is the goal-settle padding.
+        j = int(round(progress * (self.tau_avg / self.dt)))
+        return max(0, min(self._n_traj - 1, j))
+
     def _advance_phase(self, v_human_linear: np.ndarray, human_active: bool):
         """Advance the monotone progress phase by the human's tangential motion.
 
@@ -748,14 +815,10 @@ class SharedAutonomyArbitrator(Node):
             v_human_linear = np.zeros(3)
             v_human_angular = np.zeros(3)
 
-        # Step 1: Advance the PHASE (progress index) using the human's
-        # tangential velocity, then read the shared point j_star off it.
-        # This replaces the instantaneous nearest-point search: the phase is
-        # monotone (strictly forward) and evolves smoothly with the operator's
-        # progress along the learned path, so mu(s)/mu_dot(s) don't jump.
-        self._advance_phase(v_human_linear, human_active)
-        j_star = int(round(self.phase_idx))
-        j_star = max(0, min(self._n_traj - 1, j_star))
+        # Step 1: Determine the shared trajectory point j_star via the selected
+        # phase method (goal_distance = spatial progress toward the goal, or
+        # tangent_projection = accumulated tangential velocity).
+        j_star = self._compute_phase_index(x_r, v_human_linear, human_active)
 
         # --------------------------------------------------------------
         # Linear (position) channel
@@ -870,6 +933,19 @@ class SharedAutonomyArbitrator(Node):
         stiffness_msg.y = float(k_scale[1])
         stiffness_msg.z = float(k_scale[2])
         self.pub_stiffness_scale_lin.publish(stiffness_msg)
+
+        # Per-axis angular stiffness scale from the orientation covariance.
+        if self.has_orientation and self.sigma_t_ori is not None:
+            var_diag_ori = np.clip(np.diag(self.sigma_t_ori[j_star]), 0.0, None)
+            sref2_ori = self.stiffness_sigma_ref_ang ** 2
+            k_scale_ang = sref2_ori / (sref2_ori + var_diag_ori)
+        else:
+            k_scale_ang = np.zeros(3)
+        stiffness_ang_msg = Vector3()
+        stiffness_ang_msg.x = float(k_scale_ang[0])
+        stiffness_ang_msg.y = float(k_scale_ang[1])
+        stiffness_ang_msg.z = float(k_scale_ang[2])
+        self.pub_stiffness_scale_ang.publish(stiffness_ang_msg)
 
         # --------------------------------------------------------------
         # QP command output.

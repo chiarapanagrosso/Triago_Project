@@ -86,6 +86,19 @@ shared_autonomy_arbitrator:
     phase_gain: 0.4
     phase_arclength_normalize: true
 
+    # Phase estimation method:
+    #   'goal_distance' (default): estimate progress from the distance to the
+    #       goal relative to the initial distance (Cai & Liu 2023, Eq. 3):
+    #       t_togo = ||y_s - y_g|| / ||y_0 - y_g|| * T; index = (1 - t_togo/T) *
+    #       T/dt. Maps the operator's spatial position directly to the
+    #       trajectory point and is robust to pauses.
+    #   'tangent_projection': advance a monotone phase by the tangential
+    #       velocity (uses phase_gain / phase_arclength_normalize above).
+    phase_method: "goal_distance"
+    # Reference orientation std-dev [rad] for the angular covariance->stiffness
+    # map (mirrors stiffness_sigma_ref_m for the orientation channel).
+    stiffness_sigma_ref_rad: 0.2
+
     # --- Guidance / arbitration mode ---
     # 'haptic_only'        : QP follows the human's target unchanged; guidance
     #                        is felt ONLY on the Haption handle (recommended).

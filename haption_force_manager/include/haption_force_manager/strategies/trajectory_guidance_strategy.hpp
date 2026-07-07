@@ -37,20 +37,31 @@ public:
     : HapticStrategyBase(options) {
         linear_stiffness_ = declare_parameter<double>(
             "feedback.trajectory_guidance.linear_stiffness_n_per_m", 30.0);
+        // Lower default than pose_error: the orientation spring oscillated at
+        // 1.0 Nm/rad when confidence pinned it stiff. Per-axis covariance
+        // scaling + damping keep it stable.
         angular_stiffness_ = declare_parameter<double>(
-            "feedback.trajectory_guidance.angular_stiffness_nm_per_rad", 1.0);
+            "feedback.trajectory_guidance.angular_stiffness_nm_per_rad", 0.3);
         // Damping toward mu_dot(s) — the "mimic" term that carries the handle
         // along the trajectory. Enabled by default (small value) for a smooth,
         // non-jerky feel.
         linear_damping_ = declare_parameter<double>(
             "feedback.trajectory_guidance.linear_damping_ns_per_m", 3.0);
+        // Angular damping is REQUIRED for a stable orientation spring: without
+        // it a stiff orientation spring driven by a small twist overshoots and
+        // oscillates. Default > 0.
         angular_damping_ = declare_parameter<double>(
-            "feedback.trajectory_guidance.angular_damping_nms_per_rad", 0.0);
+            "feedback.trajectory_guidance.angular_damping_nms_per_rad", 0.1);
         // Saturate the position-error NORM [m] before applying stiffness, so a
         // large handle-to-path offset (e.g. frame mismatch) cannot produce a
         // violent yank. Force magnitude is bounded by K * max_position_error.
         max_position_error_ = declare_parameter<double>(
             "feedback.trajectory_guidance.max_position_error_m", 0.05);
+        // Saturate the orientation-error angle [rad] before applying angular
+        // stiffness, so a small twist near a high-confidence pose cannot
+        // command a huge restoring torque (a cause of the oscillation).
+        max_orientation_error_ = declare_parameter<double>(
+            "feedback.trajectory_guidance.max_orientation_error_rad", 0.2);
         // Force direction sign. +1 => attractive (pull TOWARD mu(s)); set -1
         // only if the hardware/frame convention inverts it (device pushes away).
         force_sign_ = declare_parameter<double>(
@@ -117,6 +128,15 @@ public:
                 kscale_y_.store(clamp01(m->y));
                 kscale_z_.store(clamp01(m->z));
             });
+        stiffness_scale_ang_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
+            declare_parameter<std::string>(
+                "feedback.topics.guidance_stiffness_scale_ang",
+                "/arbitrator/guidance_stiffness_scale_ang"),
+            10, [this](const geometry_msgs::msg::Vector3::SharedPtr m) {
+                kscale_ang_x_.store(clamp01(m->x));
+                kscale_ang_y_.store(clamp01(m->y));
+                kscale_ang_z_.store(clamp01(m->z));
+            });
     }
 
 protected:
@@ -181,17 +201,27 @@ protected:
         // enable_torque_ is false (feedback.trajectory_guidance.enable_torque).
         Eigen::Vector3d torque = Eigen::Vector3d::Zero();
         if (enable_torque_) {
+            const Eigen::Vector3d k_scale_ang(
+                kscale_ang_x_.load(), kscale_ang_y_.load(), kscale_ang_z_.load());
             Eigen::Quaterniond target_quaternion = target.orientation;
             Eigen::Quaterniond actual_quaternion = actual.orientation;
             if (target_quaternion.dot(actual_quaternion) < 0.0) {
                 actual_quaternion.coeffs() *= -1.0;
             }
-            const Eigen::AngleAxisd rotation_error(actual_quaternion * target_quaternion.conjugate());
-            torque = -force_sign_ * g_ang * angular_stiffness_ *
-                rotation_error.axis() * rotation_error.angle();
-            if (angular_damping_ > 0.0) {
-                torque += force_sign_ * g_ang * angular_damping_ *
-                    (target.angular_velocity - actual.angular_velocity);
+            // Attractive orientation error (toward the target orientation),
+            // with the angle SATURATED so a small twist can't command a huge
+            // torque, and per-axis covariance scaling + damping for stability.
+            Eigen::AngleAxisd rotation_error(target_quaternion * actual_quaternion.conjugate());
+            double angle = rotation_error.angle();
+            if (angle > M_PI) angle -= 2.0 * M_PI;  // shortest rotation
+            if (max_orientation_error_ > 0.0) {
+                angle = std::max(-max_orientation_error_, std::min(max_orientation_error_, angle));
+            }
+            const Eigen::Vector3d err_vec = rotation_error.axis() * angle;
+            const Eigen::Vector3d vel_err_ang = target.angular_velocity - actual.angular_velocity;
+            for (int axis = 0; axis < 3; ++axis) {
+                torque[axis] = force_sign_ * k_scale_ang[axis] *
+                    (angular_stiffness_ * err_vec[axis] + angular_damping_ * vel_err_ang[axis]);
             }
         }
         return wrench(force, torque);
@@ -267,6 +297,7 @@ private:
     double linear_damping_{3.0};
     double angular_damping_{0.0};
     double max_position_error_{0.05};
+    double max_orientation_error_{0.2};
     double force_sign_{1.0};
     std::string error_source_{"teleop_target"};
     bool use_teleop_source_{true};
@@ -276,6 +307,9 @@ private:
     std::atomic<double> kscale_x_{1.0};
     std::atomic<double> kscale_y_{1.0};
     std::atomic<double> kscale_z_{1.0};
+    std::atomic<double> kscale_ang_x_{0.0};
+    std::atomic<double> kscale_ang_y_{0.0};
+    std::atomic<double> kscale_ang_z_{0.0};
     Pose left_target_, right_target_, left_actual_, right_actual_;
     Pose left_teleop_, right_teleop_;
     bool left_target_received_{false};
@@ -288,6 +322,7 @@ private:
     rclcpp::Subscription<triago_qp_msgs::msg::QpState>::SharedPtr state_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr gain_lin_sub_, gain_ang_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr stiffness_scale_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr stiffness_scale_ang_sub_;
 };
 
 }  // namespace haption_force_manager
