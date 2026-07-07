@@ -211,6 +211,14 @@ class TargetManager(Node):
             # READY (its gripper cannot approach the held object / other gripper
             # until the handover collision pairs are relaxed on APPROACHING).
             'grasp_module.handover_trigger_radius_m': 0.30,
+            # Contact detection during the final approach. If the end-effector
+            # advances less than contact_stall_progress_m over contact_stall_time_s,
+            # the gripper is treated as having reached (been blocked by) the object:
+            # the arm freezes and the fingers close, instead of the QP pushing into
+            # the object until the phase times out (which fights Gazebo physics,
+            # lags the controller, and nudges the object over).
+            'grasp_module.contact_stall_progress_m': 0.004,
+            'grasp_module.contact_stall_time_s': 0.5,
             'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',

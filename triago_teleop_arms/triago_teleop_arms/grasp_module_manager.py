@@ -613,6 +613,15 @@ class GraspModuleManager:
         # before GRASP READY (see request_gripper).
         self.handover_trigger_radius = float(
             manager.param('grasp_module.handover_trigger_radius_m'))
+        # Contact-stall detection thresholds for the final approach.
+        self.contact_stall_progress = float(
+            manager.param('grasp_module.contact_stall_progress_m'))
+        self.contact_stall_time = float(
+            manager.param('grasp_module.contact_stall_time_s'))
+        # Per-arm reference pose/time used to detect a stalled (contact) final
+        # approach. Reset each time an arm enters FINAL_APPROACH.
+        self._final_approach_ref_pos: dict[str, np.ndarray | None] = {'left': None, 'right': None}
+        self._final_approach_ref_time: dict[str, float] = {'left': 0.0, 'right': 0.0}
         self._manifold_tick_counter = 0
         self.continuous_tracking: dict[str, dict | None] = {'left': None, 'right': None}
         self.continuous_feasible: dict[str, bool] = {'left': False, 'right': False}
@@ -1060,6 +1069,10 @@ class GraspModuleManager:
         if not self.manager.claim_motion(arm, 'grasp_module'):
             return False
         self.context[arm] = candidate
+        # Open the fingers so the object passes BETWEEN them during the approach
+        # instead of the gripper body colliding with it in Gazebo (a physical
+        # crash the QP then fights, causing lag and nudging the object).
+        self.manager._command_gripper_fingers(arm, 'open')
         # Notify CBF FIRST so it relaxes the gripper<->object collision (and, for
         # a handover, the end-effector<->end-effector pairs) before the arm
         # starts moving into the object.
@@ -1118,6 +1131,11 @@ class GraspModuleManager:
             return
         self.state[arm] = state
         self.deadline[arm] = self.manager.now_seconds() + self._phase_timeout(timeout, duration)
+        if state == self.FINAL_APPROACH:
+            # Arm contact-stall tracking for the new final approach.
+            p_real = getattr(self.manager, f'p_real_{arm}')
+            self._final_approach_ref_pos[arm] = None if p_real is None else p_real.copy()
+            self._final_approach_ref_time[arm] = self.manager.now_seconds()
 
     def _phase_timeout(self, timeout, duration=0.0) -> float:
         """Return a timeout with one global scale and a trajectory-time floor."""
@@ -1155,12 +1173,9 @@ class GraspModuleManager:
                                      self.final_approach_duration, self.final_approach_timeout,
                                      self.FINAL_APPROACH)
             elif state == self.FINAL_APPROACH and self._pose_reached(arm, candidate.grasp_position, candidate.grasp_orientation):
-                self.manager._command_gripper_fingers(arm, 'close')
-                self.state[arm] = self.CLOSE
-                now = self.manager.now_seconds()
-                self.close_ready_time[arm] = now + float(self.manager.param('grippers.command_duration_s'))
-                self.deadline[arm] = now + self._phase_timeout(
-                    self.close_timeout, self.manager.param('grippers.command_duration_s'))
+                self._begin_close(arm, candidate, 'grasp pose reached')
+            elif state == self.FINAL_APPROACH and self._final_approach_contact(arm):
+                self._begin_close(arm, candidate, 'approach stalled on contact')
             elif state == self.CLOSE and self.manager.now_seconds() >= self.close_ready_time[arm]:
                 self._attach(arm, candidate)
             elif state == self.LIFT and self._pose_reached(arm, getattr(self.manager, f'p_goal_{arm}'), candidate.grasp_orientation):
@@ -1176,6 +1191,55 @@ class GraspModuleManager:
         position_error = np.linalg.norm(actual_position - position)
         orientation_error = (Rotation.from_quat(orientation).inv() * Rotation.from_quat(actual_orientation)).magnitude()
         return position_error <= self.position_tolerance and orientation_error <= self.orientation_tolerance
+
+    def _final_approach_contact(self, arm) -> bool:
+        """Detect contact during FINAL_APPROACH by loss of forward progress.
+
+        When the gripper meets the object (or, in a handover, the other
+        gripper) the QP can no longer advance and the EE position plateaus.
+        Rather than keep commanding the grasp pose -- which the QP then pushes
+        into the object, fighting Gazebo physics, lagging the controller and
+        nudging the object -- treat a sustained lack of progress as "contact
+        reached" and let the caller freeze and close.
+        """
+        p_real = getattr(self.manager, f'p_real_{arm}')
+        if p_real is None:
+            return False
+        now = self.manager.now_seconds()
+        ref = self._final_approach_ref_pos[arm]
+        if ref is None:
+            self._final_approach_ref_pos[arm] = p_real.copy()
+            self._final_approach_ref_time[arm] = now
+            return False
+        if float(np.linalg.norm(p_real - ref)) > self.contact_stall_progress:
+            # Still advancing -> reset the stall reference and keep approaching.
+            self._final_approach_ref_pos[arm] = p_real.copy()
+            self._final_approach_ref_time[arm] = now
+            return False
+        # No meaningful progress since the reference -> contact once sustained.
+        return (now - self._final_approach_ref_time[arm]) >= self.contact_stall_time
+
+    def _begin_close(self, arm, candidate, reason: str) -> None:
+        """Freeze the arm where it is, then command the fingers to close.
+
+        Freezing at the ACHIEVED pose (instead of continuing to command the
+        grasp pose) is what stops the QP from pushing into the object while the
+        fingers close: the held target is reachable, so the controller stays
+        quiet and the object is not shoved.
+        """
+        p_real = getattr(self.manager, f'p_real_{arm}')
+        q_real = getattr(self.manager, f'q_real_{arm}')
+        if p_real is not None and q_real is not None:
+            self.manager.set_goal_pose(
+                arm, *p_real, *q_real, duration_s=0.2, source='grasp_module')
+        self.manager._command_gripper_fingers(arm, 'close')
+        self.state[arm] = self.CLOSE
+        now = self.manager.now_seconds()
+        self.close_ready_time[arm] = now + float(self.manager.param('grippers.command_duration_s'))
+        self.deadline[arm] = now + self._phase_timeout(
+            self.close_timeout, self.manager.param('grippers.command_duration_s'))
+        self.manager.get_logger().info(
+            f'{arm} contact for {candidate.object_id} ({reason}); freezing arm and closing fingers.')
 
     def _update_continuous_tracking(self) -> None:
         """Recompute the continuous manifold tracking for each arm.

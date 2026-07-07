@@ -169,6 +169,11 @@
     # the other arm arms a handover even before GRASP READY (breaks the CBF
     # approach deadlock). Should be >= grasp_position_threshold_m.
     grasp_module.handover_trigger_radius_m: 0.30
+    # Final-approach contact detection: if the EE advances less than
+    # contact_stall_progress_m over contact_stall_time_s, treat it as contact
+    # (freeze + close) instead of pushing into the object until timeout.
+    grasp_module.contact_stall_progress_m: 0.004
+    grasp_module.contact_stall_time_s: 0.5
 
     # --- World SDF path (set by launch file) ---
     grasp_module.world_sdf_path: ""
