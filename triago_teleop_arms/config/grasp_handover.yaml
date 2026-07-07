@@ -16,9 +16,16 @@
     control.rate_hz: 100.0
     control.min_jerk_duration_s: 2.0
 
+    # --- PURE vs SHARED teleoperation mode ------------------------------------
+    # See robot.yaml for the full explanation. Default 'pure' keeps the
+    # existing simulation behaviour unchanged.
+    teleop.mode: pure
+
     topics.qp_state: qp_debug/ee_real
     topics.qp_target_left: qp/target_state/left
     topics.qp_target_right: qp/target_state/right
+    topics.teleop_target_left: teleop/target_state/left
+    topics.teleop_target_right: teleop/target_state/right
     topics.marker_left: visualization_marker/left_array
     topics.marker_right: visualization_marker/right_array
 

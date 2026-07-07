@@ -38,10 +38,39 @@ class TargetManager(Node):
 
         self._setup_workspace_limiters()
 
-        self.pub_right = self.create_publisher(
-            QpTarget, self.param('topics.qp_target_right'), 10)
-        self.pub_left = self.create_publisher(
-            QpTarget, self.param('topics.qp_target_left'), 10)
+        # --- PURE TELEOPERATION vs SHARED TELEOPERATION ---------------------
+        # PURE  (default, unchanged behaviour): control_loop() writes directly
+        #       to topics.qp_target_{left,right} (/qp/target_state/<arm>),
+        #       exactly as before this toggle existed. The QP controller
+        #       consumes the teleop target with no intermediary.
+        # SHARED: control_loop() can no longer publish on /qp/target_state/<arm>
+        #       (that topic is reserved for the shared_autonomy_arbitrator's
+        #       final blended output). Instead it publishes the SAME QpTarget
+        #       (full desired pose + twist) on the intermediate
+        #       topics.teleop_target_{left,right} (/teleop/target_state/<arm>).
+        #       The arbitrator subscribes there, computes the nearest point on
+        #       the learned ProDMP trajectory, the robot/human confidences and
+        #       the blended command, and publishes THAT on
+        #       /qp/target_state/<arm> for the QP controller.
+        self.teleop_mode = str(self.param('teleop.mode')).strip().lower()
+        if self.teleop_mode not in ('pure', 'shared'):
+            self.get_logger().warn(
+                f"Unknown teleop.mode '{self.teleop_mode}'; expected 'pure' or "
+                f"'shared'. Falling back to 'pure' (unchanged legacy behaviour).")
+            self.teleop_mode = 'pure'
+
+        if self.teleop_mode == 'shared':
+            right_target_topic = self.param('topics.teleop_target_right')
+            left_target_topic = self.param('topics.teleop_target_left')
+        else:
+            right_target_topic = self.param('topics.qp_target_right')
+            left_target_topic = self.param('topics.qp_target_left')
+
+        self.pub_right = self.create_publisher(QpTarget, right_target_topic, 10)
+        self.pub_left = self.create_publisher(QpTarget, left_target_topic, 10)
+        self.get_logger().info(
+            f"Teleop mode: {self.teleop_mode.upper()}. Publishing right target on "
+            f"'{right_target_topic}', left target on '{left_target_topic}'.")
         self.pub_gripper_left = self.create_publisher(
             JointTrajectory, self.param('grippers.left.command_topic'), 10)
         self.pub_gripper_right = self.create_publisher(
@@ -85,9 +114,21 @@ class TargetManager(Node):
             'strategy': 'haption_direct',
             'control.rate_hz': 100.0,
             'control.min_jerk_duration_s': 2.0,
+            # --- PURE vs SHARED teleoperation mode. ---------------------------
+            # 'pure'   : unchanged legacy behaviour -- publish target_state
+            #            directly on topics.qp_target_{left,right}.
+            # 'shared' : publish on topics.teleop_target_{left,right} instead;
+            #            the shared_autonomy_arbitrator reads that, blends it
+            #            with the ProDMP autonomous reference, and publishes
+            #            the final command on /qp/target_state/<arm>.
+            'teleop.mode': 'pure',
             'topics.qp_state': 'qp_debug/ee_real',
             'topics.qp_target_left': 'qp/target_state/left',
             'topics.qp_target_right': 'qp/target_state/right',
+            # Intermediate topic used only in teleop.mode='shared'; consumed by
+            # shared_autonomy_arbitrator (arbitrator_params.yaml: human_target_topic).
+            'topics.teleop_target_left': 'teleop/target_state/left',
+            'topics.teleop_target_right': 'teleop/target_state/right',
             'topics.marker_left': 'visualization_marker/left_array',
             'topics.marker_right': 'visualization_marker/right_array',
             'grippers.left.command_topic': 'gripper_left_controller/joint_trajectory',

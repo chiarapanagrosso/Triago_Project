@@ -101,7 +101,15 @@ class ProDMPReferenceGenerator(Node):
         # can drive the other arm by simply changing the 'arm' parameter.
         ee_field = f"ee_pose_{self.arm}"
         self._ee_field = ee_field
-        target_topic = f"/qp/target_state/{self.arm}"
+        # Publishes on the INTERMEDIATE ProDMP topic, NOT directly on
+        # /qp/target_state/<arm>. In the shared-autonomy architecture,
+        # /qp/target_state/<arm> is reserved for whichever node feeds the QP
+        # controller directly: target_manager in teleop.mode='pure', or
+        # shared_autonomy_arbitrator's blended output in teleop.mode='shared'.
+        # This node's raw autonomous reference is only an INPUT to the
+        # arbitrator (see shared_autonomy_arbitrator's prodmp_target_topic
+        # parameter, which must match target_topic below).
+        target_topic = self.target_topic_param or f"/prodmp/target_state/{self.arm}"
         self.target_pub = self.create_publisher(QpTarget, target_topic, 10)
         self.marker_pub = self.create_publisher(Marker, f"/rviz/prodmp_target_marker_{self.arm}", 1)
 
@@ -159,6 +167,11 @@ class ProDMPReferenceGenerator(Node):
         # (it was always overridden back to 'left' at declare_parameter time,
         # unless a launch-file/CLI override was passed explicitly).
         self.declare_parameter('arm', default_params.get('arm', 'left'))
+        # Where the raw ProDMP autonomous reference is published. Empty string
+        # (default) derives "/prodmp/target_state/<arm>" below, matching
+        # shared_autonomy_arbitrator's prodmp_target_topic default. This is
+        # NEVER /qp/target_state/<arm> - see the comment at self.target_pub.
+        self.declare_parameter('target_topic', default_params.get('target_topic', ''))
         # Target goal for generalisation. When use_nominal_goal is false, these
         # override the trained nominal goal with a user/perception-provided one.
         # goal_position: [x, y, z] in meters (base_footprint frame).
@@ -197,6 +210,7 @@ class ProDMPReferenceGenerator(Node):
         self.num_basis = gp('num_basis').get_parameter_value().integer_value
         self.overlap = gp('basis_width').get_parameter_value().double_value
         self.arm = gp('arm').get_parameter_value().string_value
+        self.target_topic_param = gp('target_topic').get_parameter_value().string_value
         self.goal_position_param = np.array(
             gp('goal_position').get_parameter_value().double_array_value, dtype=float)
         self.goal_orientation_param = np.array(

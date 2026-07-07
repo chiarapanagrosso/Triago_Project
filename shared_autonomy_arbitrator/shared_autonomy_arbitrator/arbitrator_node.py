@@ -52,13 +52,32 @@ internal rotation-vector-rate state via the SO(3) right Jacobian; see
 prodmp_extractor.rotvec_rate_to_angular_velocity). This node reads that field
 directly as v_prodmp_angular for the angular blend.
 
-NOTE on topic wiring: this node currently reads the ProDMP reference from
-/qp/target_state/<arm> and publishes the blended command to
-/qp/blended_target/<arm>, which nothing downstream subscribes to yet (the QP
-controller still listens directly to /qp/target_state/<arm>, written
-independently by both the reference generator and the human teleop path).
-This is a known, separate topic-wiring issue to be fixed next, not something
-this move addresses.
+Topic wiring (shared-autonomy architecture):
+  * ee_state_topic       (/qp_debug/ee_real, QpState)     -- current EE pose,
+        used ONLY for the nearest-point search / Mahalanobis distance, NOT
+        for the blended command itself.
+  * human_target_topic   (/teleop/target_state/<arm>, QpTarget) -- the
+        operator's full desired target (pose + twist), written by
+        target_manager when running in teleop.mode='shared'. This REPLACES
+        the old TwistStamped-only human_twist_topic: the operator's target
+        now carries pose too, not just a velocity command, so both the
+        position/orientation AND the linear/angular velocity are blended.
+  * prodmp_target_topic  (/prodmp/target_state/<arm>, QpTarget) -- the raw
+        ProDMP autonomous reference, written by prodmp_reference_generator.py
+        (which no longer writes /qp/target_state/<arm> directly either).
+  * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- the FINAL
+        blended command. The QP controller always listens on this topic
+        regardless of mode, so this is the only node allowed to publish here
+        while teleop.mode='shared' is active.
+
+Pose blending: alpha weights the SAME way on pose as on velocity, so that
+authority is consistent between the attractor target and its feedforward
+velocity (blending velocity alone while always feeding the QP the ProDMP pose
+would silently keep full positional authority with the robot regardless of
+alpha). Position is linearly interpolated, orientation is spherically
+interpolated (slerp), both using the per-channel alpha:
+  p_cmd = alpha_lin * p_prodmp + (1 - alpha_lin) * p_human
+  q_cmd = slerp(q_prodmp, q_human, 1 - alpha_ang)   (t=0 -> q_prodmp, t=1 -> q_human)
 """
 from __future__ import annotations
 
@@ -68,7 +87,6 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 
-from geometry_msgs.msg import TwistStamped
 from std_msgs.msg import Float64, String
 from triago_qp_msgs.msg import QpState, QpTarget
 
@@ -133,8 +151,7 @@ class SharedAutonomyArbitrator(Node):
         # ------------------------------------------------------------------
         self.ee_position = None  # Current EE position (3,)
         self.ee_rotvec = None  # Current EE rotation vector relative to q0_nom (3,)
-        self.human_twist = np.zeros(3)  # Latest human linear velocity command
-        self.human_angular_twist = np.zeros(3)  # Latest human angular velocity command
+        self.human_target = None  # Latest QpTarget from teleop (pose + twist)
         self.human_stamp = None  # Time of last human input
         self.prodmp_target = None  # Latest QpTarget from reference generator
         self.active_arm = None  # Currently active arm from virtuose
@@ -154,7 +171,7 @@ class SharedAutonomyArbitrator(Node):
         self.sub_ee = self.create_subscription(
             QpState, self.ee_state_topic, self._ee_callback, 10)
         self.sub_human = self.create_subscription(
-            TwistStamped, self.human_twist_topic, self._human_callback, 10)
+            QpTarget, self.human_target_topic, self._human_callback, 10)
         self.sub_prodmp = self.create_subscription(
             QpTarget, self.prodmp_target_topic, self._prodmp_callback, 10)
         self.sub_active_arm = self.create_subscription(
@@ -206,10 +223,20 @@ class SharedAutonomyArbitrator(Node):
 
         # Topics
         self.declare_parameter('ee_state_topic', '/qp_debug/ee_real')
-        self.declare_parameter('human_twist_topic', 'haption/twist_cmd')
+        # Full desired target (pose + twist) from teleop, written by
+        # target_manager in teleop.mode='shared'. '' -> derived below as
+        # /teleop/target_state/<arm> (matches target_manager's
+        # topics.teleop_target_{left,right} default).
+        self.declare_parameter('human_target_topic', '')
         self.declare_parameter('active_arm_topic', 'virtuose/active_arm')
-        self.declare_parameter('prodmp_target_topic', '')  # '' -> derived from arm below
-        self.declare_parameter('blended_target_topic', '')  # '' -> derived from arm below
+        # Raw ProDMP reference, written by prodmp_reference_generator.py.
+        # '' -> derived below as /prodmp/target_state/<arm> (matches that
+        # node's target_topic default -- NEVER /qp/target_state/<arm>).
+        self.declare_parameter('prodmp_target_topic', '')
+        # Final blended command. The QP controller ALWAYS listens on
+        # /qp/target_state/<arm>, so this must resolve there in teleop.mode=
+        # 'shared'. '' -> derived below as /qp/target_state/<arm>.
+        self.declare_parameter('blended_target_topic', '')
 
         # Arbitrator-specific parameters
         self.declare_parameter('rate_hz', 200.0)
@@ -242,12 +269,13 @@ class SharedAutonomyArbitrator(Node):
         self.arm = gp('arm').get_parameter_value().string_value
 
         self.ee_state_topic = gp('ee_state_topic').get_parameter_value().string_value
-        self.human_twist_topic = gp('human_twist_topic').get_parameter_value().string_value
+        human_target_topic = gp('human_target_topic').get_parameter_value().string_value
+        self.human_target_topic = human_target_topic or f'/teleop/target_state/{self.arm}'
         self.active_arm_topic = gp('active_arm_topic').get_parameter_value().string_value
         prodmp_target_topic = gp('prodmp_target_topic').get_parameter_value().string_value
-        self.prodmp_target_topic = prodmp_target_topic or f'/qp/target_state/{self.arm}'
+        self.prodmp_target_topic = prodmp_target_topic or f'/prodmp/target_state/{self.arm}'
         blended_target_topic = gp('blended_target_topic').get_parameter_value().string_value
-        self.blended_target_topic = blended_target_topic or f'/qp/blended_target/{self.arm}'
+        self.blended_target_topic = blended_target_topic or f'/qp/target_state/{self.arm}'
 
         self.rate_hz = gp('rate_hz').get_parameter_value().double_value
         self.human_input_timeout_s = gp('human_input_timeout_s').get_parameter_value().double_value
@@ -323,12 +351,9 @@ class SharedAutonomyArbitrator(Node):
             q_rel = _quat_multiply(q0_inv, q_current)
             self.ee_rotvec = _quat_to_rotvec(q_rel)
 
-    def _human_callback(self, msg: TwistStamped):
-        """Update human linear and angular twist command."""
-        self.human_twist = np.array([
-            msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z])
-        self.human_angular_twist = np.array([
-            msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z])
+    def _human_callback(self, msg: QpTarget):
+        """Store the latest full human-desired target (pose + twist)."""
+        self.human_target = msg
         self.human_stamp = self.get_clock().now()
 
     def _prodmp_callback(self, msg: QpTarget):
@@ -413,6 +438,28 @@ class SharedAutonomyArbitrator(Node):
         sigmoid = 1.0 / (1.0 + np.exp(-C_Rs))
         return 0.5 * sigmoid + C_Hs
 
+    @staticmethod
+    def _slerp(q0: np.ndarray, q1: np.ndarray, ratio: float) -> np.ndarray:
+        """Spherical linear interpolation between two (x, y, z, w) quaternions.
+
+        ratio=0 -> q0, ratio=1 -> q1. Takes the shortest path (flips q1 if the
+        dot product is negative) and falls back to linear interpolation +
+        renormalisation when q0, q1 are nearly parallel to avoid division by
+        a near-zero sin(theta).
+        """
+        n0, n1 = np.linalg.norm(q0), np.linalg.norm(q1)
+        if n0 < 1e-9 or n1 < 1e-9:
+            return q0
+        q0n, q1n = q0 / n0, q1 / n1
+        dot = np.dot(q0n, q1n)
+        if dot < 0.0:
+            q1n, dot = -q1n, -dot
+        if dot > 0.9995:
+            result = q0n + ratio * (q1n - q0n)
+            return result / np.linalg.norm(result)
+        theta = np.arccos(np.clip(dot, -1.0, 1.0))
+        return (np.sin((1.0 - ratio) * theta) * q0n + np.sin(ratio * theta) * q1n) / np.sin(theta)
+
     def _timer_callback(self):
         """Main arbitration loop running at rate_hz."""
         # Need EE position and ProDMP target to operate
@@ -480,14 +527,24 @@ class SharedAutonomyArbitrator(Node):
             self.alpha_ang = 1.0
 
         # --------------------------------------------------------------
-        # Step 8: Blend linear and angular velocities SEPARATELY
+        # Step 8: Blend linear and angular velocities AND pose SEPARATELY
+        # (per-channel), using the SAME alpha_lin/alpha_ang as the twist
+        # blend so authority over the attractor target and its feedforward
+        # velocity stay consistent (see module docstring "Pose blending").
         # --------------------------------------------------------------
         v_prodmp_linear = np.array([
             self.prodmp_target.twist.linear.x,
             self.prodmp_target.twist.linear.y,
             self.prodmp_target.twist.linear.z])
-        v_human_linear = self.human_twist if human_active else np.zeros(3)
-        v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
+        p_prodmp = np.array([
+            self.prodmp_target.pose.position.x,
+            self.prodmp_target.pose.position.y,
+            self.prodmp_target.pose.position.z])
+        q_prodmp = np.array([
+            self.prodmp_target.pose.orientation.x,
+            self.prodmp_target.pose.orientation.y,
+            self.prodmp_target.pose.orientation.z,
+            self.prodmp_target.pose.orientation.w])
 
         # prodmp_reference_generator.py publishes a genuine spatial angular
         # velocity here (converted from its internal rotation-vector rate via
@@ -496,15 +553,53 @@ class SharedAutonomyArbitrator(Node):
             self.prodmp_target.twist.angular.x,
             self.prodmp_target.twist.angular.y,
             self.prodmp_target.twist.angular.z])
-        v_human_angular = self.human_angular_twist if human_active else np.zeros(3)
+
+        if human_active and self.human_target is not None:
+            v_human_linear = np.array([
+                self.human_target.twist.linear.x,
+                self.human_target.twist.linear.y,
+                self.human_target.twist.linear.z])
+            v_human_angular = np.array([
+                self.human_target.twist.angular.x,
+                self.human_target.twist.angular.y,
+                self.human_target.twist.angular.z])
+            p_human = np.array([
+                self.human_target.pose.position.x,
+                self.human_target.pose.position.y,
+                self.human_target.pose.position.z])
+            q_human = np.array([
+                self.human_target.pose.orientation.x,
+                self.human_target.pose.orientation.y,
+                self.human_target.pose.orientation.z,
+                self.human_target.pose.orientation.w])
+        else:
+            v_human_linear = np.zeros(3)
+            v_human_angular = np.zeros(3)
+            p_human = p_prodmp
+            q_human = q_prodmp
+
+        v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
         v_cmd_angular = self.alpha_ang * v_prodmp_angular + (1.0 - self.alpha_ang) * v_human_angular
+
+        # Position: linear interpolation, weighted the same as the linear
+        # velocity blend (alpha_lin=1 -> full ProDMP position authority).
+        p_cmd = self.alpha_lin * p_prodmp + (1.0 - self.alpha_lin) * p_human
+        # Orientation: spherical interpolation, weighted the same as the
+        # angular velocity blend (alpha_ang=1 -> full ProDMP orientation
+        # authority). _slerp's ratio t=0 returns q_prodmp, t=1 returns q_human.
+        q_cmd = self._slerp(q_prodmp, q_human, 1.0 - self.alpha_ang)
 
         # Publish blended target
         blended_msg = QpTarget()
         blended_msg.header.stamp = self.get_clock().now().to_msg()
         blended_msg.header.frame_id = "base_footprint"
-        # Use ProDMP pose as the position/orientation reference (blending is on velocity)
-        blended_msg.pose = self.prodmp_target.pose
+        blended_msg.pose.position.x = float(p_cmd[0])
+        blended_msg.pose.position.y = float(p_cmd[1])
+        blended_msg.pose.position.z = float(p_cmd[2])
+        blended_msg.pose.orientation.x = float(q_cmd[0])
+        blended_msg.pose.orientation.y = float(q_cmd[1])
+        blended_msg.pose.orientation.z = float(q_cmd[2])
+        blended_msg.pose.orientation.w = float(q_cmd[3])
         blended_msg.twist.linear.x = float(v_cmd_linear[0])
         blended_msg.twist.linear.y = float(v_cmd_linear[1])
         blended_msg.twist.linear.z = float(v_cmd_linear[2])

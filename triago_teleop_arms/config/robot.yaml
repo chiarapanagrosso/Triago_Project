@@ -6,9 +6,22 @@
     control.rate_hz: 100.0
     control.min_jerk_duration_s: 2.0
 
+    # --- PURE vs SHARED teleoperation mode ------------------------------------
+    # 'pure'   (default): unchanged legacy behaviour, target_manager publishes
+    #          directly on topics.qp_target_{left,right} (/qp/target_state/<arm>).
+    # 'shared' : target_manager instead publishes on
+    #          topics.teleop_target_{left,right} (/teleop/target_state/<arm>);
+    #          shared_autonomy_arbitrator reads that, blends it with the
+    #          ProDMP autonomous reference and publishes the final command on
+    #          /qp/target_state/<arm>. Requires the prodmp_reference_generator
+    #          and shared_autonomy_arbitrator nodes to also be running.
+    teleop.mode: pure
+
     topics.qp_state: qp_debug/ee_real
     topics.qp_target_left: qp/target_state/left
     topics.qp_target_right: qp/target_state/right
+    topics.teleop_target_left: teleop/target_state/left
+    topics.teleop_target_right: teleop/target_state/right
     topics.marker_left: visualization_marker/left_array
     topics.marker_right: visualization_marker/right_array
 

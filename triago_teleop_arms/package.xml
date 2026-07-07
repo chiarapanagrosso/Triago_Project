@@ -30,6 +30,12 @@
        package's share directory to default world_name to the same value
        used by triago_qp_controller/launch/simulation.launch.py. -->
   <exec_depend>triago_qp_controller</exec_depend>
+  <!-- teleop_arms_robot.launch.py / teleop_arms_sim.launch.py conditionally
+       include prodmp_reference.launch.py and arbitrator.launch.py when
+       mode:=shared, to run the ProDMP reference generator and the shared
+       autonomy arbitrator alongside the teleop target manager. -->
+  <exec_depend>prodmp_processing</exec_depend>
+  <exec_depend>shared_autonomy_arbitrator</exec_depend>
 
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
