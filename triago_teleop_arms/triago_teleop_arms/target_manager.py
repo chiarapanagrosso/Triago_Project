@@ -204,6 +204,13 @@ class TargetManager(Node):
             'grasp_module.grasp_orientation_threshold_stay_rad': 0.8,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
+            # Handover: max EE-to-grasp-point distance (m) at which pressing the
+            # gripper button ARMS a handover of an object held by the other arm,
+            # even before the tight GRASP READY threshold is met. This breaks the
+            # deadlock where the CBF blocks the receiver from ever reaching GRASP
+            # READY (its gripper cannot approach the held object / other gripper
+            # until the handover collision pairs are relaxed on APPROACHING).
+            'grasp_module.handover_trigger_radius_m': 0.30,
             'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',

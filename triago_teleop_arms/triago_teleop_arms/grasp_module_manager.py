@@ -608,6 +608,11 @@ class GraspModuleManager:
             manager.param('grasp_module.manifold_update_every_n_ticks')))
         self.manifold_height_margin = float(
             manager.param('grasp_module.manifold_height_margin_m'))
+        # Handover arming radius: pressing the button within this EE-to-grasp
+        # distance of an object held by the other arm starts the handover even
+        # before GRASP READY (see request_gripper).
+        self.handover_trigger_radius = float(
+            manager.param('grasp_module.handover_trigger_radius_m'))
         self._manifold_tick_counter = 0
         self.continuous_tracking: dict[str, dict | None] = {'left': None, 'right': None}
         self.continuous_feasible: dict[str, bool] = {'left': False, 'right': False}
@@ -987,46 +992,66 @@ class GraspModuleManager:
             self.manager.get_logger().warn(f'{arm} is already holding an object; open it to release first.')
             return False
 
-        # Prefer the continuously-tracked pose when the EE is in the
-        # feasibility zone (continuous manifold auto-selection).
+        # Decide what the button press means from the continuous tracker.
+        #  - NORMAL grasp (free object): require GRASP READY (tight alignment),
+        #    then skip the pregrasp and snap straight onto the grasp pose.
+        #  - HANDOVER (object held by the other arm): the receiver usually
+        #    CANNOT reach GRASP READY, because until the handover collision pairs
+        #    are relaxed the CBF keeps its gripper away from the held object and
+        #    the other gripper -- and that relaxation only happens once APPROACHING
+        #    is published (i.e. after triggering). Break the deadlock: arm the
+        #    handover as soon as the receiver is within handover_trigger_radius,
+        #    even if not GRASP READY, and use a staged pregrasp -> final approach
+        #    so the (now relaxed) CBF lets the arm move the rest of the way in.
         candidate = None
-        if self.continuous_feasible[arm] and self.continuous_tracking[arm] is not None:
-            tracked = self.continuous_tracking[arm]
-            # Is the target object currently held by the OTHER arm? If so this
-            # is a handover, not a pick from the table.
+        approach_from_grasp_ready = False
+        tracked = self.continuous_tracking[arm]
+        if tracked is not None:
             held_by = self._object_holder(tracked['object_id'])
             if held_by == arm:
-                # Shouldn't happen (a holding arm is not IDLE and so is not
-                # tracking), but guard against handing an object to itself.
-                self.manager.get_logger().warn(
-                    f'{arm} already holds {tracked["object_id"]}; ignoring self-handover.')
+                # A holding arm is not IDLE and so is not tracking; guard anyway.
                 held_by = None
-            self.manager.get_logger().info(
-                f'{arm} grasp triggered: feasible=True, object={tracked["object_id"]}, '
-                f'held_by={held_by}, '
-                f'pos_err={tracked.get("position_error", -1):.3f}, '
-                f'ori_err={tracked.get("orientation_error", -1):.3f}')
-            candidate = GraspCandidate(
-                object_id=tracked['object_id'],
-                grasp_name='continuous_manifold',
-                model=tracked['model'],
-                link=tracked['link'],
-                grasp_position=tracked['grasp_position'],
-                grasp_orientation=tracked['pregrasp_orientation'],
-                pregrasp_position=tracked['pregrasp_position'],
-                score=0.0,
-                held_by=held_by,
-            )
+            pos_err = float(tracked.get('position_error', float('inf')))
+
+            trigger = False
             if held_by is not None:
-                self.manager.get_logger().info(
-                    f'{arm} initiating HANDOVER of {candidate.object_id} from {held_by}.')
-            else:
-                self.manager.get_logger().info(
-                    f'{arm} using continuous manifold pose for {candidate.object_id}.')
+                # Handover: trigger within the (looser) arming radius.
+                if pos_err <= self.handover_trigger_radius:
+                    trigger = True
+                    approach_from_grasp_ready = bool(self.continuous_feasible[arm])
+                else:
+                    self.manager.get_logger().info(
+                        f'{arm} sees {tracked["object_id"]} held by {held_by} but is too far '
+                        f'to start a handover (pos_err={pos_err:.3f} > '
+                        f'{self.handover_trigger_radius:.3f}).')
+            elif self.continuous_feasible[arm]:
+                # Normal grasp: require GRASP READY.
+                trigger = True
+                approach_from_grasp_ready = True
+
+            if trigger:
+                candidate = GraspCandidate(
+                    object_id=tracked['object_id'],
+                    grasp_name='continuous_manifold',
+                    model=tracked['model'],
+                    link=tracked['link'],
+                    grasp_position=tracked['grasp_position'],
+                    grasp_orientation=tracked['pregrasp_orientation'],
+                    pregrasp_position=tracked['pregrasp_position'],
+                    score=0.0,
+                    held_by=held_by,
+                )
+                if held_by is not None:
+                    self.manager.get_logger().info(
+                        f'{arm} arming HANDOVER of {candidate.object_id} from {held_by} '
+                        f'(pos_err={pos_err:.3f}, grasp_ready={approach_from_grasp_ready}).')
+                else:
+                    self.manager.get_logger().info(
+                        f'{arm} GRASP READY for {candidate.object_id} (pos_err={pos_err:.3f}).')
 
         if candidate is None:
             self.manager.get_logger().info(
-                f'No configured object is close enough to {arm}; closing fingers only. '
+                f'No configured object is grasp-ready for {arm}; closing fingers only. '
                 f'(feasible={self.continuous_feasible[arm]}, '
                 f'tracking={self.continuous_tracking[arm] is not None})')
             self.manager._command_gripper_fingers(arm, 'close')
@@ -1040,26 +1065,25 @@ class GraspModuleManager:
         # starts moving into the object.
         self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.APPROACHING)
 
-        if candidate.grasp_name == 'continuous_manifold':
-            # The operator has already brought the EE onto the grasp pose -- that
-            # is exactly what "GRASP READY" means. Retreating to the pregrasp pose
-            # and re-approaching would produce a slow, wide back-and-forth motion
-            # for no benefit. Skip PREGRASP and do a single short final approach
-            # that snaps the EE onto the exact grasp pose, then close.
+        if approach_from_grasp_ready:
+            # The operator already brought the EE onto the grasp pose (GRASP
+            # READY). Retreating to the pregrasp and re-approaching would produce
+            # a slow, wide back-and-forth for no benefit. Skip PREGRASP and do a
+            # single short final approach that snaps onto the exact grasp pose.
             self._send_pose_goal(arm, candidate.grasp_position, candidate.grasp_orientation,
                                  self.final_approach_duration, self.final_approach_timeout,
                                  self.FINAL_APPROACH)
             self.manager.get_logger().info(
-                f'{arm} GRASP READY for {candidate.object_id}: skipping pregrasp, '
-                f'final approach directly to the grasp pose.')
+                f'{arm} skipping pregrasp; final approach directly to '
+                f'{candidate.object_id}.')
         else:
-            # Discrete / far candidate (fallback): keep the staged pregrasp ->
-            # final-approach behaviour.
+            # Handover armed before GRASP READY: the EE may still be some distance
+            # out, so stage it (pregrasp -> final approach). The pairs relaxed by
+            # the APPROACHING notification let the CBF permit the approach.
             self._send_pose_goal(arm, candidate.pregrasp_position, candidate.grasp_orientation,
                                  self.approach_duration, self.pregrasp_timeout, self.PREGRASP)
             self.manager.get_logger().info(
-                f'{arm} selected {candidate.object_id} (score={candidate.score:.3f}); '
-                f'moving to pregrasp.')
+                f'{arm} moving to pregrasp for {candidate.object_id}.')
         return True
 
     def _request_open(self, arm: str) -> bool:
