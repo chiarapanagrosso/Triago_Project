@@ -159,13 +159,19 @@ def generate_launch_description():
             default_value=os.path.join(haption_interface_share, 'config', 'virtuose_config.yaml'),
             description='virtuose_server_node_config ROS parameter YAML file.'),
         DeclareLaunchArgument('feedback', default_value='none',
-                              description='Haption feedback: none, qp_residual, pose_error, workspace_boundaries, or pulse_only.'),
+                              description='Haption feedback STRATEGY selector (this starts the '
+                                          'haption_force_manager node): none, qp_residual, '
+                                          'pose_error, workspace_boundaries, pulse_only, or '
+                                          'trajectory_guidance. Use feedback:=trajectory_guidance '
+                                          'for shared-autonomy haptic guidance. Do NOT confuse '
+                                          'with feedback_config (the YAML file path).'),
         DeclareLaunchArgument(
             'feedback_config',
             default_value=os.path.join(
                 get_package_share_directory('haption_force_manager'),
                 'config', 'haption_feedback.yaml'),
-            description='Haption force-manager ROS parameter YAML file.'),
+            description='Haption force-manager ROS parameter YAML FILE PATH (not the strategy '
+                        'name -- use the feedback arg to pick the strategy).'),
         # Enable the one-shot workspace-boundary vibration pulse from the CLI
         # (overrides feedback.pulse.enabled in feedback_config). Default 'false'
         # keeps the YAML value (also false), so behaviour is unchanged.
