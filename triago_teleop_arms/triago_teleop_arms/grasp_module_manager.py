@@ -1588,13 +1588,14 @@ class GraspModuleManager:
                 position = tracked['pregrasp_position']
                 orientation = tracked['pregrasp_orientation']
 
-                # DEBUG: Log when feasible but visualization is about to show it
-                if self.continuous_feasible[arm] and not in_transaction:
-                    self.manager.get_logger().info(
-                        f'[VIZ] {arm}: GRASP READY for {tracked.get("object_id", "?")} '
-                        f'pos_err={tracked.get("position_error", -1):.3f} '
-                        f'ori_err={tracked.get("orientation_error", -1):.3f}',
-                        throttle_duration_sec=2.0)
+                # # DEBUG: Log when feasible but visualization is about to show it
+                # if self.continuous_feasible[arm] and not in_transaction:
+                #     self.manager.get_logger().info(
+                #         f'[VIZ] {arm}: GRASP READY for {tracked.get("object_id", "?")} '
+                #         f'pos_err={tracked.get("position_error", -1):.3f} '
+                #         f'ori_err={tracked.get("orientation_error", -1):.3f}',
+                #         throttle_duration_sec=2.0)
+                orientation = tracked['pregrasp_orientation']
 
                 # Gripper-like visualization (CUBE markers, gold/yellow color).
                 # Only show when NOT in a grasp transaction; delete otherwise.
