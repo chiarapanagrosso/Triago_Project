@@ -279,6 +279,11 @@ class SharedAutonomyArbitrator(Node):
         self.pub_stiffness_scale_ang = self.create_publisher(
             Vector3, '/arbitrator/guidance_stiffness_scale_ang', 10)
 
+        # Active phase method, republished at 1 Hz so the live plotter can label
+        # the progress plot with the behaviour actually in use.
+        self.pub_phase_method = self.create_publisher(String, '/arbitrator/phase_method', 10)
+        self._phase_method_timer = self.create_timer(1.0, self._publish_phase_method)
+
         # Timer at the configured rate
         timer_period = 1.0 / self.rate_hz
         self.timer = self.create_timer(timer_period, self._timer_callback)
@@ -419,6 +424,13 @@ class SharedAutonomyArbitrator(Node):
         # Var >> sigma_ref^2 -> ~0 (compliant). Set this near the trajectory's
         # typical positional spread so the tube tightens where demos agreed.
         self.declare_parameter('stiffness_sigma_ref_m', 0.02)
+        # Minimum per-axis stiffness scale in [0,1]. The covariance map is
+        # remapped from [0,1] to [stiffness_scale_min, 1], so even at the
+        # HIGHEST variance (lowest confidence) the guidance keeps a feelable
+        # minimum pull toward the optimal trajectory instead of vanishing.
+        # 0 => original behaviour (can decay to zero); 0.3 => always >= 30% of
+        # the configured max stiffness.
+        self.declare_parameter('stiffness_scale_min', 0.3)
         # Reference orientation std-dev [rad] for the ANGULAR covariance->
         # stiffness map (same form as the linear one, using the orientation
         # rotation-vector covariance).
@@ -479,6 +491,8 @@ class SharedAutonomyArbitrator(Node):
         self.guidance_target_topic = guidance_target_topic or f'/arbitrator/guidance_target/{self.arm}'
         self.stiffness_sigma_ref = gp('stiffness_sigma_ref_m').get_parameter_value().double_value
         self.stiffness_sigma_ref_ang = gp('stiffness_sigma_ref_rad').get_parameter_value().double_value
+        self.stiffness_scale_min = float(max(0.0, min(1.0,
+            gp('stiffness_scale_min').get_parameter_value().double_value)))
 
     def _load_model(self, file_path: str):
         """Load the ProDMP .npz model file (position, plus orientation if present)."""
@@ -982,6 +996,9 @@ class SharedAutonomyArbitrator(Node):
         sref2 = self.stiffness_sigma_ref ** 2
         var_diag = np.clip(np.diag(self.sigma_t[j_star]), 0.0, None)
         k_scale = sref2 / (sref2 + var_diag)  # (3,), each in (0,1]
+        # Floor so the lowest-confidence regions still give a feelable minimum
+        # pull: remap [0,1] -> [stiffness_scale_min, 1].
+        k_scale = self.stiffness_scale_min + (1.0 - self.stiffness_scale_min) * k_scale
         stiffness_msg = Vector3()
         stiffness_msg.x = float(k_scale[0])
         stiffness_msg.y = float(k_scale[1])
@@ -993,6 +1010,7 @@ class SharedAutonomyArbitrator(Node):
             var_diag_ori = np.clip(np.diag(self.sigma_t_ori[j_star]), 0.0, None)
             sref2_ori = self.stiffness_sigma_ref_ang ** 2
             k_scale_ang = sref2_ori / (sref2_ori + var_diag_ori)
+            k_scale_ang = self.stiffness_scale_min + (1.0 - self.stiffness_scale_min) * k_scale_ang
         else:
             k_scale_ang = np.zeros(3)
         stiffness_ang_msg = Vector3()
@@ -1053,6 +1071,11 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float(self.pub_C_R_ang, C_R_ang)
         self._publish_float(self.pub_C_H_ang, C_H_ang)
         self._publish_float(self.pub_j_star, float(j_star))
+
+    def _publish_phase_method(self):
+        msg = String()
+        msg.data = self.phase_method
+        self.pub_phase_method.publish(msg)
 
     @staticmethod
     def _publish_float(publisher, value: float):
