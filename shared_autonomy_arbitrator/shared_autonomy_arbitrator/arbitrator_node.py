@@ -252,6 +252,12 @@ class SharedAutonomyArbitrator(Node):
         # Arbitrator-specific parameters
         self.declare_parameter('rate_hz', 200.0)
         self.declare_parameter('human_input_timeout_s', 0.2)
+        # Minimum speed [m/s or rad/s] for the human command to be considered
+        # "active". Below this, the operator is treated as idle (alpha=0, no
+        # ProDMP engagement). Prevents the arm from drifting when target_manager
+        # publishes zero-velocity QpTargets at its control rate while the
+        # Haption is not being touched.
+        self.declare_parameter('human_velocity_deadband', 0.005)
         self.declare_parameter('q_lin', 15.0)
         self.declare_parameter('q_ang', 15.0)
         self.declare_parameter('T_f', 20)
@@ -290,6 +296,7 @@ class SharedAutonomyArbitrator(Node):
 
         self.rate_hz = gp('rate_hz').get_parameter_value().double_value
         self.human_input_timeout_s = gp('human_input_timeout_s').get_parameter_value().double_value
+        self.human_velocity_deadband = gp('human_velocity_deadband').get_parameter_value().double_value
         self.q_lin = gp('q_lin').get_parameter_value().double_value
         self.q_ang = gp('q_ang').get_parameter_value().double_value
         self.T_f = gp('T_f').get_parameter_value().integer_value
@@ -379,11 +386,32 @@ class SharedAutonomyArbitrator(Node):
     # Arbitration logic
     # ------------------------------------------------------------------
     def _is_human_input_active(self) -> bool:
-        """Check if human input is recent enough to be considered active."""
-        if self.human_stamp is None:
+        """Check if human input is recent AND non-zero.
+
+        target_manager publishes QpTarget at its control rate (100 Hz) even
+        when the operator is not moving — the twist is just zero. We must
+        distinguish "messages arriving with zero velocity" (human idle, do NOT
+        engage ProDMP guidance) from "messages with non-zero velocity" (human
+        actively teleoperating, engage arbitration).
+        """
+        if self.human_stamp is None or self.human_target is None:
             return False
         elapsed = (self.get_clock().now() - self.human_stamp).nanoseconds * 1e-9
-        return elapsed < self.human_input_timeout_s
+        if elapsed > self.human_input_timeout_s:
+            return False
+        # Check if the human is actually commanding non-trivial velocity.
+        # A small threshold avoids treating sensor noise as intentional motion.
+        v_lin = np.array([
+            self.human_target.twist.linear.x,
+            self.human_target.twist.linear.y,
+            self.human_target.twist.linear.z])
+        v_ang = np.array([
+            self.human_target.twist.angular.x,
+            self.human_target.twist.angular.y,
+            self.human_target.twist.angular.z])
+        speed_lin = np.linalg.norm(v_lin)
+        speed_ang = np.linalg.norm(v_ang)
+        return speed_lin > self.human_velocity_deadband or speed_ang > self.human_velocity_deadband
 
     def _find_nearest_point(self, x_r: np.ndarray, rv_r: np.ndarray = None) -> int:
         """Find the index of the closest point on the mean trajectory to x_r.

@@ -38,6 +38,12 @@ shared_autonomy_arbitrator:
     rate_hz: 200.0
     # Human input older than this is treated as "no human" -> pure ProDMP autonomy.
     human_input_timeout_s: 0.2
+    # Minimum speed [m/s or rad/s] for the human command to be considered
+    # "active". Below this threshold the operator is treated as idle (alpha=0,
+    # no ProDMP engagement). This prevents the arm from drifting when
+    # target_manager publishes zero-velocity QpTargets while the Haption is
+    # not being touched.
+    human_velocity_deadband: 0.005
 
     # --- Agreement / confidence tuning (independently tunable per channel) ---
     # q: Mahalanobis-distance scale in C_H = exp(-M_Da / q). Larger q -> the
