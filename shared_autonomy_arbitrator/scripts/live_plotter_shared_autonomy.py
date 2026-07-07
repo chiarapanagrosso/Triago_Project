@@ -8,11 +8,15 @@ ProDMP trajectory distribution, the current EE position and the nearest aligned
 point (j*), together with the confidence time-series and authority allocation
 bars for both position and orientation channels.
 
-Layout (GridSpec 3 rows):
-  Row 1 (3 subplots): Learned trajectory per dimension (X, Y, Z) vs index,
-         with mean, +/-2sigma envelope, j* vertical line, and current EE marker.
-  Row 2 (2 subplots): Confidence time series (C_R/C_H for linear and angular).
-  Row 3 (2 subplots): Authority allocation bars (alpha_lin, alpha_ang).
+Layout (GridSpec 4 rows):
+  Row 1 (3 subplots): Learned trajectory per dimension (X, Y, Z) vs phase s,
+         with mean, +/-2sigma envelope, phase-point j* vertical line, and the
+         current EE marker.
+  Row 2 (1 subplot) : Tangent-projection PROGRESS PHASE over time
+         (j*/N, monotone) - shows how the phase advances as the operator moves.
+  Row 3 (2 subplots): Confidence time series (C_R robot / C_H human, for the
+         linear and angular channels), with the current values in the titles.
+  Row 4 (2 subplots): Authority allocation bars (alpha_lin, alpha_ang).
 
 Usage:
   python3 live_plotter_shared_autonomy.py --arm right --data-dir ~/prodmp_data
@@ -67,6 +71,10 @@ class SharedAutonomyDataCollector(Node):
         self.c_r_ang = deque(maxlen=max_points)
         self.c_h_ang = deque(maxlen=max_points)
 
+        # Phase (tangent-projection progress index) time-series
+        self.time_phase = deque(maxlen=max_points)
+        self.phase_hist = deque(maxlen=max_points)
+
         self.start_time = self.get_clock().now().nanoseconds / 1e9
 
         # Subscriptions
@@ -94,6 +102,9 @@ class SharedAutonomyDataCollector(Node):
 
     def _j_star_cb(self, msg: Float64):
         self.latest_j_star = msg.data
+        t = (self.get_clock().now().nanoseconds / 1e9) - self.start_time
+        self.time_phase.append(t)
+        self.phase_hist.append(msg.data)
 
     def _alpha_lin_cb(self, msg: Float64):
         self.latest_alpha_lin = msg.data
@@ -251,7 +262,7 @@ def main():
     fig = plt.figure(figsize=(14, 10), constrained_layout=True)
     fig.canvas.manager.set_window_title("Shared Autonomy - Unified Live Plotter")
 
-    gs = GridSpec(3, 3, figure=fig, height_ratios=[2, 1.5, 1])
+    gs = GridSpec(4, 3, figure=fig, height_ratios=[2, 1.1, 1.3, 0.8])
 
     # Row 1: Trajectory per dimension (X, Y, Z)
     ax_traj = [fig.add_subplot(gs[0, col]) for col in range(3)]
@@ -280,9 +291,9 @@ def main():
             mu_t[:, d] + 2.0 * std_t[:, d],
             alpha=0.25, color='steelblue', label='+/- 2 sigma')
 
-        # Vertical line for j* (initially at 0)
+        # Vertical line for the phase point j* (initially at 0)
         vline = ax.axvline(0, color='green', linewidth=1.5, linestyle='-',
-                           label='j* (nearest)')
+                           label='phase point j*')
         traj_vlines.append(vline)
 
         # Horizontal marker for current EE position
@@ -291,29 +302,41 @@ def main():
 
         ax.legend(loc='upper right', fontsize=7)
 
-    # Row 2: Confidence time series
-    ax_conf_lin = fig.add_subplot(gs[1, 0:2])
-    ax_conf_ang = fig.add_subplot(gs[1, 2])
+    # Row 2: Tangent-projection progress phase over time (monotone)
+    ax_phase = fig.add_subplot(gs[1, :])
+    ax_phase.set_title('Tangent-Projection Progress Phase (monotone forward)', fontsize=10)
+    ax_phase.set_xlabel('Time (s)')
+    ax_phase.set_ylabel('Progress  j*/N')
+    ax_phase.set_ylim(-0.02, 1.02)
+    ax_phase.grid(True, linestyle='--', alpha=0.5)
+    ax_phase.axhline(1.0, color='gray', linestyle=':', linewidth=0.8)
+    line_phase, = ax_phase.plot([], [], color='purple', linewidth=1.8,
+                                label='progress fraction (j*/N)')
+    ax_phase.legend(loc='upper left', fontsize=8)
 
-    ax_conf_lin.set_title('Position Arbitration Confidence', fontsize=10)
+    # Row 3: Confidence time series
+    ax_conf_lin = fig.add_subplot(gs[2, 0:2])
+    ax_conf_ang = fig.add_subplot(gs[2, 2])
+
+    ax_conf_lin.set_title('Position Confidence  (C_R robot / C_H human)', fontsize=10)
     ax_conf_lin.set_xlabel('Time (s)')
     ax_conf_lin.set_ylabel('Confidence')
     ax_conf_lin.grid(True, linestyle='--', alpha=0.5)
-    line_cr_lin, = ax_conf_lin.plot([], [], 'r-', linewidth=1.5, label='C_R_lin')
-    line_ch_lin, = ax_conf_lin.plot([], [], 'b-', linewidth=1.5, label='C_H_lin')
+    line_cr_lin, = ax_conf_lin.plot([], [], 'r-', linewidth=1.5, label='C_R_lin (robot)')
+    line_ch_lin, = ax_conf_lin.plot([], [], 'b-', linewidth=1.5, label='C_H_lin (human)')
     ax_conf_lin.legend(loc='upper right', fontsize=8)
 
-    ax_conf_ang.set_title('Orientation Arbitration Confidence', fontsize=10)
+    ax_conf_ang.set_title('Orientation Confidence  (C_R / C_H)', fontsize=10)
     ax_conf_ang.set_xlabel('Time (s)')
     ax_conf_ang.set_ylabel('Confidence')
     ax_conf_ang.grid(True, linestyle='--', alpha=0.5)
-    line_cr_ang, = ax_conf_ang.plot([], [], 'r-', linewidth=1.5, label='C_R_ang')
-    line_ch_ang, = ax_conf_ang.plot([], [], 'b-', linewidth=1.5, label='C_H_ang')
+    line_cr_ang, = ax_conf_ang.plot([], [], 'r-', linewidth=1.5, label='C_R_ang (robot)')
+    line_ch_ang, = ax_conf_ang.plot([], [], 'b-', linewidth=1.5, label='C_H_ang (human)')
     ax_conf_ang.legend(loc='upper right', fontsize=8)
 
-    # Row 3: Authority allocation bars
-    ax_bar_lin = fig.add_subplot(gs[2, 0:2])
-    ax_bar_ang = fig.add_subplot(gs[2, 2])
+    # Row 4: Authority allocation bars
+    ax_bar_lin = fig.add_subplot(gs[3, 0:2])
+    ax_bar_ang = fig.add_subplot(gs[3, 2])
 
     # ------------------------------------------------------------------
     # Animation update function
@@ -328,7 +351,26 @@ def main():
             traj_vlines[d].set_xdata([s_jstar, s_jstar])
             traj_ee_markers[d].set_data([s_jstar], [ee_pos[d]])
 
-        # Row 2: Update confidence time-series (linear)
+        # Row 2: Tangent-projection progress phase over time (j*/N).
+        # A monotone rising line means the phase advances smoothly as the
+        # operator moves along the learned path; a flat segment means the
+        # operator is idle or moving off-tangent (phase holds, strictly forward).
+        t_ph = list(ros_node.time_phase)
+        if len(t_ph) >= 2:
+            denom = float(max(1, n_points - 1))
+            ph = [v / denom for v in list(ros_node.phase_hist)]
+            n_ph = min(len(t_ph), len(ph))
+            line_phase.set_data(t_ph[:n_ph], ph[:n_ph])
+            xmn, xmx = t_ph[0], t_ph[-1]
+            padp = (xmx - xmn) * 0.05 if xmx > xmn else 1.0
+            ax_phase.set_xlim(xmn, xmx + padp)
+            cur_frac = ph[n_ph - 1] if n_ph > 0 else 0.0
+            ax_phase.set_title(
+                f'Tangent-Projection Progress Phase (monotone forward)  '
+                f'-  j*={j_star}/{n_points - 1}  ({cur_frac * 100.0:.1f}%)',
+                fontsize=10)
+
+        # Row 3: Update confidence time-series (linear) + current values
         t_lin = list(ros_node.time_lin)
         if len(t_lin) >= 2:
             cr_lin = list(ros_node.c_r_lin)
@@ -341,8 +383,13 @@ def main():
             ax_conf_lin.set_xlim(x_min, x_max + pad)
             ax_conf_lin.relim()
             ax_conf_lin.autoscale_view(scalex=False, scaley=True)
+            cr_now = cr_lin[-1] if cr_lin else 0.0
+            ch_now = ch_lin[n_ch - 1] if n_ch > 0 else 0.0
+            ax_conf_lin.set_title(
+                f'Position Confidence  -  robot C_R={cr_now:.2f}  |  human C_H={ch_now:.2f}',
+                fontsize=10)
 
-        # Row 2: Update confidence time-series (angular)
+        # Row 3: Update confidence time-series (angular) + current values
         t_ang = list(ros_node.time_ang)
         if len(t_ang) >= 2:
             cr_ang = list(ros_node.c_r_ang)
@@ -355,8 +402,13 @@ def main():
             ax_conf_ang.set_xlim(x_min_a, x_max_a + pad_a)
             ax_conf_ang.relim()
             ax_conf_ang.autoscale_view(scalex=False, scaley=True)
+            cr_a_now = cr_ang[-1] if cr_ang else 0.0
+            ch_a_now = ch_ang[n_ch_a - 1] if n_ch_a > 0 else 0.0
+            ax_conf_ang.set_title(
+                f'Orientation Confidence  -  C_R={cr_a_now:.2f}  |  C_H={ch_a_now:.2f}',
+                fontsize=10)
 
-        # Row 3: Authority bars
+        # Row 4: Authority bars
         _draw_alpha_bar(ax_bar_lin, ros_node.latest_alpha_lin,
                         'Authority Allocation (alpha_lin)')
         _draw_alpha_bar(ax_bar_ang, ros_node.latest_alpha_ang,
