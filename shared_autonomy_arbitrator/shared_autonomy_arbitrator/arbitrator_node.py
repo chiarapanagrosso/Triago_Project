@@ -11,6 +11,17 @@ ProDMP trajectory distribution, but otherwise compute independent robot/human
 confidences, Mahalanobis distances and authority weights (alpha), and blend
 the ProDMP-vs-human command separately for linear and angular velocity.
 
+This node lives in its own package (shared_autonomy_arbitrator), separate from
+prodmp_processing, which stays dedicated to offline extraction and online
+reference generation. This node depends on prodmp_processing only as a
+LIBRARY (prodmp_core.ProDMP for the trajectory-distribution math, and the
+quaternion helpers in prodmp_extractor), via a normal Python import - it does
+NOT read prodmp_processing's config/prodmp_params.yaml. All parameters for
+this node come from this package's own config/arbitrator_params.yaml,
+declared as standard ROS 2 parameters and loaded the standard way (via a
+--params-file on the launch Node(), see launch/arbitrator.launch.py), not by
+manually parsing YAML in Python.
+
 Arbitration law (applied identically to each channel, linear and angular):
   1. Find closest point j* on the mean trajectory. j* is found ONCE using a
      COMBINED position+orientation distance metric (see _find_nearest_point),
@@ -40,6 +51,14 @@ spatial angular velocity on QpTarget.twist.angular (converted from its
 internal rotation-vector-rate state via the SO(3) right Jacobian; see
 prodmp_extractor.rotvec_rate_to_angular_velocity). This node reads that field
 directly as v_prodmp_angular for the angular blend.
+
+NOTE on topic wiring: this node currently reads the ProDMP reference from
+/qp/target_state/<arm> and publishes the blended command to
+/qp/blended_target/<arm>, which nothing downstream subscribes to yet (the QP
+controller still listens directly to /qp/target_state/<arm>, written
+independently by both the reference generator and the human teleop path).
+This is a known, separate topic-wiring issue to be fixed next, not something
+this move addresses.
 """
 from __future__ import annotations
 
@@ -47,23 +66,14 @@ import os
 
 import numpy as np
 import rclpy
-import yaml
-from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 
 from geometry_msgs.msg import TwistStamped
 from std_msgs.msg import Float64, String
 from triago_qp_msgs.msg import QpState, QpTarget
 
-try:
-    from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
-except ImportError:  # pragma: no cover - standalone execution fallback
-    from prodmp_core import ProDMP, ProDMPConfig, required_settle_time
-
-try:
-    from prodmp_processing.prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
-except ImportError:  # pragma: no cover - standalone execution fallback
-    from prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
+from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
+from prodmp_processing.prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
 
 
 class SharedAutonomyArbitrator(Node):
@@ -75,9 +85,9 @@ class SharedAutonomyArbitrator(Node):
     """
 
     def __init__(self):
-        super().__init__('prodmp_arbitrator')
+        super().__init__('shared_autonomy_arbitrator')
 
-        self._load_yaml_parameters()
+        self._declare_and_read_parameters()
 
         # ------------------------------------------------------------------
         # Load ProDMP model and precompute trajectory distribution
@@ -142,17 +152,16 @@ class SharedAutonomyArbitrator(Node):
         # ------------------------------------------------------------------
         # Subscribers
         self.sub_ee = self.create_subscription(
-            QpState, '/qp_debug/ee_real', self._ee_callback, 10)
+            QpState, self.ee_state_topic, self._ee_callback, 10)
         self.sub_human = self.create_subscription(
-            TwistStamped, 'haption/twist_cmd', self._human_callback, 10)
+            TwistStamped, self.human_twist_topic, self._human_callback, 10)
         self.sub_prodmp = self.create_subscription(
-            QpTarget, f'/qp/target_state/{self.arm}', self._prodmp_callback, 10)
+            QpTarget, self.prodmp_target_topic, self._prodmp_callback, 10)
         self.sub_active_arm = self.create_subscription(
-            String, 'virtuose/active_arm', self._active_arm_callback, 10)
+            String, self.active_arm_topic, self._active_arm_callback, 10)
 
         # Publishers
-        self.pub_blended = self.create_publisher(
-            QpTarget, f'/qp/blended_target/{self.arm}', 10)
+        self.pub_blended = self.create_publisher(QpTarget, self.blended_target_topic, 10)
         self.pub_alpha_lin = self.create_publisher(Float64, '/arbitrator/alpha_lin', 10)
         self.pub_alpha_ang = self.create_publisher(Float64, '/arbitrator/alpha_ang', 10)
         self.pub_C_R_lin = self.create_publisher(Float64, '/arbitrator/C_R_lin', 10)
@@ -174,51 +183,55 @@ class SharedAutonomyArbitrator(Node):
     # ------------------------------------------------------------------
     # Parameter loading
     # ------------------------------------------------------------------
-    def _load_yaml_parameters(self):
-        """Load configuration from prodmp_params.yaml (prodmp_arbitrator section)."""
-        default_params = {}
-        try:
-            package_share_dir = get_package_share_directory('prodmp_processing')
-            yaml_path = os.path.join(package_share_dir, 'config', 'prodmp_params.yaml')
-            if os.path.exists(yaml_path):
-                with open(yaml_path, 'r') as f:
-                    yaml_content = yaml.safe_load(f)
-                if 'prodmp_arbitrator' in yaml_content:
-                    default_params = yaml_content['prodmp_arbitrator']['ros__parameters']
-                elif 'prodmp_reference_generator' in yaml_content:
-                    # Fallback to reference generator params for shared params
-                    default_params = yaml_content['prodmp_reference_generator']['ros__parameters']
-        except Exception as exc:  # pragma: no cover
-            self.get_logger().warn(
-                f"Could not read YAML defaults: {exc}. Using hardcoded defaults.")
+    def _declare_and_read_parameters(self):
+        """Declare and read all ROS 2 parameters for this node.
 
-        # Shared ProDMP parameters (same as reference generator)
-        self.declare_parameter('data_dir', default_params.get('data_dir', '/tmp/prodmp_data'))
-        self.declare_parameter('output_filename', default_params.get('output_filename', 'prodmp_extracted_data'))
-        self.declare_parameter('alpha_z', float(default_params.get('alpha_z', 30.0)))
-        self.declare_parameter('alpha_s', float(default_params.get('alpha_s', 4.0)))
-        self.declare_parameter('num_basis', int(default_params.get('num_basis', 700)))
-        self.declare_parameter('basis_width', float(default_params.get('basis_width', 1.0)))
-        self.declare_parameter('dt', float(default_params.get('dt', 0.1)))
-        self.declare_parameter('arm', default_params.get('arm', 'right'))
+        Defaults here are only a last-resort fallback for running the node
+        without a --params-file; in normal use, launch/arbitrator.launch.py
+        loads config/arbitrator_params.yaml via the standard ROS 2
+        parameters=[...] mechanism, so no manual YAML parsing is needed here
+        (unlike prodmp_processing's nodes, which merge YAML anchors shared
+        across multiple node sections in a single file).
+        """
+        # ProDMP model parameters (must match the model that was actually
+        # trained/extracted by prodmp_processing for this arm).
+        self.declare_parameter('data_dir', '/tmp/prodmp_data')
+        self.declare_parameter('output_filename', 'prodmp_extracted_data')
+        self.declare_parameter('alpha_z', 30.0)
+        self.declare_parameter('alpha_s', 4.0)
+        self.declare_parameter('num_basis', 700)
+        self.declare_parameter('basis_width', 1.0)
+        self.declare_parameter('dt', 0.1)
+        self.declare_parameter('arm', 'right')
+
+        # Topics
+        self.declare_parameter('ee_state_topic', '/qp_debug/ee_real')
+        self.declare_parameter('human_twist_topic', 'haption/twist_cmd')
+        self.declare_parameter('active_arm_topic', 'virtuose/active_arm')
+        self.declare_parameter('prodmp_target_topic', '')  # '' -> derived from arm below
+        self.declare_parameter('blended_target_topic', '')  # '' -> derived from arm below
 
         # Arbitrator-specific parameters
-        self.declare_parameter('rate_hz', float(default_params.get('rate_hz', 200.0)))
-        self.declare_parameter('human_input_timeout_s', float(default_params.get('human_input_timeout_s', 0.2)))
-        self.declare_parameter('q_lin', float(default_params.get('q_lin', 15.0)))
-        self.declare_parameter('q_ang', float(default_params.get('q_ang', 15.0)))
-        self.declare_parameter('T_f', int(default_params.get('T_f', 20)))
-        self.declare_parameter('C_R_lin_min', float(default_params.get('C_R_lin_min', -5.0)))
-        self.declare_parameter('C_R_lin_max', float(default_params.get('C_R_lin_max', 5.0)))
-        self.declare_parameter('C_R_ang_min', float(default_params.get('C_R_ang_min', -5.0)))
-        self.declare_parameter('C_R_ang_max', float(default_params.get('C_R_ang_max', 5.0)))
+        self.declare_parameter('rate_hz', 200.0)
+        self.declare_parameter('human_input_timeout_s', 0.2)
+        self.declare_parameter('q_lin', 15.0)
+        self.declare_parameter('q_ang', 15.0)
+        self.declare_parameter('T_f', 20)
+        self.declare_parameter('C_R_lin_min', -5.0)
+        self.declare_parameter('C_R_lin_max', 5.0)
+        self.declare_parameter('C_R_ang_min', -5.0)
+        self.declare_parameter('C_R_ang_max', 5.0)
         # Relative weight of the orientation term in the combined nearest-point
         # search. Position distance is in meters^2, orientation (rotation
         # vector) distance is in radians^2; this scales the latter before
         # summing, since the two are not naturally on the same scale.
-        self.declare_parameter('orientation_weight', float(default_params.get('orientation_weight', 1.0)))
+        self.declare_parameter('orientation_weight', 1.0)
 
         gp = self.get_parameter
+        # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by
+        # bash (tilde expansion only applies at the start of a shell word),
+        # so a literal "~" would otherwise reach os.path.join()/os.path.exists()
+        # unexpanded and fail to find the trained model.
         self.data_dir = os.path.expanduser(gp('data_dir').get_parameter_value().string_value)
         self.output_filename = gp('output_filename').get_parameter_value().string_value
         self.alpha_z = gp('alpha_z').get_parameter_value().double_value
@@ -227,6 +240,15 @@ class SharedAutonomyArbitrator(Node):
         self.basis_width = gp('basis_width').get_parameter_value().double_value
         self.dt = gp('dt').get_parameter_value().double_value
         self.arm = gp('arm').get_parameter_value().string_value
+
+        self.ee_state_topic = gp('ee_state_topic').get_parameter_value().string_value
+        self.human_twist_topic = gp('human_twist_topic').get_parameter_value().string_value
+        self.active_arm_topic = gp('active_arm_topic').get_parameter_value().string_value
+        prodmp_target_topic = gp('prodmp_target_topic').get_parameter_value().string_value
+        self.prodmp_target_topic = prodmp_target_topic or f'/qp/target_state/{self.arm}'
+        blended_target_topic = gp('blended_target_topic').get_parameter_value().string_value
+        self.blended_target_topic = blended_target_topic or f'/qp/blended_target/{self.arm}'
+
         self.rate_hz = gp('rate_hz').get_parameter_value().double_value
         self.human_input_timeout_s = gp('human_input_timeout_s').get_parameter_value().double_value
         self.q_lin = gp('q_lin').get_parameter_value().double_value
@@ -467,10 +489,9 @@ class SharedAutonomyArbitrator(Node):
         v_human_linear = self.human_twist if human_active else np.zeros(3)
         v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
 
-        # prodmp_reference_generator.py now publishes a genuine spatial
-        # angular velocity here (converted from its internal rotation-vector
-        # rate via the SO(3) right Jacobian), so this is a real ProDMP
-        # angular command, not a placeholder.
+        # prodmp_reference_generator.py publishes a genuine spatial angular
+        # velocity here (converted from its internal rotation-vector rate via
+        # the SO(3) right Jacobian), so this is a real ProDMP angular command.
         v_prodmp_angular = np.array([
             self.prodmp_target.twist.angular.x,
             self.prodmp_target.twist.angular.y,
