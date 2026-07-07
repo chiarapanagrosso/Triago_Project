@@ -4,6 +4,7 @@
 // --- 1. Standard C++ Libraries ---
 #include <vector>
 #include <string>
+#include <set>
 #include <map>
 #include <memory>       // std::shared_ptr, std::unique_ptr
 #include <random>       // std::mt19937, distributions
@@ -31,6 +32,7 @@
 #include <std_msgs/msg/float64.hpp>   
 #include <std_msgs/msg/float64_multi_array.hpp> 
 #include "triago_cbf_msgs/msg/cbf_params.hpp" // Custom message for QP constraints
+#include "triago_cbf_msgs/msg/grasp_state_update.hpp" // Grasp-phase collision management
 
 // --- 6. FCL (Collision Library) ---
 #include <hpp/fcl/collision.h>
@@ -102,6 +104,42 @@ private:
     void obstacleCallback(const visualization_msgs::msg::MarkerArray::SharedPtr msg);
     void octomapCallback(const octomap_msgs::msg::Octomap::SharedPtr msg);
 
+    // --- Grasp-State Collision Management ---
+    // Callback for grasp-phase transitions from the grasp module.
+    void graspStateCallback(const triago_cbf_msgs::msg::GraspStateUpdate::SharedPtr msg);
+
+    // Adds a world object as a collision obstacle in the geometry model.
+    // Returns the geometry index assigned. Thread-safe (acquires geom_mutex_).
+    size_t addWorldObject(const std::string& object_id,
+                          uint8_t shape_type,
+                          const double dimensions[3],
+                          const Eigen::Vector3d& position,
+                          const Eigen::Quaterniond& orientation);
+
+    // Updates the pose of an existing world object obstacle.
+    void updateWorldObjectPose(const std::string& object_id,
+                               const Eigen::Vector3d& position,
+                               const Eigen::Quaterniond& orientation);
+
+    // Relaxes collision pairs between a specific gripper geometry and a world
+    // object during the approach phase (so QP can bring gripper to object).
+    void relaxGripperObjectPairs(const std::string& arm, const std::string& object_id);
+
+    // After attachment: sets up collision pairs so the grasped object avoids
+    // collisions with the OTHER arm and remaining world obstacles, but does NOT
+    // self-collide with the grasping arm.
+    void configureAttachedObjectPairs(const std::string& arm, const std::string& object_id);
+
+    // Restores all collision pairs for a released object (it becomes a full
+    // world obstacle again for both arms).
+    void restoreObjectCollisionPairs(const std::string& object_id);
+
+    // Helper: Identifies which geometry indices belong to a given arm's gripper.
+    std::vector<size_t> getGripperGeomIndices(const std::string& arm) const;
+
+    // Helper: Identifies which geometry indices belong to a given arm (all links).
+    std::vector<size_t> getArmGeomIndices(const std::string& arm) const;
+
     // Helper: Extract sorted chain of links for a given arm prefix (e.g., "arm_right_")
     std::vector<std::vector<std::string>> extractChainFromURDF(const std::string& chain_prefix);
 
@@ -156,6 +194,9 @@ private:
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr obstacle_sub_;
     //rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr octomap_sub_;
+
+    // --- Grasp-State Subscriber ---
+    rclcpp::Subscription<triago_cbf_msgs::msg::GraspStateUpdate>::SharedPtr grasp_state_sub_;
     // --- ROS 2 Publisher ---
     rclcpp::Publisher<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_result_pub_;
 
@@ -230,6 +271,34 @@ private:
     double expected_h_ = 0.0;
     Eigen::VectorXd prev_q_;
     Eigen::VectorXd prev_gradient_;
+
+    // =========================================================================
+    // WORLD OBJECT & GRASP-STATE COLLISION MANAGEMENT
+    // =========================================================================
+    // Tracks registered world objects (graspable obstacles) by their object_id.
+    // Each entry stores the geometry index in geom_model_ and its metadata.
+    struct WorldObjectInfo {
+        size_t geom_index;              // Index in geom_model_.geometryObjects
+        std::string object_id;          // Unique identifier (e.g., "red_cylinder")
+        uint8_t shape_type;             // 0=cylinder, 1=box, 2=sphere
+        double dimensions[3];           // Shape half-dims
+    };
+    std::map<std::string, WorldObjectInfo> world_objects_;
+
+    // Current grasp state per arm: which object is being approached or held.
+    struct ArmGraspState {
+        uint8_t phase = 0;              // 0=IDLE, 1=APPROACHING, 2=ATTACHED, 3=RELEASED
+        std::string object_id;          // Target object (empty when IDLE)
+    };
+    std::map<std::string, ArmGraspState> arm_grasp_states_;
+
+    // Stores the set of collision pairs that were REMOVED during approach/attach
+    // so they can be restored upon release. Keyed by object_id.
+    std::map<std::string, std::vector<pinocchio::CollisionPair>> removed_pairs_;
+
+    // The full set of collision pairs after initial defineCollisionPairs().
+    // Used as a baseline for restoring pairs after release.
+    std::vector<pinocchio::CollisionPair> baseline_collision_pairs_;
 };
 
 } 

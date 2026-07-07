@@ -39,3 +39,12 @@ clutch button is held and resumes when it is released.
 External feedback can be used with `haption_joystick`: the joystick spring and
 the selected feedback strategy publish separate inputs, which the force router
 combines and limits before commanding the bridge.
+
+## Build order
+
+This package depends on the shared `triago_qp_msgs` interfaces (notably
+`WorkspaceBoundaryEvent`, used by the boundary-hit pulse overlay). Always rebuild
+`triago_qp_msgs` before `haption_force_manager` so the generated headers are
+available; a plain `colcon build` honours this automatically because the
+`triago_qp_msgs` dependency is declared in `package.xml` and `CMakeLists.txt`,
+which places it earlier in the topological build order.

@@ -1,0 +1,74 @@
+qp_controller_node:
+  ros__parameters:
+    camera_mount_parent_frame: arm_head_tool_link
+    camera_mount_translation:
+    - 0.0
+    - 0.0
+    - 0.0
+    camera_mount_quaternion_xyzw:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+    camera_link_name: camera_head_camera_rgbd_link
+    camera_name_prefix: camera_head_camera_rgbd
+    camera_optical_frame_name: camera_optical_frame
+    optical_translation:
+    - 0.0
+    - 0.0
+    - 0.0
+    optical_rpy:
+    - -1.57
+    - 0.0
+    - -1.57
+    left_gripper_base_link_name: gripper_left_base_link
+    left_ee_frame_name: gripper_left_grasping_link
+    right_gripper_base_link_name: gripper_right_base_link
+    right_ee_frame_name: gripper_right_grasping_link
+    grasp_translation:
+    - 0.0
+    - 0.0
+    - 0.157
+    grasp_rpy:
+    - 0.0
+    - -1.57
+    - 0.0
+    head_names:
+    - arm_head_1_joint
+    - arm_head_2_joint
+    - arm_head_3_joint
+    - arm_head_4_joint
+    - arm_head_5_joint
+    - arm_head_6_joint
+    - arm_head_7_joint
+    left_names:
+    - arm_left_1_joint
+    - arm_left_2_joint
+    - arm_left_3_joint
+    - arm_left_4_joint
+    - arm_left_5_joint
+    - arm_left_6_joint
+    - arm_left_7_joint
+    right_names:
+    - arm_right_1_joint
+    - arm_right_2_joint
+    - arm_right_3_joint
+    - arm_right_4_joint
+    - arm_right_5_joint
+    - arm_right_6_joint
+    - arm_right_7_joint
+    clf_gamma_type: atan
+    eps_err: 0.15
+    clf_k_gamma_pos: 10.0
+    clf_k_gamma_rot: 8.0
+    clf_k_gamma1_pos: 0.00075
+    clf_k_gamma2_pos: 1300.0
+    clf_k_gamma1_rot: 0.008
+    clf_k_gamma2_rot: 1450.0
+    cbf_safety_gate: true
+    cbf_violation_tol: 0.001
+    weight_vel: 5.0
+    weight_posture: 1.0
+    weight_damping: 1.0
+    weight_slack_pos: 2000.0
+    weight_slack_rot: 5000.0

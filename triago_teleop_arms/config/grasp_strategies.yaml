@@ -1,0 +1,31 @@
+# Grasp strategies per shape type. Applied to all dynamic objects of that shape
+# discovered in the SDF world file. This replaces per-object grasp configs.
+#
+# Each shape can have MULTIPLE grasp strategies (list). The manifold solver
+# computes all of them and picks the one with the lowest EE pose error.
+grasp_strategies:
+  cylinder:
+    - generator: cylinder_lateral
+      cylinder_axis_object: [0.0, 0.0, 1.0]
+      ee_z_direction_object: [0.0, 0.0, -1.0]
+      approach_axis_grasp: [1.0, 0.0, 0.0]
+      # Grasp target at the object CENTER (0.0) so the gripper closes
+      # symmetrically around the object.
+      grasp_offset_radius_scale: 0.0
+    - generator: top_down_only
+      # Top-down grasp: approach from above, EE X pointing down.
+      # 4 equivalent orientations for the ZY plane (any wrist rotation works).
+  box:
+    - generator: discrete_box
+      # 4 lateral faces + 4 top-down orientations = 8 poses.
+      # EE local X = approach direction (toward object center).
+      # The solver automatically evaluates all 8 and picks the closest
+      # to the current EE configuration.
+
+# Default visualization colors per shape type (RGBA).
+# If a Gazebo material name is found in the SDF, it overrides these.
+visualization_defaults:
+  cylinder:
+    color: [0.7, 0.0, 0.0, 0.65]
+  box:
+    color: [0.0, 0.7, 0.0, 0.65]

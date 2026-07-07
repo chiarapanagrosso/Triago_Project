@@ -184,6 +184,19 @@ class RealGripperController:
             self.manager.get_logger().info(f'[{source}] {arm} gripper closing.')
         return True
 
+    def is_gripper_closed(self, arm: str) -> bool:
+        """Return the ACTUAL physical gripper state (contact latched or at the
+        mechanical closed limit), not merely 'a close command was sent'.
+
+        Input strategies must consult this instead of a locally-cached toggle,
+        so a close request that never made contact (e.g. aborted before
+        reaching CLOSING, or interrupted) doesn't leave the toggle desynced
+        from the real finger state.
+        """
+        if arm not in ('left', 'right'):
+            return False
+        return self.state[arm] in (self.GRASPED, self.CLOSED)
+
     def _open(self, arm: str) -> None:
         self.state[arm] = self.OPEN
         self.contact_since[arm] = None

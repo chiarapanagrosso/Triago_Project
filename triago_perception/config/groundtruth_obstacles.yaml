@@ -1,0 +1,20 @@
+# ROS 2 parameters for gazebo_groundtruth_obstacles.py.
+# Object discovery is now handled by SDF parsing (world_sdf_path parameter
+# passed from the launch file). This file only contains non-world-specific settings.
+#
+# The CBF registers each obstacle using marker.ns as the obstacle name.
+# The grasp module uses the same gazebo_model name as object_id.
+# -> Both systems use the same name -> direct match, no bridging.
+#
+# Set enabled:=false to turn off entirely once real perception covers these.
+/**:
+  ros__parameters:
+    enabled: true
+    robot_model: triago
+    model_states_topic: /model_states
+    reference_frame: base_footprint
+    bounding_boxes_topic: /perception/bounding_boxes
+    grasp_state_topic: /grasp_module/grasp_state
+    publish_rate_hz: 5.0
+    model_to_base_translation: [0.0, 0.0, 0.0]
+    model_to_base_rpy: [0.0, 0.0, 0.0]
