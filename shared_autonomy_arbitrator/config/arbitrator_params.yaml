@@ -1,38 +1,52 @@
 shared_autonomy_arbitrator:
   ros__parameters:
+    # --- ProDMP model parameters ---
+    # MUST match the alpha_z/alpha_s/num_basis/basis_width/dt used to train
+    # and roll out the model for this arm (see prodmp_processing's
+    # config/prodmp_params.yaml). data_dir/output_filename/arm together locate
+    # <data_dir>/<arm>/<output_filename>_<arm>.npz, the same per-arm layout
+    # written by prodmp_processing's extractor_node.py.
+    data_dir: "/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"
+    output_filename: "prodmp_extracted_data"
+    arm: "right"
+    alpha_z: 30.0
+    alpha_s: 4.0
+    num_basis: 700
+    basis_width: 1.0
+    dt: 0.1
+
     # --- Topics ---
-    arbitrator.human_twist_topic: "haption/twist_cmd"
-    arbitrator.prodmp_target_topic: "prodmp/target_state/right"
-    arbitrator.prodmp_velocity_covariance_topic: "prodmp/velocity_covariance/right"
-    arbitrator.active_arm_topic: "virtuose/active_arm"
-    arbitrator.command_topic: "qp/target_state/right"
-    arbitrator.alpha_topic: "arbitrator/alpha"
+    ee_state_topic: "/qp_debug/ee_real"
+    human_twist_topic: "haption/twist_cmd"
+    active_arm_topic: "virtuose/active_arm"
+    # Empty string -> derived as /qp/target_state/<arm> and
+    # /qp/blended_target/<arm> respectively (see arbitrator_node.py).
+    prodmp_target_topic: ""
+    blended_target_topic: ""
 
     # --- Behaviour ---
-    # Arm controlled by this arbitrator instance. The Virtuose controls one arm at
-    # a time; run a second instance (remapped) for the other arm if needed.
-    arbitrator.arm: "right"
     # Mid-frequency arbitration rate, decoupled from the high-frequency QP loop.
-    arbitrator.rate_hz: 200.0
+    rate_hz: 200.0
     # Human input older than this is treated as "no human" -> pure ProDMP autonomy.
-    arbitrator.human_input_timeout_s: 0.2
-    # ProDMP holds orientation constant; by default the human keeps angular authority.
-    arbitrator.blend_angular: false
-    # Fallback covariance values used when no/partial covariance is received.
-    arbitrator.default_linear_covariance: 0.05
-    arbitrator.default_angular_covariance: 1.0
+    human_input_timeout_s: 0.2
 
-    # --- Agreement / confidence tuning ---
-    # Confidence scaling (kappa) on the squared Mahalanobis distance. Higher ->
-    # the system hands control back to the human sooner as it diverges.
-    arbitrator.scaling_factor: 1.0
-    # Ridge added to the covariance diagonal before inversion (numerical stability).
-    arbitrator.covariance_regularization: 1.0e-6
-    # Authority saturation. alpha_max < 1.0 guarantees minimum human residual authority.
-    arbitrator.alpha_min: 0.0
-    arbitrator.alpha_max: 1.0
-
-    # --- Temporal smoothing (Evaluation Module: scalar Kalman filter) ---
-    arbitrator.enable_smoothing: true
-    arbitrator.kalman_process_variance: 0.05
-    arbitrator.kalman_measurement_variance: 0.25
+    # --- Agreement / confidence tuning (independently tunable per channel) ---
+    # q: Mahalanobis-distance scale in C_H = exp(-M_Da / q). Larger q -> the
+    # human keeps confidence over a wider range of deviation from the
+    # learned trajectory before authority shifts to the robot.
+    q_lin: 15.0
+    q_ang: 15.0
+    # T_f: running-average window length (in arbitration ticks) for M_Da.
+    T_f: 20
+    # C_R_*_min/max: empirical bounds used to scale C_R = -log(trace(Sigma))
+    # into [-10, 10] before the sigmoid. Tune these to the actual range of
+    # C_R observed along the learned trajectory (see /arbitrator/C_R_lin and
+    # /arbitrator/C_R_ang, or the live plotters in scripts/).
+    C_R_lin_min: -5.0
+    C_R_lin_max: 5.0
+    C_R_ang_min: -5.0
+    C_R_ang_max: 5.0
+    # Relative weight of the orientation term in the combined nearest-point
+    # search (position is meters^2, orientation rotation-vector is
+    # radians^2 - they are not naturally on the same scale).
+    orientation_weight: 1.0

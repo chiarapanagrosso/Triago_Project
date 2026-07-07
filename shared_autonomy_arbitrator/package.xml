@@ -4,29 +4,33 @@
   <name>shared_autonomy_arbitrator</name>
   <version>0.0.0</version>
   <description>
-    Adaptive confidence-based shared-control arbitration module. Blends the human
-    teleoperation twist from the Haption Virtuose 6D with the ProDMP mean velocity
-    prediction and publishes the result to the real-time QP controller.
+    Adaptive confidence-based shared-control arbitration module. Computes the
+    nearest point on the learned ProDMP trajectory distribution to the current
+    end-effector pose, derives independent robot/human confidence for linear
+    and angular motion, and blends the human teleoperation command with the
+    ProDMP autonomous reference before it reaches the QP controller.
   </description>
   <maintainer email="your_email@irisa.fr">Your Name</maintainer>
   <license>Apache-2.0</license>
 
-  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_python</buildtool_depend>
 
-  <depend>rclcpp</depend>
+  <depend>rclpy</depend>
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
   <depend>triago_qp_msgs</depend>
-  <depend>eigen</depend>
+  <depend>prodmp_processing</depend>
 
+  <exec_depend>python3-numpy</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
 
-  <test_depend>ament_lint_auto</test_depend>
-  <test_depend>ament_lint_common</test_depend>
-  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
 
   <export>
-    <build_type>ament_cmake</build_type>
+    <build_type>ament_python</build_type>
   </export>
 </package>
