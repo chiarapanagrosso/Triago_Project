@@ -25,6 +25,7 @@ setup(
     entry_points={
         'console_scripts': [
             'arbitrator_node = shared_autonomy_arbitrator.arbitrator_node:main',
+            'live_plotter_shared_autonomy = shared_autonomy_arbitrator.live_plotter_shared_autonomy:main',
         ],
     },
 )

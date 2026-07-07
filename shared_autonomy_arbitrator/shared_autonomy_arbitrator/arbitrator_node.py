@@ -228,6 +228,7 @@ class SharedAutonomyArbitrator(Node):
         self.pub_C_H_lin = self.create_publisher(Float64, '/arbitrator/C_H_lin', 10)
         self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
         self.pub_C_H_ang = self.create_publisher(Float64, '/arbitrator/C_H_ang', 10)
+        self.pub_j_star = self.create_publisher(Float64, '/arbitrator/j_star', 10)
 
         # Timer at the configured rate
         timer_period = 1.0 / self.rate_hz
@@ -680,6 +681,7 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float(self.pub_C_H_lin, C_H_lin)
         self._publish_float(self.pub_C_R_ang, C_R_ang)
         self._publish_float(self.pub_C_H_ang, C_H_ang)
+        self._publish_float(self.pub_j_star, float(j_star))
 
     @staticmethod
     def _publish_float(publisher, value: float):
