@@ -17,7 +17,12 @@ either:
 
 The generator anchors to the current end-effector pose (``/qp_debug/ee_real``),
 integrates the learned ProDMP and publishes:
-  * ``/qp/target_state/<arm>``            (QpTarget)          -> QP controller
+  * ``/prodmp/target_state/<arm>``        (QpTarget)          -> shared_autonomy_arbitrator
+        This is the RAW autonomous reference only -- it is NOT sent to the QP
+        controller directly. In the shared-autonomy architecture,
+        shared_autonomy_arbitrator subscribes to this topic (its
+        prodmp_target_topic parameter), blends it with the human's teleop
+        target, and publishes the final command on ``/qp/target_state/<arm>``.
   * ``/rviz/prodmp_reference_<arm>``      (MarkerArray)       -> RViz live view
         planned mean path, +/-2 sigma uncertainty tube, start/goal, the live
         moving target and the travelled path.

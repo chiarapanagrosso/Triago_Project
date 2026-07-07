@@ -70,10 +70,17 @@ prodmp_reference_generator:
     <<: *shared_params
     # Arm this generator drives (inherited as "right" from shared_prodmp_params
     # above); loads <data_dir>/<arm>/<output_filename>_<arm>.npz and publishes on
-    # /qp/target_state/<arm>. Do NOT override this back to "left" here: there is
-    # no recorded left-arm data, and prodmp_reference_generator.py raises
-    # FileNotFoundError if the corresponding .npz is missing (it does not fall
-    # back to synthetic data the way the offline extractor does).
+    # target_topic (see below) -- this is NEVER /qp/target_state/<arm> directly;
+    # that topic is reserved for whichever node feeds the QP controller (either
+    # target_manager in teleop.mode='pure', or shared_autonomy_arbitrator's
+    # blended output in teleop.mode='shared'). Do NOT override arm back to
+    # "left" here: there is no recorded left-arm data, and
+    # prodmp_reference_generator.py raises FileNotFoundError if the
+    # corresponding .npz is missing (it does not fall back to synthetic data
+    # the way the offline extractor does).
+    # Empty string -> derived as /prodmp/target_state/<arm>, which must match
+    # shared_autonomy_arbitrator's prodmp_target_topic parameter.
+    target_topic: ""
     # Reproduce the trained nominal goal by default. Set use_nominal_goal:false and
     # provide goal_position:[x,y,z] and/or goal_orientation:[qx,qy,qz,qw] (unit
     # quaternion) to generalise to a new target pose.

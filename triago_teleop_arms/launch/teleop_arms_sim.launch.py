@@ -6,9 +6,12 @@ import subprocess
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
+from launch.actions import (
+    DeclareLaunchArgument, LogInfo, OpaqueFunction, IncludeLaunchDescription,
+)
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PythonExpression, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -92,6 +95,7 @@ def _create_target_manager_node(context, *args, **kwargs):
 
     strategy = context.perform_substitution(LaunchConfiguration('strategy'))
     workspace = context.perform_substitution(LaunchConfiguration('workspace'))
+    mode = context.perform_substitution(LaunchConfiguration('mode'))
     close_mode = 'hold' if strategy in ('keyboard', 'joypad') else 'latched'
 
     return [Node(
@@ -102,6 +106,7 @@ def _create_target_manager_node(context, *args, **kwargs):
         parameters=[LaunchConfiguration('config'),
                     {'strategy': strategy, 'grippers.real.close_mode': close_mode,
                      'workspace.enabled': workspace == 'true',
+                     'teleop.mode': mode,
                      'grasp_module.world_sdf_path': runtime_world_sdf_path}],
     )]
 
@@ -173,6 +178,21 @@ def generate_launch_description():
         DeclareLaunchArgument('workspace', default_value='false',
                               description='If true, enable teleop workspace reference clamping '
                                           '(workspace.enabled) on target_manager.'),
+        # PURE vs SHARED teleoperation. 'pure' (default) is the unchanged
+        # legacy behaviour. 'shared' additionally starts the ProDMP reference
+        # generator and the shared_autonomy_arbitrator for arbitrator_arm.
+        DeclareLaunchArgument('mode', default_value='pure',
+                              description="Teleoperation mode: 'pure' (target_manager writes "
+                                          "directly to /qp/target_state/<arm>, unchanged legacy "
+                                          "behaviour) or 'shared' (target_manager writes to "
+                                          "/teleop/target_state/<arm>; the ProDMP reference "
+                                          "generator and shared_autonomy_arbitrator are started "
+                                          "automatically and publish the blended command on "
+                                          "/qp/target_state/<arm>)."),
+        DeclareLaunchArgument('arbitrator_arm', default_value='right',
+                              description="Arm driven by the ProDMP reference generator + "
+                                          "arbitrator in mode:=shared (only right has a trained "
+                                          "model by default)."),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
             parameters=[LaunchConfiguration('joy_config')],
@@ -180,6 +200,21 @@ def generate_launch_description():
         ),
         OpaqueFunction(function=_create_target_manager_node),
         OpaqueFunction(function=_maybe_start_haption_server),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource([
+                PathJoinSubstitution([
+                    get_package_share_directory('prodmp_processing'),
+                    'launch', 'prodmp_reference.launch.py'])]),
+            launch_arguments={'arm': LaunchConfiguration('arbitrator_arm')}.items(),
+            condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
+        ),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource([
+                PathJoinSubstitution([
+                    get_package_share_directory('shared_autonomy_arbitrator'),
+                    'launch', 'arbitrator.launch.py'])]),
+            condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
+        ),
         Node(
             package='haption_force_manager', executable='haption_force_router',
             name='haption_force_router', output='screen', emulate_tty=True,

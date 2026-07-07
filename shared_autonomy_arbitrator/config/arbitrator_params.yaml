@@ -16,12 +16,21 @@ shared_autonomy_arbitrator:
     dt: 0.1
 
     # --- Topics ---
+    # (see arbitrator_node.py module docstring "Topic wiring" for the full
+    # data-flow explanation)
     ee_state_topic: "/qp_debug/ee_real"
-    human_twist_topic: "haption/twist_cmd"
+    # Human's full desired target (pose + twist), written by target_manager
+    # in teleop.mode='shared'. Empty string -> derived as
+    # /teleop/target_state/<arm>, matching target_manager's
+    # topics.teleop_target_{left,right} default.
+    human_target_topic: ""
     active_arm_topic: "virtuose/active_arm"
-    # Empty string -> derived as /qp/target_state/<arm> and
-    # /qp/blended_target/<arm> respectively (see arbitrator_node.py).
+    # Raw ProDMP reference, written by prodmp_reference_generator.py. Empty
+    # string -> derived as /prodmp/target_state/<arm>, matching that node's
+    # target_topic default.
     prodmp_target_topic: ""
+    # Final blended command consumed by the QP controller. Empty string ->
+    # derived as /qp/target_state/<arm> (the QP ALWAYS listens there).
     blended_target_topic: ""
 
     # --- Behaviour ---
