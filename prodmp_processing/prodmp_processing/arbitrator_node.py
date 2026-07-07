@@ -35,14 +35,11 @@ angular channel degrades gracefully: alpha_ang is pinned to 1.0 (full ProDMP
 autonomy on orientation, i.e. orientation held constant, matching the
 previous behavior), and C_R_ang/C_H_ang are reported as 0.0.
 
-NOTE on angular velocity plumbing: the ProDMP reference generator currently
-publishes twist.angular.x/y/z = 0.0 on QpTarget (see
-prodmp_reference_generator.py::publish_target) because it does not yet expose
-its internal rotation-vector-rate integration on that message. This node
-reads whatever is in prodmp_target.twist.angular as v_prodmp_angular so the
-angular blending formula is structurally correct and ready to produce
-non-trivial output as soon as that plumbing is wired up - today it will
-effectively blend towards zero ProDMP angular velocity.
+Angular velocity source: prodmp_reference_generator.py publishes a genuine
+spatial angular velocity on QpTarget.twist.angular (converted from its
+internal rotation-vector-rate state via the SO(3) right Jacobian; see
+prodmp_extractor.rotvec_rate_to_angular_velocity). This node reads that field
+directly as v_prodmp_angular for the angular blend.
 """
 from __future__ import annotations
 
@@ -470,11 +467,10 @@ class SharedAutonomyArbitrator(Node):
         v_human_linear = self.human_twist if human_active else np.zeros(3)
         v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
 
-        # NOTE: prodmp_reference_generator.py currently always publishes
-        # twist.angular = 0 on QpTarget (its rotation-vector-rate integration
-        # is not yet exposed on that message). We still read it here as
-        # v_prodmp_angular so this formula is structurally correct and will
-        # produce real blending as soon as that plumbing is added upstream.
+        # prodmp_reference_generator.py now publishes a genuine spatial
+        # angular velocity here (converted from its internal rotation-vector
+        # rate via the SO(3) right Jacobian), so this is a real ProDMP
+        # angular command, not a placeholder.
         v_prodmp_angular = np.array([
             self.prodmp_target.twist.angular.x,
             self.prodmp_target.twist.angular.y,
