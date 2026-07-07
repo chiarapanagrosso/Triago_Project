@@ -221,7 +221,12 @@ def main():
         data_dir, args.arm, args.output_filename)
     n_points = mu_t.shape[0]
     indices = np.arange(n_points)
-    t_axis = indices * 0.1  # Convert index to time [s] using dt=0.1
+    # Phase variable s = exp(-alpha_s * t / tau), decays from 1 to ~0.
+    # This is the natural DMP coordinate: basis functions are defined over s.
+    alpha_s = 4.0
+    tau_avg_est = (n_points - 1) * 0.1  # approximate total time from dt=0.1
+    t_axis = indices * 0.1
+    s_axis = np.exp(-alpha_s * t_axis / tau_avg_est) if tau_avg_est > 0 else np.ones(n_points)
 
     # Compute per-dimension standard deviation from diagonal of sigma_t
     # sigma_t is (N, 3, 3); take sqrt of diagonal elements for each step.
@@ -229,7 +234,7 @@ def main():
         [sigma_t[i, d, d] for d in range(3)] for i in range(n_points)]))
     # std_t: (N, 3)
 
-    print(f"Trajectory loaded: {n_points} points, duration ~{t_axis[-1]:.1f}s.")
+    print(f"Trajectory loaded: {n_points} points, ~{t_axis[-1]:.1f}s, s: [{s_axis[0]:.3f}, {s_axis[-1]:.5f}].")
 
     # ------------------------------------------------------------------
     # ROS 2 setup
@@ -260,16 +265,17 @@ def main():
     for d in range(3):
         ax = ax_traj[d]
         ax.set_title(f'Trajectory - {dim_labels[d]}', fontsize=10)
-        ax.set_xlabel('Time (s)')
+        ax.set_xlabel('Phase s')
         ax.set_ylabel(f'{dim_labels[d]} (m)')
         ax.grid(True, linestyle='--', alpha=0.5)
+        ax.invert_xaxis()  # s decays from 1→0, so left=start, right=end
 
         # Mean trajectory
-        ax.plot(t_axis, mu_t[:, d], 'k-', linewidth=1.5, label='mean (mu_t)')
+        ax.plot(s_axis, mu_t[:, d], 'k-', linewidth=1.5, label='mean (mu_t)')
 
         # +/- 2 sigma envelope
         ax.fill_between(
-            t_axis,
+            s_axis,
             mu_t[:, d] - 2.0 * std_t[:, d],
             mu_t[:, d] + 2.0 * std_t[:, d],
             alpha=0.25, color='steelblue', label='+/- 2 sigma')
@@ -315,12 +321,12 @@ def main():
     def update(frame):
         j_star = int(np.clip(ros_node.latest_j_star, 0, n_points - 1))
         ee_pos = ros_node.latest_ee_pos.copy()
-        t_jstar = j_star * 0.1  # Convert index to time [s]
+        s_jstar = s_axis[j_star]  # Phase value at j*
 
         # Row 1: Update j* vertical line and EE marker
         for d in range(3):
-            traj_vlines[d].set_xdata([t_jstar, t_jstar])
-            traj_ee_markers[d].set_data([t_jstar], [ee_pos[d]])
+            traj_vlines[d].set_xdata([s_jstar, s_jstar])
+            traj_ee_markers[d].set_data([s_jstar], [ee_pos[d]])
 
         # Row 2: Update confidence time-series (linear)
         t_lin = list(ros_node.time_lin)
