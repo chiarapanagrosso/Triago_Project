@@ -106,6 +106,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 
+from geometry_msgs.msg import Vector3
 from std_msgs.msg import Float64, String
 from triago_qp_msgs.msg import QpState, QpTarget
 
@@ -249,6 +250,13 @@ class SharedAutonomyArbitrator(Node):
         self.pub_guidance = self.create_publisher(QpTarget, self.guidance_target_topic, 10)
         self.pub_gain_lin = self.create_publisher(Float64, '/arbitrator/guidance_gain_lin', 10)
         self.pub_gain_ang = self.create_publisher(Float64, '/arbitrator/guidance_gain_ang', 10)
+        # Per-axis position stiffness SCALE in [0,1] from the covariance at the
+        # current phase point (x,y,z components). The haptic layer multiplies
+        # its configured max stiffness by this per axis, so the guidance tube
+        # is tight where the demonstrations agreed and compliant where they
+        # varied. This is the covariance-dependent stiffness the operator wants.
+        self.pub_stiffness_scale_lin = self.create_publisher(
+            Vector3, '/arbitrator/guidance_stiffness_scale_lin', 10)
 
         # Timer at the configured rate
         timer_period = 1.0 / self.rate_hz
@@ -353,6 +361,12 @@ class SharedAutonomyArbitrator(Node):
         # haption_force_manager trajectory_guidance strategy. '' -> derived
         # below as /arbitrator/guidance_target/<arm>.
         self.declare_parameter('guidance_target_topic', '')
+        # Reference position std-dev [m] for the covariance->stiffness map
+        # k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis(s)). At Var = sigma_ref^2
+        # the per-axis stiffness scale is 0.5; Var << sigma_ref^2 -> ~1 (stiff),
+        # Var >> sigma_ref^2 -> ~0 (compliant). Set this near the trajectory's
+        # typical positional spread so the tube tightens where demos agreed.
+        self.declare_parameter('stiffness_sigma_ref_m', 0.02)
 
         gp = self.get_parameter
         # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by
@@ -399,6 +413,7 @@ class SharedAutonomyArbitrator(Node):
             self.guidance_mode = 'haptic_only'
         guidance_target_topic = gp('guidance_target_topic').get_parameter_value().string_value
         self.guidance_target_topic = guidance_target_topic or f'/arbitrator/guidance_target/{self.arm}'
+        self.stiffness_sigma_ref = gp('stiffness_sigma_ref_m').get_parameter_value().double_value
 
     def _load_model(self, file_path: str):
         """Load the ProDMP .npz model file (position, plus orientation if present)."""
@@ -842,6 +857,19 @@ class SharedAutonomyArbitrator(Node):
         self.pub_guidance.publish(guidance_msg)
         self._publish_float(self.pub_gain_lin, gain_lin)
         self._publish_float(self.pub_gain_ang, gain_ang)
+
+        # Per-axis position stiffness scale from the covariance diagonal at j*.
+        #   k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis)  in (0, 1]
+        # Low variance -> ~1 (stiff, guide firmly); high variance -> ~0 (soft,
+        # let the operator roam). Smooth and bounded, no min/max tuning needed.
+        sref2 = self.stiffness_sigma_ref ** 2
+        var_diag = np.clip(np.diag(self.sigma_t[j_star]), 0.0, None)
+        k_scale = sref2 / (sref2 + var_diag)  # (3,), each in (0,1]
+        stiffness_msg = Vector3()
+        stiffness_msg.x = float(k_scale[0])
+        stiffness_msg.y = float(k_scale[1])
+        stiffness_msg.z = float(k_scale[2])
+        self.pub_stiffness_scale_lin.publish(stiffness_msg)
 
         # --------------------------------------------------------------
         # QP command output.

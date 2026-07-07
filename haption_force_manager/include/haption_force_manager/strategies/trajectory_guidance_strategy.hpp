@@ -6,25 +6,31 @@
 #include "triago_qp_msgs/msg/qp_target.hpp"
 #include <Eigen/Geometry>
 #include <atomic>
+#include <algorithm>
 #include <geometry_msgs/msg/pose.hpp>
+#include <geometry_msgs/msg/vector3.hpp>
 #include <std_msgs/msg/float64.hpp>
 
 namespace haption_force_manager {
 
-// TrajectoryGuidanceStrategy renders a virtual spring-damper that pulls the
-// Haption handle toward the phase-locked point mu(s) on the learned ProDMP
-// trajectory, published by the shared_autonomy_arbitrator as a QpTarget on
-// /arbitrator/guidance_target/<arm> (pose = mu(s), twist = mu_dot(s)).
+// TrajectoryGuidanceStrategy renders a COVARIANCE-SCALED IMPEDANCE that carries
+// the Haption handle along the learned ProDMP trajectory. The arbitrator
+// publishes, at the current progress phase s:
+//   * the guidance target mu(s) (pose) and mu_dot(s) (twist) on
+//     /arbitrator/guidance_target/<arm>, and
+//   * a PER-AXIS stiffness scale in [0,1] on
+//     /arbitrator/guidance_stiffness_scale_lin, derived from the trajectory
+//     covariance (k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis)): ~1 where
+//     the demonstrations agreed (stiff, guide firmly), ~0 where they varied
+//     (compliant, let the operator roam).
 //
-// The stiffness is MODULATED by the arbitrator's robot-confidence gain
-// (LINEAR map of C_R to [0, 1], published on /arbitrator/guidance_gain_lin
-// and /arbitrator/guidance_gain_ang): firm pull in low-variance (confident)
-// regions, soft/free where the demonstrations disagreed.
-//
-// The spring/damper sign convention mirrors PoseErrorStrategy exactly
-// (force ~ actual - target), so guidance feels consistent with the existing,
-// tested pose-error spring; only the magnitude is scaled by the gain and the
-// optional damping toward mu_dot(s) is added.
+// The commanded force is an ATTRACTIVE spring-damper (pulls TOWARD mu(s)):
+//   F = Ks .* sat(mu(s) - x)  +  Ks .* D * (mu_dot(s) - x_dot)
+// where Ks = k_axis * linear_stiffness (per axis), x/x_dot are the operator's
+// commanded handle pose/velocity (teleop target), sat() saturates the position
+// error norm so a large offset cannot produce a violent yank, and the velocity
+// term makes the device MIMIC the trajectory's motion rather than snap to a
+// static point. Torque (orientation) is disabled by default (see enable_torque).
 class TrajectoryGuidanceStrategy final : public HapticStrategyBase {
 public:
     explicit TrajectoryGuidanceStrategy(const rclcpp::NodeOptions & options)
@@ -33,10 +39,22 @@ public:
             "feedback.trajectory_guidance.linear_stiffness_n_per_m", 30.0);
         angular_stiffness_ = declare_parameter<double>(
             "feedback.trajectory_guidance.angular_stiffness_nm_per_rad", 1.0);
+        // Damping toward mu_dot(s) — the "mimic" term that carries the handle
+        // along the trajectory. Enabled by default (small value) for a smooth,
+        // non-jerky feel.
         linear_damping_ = declare_parameter<double>(
-            "feedback.trajectory_guidance.linear_damping_ns_per_m", 0.0);
+            "feedback.trajectory_guidance.linear_damping_ns_per_m", 3.0);
         angular_damping_ = declare_parameter<double>(
             "feedback.trajectory_guidance.angular_damping_nms_per_rad", 0.0);
+        // Saturate the position-error NORM [m] before applying stiffness, so a
+        // large handle-to-path offset (e.g. frame mismatch) cannot produce a
+        // violent yank. Force magnitude is bounded by K * max_position_error.
+        max_position_error_ = declare_parameter<double>(
+            "feedback.trajectory_guidance.max_position_error_m", 0.05);
+        // Force direction sign. +1 => attractive (pull TOWARD mu(s)); set -1
+        // only if the hardware/frame convention inverts it (device pushes away).
+        force_sign_ = declare_parameter<double>(
+            "feedback.trajectory_guidance.force_sign", 1.0);
 
         // Which pose to spring FROM (the "actual" side of the spring):
         //   'teleop_target' (default): the operator's commanded pose from
@@ -87,6 +105,18 @@ public:
             declare_parameter<std::string>(
                 "feedback.topics.guidance_gain_ang", "/arbitrator/guidance_gain_ang"),
             10, [this](const std_msgs::msg::Float64::SharedPtr m) { gain_ang_.store(clamp01(m->data)); });
+        // Per-axis position stiffness scale in [0,1] from the trajectory
+        // covariance at the current phase (this is the covariance-dependent
+        // stiffness). Defaults to 1 on each axis until the first message.
+        stiffness_scale_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
+            declare_parameter<std::string>(
+                "feedback.topics.guidance_stiffness_scale_lin",
+                "/arbitrator/guidance_stiffness_scale_lin"),
+            10, [this](const geometry_msgs::msg::Vector3::SharedPtr m) {
+                kscale_x_.store(clamp01(m->x));
+                kscale_y_.store(clamp01(m->y));
+                kscale_z_.store(clamp01(m->z));
+            });
     }
 
 protected:
@@ -119,14 +149,30 @@ protected:
             actual = is_left ? left_actual_ : right_actual_;
         }
 
-        const double g_lin = gain_lin_.load();
         const double g_ang = gain_ang_.load();
 
-        // Position spring (+ optional damping toward mu_dot(s)), scaled by the
-        // linear confidence gain. Sign convention mirrors PoseErrorStrategy.
-        Eigen::Vector3d force = g_lin * linear_stiffness_ * (actual.position - target.position);
-        if (linear_damping_ > 0.0) {
-            force += g_lin * linear_damping_ * (actual.linear_velocity - target.linear_velocity);
+        // Per-axis covariance stiffness scale (the covariance-dependent
+        // stiffness the operator asked for): ~1 where demos agreed, ~0 where
+        // they varied.
+        const Eigen::Vector3d k_scale(kscale_x_.load(), kscale_y_.load(), kscale_z_.load());
+
+        // ATTRACTIVE spring toward mu(s): (target - actual). The position error
+        // norm is SATURATED so a large handle-to-path offset can't yank hard.
+        Eigen::Vector3d pos_error = target.position - actual.position;
+        const double err_norm = pos_error.norm();
+        if (max_position_error_ > 0.0 && err_norm > max_position_error_) {
+            pos_error *= (max_position_error_ / err_norm);
+        }
+        // Velocity "mimic" term: damp the handle toward the trajectory velocity
+        // mu_dot(s), so the device carries the handle ALONG the path.
+        const Eigen::Vector3d vel_error = target.linear_velocity - actual.linear_velocity;
+
+        // Assemble per-axis: F_axis = force_sign * k_scale_axis *
+        //   (linear_stiffness * pos_error_axis + linear_damping * vel_error_axis)
+        Eigen::Vector3d force;
+        for (int axis = 0; axis < 3; ++axis) {
+            force[axis] = force_sign_ * k_scale[axis] *
+                (linear_stiffness_ * pos_error[axis] + linear_damping_ * vel_error[axis]);
         }
 
         // Orientation spring (+ optional damping), scaled by the angular gain.
@@ -141,9 +187,11 @@ protected:
                 actual_quaternion.coeffs() *= -1.0;
             }
             const Eigen::AngleAxisd rotation_error(actual_quaternion * target_quaternion.conjugate());
-            torque = g_ang * angular_stiffness_ * rotation_error.axis() * rotation_error.angle();
+            torque = -force_sign_ * g_ang * angular_stiffness_ *
+                rotation_error.axis() * rotation_error.angle();
             if (angular_damping_ > 0.0) {
-                torque += g_ang * angular_damping_ * (actual.angular_velocity - target.angular_velocity);
+                torque += force_sign_ * g_ang * angular_damping_ *
+                    (target.angular_velocity - actual.angular_velocity);
             }
         }
         return wrench(force, torque);
@@ -216,13 +264,18 @@ private:
 
     double linear_stiffness_{30.0};
     double angular_stiffness_{1.0};
-    double linear_damping_{0.0};
+    double linear_damping_{3.0};
     double angular_damping_{0.0};
+    double max_position_error_{0.05};
+    double force_sign_{1.0};
     std::string error_source_{"teleop_target"};
     bool use_teleop_source_{true};
     bool enable_torque_{false};
     std::atomic<double> gain_lin_{0.0};
     std::atomic<double> gain_ang_{0.0};
+    std::atomic<double> kscale_x_{1.0};
+    std::atomic<double> kscale_y_{1.0};
+    std::atomic<double> kscale_z_{1.0};
     Pose left_target_, right_target_, left_actual_, right_actual_;
     Pose left_teleop_, right_teleop_;
     bool left_target_received_{false};
@@ -234,6 +287,7 @@ private:
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr left_teleop_sub_, right_teleop_sub_;
     rclcpp::Subscription<triago_qp_msgs::msg::QpState>::SharedPtr state_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr gain_lin_sub_, gain_ang_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr stiffness_scale_sub_;
 };
 
 }  // namespace haption_force_manager

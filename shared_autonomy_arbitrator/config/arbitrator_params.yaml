@@ -96,3 +96,10 @@ shared_autonomy_arbitrator:
     # haption_force_manager trajectory_guidance strategy. Empty string ->
     # derived as /arbitrator/guidance_target/<arm>.
     guidance_target_topic: ""
+    # Reference position std-dev [m] for the covariance->stiffness map
+    # k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis(s)) published per-axis on
+    # /arbitrator/guidance_stiffness_scale_lin. At Var = sigma_ref^2 the scale
+    # is 0.5; Var << sigma_ref^2 -> stiff (~1), Var >> sigma_ref^2 -> compliant
+    # (~0). Set near the trajectory's typical positional spread so the guidance
+    # tube tightens where the demonstrations agreed.
+    stiffness_sigma_ref_m: 0.02
