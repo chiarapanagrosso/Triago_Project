@@ -1567,6 +1567,13 @@ class GraspModuleManager:
             f'ori_err={orientation_error:.3f}rad/{self.orientation_tolerance:.3f}rad')
 
     def _attach(self, arm: str, candidate: GraspCandidate) -> None:
+        if candidate.held_by is not None and candidate.held_by != arm:
+            # HANDOVER: the object is still attached to the giver. The IFRA
+            # link-attacher rejects attaching a link that is already attached
+            # ("second requested link is already attached to another link"), so
+            # we MUST detach from the giver first, then attach to the receiver.
+            self._handover_transfer(arm, candidate)
+            return
         if not self.attach_client.service_is_ready():
             self._fail(arm, 'Link-attacher attach service is not available.')
             return
@@ -1593,26 +1600,10 @@ class GraspModuleManager:
             return
         candidate = self.context[arm]
         self.attached[arm] = candidate
-        # Notify CBF: object is now ATTACHED to this arm (the receiver).
+        # Notify CBF: object is now ATTACHED to this arm.
         self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.ATTACHED)
-
-        if candidate.held_by is not None and candidate.held_by != arm:
-            # HANDOVER: the object is now attached to the receiver (this arm)
-            # AND still to the giver. Detach it from the giver, then have the
-            # giver retreat and restore its collision pairs. The receiver does
-            # NOT lift -- the object is already in mid-air -- it goes straight
-            # to HOLD.
-            giver = candidate.held_by
-            self.manager.get_logger().info(
-                f'{arm} attached {candidate.object_id}; detaching it from giver {giver}.')
-            self._handover_detach_giver(giver, arm, candidate)
-            self.state[arm] = self.HOLD
-            self.manager.release_motion(arm, 'grasp_module')
-            self.manager.get_logger().info(
-                f'{arm} is now holding {candidate.object_id} (received via handover).')
-            return
-
-        # Normal pick: lift the object off the surface.
+        # Normal pick: lift the object off the surface. (Handovers do not flow
+        # through this callback -- see _attach -> _handover_transfer.)
         current_position = getattr(self.manager, f'p_real_{arm}').copy()
         lift_position = current_position + self.table_normal * self.lift_distance
         self._send_pose_goal(arm, lift_position, candidate.grasp_orientation,
@@ -1650,45 +1641,126 @@ class GraspModuleManager:
                 return arm
         return None
 
-    def _handover_detach_giver(self, giver: str, receiver: str,
-                               candidate: GraspCandidate) -> None:
-        """Detach the handed-over object from the giver's end-effector.
+    def _handover_transfer(self, receiver: str, candidate: GraspCandidate) -> None:
+        """Transfer a held object from the giver to the receiver.
 
-        Called from the receiver's ``_attach_done`` once the object has been
-        attached to the receiver. Issues a DetachLink for the giver's EE; the
-        completion callback then starts the giver's retreat. The giver is left
-        in DETACH (skipped by ``tick``) until the service returns.
+        The IFRA link-attacher forbids a link from being attached to two links
+        at once, so the order is DETACH-from-giver first, then ATTACH-to-receiver.
+        During the (sub-millisecond) window between the two service calls the
+        object is held only by the two grippers' closed fingers, which are
+        clamped around it, so it does not fall.
+
+        Both arms are parked in an in-flight state (receiver=ATTACH, giver=DETACH)
+        that ``tick`` skips until the service chain completes.
         """
+        giver = candidate.held_by
         if not self.detach_client.service_is_ready():
-            self.manager.get_logger().error(
-                'Handover: detach service unavailable; giver still holds the object '
-                '(it is now attached to BOTH arms). Aborting giver retreat.')
+            self._fail(receiver, 'Handover: detach service is not available.')
             return
-        request = DetachLink.Request()
-        # link1 is the giver's EE; link2/model2 are the object's (from candidate).
-        self._fill_link_request(request, giver, candidate)
+        self.state[receiver] = self.ATTACH
         self.state[giver] = self.DETACH
+        request = DetachLink.Request()
+        # Detach the object (model2/link2) from the GIVER's EE (link1).
+        self._fill_link_request(request, giver, candidate)
+        self.manager.get_logger().info(
+            f'Handover: detaching {candidate.object_id} from giver {giver} before '
+            f'attaching to receiver {receiver}.')
         self.detach_client.call_async(request).add_done_callback(
-            lambda future, g=giver, c=candidate: self._handover_detach_done(g, c, future))
+            lambda future, g=giver, r=receiver, c=candidate:
+                self._handover_giver_detached(g, r, c, future))
 
-    def _handover_detach_done(self, giver: str, candidate: GraspCandidate, future) -> None:
-        """Giver detach completed: mark the giver empty and start its retreat."""
+    def _handover_giver_detached(self, giver: str, receiver: str,
+                                 candidate: GraspCandidate, future) -> None:
+        """Giver detach done -> now attach the object to the receiver."""
+        try:
+            response = future.result()
+        except Exception as error:
+            self._fail(receiver, f'Handover giver-detach failed: {error}')
+            self.state[giver] = self.HOLD  # giver still physically holds the object
+            return
+        if not response.success:
+            self._fail(receiver, f'Handover giver-detach rejected: {response.message}')
+            self.state[giver] = self.HOLD
+            return
+        # Giver no longer holds the object.
+        self.attached[giver] = None
+
+        if not self.attach_client.service_is_ready():
+            # Object is already detached from the giver; we cannot attach it to
+            # the receiver. Re-attach to the giver to avoid dropping it, then
+            # abort the receiver.
+            self.manager.get_logger().error(
+                'Handover: attach service unavailable after giver detach; '
+                're-attaching to giver to avoid dropping the object.')
+            self._handover_reattach_giver(giver, receiver, candidate)
+            return
+        request = AttachLink.Request()
+        # Attach the object (model2/link2) to the RECEIVER's EE (link1).
+        self._fill_link_request(request, receiver, candidate)
+        self.attach_client.call_async(request).add_done_callback(
+            lambda future, r=receiver, g=giver, c=candidate:
+                self._handover_receiver_attached(r, g, c, future))
+
+    def _handover_receiver_attached(self, receiver: str, giver: str,
+                                    candidate: GraspCandidate, future) -> None:
+        """Receiver attach done -> receiver holds, giver retreats and restores CBF."""
         try:
             response = future.result()
         except Exception as error:
             self.manager.get_logger().error(
-                f'Handover detach from {giver} failed: {error}. Giver keeps holding.')
-            self.state[giver] = self.HOLD
+                f'Handover receiver-attach failed: {error}. Re-attaching to giver.')
+            self._handover_reattach_giver(giver, receiver, candidate)
             return
         if not response.success:
             self.manager.get_logger().error(
-                f'Handover detach from {giver} rejected: {response.message}. Giver keeps holding.')
-            self.state[giver] = self.HOLD
+                f'Handover receiver-attach rejected: {response.message}. Re-attaching to giver.')
+            self._handover_reattach_giver(giver, receiver, candidate)
             return
-        # The giver no longer holds the object (its fingers may still be
-        # closed; they are opened as the retreat begins).
-        self.attached[giver] = None
+        # Receiver now holds the object.
+        self.attached[receiver] = candidate
+        self._publish_grasp_state(receiver, candidate.object_id, GraspStateUpdate.ATTACHED)
+        self.state[receiver] = self.HOLD
+        self.manager.release_motion(receiver, 'grasp_module')
+        self.manager.get_logger().info(
+            f'{receiver} received {candidate.object_id} via handover; giver {giver} will retreat.')
+        # Giver (now empty) retreats along its approach axis and restores CBF.
         self._initiate_handover_departure(giver, candidate)
+
+    def _handover_reattach_giver(self, giver: str, receiver: str,
+                                 candidate: GraspCandidate) -> None:
+        """Recovery: the transfer failed after detaching the giver. Re-attach the
+        object to the giver so it is not lost, and abort the receiver.
+        """
+        if self.attach_client.service_is_ready():
+            request = AttachLink.Request()
+            self._fill_link_request(request, giver, candidate)
+
+            def _reattached(future, g=giver, c=candidate):
+                try:
+                    resp = future.result()
+                    ok = resp.success
+                except Exception:
+                    ok = False
+                if ok:
+                    self.attached[g] = c
+                    self._publish_grasp_state(g, c.object_id, GraspStateUpdate.ATTACHED)
+                    self.state[g] = self.HOLD
+                    self.manager.get_logger().warn(
+                        f'Handover aborted: {c.object_id} re-attached to giver {g}.')
+                else:
+                    self.state[g] = self.HOLD
+                    self.manager.get_logger().error(
+                        f'Handover recovery failed: could not re-attach {c.object_id} to {g}.')
+
+            self.attach_client.call_async(request).add_done_callback(_reattached)
+        else:
+            self.state[giver] = self.HOLD
+            self.manager.get_logger().error(
+                'Handover recovery: attach service unavailable; object may be dropped.')
+        # The receiver closed its fingers but ends up empty; open them and abort
+        # its transaction (retreat to its pregrasp).
+        self.manager._command_gripper_fingers(receiver, 'open')
+        self._initiate_retreat(receiver, 'handover transfer failed')
 
     def _initiate_handover_departure(self, giver: str, candidate: GraspCandidate) -> None:
         """Back the (now empty) giver arm out along its approach axis.
