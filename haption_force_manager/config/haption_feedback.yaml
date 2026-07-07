@@ -38,6 +38,10 @@
     feedback.trajectory_guidance.angular_stiffness_nm_per_rad: 1.0
     feedback.trajectory_guidance.linear_damping_ns_per_m: 0.0
     feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.0
+    # Torque (orientation) feedback is DISABLED for now: it caused instability.
+    # Zero torque is commanded regardless of the angular stiffness/gain until
+    # this is set true (re-enable once orientation guidance is stabilised).
+    feedback.trajectory_guidance.enable_torque: false
     # Spring anchor: 'teleop_target' (operator's commanded handle pose, so the
     # pull resists the operator's deviation and is felt even when the robot
     # tracks the path) or 'robot_ee' (robot's achieved pose from qp_debug).

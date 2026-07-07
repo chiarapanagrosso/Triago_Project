@@ -51,6 +51,13 @@ public:
             "feedback.trajectory_guidance.error_source", "teleop_target");
         use_teleop_source_ = (error_source_ != "robot_ee");
 
+        // Torque (orientation) feedback is DISABLED by default: it currently
+        // introduces instability. When false, zero torque is commanded
+        // regardless of the angular stiffness/gain. Re-enable once the
+        // orientation guidance is stabilised.
+        enable_torque_ = declare_parameter<bool>(
+            "feedback.trajectory_guidance.enable_torque", false);
+
         left_target_sub_ = create_subscription<triago_qp_msgs::msg::QpTarget>(
             declare_parameter<std::string>(
                 "feedback.topics.guidance_target_left", "/arbitrator/guidance_target/left"),
@@ -123,16 +130,21 @@ protected:
         }
 
         // Orientation spring (+ optional damping), scaled by the angular gain.
-        Eigen::Quaterniond target_quaternion = target.orientation;
-        Eigen::Quaterniond actual_quaternion = actual.orientation;
-        if (target_quaternion.dot(actual_quaternion) < 0.0) {
-            actual_quaternion.coeffs() *= -1.0;
-        }
-        const Eigen::AngleAxisd rotation_error(actual_quaternion * target_quaternion.conjugate());
-        Eigen::Vector3d torque =
-            g_ang * angular_stiffness_ * rotation_error.axis() * rotation_error.angle();
-        if (angular_damping_ > 0.0) {
-            torque += g_ang * angular_damping_ * (actual.angular_velocity - target.angular_velocity);
+        // TEMPORARILY DISABLED: the torque feedback caused instability, so the
+        // whole angular path is skipped and zero torque is commanded while
+        // enable_torque_ is false (feedback.trajectory_guidance.enable_torque).
+        Eigen::Vector3d torque = Eigen::Vector3d::Zero();
+        if (enable_torque_) {
+            Eigen::Quaterniond target_quaternion = target.orientation;
+            Eigen::Quaterniond actual_quaternion = actual.orientation;
+            if (target_quaternion.dot(actual_quaternion) < 0.0) {
+                actual_quaternion.coeffs() *= -1.0;
+            }
+            const Eigen::AngleAxisd rotation_error(actual_quaternion * target_quaternion.conjugate());
+            torque = g_ang * angular_stiffness_ * rotation_error.axis() * rotation_error.angle();
+            if (angular_damping_ > 0.0) {
+                torque += g_ang * angular_damping_ * (actual.angular_velocity - target.angular_velocity);
+            }
         }
         return wrench(force, torque);
     }
@@ -208,6 +220,7 @@ private:
     double angular_damping_{0.0};
     std::string error_source_{"teleop_target"};
     bool use_teleop_source_{true};
+    bool enable_torque_{false};
     std::atomic<double> gain_lin_{0.0};
     std::atomic<double> gain_ang_{0.0};
     Pose left_target_, right_target_, left_actual_, right_actual_;
