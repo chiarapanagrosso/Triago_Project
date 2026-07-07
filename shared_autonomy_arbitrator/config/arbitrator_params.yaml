@@ -64,4 +64,30 @@ shared_autonomy_arbitrator:
     # Relative weight of the orientation term in the combined nearest-point
     # search (position is meters^2, orientation rotation-vector is
     # radians^2 - they are not naturally on the same scale).
+    # NOTE: only used by the legacy _find_nearest_point helper; the live loop
+    # now indexes the trajectory via the phase (progress) variable below.
     orientation_weight: 1.0
+
+    # --- Phase coupling (progress variable) ---
+    # The target point on the learned trajectory is now indexed by a MONOTONE
+    # progress phase that advances as the operator moves ALONG the path
+    # tangent, instead of an instantaneous (jumpy) nearest-point search.
+    #   phase_gain: scales the phase-advance rate. With arclength normalisation
+    #     ON it is dimensionless (1.0 => phase advances by the exact fraction
+    #     of path length traversed); with it OFF it is index/meter.
+    #   phase_arclength_normalize: divide tangential advance by the local
+    #     spatial step so the phase tracks fraction-of-path regardless of the
+    #     trajectory's speed profile (recommended true).
+    phase_gain: 1.0
+    phase_arclength_normalize: true
+
+    # --- Guidance / arbitration mode ---
+    # 'haptic_only'        : QP follows the human's target unchanged; guidance
+    #                        is felt ONLY on the Haption handle (recommended).
+    # 'haptic_and_blending': ALSO apply the confidence velocity blend to the
+    #                        QP command (blending + haptic together, for tests).
+    guidance_mode: "haptic_only"
+    # Phase-locked guidance target (mu(s)/mu_dot(s)) consumed by the
+    # haption_force_manager trajectory_guidance strategy. Empty string ->
+    # derived as /arbitrator/guidance_target/<arm>.
+    guidance_target_topic: ""
