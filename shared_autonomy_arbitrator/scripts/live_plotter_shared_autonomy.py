@@ -221,6 +221,7 @@ def main():
         data_dir, args.arm, args.output_filename)
     n_points = mu_t.shape[0]
     indices = np.arange(n_points)
+    t_axis = indices * 0.1  # Convert index to time [s] using dt=0.1
 
     # Compute per-dimension standard deviation from diagonal of sigma_t
     # sigma_t is (N, 3, 3); take sqrt of diagonal elements for each step.
@@ -228,7 +229,7 @@ def main():
         [sigma_t[i, d, d] for d in range(3)] for i in range(n_points)]))
     # std_t: (N, 3)
 
-    print(f"Trajectory loaded: {n_points} points.")
+    print(f"Trajectory loaded: {n_points} points, duration ~{t_axis[-1]:.1f}s.")
 
     # ------------------------------------------------------------------
     # ROS 2 setup
@@ -259,16 +260,16 @@ def main():
     for d in range(3):
         ax = ax_traj[d]
         ax.set_title(f'Trajectory - {dim_labels[d]}', fontsize=10)
-        ax.set_xlabel('Trajectory Index')
+        ax.set_xlabel('Time (s)')
         ax.set_ylabel(f'{dim_labels[d]} (m)')
         ax.grid(True, linestyle='--', alpha=0.5)
 
         # Mean trajectory
-        ax.plot(indices, mu_t[:, d], 'k-', linewidth=1.5, label='mean (mu_t)')
+        ax.plot(t_axis, mu_t[:, d], 'k-', linewidth=1.5, label='mean (mu_t)')
 
         # +/- 2 sigma envelope
         ax.fill_between(
-            indices,
+            t_axis,
             mu_t[:, d] - 2.0 * std_t[:, d],
             mu_t[:, d] + 2.0 * std_t[:, d],
             alpha=0.25, color='steelblue', label='+/- 2 sigma')
@@ -314,11 +315,12 @@ def main():
     def update(frame):
         j_star = int(np.clip(ros_node.latest_j_star, 0, n_points - 1))
         ee_pos = ros_node.latest_ee_pos.copy()
+        t_jstar = j_star * 0.1  # Convert index to time [s]
 
         # Row 1: Update j* vertical line and EE marker
         for d in range(3):
-            traj_vlines[d].set_xdata([j_star, j_star])
-            traj_ee_markers[d].set_data([j_star], [ee_pos[d]])
+            traj_vlines[d].set_xdata([t_jstar, t_jstar])
+            traj_ee_markers[d].set_data([t_jstar], [ee_pos[d]])
 
         # Row 2: Update confidence time-series (linear)
         t_lin = list(ros_node.time_lin)
