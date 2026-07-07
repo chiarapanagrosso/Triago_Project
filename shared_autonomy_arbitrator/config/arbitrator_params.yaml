@@ -78,7 +78,12 @@ shared_autonomy_arbitrator:
     #   phase_arclength_normalize: divide tangential advance by the local
     #     spatial step so the phase tracks fraction-of-path regardless of the
     #     trajectory's speed profile (recommended true).
-    phase_gain: 1.0
+    # Start conservative: with normalisation ON, the phase can advance quickly
+    # in slow/densely-sampled regions of the trajectory (small ds_local), so a
+    # value < 1.0 is usually needed. Increase toward 1.0 for a 1:1 spatial
+    # progress mapping; set phase_arclength_normalize:false for a purely
+    # speed-proportional advance (then phase_gain is in index/meter, ~5-20).
+    phase_gain: 0.4
     phase_arclength_normalize: true
 
     # --- Guidance / arbitration mode ---
