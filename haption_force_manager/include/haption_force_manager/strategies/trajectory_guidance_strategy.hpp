@@ -38,6 +38,19 @@ public:
         angular_damping_ = declare_parameter<double>(
             "feedback.trajectory_guidance.angular_damping_nms_per_rad", 0.0);
 
+        // Which pose to spring FROM (the "actual" side of the spring):
+        //   'teleop_target' (default): the operator's commanded pose from
+        //       target_manager (/teleop/target_state/<arm>). This reflects
+        //       where the OPERATOR is driving the handle, so the pull resists
+        //       the operator's deviation from the path and is felt even when
+        //       the robot tracks the path well (recommended for guidance).
+        //   'robot_ee': the robot's ACHIEVED pose (/qp_debug/ee_real). In
+        //       haptic_only the robot follows the operator, so its error from
+        //       mu(s) is small -> weak/no guidance force.
+        error_source_ = declare_parameter<std::string>(
+            "feedback.trajectory_guidance.error_source", "teleop_target");
+        use_teleop_source_ = (error_source_ != "robot_ee");
+
         left_target_sub_ = create_subscription<triago_qp_msgs::msg::QpTarget>(
             declare_parameter<std::string>(
                 "feedback.topics.guidance_target_left", "/arbitrator/guidance_target/left"),
@@ -49,6 +62,16 @@ public:
         state_sub_ = create_subscription<triago_qp_msgs::msg::QpState>(
             declare_parameter<std::string>("feedback.topics.qp_state", "qp_debug/ee_real"), 10,
             std::bind(&TrajectoryGuidanceStrategy::state_callback, this, std::placeholders::_1));
+        // Operator's commanded pose (handle), used as the spring anchor when
+        // error_source == 'teleop_target'.
+        left_teleop_sub_ = create_subscription<triago_qp_msgs::msg::QpTarget>(
+            declare_parameter<std::string>(
+                "feedback.topics.teleop_target_left", "/teleop/target_state/left"),
+            10, std::bind(&TrajectoryGuidanceStrategy::left_teleop_callback, this, std::placeholders::_1));
+        right_teleop_sub_ = create_subscription<triago_qp_msgs::msg::QpTarget>(
+            declare_parameter<std::string>(
+                "feedback.topics.teleop_target_right", "/teleop/target_state/right"),
+            10, std::bind(&TrajectoryGuidanceStrategy::right_teleop_callback, this, std::placeholders::_1));
         gain_lin_sub_ = create_subscription<std_msgs::msg::Float64>(
             declare_parameter<std::string>(
                 "feedback.topics.guidance_gain_lin", "/arbitrator/guidance_gain_lin"),
@@ -62,7 +85,11 @@ public:
 protected:
     geometry_msgs::msg::Wrench compute_feedback_force() override {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        if (!state_received_ || current_active_arm_ == ActiveArm::NONE) {
+        if (current_active_arm_ == ActiveArm::NONE) {
+            return geometry_msgs::msg::Wrench{};
+        }
+        // The robot-EE state is only required when springing from robot_ee.
+        if (!use_teleop_source_ && !state_received_) {
             return geometry_msgs::msg::Wrench{};
         }
         const bool is_left = current_active_arm_ == ActiveArm::LEFT;
@@ -71,7 +98,19 @@ protected:
             return geometry_msgs::msg::Wrench{};
         }
         const auto & target = is_left ? left_target_ : right_target_;
-        const auto & actual = is_left ? left_actual_ : right_actual_;
+
+        // Select the spring anchor ("actual" side): the operator's commanded
+        // handle pose (teleop target) or the robot's achieved EE.
+        Pose actual;
+        if (use_teleop_source_) {
+            const bool teleop_ok = is_left ? left_teleop_received_ : right_teleop_received_;
+            if (!teleop_ok) {
+                return geometry_msgs::msg::Wrench{};
+            }
+            actual = is_left ? left_teleop_ : right_teleop_;
+        } else {
+            actual = is_left ? left_actual_ : right_actual_;
+        }
 
         const double g_lin = gain_lin_.load();
         const double g_ang = gain_ang_.load();
@@ -152,18 +191,34 @@ private:
         right_actual_ = pose_from_state(message->ee_pose_right, message->ee_twist_right);
         state_received_ = true;
     }
+    void left_teleop_callback(const triago_qp_msgs::msg::QpTarget::SharedPtr message) {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        left_teleop_ = pose_from_target(*message);
+        left_teleop_received_ = true;
+    }
+    void right_teleop_callback(const triago_qp_msgs::msg::QpTarget::SharedPtr message) {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        right_teleop_ = pose_from_target(*message);
+        right_teleop_received_ = true;
+    }
 
     double linear_stiffness_{30.0};
     double angular_stiffness_{1.0};
     double linear_damping_{0.0};
     double angular_damping_{0.0};
+    std::string error_source_{"teleop_target"};
+    bool use_teleop_source_{true};
     std::atomic<double> gain_lin_{0.0};
     std::atomic<double> gain_ang_{0.0};
     Pose left_target_, right_target_, left_actual_, right_actual_;
+    Pose left_teleop_, right_teleop_;
     bool left_target_received_{false};
     bool right_target_received_{false};
+    bool left_teleop_received_{false};
+    bool right_teleop_received_{false};
     bool state_received_{false};
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr left_target_sub_, right_target_sub_;
+    rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr left_teleop_sub_, right_teleop_sub_;
     rclcpp::Subscription<triago_qp_msgs::msg::QpState>::SharedPtr state_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr gain_lin_sub_, gain_ang_sub_;
 };
