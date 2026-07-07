@@ -35,14 +35,21 @@
     # Kept at the same safe level as pose_error since both feed the same
     # max_force_n / router.max_force_n clamps.
     feedback.trajectory_guidance.linear_stiffness_n_per_m: 30.0
-    feedback.trajectory_guidance.angular_stiffness_nm_per_rad: 1.0
+    # Lowered from 1.0: a uniformly-stiff orientation spring oscillated when a
+    # small twist was applied near a high-confidence pose. Per-axis covariance
+    # scaling + angular damping keep it stable.
+    feedback.trajectory_guidance.angular_stiffness_nm_per_rad: 0.3
     # Damping toward the trajectory velocity mu_dot(s): the "mimic" term that
     # carries the handle along the learned motion (not just to a static point).
     feedback.trajectory_guidance.linear_damping_ns_per_m: 3.0
-    feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.0
+    # Angular damping REQUIRED for a stable orientation spring (kills oscillation).
+    feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.1
     # Saturate the position-error norm [m] before applying stiffness, so a large
     # handle-to-path offset cannot produce a violent yank (|F| <= K * this).
     feedback.trajectory_guidance.max_position_error_m: 0.05
+    # Saturate the orientation-error angle [rad] so a small twist near a
+    # high-confidence pose cannot command a huge restoring torque.
+    feedback.trajectory_guidance.max_orientation_error_rad: 0.2
     # Force direction: +1 attractive (pull TOWARD the path); set -1 only if the
     # hardware/frame convention inverts it (device pushes away from the path).
     feedback.trajectory_guidance.force_sign: 1.0
@@ -64,8 +71,9 @@
     # error_source == teleop_target.
     feedback.topics.teleop_target_left: /teleop/target_state/left
     feedback.topics.teleop_target_right: /teleop/target_state/right
-    # Per-axis covariance stiffness scale [0,1] from the arbitrator.
+    # Per-axis covariance stiffness scale [0,1] from the arbitrator (lin + ang).
     feedback.topics.guidance_stiffness_scale_lin: /arbitrator/guidance_stiffness_scale_lin
+    feedback.topics.guidance_stiffness_scale_ang: /arbitrator/guidance_stiffness_scale_ang
 
     feedback.workspace_boundaries.force_gain: 5.0
     feedback.workspace_boundaries.torque_gain: 1.0
