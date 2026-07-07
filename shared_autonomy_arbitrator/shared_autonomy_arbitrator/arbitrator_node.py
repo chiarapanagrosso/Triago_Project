@@ -181,6 +181,14 @@ class SharedAutonomyArbitrator(Node):
             f"Precomputed trajectory distribution: {self.mu_t.shape[0]} points, "
             f"tau_avg={self.tau_avg:.2f}s, has_orientation={self.has_orientation}")
 
+        # Diagnostic: report the ACTUAL range of the raw robot confidence
+        # C_R = -log(trace(Sigma)) over the whole trajectory. The confidence->
+        # stiffness gain saturates unless C_R_*_min/max bracket this range, so
+        # this tells the operator what to set the bounds to (see
+        # arbitrator_params.yaml). If the current bounds do not overlap the
+        # real range, the gain is pinned at 0 or 1 everywhere (no modulation).
+        self._report_confidence_range()
+
         # ------------------------------------------------------------------
         # State variables
         # ------------------------------------------------------------------
@@ -436,6 +444,37 @@ class SharedAutonomyArbitrator(Node):
             f"Loaded ProDMP model from {file_path}: tau_avg={self.tau_avg:.2f}s, "
             f"mu_w shape={self.mu_w.shape}, sigma_w shape={self.sigma_w.shape}, "
             f"has_orientation={self.has_orientation}")
+
+    def _report_confidence_range(self):
+        """Log the min/median/max of C_R = -log(trace(Sigma)) over the whole
+        trajectory, for both channels, and flag when the configured
+        C_R_*_min/max bounds fail to bracket that range (=> gain saturated,
+        no confidence modulation)."""
+        def _range(sigma_t):
+            traces = np.clip(np.trace(sigma_t, axis1=1, axis2=2), 1e-20, None)
+            cr = -np.log(traces)
+            return float(np.min(cr)), float(np.median(cr)), float(np.max(cr))
+
+        lo, med, hi = _range(self.sigma_t)
+        self.get_logger().info(
+            f"[C_R range] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
+            f"| configured bounds=[{self.C_R_lin_min}, {self.C_R_lin_max}]")
+        if self.C_R_lin_max <= lo or self.C_R_lin_min >= hi:
+            self.get_logger().warn(
+                "[C_R range] linear bounds do NOT overlap the real C_R range -> "
+                "guidance gain is pinned (no modulation). Set C_R_lin_min/max to "
+                f"about [{lo:.1f}, {hi:.1f}].")
+
+        if self.has_orientation and self.sigma_t_ori is not None:
+            loa, meda, hia = _range(self.sigma_t_ori)
+            self.get_logger().info(
+                f"[C_R range] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
+                f"| configured bounds=[{self.C_R_ang_min}, {self.C_R_ang_max}]")
+            if self.C_R_ang_max <= loa or self.C_R_ang_min >= hia:
+                self.get_logger().warn(
+                    "[C_R range] angular bounds do NOT overlap the real C_R range -> "
+                    "guidance gain is pinned (no modulation). Set C_R_ang_min/max to "
+                    f"about [{loa:.1f}, {hia:.1f}].")
 
     # ------------------------------------------------------------------
     # Subscriber callbacks
