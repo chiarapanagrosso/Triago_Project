@@ -104,6 +104,11 @@ shared_autonomy_arbitrator:
     # 'arc_length' method (first tick is global). Larger tolerates faster
     # motion; smaller is more robust to path self-proximity.
     arc_search_window_idx: 15
+    # If true, the phase is clamped MONOTONE: moving backward HOLDS the phase at
+    # the furthest progress (target stays ahead, pulls you forward) instead of
+    # rewinding to follow you. Applies to goal_distance and arc_length
+    # (tangent_projection is always monotone). Default false = follows you back.
+    phase_forward_only: false
     # Reference orientation std-dev [rad] for the angular covariance->stiffness
     # map (mirrors stiffness_sigma_ref_m for the orientation channel).
     stiffness_sigma_ref_rad: 0.2
