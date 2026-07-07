@@ -146,25 +146,40 @@ class SharedAutonomyArbitrator(Node):
         # distributions so j* found on one is guaranteed to index validly
         # (and at the same point in time/phase) into the other.
         settle = required_settle_time(self.alpha_s, self.tau_avg, 1e-4)
-        self._n_steps = int((self.tau_avg + settle) / self.dt) + 1
+        n_steps = int((self.tau_avg + settle) / self.dt) + 1
+        _, self.mu_t, self.sigma_t = self.core.trajectory_distribution(
+            self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
+            self.tau_avg, n_steps=n_steps)
+        # mu_t: (N, 3), sigma_t: (N, 3, 3)
 
-        # DEFERRED: mu_t, sigma_t, mu_dot_t are computed on the FIRST valid
-        # EE position callback, using the actual EE start as y0 (shifted goal).
-        # This ensures the precomputed trajectory lives in the same workspace
-        # frame as the actual robot, so the nearest-point search works correctly.
-        # See _recompute_trajectory_distribution().
-        self.mu_t = None
-        self.sigma_t = None
-        self.mu_dot_t = None
-        self.mu_t_ori = None
-        self.sigma_t_ori = None
-        self.mu_dot_t_ori = None
-        self._trajectory_ready = False
+        # Precompute mean VELOCITY along the trajectory — this is the phase-
+        # triggered ProDMP reference. Instead of running an independent DMP
+        # rollout on its own clock (which desynchronises from the human), the
+        # arbitrator looks up v_prodmp = mu_dot_t[j*] at the nearest point to
+        # the current EE. The reference is always contextually relevant to
+        # where the human actually is, not to some autonomous clock.
+        _, self.mu_dot_t, _ = self.core.velocity_distribution(
+            self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
+            self.tau_avg, n_steps=n_steps)
+        # mu_dot_t: (N, 3) — mean linear velocity at each trajectory point
+
+        if self.has_orientation:
+            _, self.mu_t_ori, self.sigma_t_ori = self.core.trajectory_distribution(
+                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
+                self.tau_avg, n_steps=n_steps)
+            # mu_t_ori: (N, 3) rotation vectors relative to q0_nom, sigma_t_ori: (N, 3, 3)
+            _, self.mu_dot_t_ori, _ = self.core.velocity_distribution(
+                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
+                self.tau_avg, n_steps=n_steps)
+            # mu_dot_t_ori: (N, 3) — mean angular velocity (rotvec rate) at each point
+        else:
+            self.mu_t_ori = None
+            self.sigma_t_ori = None
+            self.mu_dot_t_ori = None
 
         self.get_logger().info(
-            f"Trajectory distribution DEFERRED until first EE position is received "
-            f"(n_steps={self._n_steps}, tau_avg={self.tau_avg:.2f}s, "
-            f"has_orientation={self.has_orientation})")
+            f"Precomputed trajectory distribution: {self.mu_t.shape[0]} points, "
+            f"tau_avg={self.tau_avg:.2f}s, has_orientation={self.has_orientation}")
 
         # ------------------------------------------------------------------
         # State variables
@@ -370,49 +385,6 @@ class SharedAutonomyArbitrator(Node):
             f"has_orientation={self.has_orientation}")
 
     # ------------------------------------------------------------------
-    # Deferred trajectory computation
-    # ------------------------------------------------------------------
-    def _recompute_trajectory_distribution(self, y0_actual: np.ndarray):
-        """Recompute mu_t/sigma_t/mu_dot_t anchored to the actual EE start.
-
-        The trained model stores y0_nom/g_nom from the training demos. But the
-        actual robot may be at a completely different workspace position. We
-        shift the goal by the same offset so the trajectory shape is preserved:
-            g_actual = g_nom + (y0_actual - y0_nom)
-
-        This simple translation preserves the forcing-term shape exactly (no
-        rotation/magnitude rescaling needed if the displacement is a pure
-        translation, which is the common case for "same task, different start").
-        """
-        offset = y0_actual - self.y0_nom
-        g_actual = self.g_nom + offset
-
-        self.get_logger().info(
-            f"Anchoring trajectory to actual EE start {y0_actual} "
-            f"(offset from y0_nom: {offset}, g_actual: {g_actual})")
-
-        _, self.mu_t, self.sigma_t = self.core.trajectory_distribution(
-            self.mu_w, self.sigma_w, y0_actual, g_actual,
-            self.tau_avg, n_steps=self._n_steps)
-
-        _, self.mu_dot_t, _ = self.core.velocity_distribution(
-            self.mu_w, self.sigma_w, y0_actual, g_actual,
-            self.tau_avg, n_steps=self._n_steps)
-
-        if self.has_orientation:
-            _, self.mu_t_ori, self.sigma_t_ori = self.core.trajectory_distribution(
-                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
-                self.tau_avg, n_steps=self._n_steps)
-            _, self.mu_dot_t_ori, _ = self.core.velocity_distribution(
-                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
-                self.tau_avg, n_steps=self._n_steps)
-
-        self._trajectory_ready = True
-        self.get_logger().info(
-            f"Trajectory distribution ready: {self.mu_t.shape[0]} points, "
-            f"y0={y0_actual}, g={g_actual}")
-
-    # ------------------------------------------------------------------
     # Subscriber callbacks
     # ------------------------------------------------------------------
     def _ee_callback(self, msg: QpState):
@@ -567,14 +539,8 @@ class SharedAutonomyArbitrator(Node):
     def _timer_callback(self):
         """Main arbitration loop running at rate_hz."""
         # Need EE position to compute nearest point and Mahalanobis distance.
+        # v_prodmp comes from the precomputed trajectory velocity table at j*.
         if self.ee_position is None:
-            return
-
-        # Deferred trajectory computation: on the first valid tick, anchor
-        # the precomputed trajectory to the ACTUAL EE start position so that
-        # the nearest-point search operates in the correct workspace frame.
-        if not self._trajectory_ready:
-            self._recompute_trajectory_distribution(self.ee_position.copy())
             return
 
         # Only blend when active arm matches configured arm
