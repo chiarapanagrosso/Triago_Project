@@ -36,8 +36,16 @@
     # max_force_n / router.max_force_n clamps.
     feedback.trajectory_guidance.linear_stiffness_n_per_m: 30.0
     feedback.trajectory_guidance.angular_stiffness_nm_per_rad: 1.0
-    feedback.trajectory_guidance.linear_damping_ns_per_m: 0.0
+    # Damping toward the trajectory velocity mu_dot(s): the "mimic" term that
+    # carries the handle along the learned motion (not just to a static point).
+    feedback.trajectory_guidance.linear_damping_ns_per_m: 3.0
     feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.0
+    # Saturate the position-error norm [m] before applying stiffness, so a large
+    # handle-to-path offset cannot produce a violent yank (|F| <= K * this).
+    feedback.trajectory_guidance.max_position_error_m: 0.05
+    # Force direction: +1 attractive (pull TOWARD the path); set -1 only if the
+    # hardware/frame convention inverts it (device pushes away from the path).
+    feedback.trajectory_guidance.force_sign: 1.0
     # Torque (orientation) feedback is DISABLED for now: it caused instability.
     # Zero torque is commanded regardless of the angular stiffness/gain until
     # this is set true (re-enable once orientation guidance is stabilised).
@@ -56,6 +64,8 @@
     # error_source == teleop_target.
     feedback.topics.teleop_target_left: /teleop/target_state/left
     feedback.topics.teleop_target_right: /teleop/target_state/right
+    # Per-axis covariance stiffness scale [0,1] from the arbitrator.
+    feedback.topics.guidance_stiffness_scale_lin: /arbitrator/guidance_stiffness_scale_lin
 
     feedback.workspace_boundaries.force_gain: 5.0
     feedback.workspace_boundaries.torque_gain: 1.0
