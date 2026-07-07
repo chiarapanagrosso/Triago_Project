@@ -2234,8 +2234,24 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
         return;
     }
 
-    RCLCPP_INFO(this->get_logger(), "[GraspState] arm=%s, object=%s, phase=%d",
-                arm.c_str(), object_id.c_str(), phase);
+    // The grasp module republishes ATTACHED for a held object every control
+    // tick (~100 Hz) so the CBF can track the object's pose as the arm moves.
+    // Those are POSE-ONLY updates: the collision-pair configuration for that
+    // (arm, object, phase) has not changed. Detect this "repeat" so we can
+    // refresh the pose without re-running the expensive collision-pair
+    // reconfiguration (which rebuilds GeometryData) or spamming the log.
+    bool is_repeat_update = false;
+    {
+        auto it = arm_grasp_states_.find(arm);
+        is_repeat_update = (it != arm_grasp_states_.end()
+                            && it->second.phase == phase
+                            && it->second.object_id == object_id);
+    }
+
+    if (!is_repeat_update) {
+        RCLCPP_INFO(this->get_logger(), "[GraspState] arm=%s, object=%s, phase=%d",
+                    arm.c_str(), object_id.c_str(), phase);
+    }
 
     // Update pose & register object if needed
     Eigen::Vector3d position(msg->object_position[0], msg->object_position[1], msg->object_position[2]);
@@ -2266,6 +2282,14 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
     } else {
         // Update pose of existing object
         updateWorldObjectPose(object_id, position, orientation);
+    }
+
+    // Pose-only republish: the object pose has just been refreshed above and
+    // the collision-pair configuration is unchanged, so there is nothing more
+    // to do. Returning here avoids rebuilding GeometryData at the publish rate
+    // and keeps the log readable.
+    if (is_repeat_update) {
+        return;
     }
 
     // --- Handover detection. ------------------------------------------------
