@@ -224,6 +224,8 @@ class SharedAutonomyArbitrator(Node):
         self._arc_len = np.concatenate([[0.0], np.cumsum(seg_len)])   # (N,)
         self._arc_total = float(self._arc_len[-1]) if self._arc_len[-1] > 1e-9 else 1e-9
         self._arc_prev_idx = None
+        # Furthest phase index reached, used by the optional forward-only clamp.
+        self._phase_idx_max = 0
 
         # Integrated pose state -- seeded from EE on first valid tick, then
         # evolved purely from the blended velocity (see _timer_callback).
@@ -390,6 +392,13 @@ class SharedAutonomyArbitrator(Node):
         # smaller is more robust to path self-proximity. The first tick uses a
         # global search to initialise.
         self.declare_parameter('arc_search_window_idx', 15)
+        # If true, the phase index is clamped MONOTONE (non-decreasing): moving
+        # backward HOLDS the phase at the furthest progress reached (the target
+        # stays ahead and pulls you forward) instead of rewinding to follow you.
+        # Applies to 'goal_distance' and 'arc_length' ('tangent_projection' is
+        # always monotone by construction). Default false = phase follows you
+        # back when you retreat.
+        self.declare_parameter('phase_forward_only', False)
 
         # --- Guidance / arbitration mode ----------------------------------
         # 'haptic_only'        : the QP just follows the human's target
@@ -459,6 +468,7 @@ class SharedAutonomyArbitrator(Node):
                 f"'tangent_projection' or 'arc_length'. Falling back to 'goal_distance'.")
             self.phase_method = 'goal_distance'
         self.arc_search_window = int(gp('arc_search_window_idx').get_parameter_value().integer_value)
+        self.phase_forward_only = gp('phase_forward_only').get_parameter_value().bool_value
         self.guidance_mode = str(gp('guidance_mode').get_parameter_value().string_value).strip().lower()
         if self.guidance_mode not in ('haptic_only', 'haptic_and_blending'):
             self.get_logger().warn(
@@ -730,21 +740,29 @@ class SharedAutonomyArbitrator(Node):
                 hi = min(self._n_traj - 1, self._arc_prev_idx + w)
             diffs = self.mu_t[lo:hi + 1] - x_r[None, :]
             j = lo + int(np.argmin(np.sum(diffs ** 2, axis=1)))
-            self._arc_prev_idx = j
-            return j
+        else:
+            # goal_distance
+            if self._y0_capture is None:
+                self._y0_capture = x_r.copy()
+                self._d0_goal = float(np.linalg.norm(self._y0_capture - self.g_nom))
+            d0 = self._d0_goal if (self._d0_goal is not None and self._d0_goal > 1e-6) else 1e-6
+            d_now = float(np.linalg.norm(x_r - self.g_nom))
+            ratio = max(0.0, min(1.0, d_now / d0))       # 1 at start, 0 at goal
+            progress = 1.0 - ratio                        # 0 at start, 1 at goal
+            # Map progress to the nominal-duration index (tau_avg / dt); the
+            # tail beyond that index is the goal-settle padding.
+            j = int(round(progress * (self.tau_avg / self.dt)))
 
-        # goal_distance
-        if self._y0_capture is None:
-            self._y0_capture = x_r.copy()
-            self._d0_goal = float(np.linalg.norm(self._y0_capture - self.g_nom))
-        d0 = self._d0_goal if (self._d0_goal is not None and self._d0_goal > 1e-6) else 1e-6
-        d_now = float(np.linalg.norm(x_r - self.g_nom))
-        ratio = max(0.0, min(1.0, d_now / d0))          # 1 at start, 0 at goal
-        progress = 1.0 - ratio                           # 0 at start, 1 at goal
-        # Map progress to the nominal-duration index (tau_avg / dt); the tail
-        # beyond that index is the goal-settle padding.
-        j = int(round(progress * (self.tau_avg / self.dt)))
-        return max(0, min(self._n_traj - 1, j))
+        j = max(0, min(self._n_traj - 1, j))
+        # Optional forward-only clamp: retreating HOLDS the phase at the
+        # furthest progress instead of rewinding to follow the operator back.
+        if self.phase_forward_only:
+            j = max(j, self._phase_idx_max)
+        self._phase_idx_max = max(self._phase_idx_max, j)
+        # Anchor the arc-length window to the actually-returned index so the
+        # local search stays centred on the reported phase.
+        self._arc_prev_idx = j
+        return j
 
     def _advance_phase(self, v_human_linear: np.ndarray, human_active: bool):
         """Advance the monotone progress phase by the human's tangential motion.
