@@ -5,7 +5,11 @@ prodmp_reference_generator.py
 
 ROS 2 node that generates the autonomous Cartesian reference for one arm by
 integrating a learned ProDMP in real time and publishing position/velocity
-targets to the QP controller. Orientation is held constant.
+targets to the QP controller. If the loaded model has an orientation DMP
+(mu_w_ori/q0_nom/g_ori_nom in the .npz), orientation is integrated as a
+parallel 3-DOF system in rotation-vector space and published as a genuine
+quaternion + angular velocity; otherwise orientation is held constant at the
+captured start pose.
 
 This node delegates ALL ProDMP mathematics to ``prodmp_core.ProDMP`` so that the
 basis functions, phase multiplier, spatial scaling and integration are guaranteed
@@ -18,6 +22,13 @@ Implementation follows Cai & Liu (2023):
   * f(s) = gamma R f_d(s)  (Eq. 5), gamma = ||g - x0|| / ||g_d - x0_d|| (Eq. 6),
     R rotates the nominal direction onto the current one.
   * tau^2 y_ddot = K (g - y) - D tau y_dot + f(s)  (Eq. 4).
+
+Orientation angular velocity: the orientation DMP integrates a rotation-vector
+RATE (rv_dot), which is NOT itself an angular velocity - the exponential map
+q(t) = q0 * exp(rv(t)) introduces the SO(3) right Jacobian between the two (see
+prodmp_extractor.rotvec_rate_to_angular_velocity). QpTarget.twist.angular
+publishes the resulting spatial angular velocity omega = R(t) @ J_r(rv) @
+rv_dot, in the same fixed/world frame as the linear velocity.
 """
 
 import os
@@ -41,10 +52,12 @@ except ImportError:  # pragma: no cover - standalone execution fallback
 
 try:
     from prodmp_processing.prodmp_extractor import (
-        rotvec_to_quaternion, _quat_conjugate, _quat_multiply, _quat_to_rotvec)
+        rotvec_to_quaternion, rotvec_rate_to_angular_velocity,
+        _quat_conjugate, _quat_multiply, _quat_to_rotvec)
 except ImportError:  # pragma: no cover - standalone execution fallback
     from prodmp_extractor import (
-        rotvec_to_quaternion, _quat_conjugate, _quat_multiply, _quat_to_rotvec)
+        rotvec_to_quaternion, rotvec_rate_to_angular_velocity,
+        _quat_conjugate, _quat_multiply, _quat_to_rotvec)
 
 
 class ProDMPReferenceGenerator(Node):
@@ -71,6 +84,12 @@ class ProDMPReferenceGenerator(Node):
         # Orientation DMP state (rotation-vector space)
         self.current_ori_rv = np.zeros(3)   # rotation vector relative to q0_nom
         self.current_ori_rv_dot = np.zeros(3)
+        # Spatial/world-frame angular velocity (rad/s), derived from
+        # current_ori_rv/current_ori_rv_dot via the SO(3) right Jacobian (see
+        # prodmp_extractor.rotvec_rate_to_angular_velocity). A rotation-vector
+        # RATE is not itself an angular velocity, so this conversion is
+        # required before publishing on QpTarget.twist.angular.
+        self.current_angular_vel = np.zeros(3)
         self.gamma = 1.0
         self.R = np.eye(3)
         self.tau = float(self.tau_avg)   # temporal scaling (no spurious doubling)
@@ -264,6 +283,7 @@ class ProDMPReferenceGenerator(Node):
         # Initialize orientation DMP state: rv=0 by construction (relative to q0_nom)
         self.current_ori_rv = np.zeros(3)
         self.current_ori_rv_dot = np.zeros(3)
+        self.current_angular_vel = np.zeros(3)
 
         # Orientation goal: if a custom goal_orientation quaternion is provided
         # (and use_nominal_goal is false), recompute g_ori as log(q0_nom_inv * q_goal_new).
@@ -325,6 +345,11 @@ class ProDMPReferenceGenerator(Node):
                        + f_ori) / (self.tau ** 2)
             self.current_ori_rv_dot = self.current_ori_rv_dot + rv_ddot * self.dt_val
             self.current_ori_rv = self.current_ori_rv + self.current_ori_rv_dot * self.dt_val
+            # Convert the rotation-vector RATE to a proper spatial angular
+            # velocity via the SO(3) right Jacobian, so QpTarget.twist.angular
+            # carries a physically meaningful command instead of always 0.
+            self.current_angular_vel = rotvec_rate_to_angular_velocity(
+                self.current_ori_rv, self.current_ori_rv_dot, self.q0_nom)
 
         if self.t < self.tau + self.settle_time:
             self.t += self.dt_val
@@ -362,9 +387,12 @@ class ProDMPReferenceGenerator(Node):
         msg.twist.linear.x = float(self.current_vel[0])
         msg.twist.linear.y = float(self.current_vel[1])
         msg.twist.linear.z = float(self.current_vel[2])
-        msg.twist.angular.x = 0.0
-        msg.twist.angular.y = 0.0
-        msg.twist.angular.z = 0.0
+        # Angular velocity: the DMP-integrated spatial angular velocity if an
+        # orientation model is loaded (see current_angular_vel in
+        # timer_callback), else 0 (orientation held constant, no rotation).
+        msg.twist.angular.x = float(self.current_angular_vel[0])
+        msg.twist.angular.y = float(self.current_angular_vel[1])
+        msg.twist.angular.z = float(self.current_angular_vel[2])
         msg.duration = self.tau
         self.target_pub.publish(msg)
 

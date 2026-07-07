@@ -724,6 +724,71 @@ def quaternions_to_relative_rotvec(quats: np.ndarray) -> Tuple[np.ndarray, np.nd
     return rotvecs, q0
 
 
+def _skew_symmetric(v: np.ndarray) -> np.ndarray:
+    """3x3 skew-symmetric cross-product matrix [v]x for a 3-vector v."""
+    v = np.asarray(v, dtype=float)
+    return np.array([
+        [0.0, -v[2], v[1]],
+        [v[2], 0.0, -v[0]],
+        [-v[1], v[0], 0.0],
+    ])
+
+
+def _right_jacobian_so3(phi: np.ndarray) -> np.ndarray:
+    """Right Jacobian J_r(phi) of SO(3) at the rotation vector phi.
+
+    Relates a rotation-vector RATE to the BODY angular velocity of the
+    relative rotation Exp(phi(t)): omega_body = J_r(phi) @ phi_dot. See e.g.
+    Sola, "A micro Lie theory for state estimation in robotics", Eq. 145.
+
+    Falls back to the second-order Taylor expansion near phi=0 (theta -> 0),
+    where the closed form below has a removable 0/0 singularity.
+    """
+    phi = np.asarray(phi, dtype=float)
+    theta = float(np.linalg.norm(phi))
+    skew_phi = _skew_symmetric(phi)
+    if theta < 1e-6:
+        return np.eye(3) - 0.5 * skew_phi + (1.0 / 6.0) * (skew_phi @ skew_phi)
+    a = (1.0 - np.cos(theta)) / (theta ** 2)
+    b = (theta - np.sin(theta)) / (theta ** 3)
+    return np.eye(3) - a * skew_phi + b * (skew_phi @ skew_phi)
+
+
+def _quat_to_rotation_matrix(q: np.ndarray) -> np.ndarray:
+    """3x3 rotation matrix for a unit quaternion (x, y, z, w)."""
+    x, y, z, w = np.asarray(q, dtype=float)
+    return np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ])
+
+
+def rotvec_rate_to_angular_velocity(rv: np.ndarray, rv_dot: np.ndarray,
+                                    q0: np.ndarray) -> np.ndarray:
+    """World/spatial-frame angular velocity for q(t) = q0 * exp(rv(t)).
+
+    A rotation-vector RATE (rv_dot) is not itself an angular velocity: the
+    exponential map's derivative introduces the SO(3) right Jacobian. This
+    computes the spatial angular velocity omega = R(t) @ J_r(rv) @ rv_dot,
+    where R(t) is the rotation matrix of q(t) = q0 * exp(rv(t)); this is the
+    angular velocity expressed in the SAME fixed/world frame as q0 (e.g.
+    base_footprint), matching the convention used for linear velocity.
+
+    Args:
+        rv: (3,) current rotation vector relative to q0.
+        rv_dot: (3,) current rotation-vector rate (d(rv)/dt), NOT an angular velocity.
+        q0: (4,) reference quaternion (x, y, z, w) that rv is relative to.
+
+    Returns:
+        (3,) angular velocity in rad/s, expressed in the same frame as q0.
+    """
+    q_current = rotvec_to_quaternion(rv, q0)
+    R_current = _quat_to_rotation_matrix(q_current)
+    J_r = _right_jacobian_so3(rv)
+    return R_current @ (J_r @ np.asarray(rv_dot, dtype=float))
+
+
 def rotvec_to_quaternion(rv: np.ndarray, q0: np.ndarray) -> np.ndarray:
     """Convert a rotation vector back to a quaternion given the reference q0.
 
