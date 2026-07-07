@@ -103,10 +103,14 @@ prodmp_arbitrator:
     <<: *shared_params
     rate_hz: 200.0
     human_input_timeout_s: 0.2
-    q: 15.0
+    q_lin: 15.0
+    q_ang: 15.0
     T_f: 20
-    C_R_min: -5.0
-    C_R_max: 5.0
+    C_R_lin_min: -5.0
+    C_R_lin_max: 5.0
+    C_R_ang_min: -5.0
+    C_R_ang_max: 5.0
+    orientation_weight: 1.0
 
 prodmp_data_recorder:
   ros__parameters:
