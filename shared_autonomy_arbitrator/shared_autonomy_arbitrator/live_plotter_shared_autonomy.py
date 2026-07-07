@@ -36,7 +36,7 @@ from matplotlib.gridspec import GridSpec
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, String
 from triago_qp_msgs.msg import QpState
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
@@ -61,6 +61,7 @@ class SharedAutonomyDataCollector(Node):
         self.latest_alpha_lin = 0.0
         self.latest_alpha_ang = 0.0
         self.latest_ee_pos = np.zeros(3)  # [x, y, z]
+        self.phase_method = "?"  # active phase behaviour, from /arbitrator/phase_method
 
         # Time-series deques for confidence plots
         self.time_lin = deque(maxlen=max_points)
@@ -94,6 +95,8 @@ class SharedAutonomyDataCollector(Node):
             Float64, '/arbitrator/C_H_ang', self._c_h_ang_cb, 10)
         self.create_subscription(
             QpState, '/qp_debug/ee_real', self._ee_cb, 10)
+        self.create_subscription(
+            String, '/arbitrator/phase_method', self._phase_method_cb, 10)
 
         self.get_logger().info(
             f"Shared autonomy live plotter collector initialized (arm={arm}).")
@@ -132,6 +135,9 @@ class SharedAutonomyDataCollector(Node):
         pose = getattr(msg, f'ee_pose_{self.arm}')
         self.latest_ee_pos = np.array([
             pose.position.x, pose.position.y, pose.position.z])
+
+    def _phase_method_cb(self, msg: String):
+        self.phase_method = msg.data
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +310,7 @@ def main():
 
     # Row 2: Tangent-projection progress phase over time (monotone)
     ax_phase = fig.add_subplot(gs[1, :])
-    ax_phase.set_title('Tangent-Projection Progress Phase (monotone forward)', fontsize=10)
+    ax_phase.set_title('Progress Phase  (waiting for /arbitrator/phase_method ...)', fontsize=10)
     ax_phase.set_xlabel('Time (s)')
     ax_phase.set_ylabel('Progress  j*/N')
     ax_phase.set_ylim(-0.02, 1.02)
@@ -366,8 +372,8 @@ def main():
             ax_phase.set_xlim(xmn, xmx + padp)
             cur_frac = ph[n_ph - 1] if n_ph > 0 else 0.0
             ax_phase.set_title(
-                f'Tangent-Projection Progress Phase (monotone forward)  '
-                f'-  j*={j_star}/{n_points - 1}  ({cur_frac * 100.0:.1f}%)',
+                f"Progress Phase [{ros_node.phase_method}]  "
+                f"-  j*={j_star}/{n_points - 1}  ({cur_frac * 100.0:.1f}%)",
                 fontsize=10)
 
         # Row 3: Update confidence time-series (linear) + current values

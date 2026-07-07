@@ -130,3 +130,10 @@ shared_autonomy_arbitrator:
     # (~0). Set near the trajectory's typical positional spread so the guidance
     # tube tightens where the demonstrations agreed.
     stiffness_sigma_ref_m: 0.02
+    # Minimum per-axis stiffness scale in [0,1]. The covariance map is remapped
+    # to [stiffness_scale_min, 1] so the LOWEST-confidence (highest-variance)
+    # regions still give a feelable minimum pull toward the optimal trajectory
+    # instead of vanishing. 0 = original (can decay to zero); 0.3 = always >=30%
+    # of max stiffness. Raise it (and/or linear_stiffness on the haption side)
+    # if the minimum still isn't feelable.
+    stiffness_scale_min: 0.3
