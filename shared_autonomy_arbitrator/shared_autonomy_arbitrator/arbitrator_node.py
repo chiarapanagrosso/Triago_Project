@@ -62,9 +62,14 @@ Topic wiring (shared-autonomy architecture):
         the old TwistStamped-only human_twist_topic: the operator's target
         now carries pose too, not just a velocity command, so both the
         position/orientation AND the linear/angular velocity are blended.
-  * prodmp_target_topic  (/prodmp/target_state/<arm>, QpTarget) -- the raw
-        ProDMP autonomous reference, written by prodmp_reference_generator.py
-        (which no longer writes /qp/target_state/<arm> directly either).
+  * [REMOVED] prodmp_target_topic -- the arbitrator no longer subscribes to
+        a separate ProDMP reference generator node. Instead, v_prodmp is
+        computed internally as a PHASE-TRIGGERED lookup: at each tick the
+        arbitrator finds the nearest point j* on the precomputed mean
+        trajectory and reads the mean velocity mu_dot_t[j*] directly from
+        the precomputed trajectory distribution. This eliminates the clock
+        desynchronisation problem where the reference generator would run
+        ahead of (or behind) the human's actual progress along the task.
   * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- the FINAL
         blended command. The QP controller always listens on this topic
         regardless of mode, so this is the only node allowed to publish here
@@ -83,6 +88,15 @@ natural consequence of that velocity evolving over time.
 The integrator is seeded from the current EE pose the first time all inputs
 are available. This matches how target_manager itself works (integrating
 device velocity into the next target pose).
+
+Phase-triggered ProDMP reference: instead of running an independent DMP
+rollout on its own clock (which desynchronises from the human), the
+arbitrator looks up v_prodmp = mu_dot_t[j*] from the precomputed mean
+velocity distribution at the nearest trajectory point. The reference is
+always contextually relevant to where the human actually is right now.
+The prodmp_reference_generator node is NOT needed for the arbitrator to
+function — it can still be launched separately for RViz visualisation of the
+planned trajectory, but it is not in the arbitration data path.
 """
 from __future__ import annotations
 
@@ -138,14 +152,30 @@ class SharedAutonomyArbitrator(Node):
             self.tau_avg, n_steps=n_steps)
         # mu_t: (N, 3), sigma_t: (N, 3, 3)
 
+        # Precompute mean VELOCITY along the trajectory — this is the phase-
+        # triggered ProDMP reference. Instead of running an independent DMP
+        # rollout on its own clock (which desynchronises from the human), the
+        # arbitrator looks up v_prodmp = mu_dot_t[j*] at the nearest point to
+        # the current EE. The reference is always contextually relevant to
+        # where the human actually is, not to some autonomous clock.
+        _, self.mu_dot_t, _ = self.core.velocity_distribution(
+            self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
+            self.tau_avg, n_steps=n_steps)
+        # mu_dot_t: (N, 3) — mean linear velocity at each trajectory point
+
         if self.has_orientation:
             _, self.mu_t_ori, self.sigma_t_ori = self.core.trajectory_distribution(
                 self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
                 self.tau_avg, n_steps=n_steps)
             # mu_t_ori: (N, 3) rotation vectors relative to q0_nom, sigma_t_ori: (N, 3, 3)
+            _, self.mu_dot_t_ori, _ = self.core.velocity_distribution(
+                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
+                self.tau_avg, n_steps=n_steps)
+            # mu_dot_t_ori: (N, 3) — mean angular velocity (rotvec rate) at each point
         else:
             self.mu_t_ori = None
             self.sigma_t_ori = None
+            self.mu_dot_t_ori = None
 
         self.get_logger().info(
             f"Precomputed trajectory distribution: {self.mu_t.shape[0]} points, "
@@ -155,10 +185,10 @@ class SharedAutonomyArbitrator(Node):
         # State variables
         # ------------------------------------------------------------------
         self.ee_position = None  # Current EE position (3,)
+        self.ee_quaternion = None  # Current EE quaternion xyzw (4,)
         self.ee_rotvec = None  # Current EE rotation vector relative to q0_nom (3,)
         self.human_target = None  # Latest QpTarget from teleop (pose + twist)
         self.human_stamp = None  # Time of last human input
-        self.prodmp_target = None  # Latest QpTarget from reference generator
         self.active_arm = None  # Currently active arm from virtuose
 
         # Linear channel state
@@ -183,8 +213,10 @@ class SharedAutonomyArbitrator(Node):
             QpState, self.ee_state_topic, self._ee_callback, 10)
         self.sub_human = self.create_subscription(
             QpTarget, self.human_target_topic, self._human_callback, 10)
-        self.sub_prodmp = self.create_subscription(
-            QpTarget, self.prodmp_target_topic, self._prodmp_callback, 10)
+        # NOTE: prodmp_target_topic subscription removed — v_prodmp is now
+        # looked up directly from the precomputed trajectory velocity table
+        # (phase-triggered reference). No independent reference generator
+        # rollout is needed for the arbitration loop.
         self.sub_active_arm = self.create_subscription(
             String, self.active_arm_topic, self._active_arm_callback, 10)
 
@@ -360,23 +392,19 @@ class SharedAutonomyArbitrator(Node):
         pose = getattr(msg, ee_field)
         self.ee_position = np.array([
             pose.position.x, pose.position.y, pose.position.z])
+        self.ee_quaternion = np.array([
+            pose.orientation.x, pose.orientation.y,
+            pose.orientation.z, pose.orientation.w])
 
         if self.has_orientation:
-            q_current = np.array([
-                pose.orientation.x, pose.orientation.y,
-                pose.orientation.z, pose.orientation.w])
             q0_inv = _quat_conjugate(self.q0_nom)
-            q_rel = _quat_multiply(q0_inv, q_current)
+            q_rel = _quat_multiply(q0_inv, self.ee_quaternion)
             self.ee_rotvec = _quat_to_rotvec(q_rel)
 
     def _human_callback(self, msg: QpTarget):
         """Store the latest full human-desired target (pose + twist)."""
         self.human_target = msg
         self.human_stamp = self.get_clock().now()
-
-    def _prodmp_callback(self, msg: QpTarget):
-        """Store the latest ProDMP reference target."""
-        self.prodmp_target = msg
 
     def _active_arm_callback(self, msg: String):
         """Track which arm the operator is currently controlling."""
@@ -509,16 +537,17 @@ class SharedAutonomyArbitrator(Node):
 
     def _timer_callback(self):
         """Main arbitration loop running at rate_hz."""
-        # Need EE position and ProDMP target to operate
-        if self.ee_position is None or self.prodmp_target is None:
+        # Need EE position to compute nearest point and Mahalanobis distance.
+        # prodmp_target is NO LONGER required — v_prodmp comes from the
+        # precomputed trajectory velocity table at j*.
+        if self.ee_position is None:
             return
 
         # Only blend when active arm matches configured arm
         if self.active_arm is not None and self.active_arm != self.arm:
-            # Not our arm — pass through the human's target unmodified (if
-            # available), otherwise the ProDMP target as a safe fallback.
-            passthrough = self.human_target if self.human_target is not None else self.prodmp_target
-            self.pub_blended.publish(passthrough)
+            # Not our arm — pass through the human's target unmodified.
+            if self.human_target is not None:
+                self.pub_blended.publish(self.human_target)
             return
 
         x_r = self.ee_position
@@ -580,22 +609,18 @@ class SharedAutonomyArbitrator(Node):
 
         # --------------------------------------------------------------
         # Step 8: Blend velocities, then INTEGRATE to get the target pose.
-        # The blended velocity is the single source of truth for authority;
-        # the pose is just its time-integral, matching how target_manager
-        # works (device velocity -> integrated target pose for the QP).
+        # v_prodmp is looked up from the precomputed mean velocity at j*
+        # (phase-triggered reference): it's always the velocity the learned
+        # trajectory prescribes at the point nearest to the current EE,
+        # regardless of any independent clock. No separate reference
+        # generator rollout is needed.
         # --------------------------------------------------------------
-        v_prodmp_linear = np.array([
-            self.prodmp_target.twist.linear.x,
-            self.prodmp_target.twist.linear.y,
-            self.prodmp_target.twist.linear.z])
+        v_prodmp_linear = self.mu_dot_t[j_star]  # (3,)
 
-        # prodmp_reference_generator.py publishes a genuine spatial angular
-        # velocity here (converted from its internal rotation-vector rate via
-        # the SO(3) right Jacobian), so this is a real ProDMP angular command.
-        v_prodmp_angular = np.array([
-            self.prodmp_target.twist.angular.x,
-            self.prodmp_target.twist.angular.y,
-            self.prodmp_target.twist.angular.z])
+        if self.has_orientation and self.mu_dot_t_ori is not None:
+            v_prodmp_angular = self.mu_dot_t_ori[j_star]  # (3,) rotvec rate
+        else:
+            v_prodmp_angular = np.zeros(3)
 
         if human_active and self.human_target is not None:
             v_human_linear = np.array([
@@ -617,26 +642,8 @@ class SharedAutonomyArbitrator(Node):
         # Seed the integrator from the current EE pose on first valid tick.
         if self._integrated_pos is None:
             self._integrated_pos = self.ee_position.copy()
-            # Reconstruct full quaternion from EE (not relative rotvec)
-            ee_field = f"ee_pose_{self.arm}"
-            # We already have ee_position; grab orientation from latest QpState
-            # via the stored prodmp_target pose as a proxy for the first frame
-            # (safe: the QP was tracking something, so prodmp pose ~ EE pose
-            # at startup).  More robustly, read from the last QpState callback:
-            self._integrated_quat = np.array([0.0, 0.0, 0.0, 1.0])  # identity fallback
-            if self.human_target is not None:
-                self._integrated_quat = np.array([
-                    self.human_target.pose.orientation.x,
-                    self.human_target.pose.orientation.y,
-                    self.human_target.pose.orientation.z,
-                    self.human_target.pose.orientation.w])
-            elif self.prodmp_target is not None:
-                self._integrated_quat = np.array([
-                    self.prodmp_target.pose.orientation.x,
-                    self.prodmp_target.pose.orientation.y,
-                    self.prodmp_target.pose.orientation.z,
-                    self.prodmp_target.pose.orientation.w])
-            self.get_logger().info("Velocity integrator seeded from current state.")
+            self._integrated_quat = self.ee_quaternion.copy() if self.ee_quaternion is not None else np.array([0.0, 0.0, 0.0, 1.0])
+            self.get_logger().info("Velocity integrator seeded from current EE state.")
 
         # Position: simple Euler integration
         self._integrated_pos = self._integrated_pos + v_cmd_linear * self._dt_loop
@@ -663,7 +670,7 @@ class SharedAutonomyArbitrator(Node):
         blended_msg.twist.angular.x = float(v_cmd_angular[0])
         blended_msg.twist.angular.y = float(v_cmd_angular[1])
         blended_msg.twist.angular.z = float(v_cmd_angular[2])
-        blended_msg.duration = self.prodmp_target.duration
+        blended_msg.duration = self.tau_avg
         self.pub_blended.publish(blended_msg)
 
         # Publish debug topics
