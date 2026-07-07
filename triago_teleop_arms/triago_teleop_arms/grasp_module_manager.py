@@ -490,6 +490,11 @@ class GraspModuleManager:
 
     IDLE = 'IDLE'
     PREGRASP = 'PREGRASP'
+    # Precise centering on the object's approach axis before the straight-line
+    # insertion (mirrors the reference machine's GRASP_ALIGN). The trigger
+    # tolerances are generous; this nulls the LATERAL offset from the approach
+    # axis so the fingers do not sweep into the side of the object.
+    GRASP_ALIGN = 'GRASP_ALIGN'
     FINAL_APPROACH = 'FINAL_APPROACH'
     CLOSE = 'CLOSE'
     ATTACH = 'ATTACH'
@@ -622,6 +627,12 @@ class GraspModuleManager:
         # approach. Reset each time an arm enters FINAL_APPROACH.
         self._final_approach_ref_pos: dict[str, np.ndarray | None] = {'left': None, 'right': None}
         self._final_approach_ref_time: dict[str, float] = {'left': 0.0, 'right': 0.0}
+        # GRASP_ALIGN centering thresholds.
+        self.align_centering_tol = float(manager.param('grasp_module.align_centering_tol_m'))
+        self.align_orientation_tol = float(manager.param('grasp_module.align_orientation_tol_rad'))
+        self.align_standoff = float(manager.param('grasp_module.align_standoff_m'))
+        self.align_duration = float(manager.param('grasp_module.align_duration_s'))
+        self.align_timeout = float(manager.param('grasp_module.align_timeout_s'))
         self._manifold_tick_counter = 0
         self.continuous_tracking: dict[str, dict | None] = {'left': None, 'right': None}
         self.continuous_feasible: dict[str, bool] = {'left': False, 'right': False}
@@ -1080,19 +1091,16 @@ class GraspModuleManager:
 
         if approach_from_grasp_ready:
             # The operator already brought the EE onto the grasp pose (GRASP
-            # READY). Retreating to the pregrasp and re-approaching would produce
-            # a slow, wide back-and-forth for no benefit. Skip PREGRASP and do a
-            # single short final approach that snaps onto the exact grasp pose.
-            self._send_pose_goal(arm, candidate.grasp_position, candidate.grasp_orientation,
-                                 self.final_approach_duration, self.final_approach_timeout,
-                                 self.FINAL_APPROACH)
-            self.manager.get_logger().info(
-                f'{arm} skipping pregrasp; final approach directly to '
-                f'{candidate.object_id}.')
+            # READY). Do NOT retreat to the pregrasp and re-approach (that was the
+            # slow, wide back-and-forth). Instead center precisely on the approach
+            # axis (GRASP_ALIGN, a small lateral correction) and then do a single
+            # straight-line insertion -- so the fingers straddle the object
+            # rather than sweeping into its side.
+            self._enter_grasp_align(arm, candidate)
         else:
             # Handover armed before GRASP READY: the EE may still be some distance
-            # out, so stage it (pregrasp -> final approach). The pairs relaxed by
-            # the APPROACHING notification let the CBF permit the approach.
+            # out, so stage it (pregrasp -> align -> insertion). The pairs relaxed
+            # by the APPROACHING notification let the CBF permit the approach.
             self._send_pose_goal(arm, candidate.pregrasp_position, candidate.grasp_orientation,
                                  self.approach_duration, self.pregrasp_timeout, self.PREGRASP)
             self.manager.get_logger().info(
@@ -1169,9 +1177,14 @@ class GraspModuleManager:
                 continue
             candidate = self.context[arm]
             if state == self.PREGRASP and self._pose_reached(arm, candidate.pregrasp_position, candidate.grasp_orientation):
+                self._enter_grasp_align(arm, candidate)
+            elif state == self.GRASP_ALIGN and self._grasp_align_ready(arm, candidate):
+                # Centered on the approach axis -> straight-line insertion.
                 self._send_pose_goal(arm, candidate.grasp_position, candidate.grasp_orientation,
                                      self.final_approach_duration, self.final_approach_timeout,
                                      self.FINAL_APPROACH)
+                self.manager.get_logger().info(
+                    f'{arm} centered; straight-line insertion to {candidate.object_id}.')
             elif state == self.FINAL_APPROACH and self._pose_reached(arm, candidate.grasp_position, candidate.grasp_orientation):
                 self._begin_close(arm, candidate, 'grasp pose reached')
             elif state == self.FINAL_APPROACH and self._final_approach_contact(arm):
@@ -1191,6 +1204,75 @@ class GraspModuleManager:
         position_error = np.linalg.norm(actual_position - position)
         orientation_error = (Rotation.from_quat(orientation).inv() * Rotation.from_quat(actual_orientation)).magnitude()
         return position_error <= self.position_tolerance and orientation_error <= self.orientation_tolerance
+
+    def _insertion_axis(self, candidate) -> np.ndarray:
+        """Unit approach axis (pregrasp -> grasp) in the base frame."""
+        axis = np.asarray(candidate.grasp_position, dtype=float) - np.asarray(
+            candidate.pregrasp_position, dtype=float)
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-6:
+            # Degenerate pregrasp==grasp: fall back to the grasp orientation +X.
+            return Rotation.from_quat(candidate.grasp_orientation).as_matrix()[:, 0]
+        return axis / norm
+
+    def _centering_error(self, arm, candidate) -> float:
+        """Perpendicular distance from the EE to the object's insertion axis.
+
+        This is the miss-distance that decides whether the open fingers will
+        straddle the object symmetrically (small) or clip one side of it during
+        the straight-line insertion (large).
+        """
+        p_real = getattr(self.manager, f'p_real_{arm}')
+        if p_real is None:
+            return float('inf')
+        axis = self._insertion_axis(candidate)
+        delta = p_real - candidate.grasp_position
+        perpendicular = delta - np.dot(delta, axis) * axis
+        return float(np.linalg.norm(perpendicular))
+
+    def _enter_grasp_align(self, arm, candidate) -> None:
+        """Center the gripper on the object's approach axis before insertion.
+
+        Follows the reference machine: the trigger tolerances are generous, so
+        before the straight-line insertion we first null the LATERAL offset from
+        the object's approach axis and square up the orientation. The centering
+        target keeps (or slightly backs off to) a small standoff behind the grasp
+        point so the correction happens in free space -- it does NOT retreat all
+        the way to the pregrasp pose (that was the slow, wide motion).
+        """
+        p_real = getattr(self.manager, f'p_real_{arm}')
+        if p_real is None:
+            # No pose feedback: skip alignment, go straight to the insertion.
+            self._send_pose_goal(arm, candidate.grasp_position, candidate.grasp_orientation,
+                                 self.final_approach_duration, self.final_approach_timeout,
+                                 self.FINAL_APPROACH)
+            return
+        axis = self._insertion_axis(candidate)
+        # Signed depth of the EE along the approach axis relative to the grasp
+        # point (negative = behind it, on the approach side). Center at least
+        # align_standoff behind the grasp point so the lateral correction is in
+        # free space, but never move the EE forward/deeper here.
+        depth = float(np.dot(p_real - candidate.grasp_position, axis))
+        depth = min(depth, -self.align_standoff)
+        align_position = candidate.grasp_position + axis * depth
+        self._send_pose_goal(arm, align_position, candidate.grasp_orientation,
+                             self.align_duration, self.align_timeout, self.GRASP_ALIGN)
+        self.manager.get_logger().info(
+            f'{arm} centering on {candidate.object_id} approach axis before insertion '
+            f'(standoff depth={depth:.3f}m, centering_err='
+            f'{self._centering_error(arm, candidate):.3f}m).')
+
+    def _grasp_align_ready(self, arm, candidate) -> bool:
+        """True once the gripper is centered on the approach axis and squared up."""
+        if self._centering_error(arm, candidate) > self.align_centering_tol:
+            return False
+        q_real = getattr(self.manager, f'q_real_{arm}')
+        if q_real is None:
+            return False
+        orientation_error = (
+            Rotation.from_quat(candidate.grasp_orientation).inv()
+            * Rotation.from_quat(q_real)).magnitude()
+        return orientation_error <= self.align_orientation_tol
 
     def _final_approach_contact(self, arm) -> bool:
         """Detect contact during FINAL_APPROACH by loss of forward progress.

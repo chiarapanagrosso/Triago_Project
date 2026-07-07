@@ -219,6 +219,15 @@ class TargetManager(Node):
             # lags the controller, and nudges the object over).
             'grasp_module.contact_stall_progress_m': 0.004,
             'grasp_module.contact_stall_time_s': 0.5,
+            # GRASP_ALIGN centering (before the straight-line insertion). The
+            # gripper is first driven onto the object's approach axis at a small
+            # standoff so the insertion is a pure straight push and the fingers
+            # straddle the object instead of sweeping into its side.
+            'grasp_module.align_centering_tol_m': 0.02,
+            'grasp_module.align_orientation_tol_rad': 0.15,
+            'grasp_module.align_standoff_m': 0.03,
+            'grasp_module.align_duration_s': 1.0,
+            'grasp_module.align_timeout_s': 8.0,
             'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',
