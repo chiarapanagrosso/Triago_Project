@@ -4,11 +4,18 @@
 arbitrator_node.py
 
 ROS 2 node implementing the adaptive authority allocation (shared autonomy
-arbitration) from the paper. Blends the ProDMP autonomous reference with the
-human operator's twist command using a confidence-based weighting scheme.
+arbitration) from the paper, extended to run TWO PARALLEL arbitration
+channels: one for linear/position motion and one for angular/orientation
+motion. Both channels share a single nearest-point search on the learned
+ProDMP trajectory distribution, but otherwise compute independent robot/human
+confidences, Mahalanobis distances and authority weights (alpha), and blend
+the ProDMP-vs-human command separately for linear and angular velocity.
 
-Arbitration law:
-  1. Find closest point j* on ProDMP mean trajectory to current EE position.
+Arbitration law (applied identically to each channel, linear and angular):
+  1. Find closest point j* on the mean trajectory. j* is found ONCE using a
+     COMBINED position+orientation distance metric (see _find_nearest_point),
+     so both channels index into the SAME phase-aligned point of the learned
+     distribution.
   2. Robot confidence: C_R = -log(trace(Sigma_j*)).
   3. Mahalanobis distance: M_D(t) = sqrt((x_r - mu_t[j*])^T Sigma_t[j*]^{-1} (x_r - mu_t[j*])).
   4. Running average: M_Da(t) = (M_Da(t-1) * (T_f - 1) + M_D(t)) / T_f.
@@ -16,6 +23,26 @@ Arbitration law:
   6. Scale C_R to [-10, 10] -> C_Rs, scale C_H to [0, 0.5] -> C_Hs.
   7. alpha(t) = 0.5 * 1/(1 + exp(-C_Rs)) + C_Hs.
   8. Blend: v_cmd = alpha * v_prodmp + (1 - alpha) * v_human.
+
+Linear channel operates on Cartesian position/velocity (meters). Angular
+channel operates on rotation vectors (radians) relative to the model's
+reference quaternion q0_nom, using the SAME ProDMP core/basis/phase as
+position (a parallel 3-DOF system - see prodmp_reference_generator.py for the
+same pattern used during rollout).
+
+If the loaded model has no orientation data (has_orientation == False), the
+angular channel degrades gracefully: alpha_ang is pinned to 1.0 (full ProDMP
+autonomy on orientation, i.e. orientation held constant, matching the
+previous behavior), and C_R_ang/C_H_ang are reported as 0.0.
+
+NOTE on angular velocity plumbing: the ProDMP reference generator currently
+publishes twist.angular.x/y/z = 0.0 on QpTarget (see
+prodmp_reference_generator.py::publish_target) because it does not yet expose
+its internal rotation-vector-rate integration on that message. This node
+reads whatever is in prodmp_target.twist.angular as v_prodmp_angular so the
+angular blending formula is structurally correct and ready to produce
+non-trivial output as soon as that plumbing is wired up - today it will
+effectively blend towards zero ProDMP angular velocity.
 """
 from __future__ import annotations
 
@@ -36,9 +63,19 @@ try:
 except ImportError:  # pragma: no cover - standalone execution fallback
     from prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 
+try:
+    from prodmp_processing.prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
+except ImportError:  # pragma: no cover - standalone execution fallback
+    from prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
+
 
 class SharedAutonomyArbitrator(Node):
-    """Arbitrates between ProDMP autonomous reference and human operator input."""
+    """Arbitrates between ProDMP autonomous reference and human operator input.
+
+    Runs two parallel arbitration channels (linear/position and
+    angular/orientation) that share a single combined nearest-point search
+    but otherwise compute independent confidences and authority weights.
+    """
 
     def __init__(self):
         super().__init__('prodmp_arbitrator')
@@ -60,7 +97,10 @@ class SharedAutonomyArbitrator(Node):
             basis_width=self.basis_width,
             dt=self.dt))
 
-        # Precompute mean trajectory and covariance along the trajectory
+        # Precompute mean trajectory and covariance along the trajectory.
+        # n_steps is shared between the position and orientation
+        # distributions so j* found on one is guaranteed to index validly
+        # (and at the same point in time/phase) into the other.
         settle = required_settle_time(self.alpha_s, self.tau_avg, 1e-4)
         n_steps = int((self.tau_avg + settle) / self.dt) + 1
         _, self.mu_t, self.sigma_t = self.core.trajectory_distribution(
@@ -68,20 +108,37 @@ class SharedAutonomyArbitrator(Node):
             self.tau_avg, n_steps=n_steps)
         # mu_t: (N, 3), sigma_t: (N, 3, 3)
 
+        if self.has_orientation:
+            _, self.mu_t_ori, self.sigma_t_ori = self.core.trajectory_distribution(
+                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
+                self.tau_avg, n_steps=n_steps)
+            # mu_t_ori: (N, 3) rotation vectors relative to q0_nom, sigma_t_ori: (N, 3, 3)
+        else:
+            self.mu_t_ori = None
+            self.sigma_t_ori = None
+
         self.get_logger().info(
             f"Precomputed trajectory distribution: {self.mu_t.shape[0]} points, "
-            f"tau_avg={self.tau_avg:.2f}s")
+            f"tau_avg={self.tau_avg:.2f}s, has_orientation={self.has_orientation}")
 
         # ------------------------------------------------------------------
         # State variables
         # ------------------------------------------------------------------
         self.ee_position = None  # Current EE position (3,)
+        self.ee_rotvec = None  # Current EE rotation vector relative to q0_nom (3,)
         self.human_twist = np.zeros(3)  # Latest human linear velocity command
+        self.human_angular_twist = np.zeros(3)  # Latest human angular velocity command
         self.human_stamp = None  # Time of last human input
         self.prodmp_target = None  # Latest QpTarget from reference generator
         self.active_arm = None  # Currently active arm from virtuose
-        self.M_Da = 0.0  # Running average of Mahalanobis distance
-        self.alpha = 1.0  # Authority weight (1 = full autonomy)
+
+        # Linear channel state
+        self.M_Da_lin = 0.0  # Running average of linear Mahalanobis distance
+        self.alpha_lin = 1.0  # Linear authority weight (1 = full autonomy)
+
+        # Angular channel state
+        self.M_Da_ang = 0.0  # Running average of angular Mahalanobis distance
+        self.alpha_ang = 1.0  # Angular authority weight (1 = full autonomy)
 
         # ------------------------------------------------------------------
         # ROS interfaces
@@ -99,9 +156,12 @@ class SharedAutonomyArbitrator(Node):
         # Publishers
         self.pub_blended = self.create_publisher(
             QpTarget, f'/qp/blended_target/{self.arm}', 10)
-        self.pub_alpha = self.create_publisher(Float64, '/arbitrator/alpha', 10)
-        self.pub_C_R = self.create_publisher(Float64, '/arbitrator/C_R', 10)
-        self.pub_C_H = self.create_publisher(Float64, '/arbitrator/C_H', 10)
+        self.pub_alpha_lin = self.create_publisher(Float64, '/arbitrator/alpha_lin', 10)
+        self.pub_alpha_ang = self.create_publisher(Float64, '/arbitrator/alpha_ang', 10)
+        self.pub_C_R_lin = self.create_publisher(Float64, '/arbitrator/C_R_lin', 10)
+        self.pub_C_H_lin = self.create_publisher(Float64, '/arbitrator/C_H_lin', 10)
+        self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
+        self.pub_C_H_ang = self.create_publisher(Float64, '/arbitrator/C_H_ang', 10)
 
         # Timer at the configured rate
         timer_period = 1.0 / self.rate_hz
@@ -109,8 +169,10 @@ class SharedAutonomyArbitrator(Node):
 
         self.get_logger().info(
             f"Shared autonomy arbitrator ready for arm '{self.arm}' at "
-            f"{self.rate_hz:.0f} Hz. q={self.q}, T_f={self.T_f}, "
-            f"C_R bounds=[{self.C_R_min}, {self.C_R_max}]")
+            f"{self.rate_hz:.0f} Hz. q_lin={self.q_lin}, q_ang={self.q_ang}, "
+            f"T_f={self.T_f}, C_R_lin bounds=[{self.C_R_lin_min}, {self.C_R_lin_max}], "
+            f"C_R_ang bounds=[{self.C_R_ang_min}, {self.C_R_ang_max}], "
+            f"orientation_weight={self.orientation_weight}")
 
     # ------------------------------------------------------------------
     # Parameter loading
@@ -146,10 +208,18 @@ class SharedAutonomyArbitrator(Node):
         # Arbitrator-specific parameters
         self.declare_parameter('rate_hz', float(default_params.get('rate_hz', 200.0)))
         self.declare_parameter('human_input_timeout_s', float(default_params.get('human_input_timeout_s', 0.2)))
-        self.declare_parameter('q', float(default_params.get('q', 15.0)))
+        self.declare_parameter('q_lin', float(default_params.get('q_lin', 15.0)))
+        self.declare_parameter('q_ang', float(default_params.get('q_ang', 15.0)))
         self.declare_parameter('T_f', int(default_params.get('T_f', 20)))
-        self.declare_parameter('C_R_min', float(default_params.get('C_R_min', -5.0)))
-        self.declare_parameter('C_R_max', float(default_params.get('C_R_max', 5.0)))
+        self.declare_parameter('C_R_lin_min', float(default_params.get('C_R_lin_min', -5.0)))
+        self.declare_parameter('C_R_lin_max', float(default_params.get('C_R_lin_max', 5.0)))
+        self.declare_parameter('C_R_ang_min', float(default_params.get('C_R_ang_min', -5.0)))
+        self.declare_parameter('C_R_ang_max', float(default_params.get('C_R_ang_max', 5.0)))
+        # Relative weight of the orientation term in the combined nearest-point
+        # search. Position distance is in meters^2, orientation (rotation
+        # vector) distance is in radians^2; this scales the latter before
+        # summing, since the two are not naturally on the same scale.
+        self.declare_parameter('orientation_weight', float(default_params.get('orientation_weight', 1.0)))
 
         gp = self.get_parameter
         self.data_dir = os.path.expanduser(gp('data_dir').get_parameter_value().string_value)
@@ -162,13 +232,17 @@ class SharedAutonomyArbitrator(Node):
         self.arm = gp('arm').get_parameter_value().string_value
         self.rate_hz = gp('rate_hz').get_parameter_value().double_value
         self.human_input_timeout_s = gp('human_input_timeout_s').get_parameter_value().double_value
-        self.q = gp('q').get_parameter_value().double_value
+        self.q_lin = gp('q_lin').get_parameter_value().double_value
+        self.q_ang = gp('q_ang').get_parameter_value().double_value
         self.T_f = gp('T_f').get_parameter_value().integer_value
-        self.C_R_min = gp('C_R_min').get_parameter_value().double_value
-        self.C_R_max = gp('C_R_max').get_parameter_value().double_value
+        self.C_R_lin_min = gp('C_R_lin_min').get_parameter_value().double_value
+        self.C_R_lin_max = gp('C_R_lin_max').get_parameter_value().double_value
+        self.C_R_ang_min = gp('C_R_ang_min').get_parameter_value().double_value
+        self.C_R_ang_max = gp('C_R_ang_max').get_parameter_value().double_value
+        self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
 
     def _load_model(self, file_path: str):
-        """Load the ProDMP .npz model file."""
+        """Load the ProDMP .npz model file (position, plus orientation if present)."""
         if not os.path.exists(file_path):
             self.get_logger().error(f"ProDMP model not found at {file_path}.")
             raise FileNotFoundError(f"Missing ProDMP weights file: {file_path}")
@@ -184,24 +258,58 @@ class SharedAutonomyArbitrator(Node):
                 "Model does not contain sigma_w. Arbitrator requires covariance.")
             raise ValueError("sigma_w missing from model - cannot compute arbitration.")
 
+        # Orientation DMP data (optional - mirrors prodmp_reference_generator.py's
+        # load_prodmp_model). If absent, the angular channel degrades gracefully.
+        self.has_orientation = ('mu_w_ori' in data.files and 'q0_nom' in data.files
+                                and 'g_ori_nom' in data.files)
+        if self.has_orientation:
+            self.mu_w_ori = data['mu_w_ori']
+            self.sigma_w_ori = data['sigma_w_ori'] if 'sigma_w_ori' in data.files else None
+            self.q0_nom = data['q0_nom']
+            self.g_ori_nom = data['g_ori_nom']
+            if self.sigma_w_ori is None:
+                self.get_logger().warn(
+                    "Model has mu_w_ori but no sigma_w_ori - disabling angular channel.")
+                self.has_orientation = False
+                self.mu_w_ori = None
+                self.sigma_w_ori = None
+                self.q0_nom = None
+                self.g_ori_nom = None
+        else:
+            self.mu_w_ori = None
+            self.sigma_w_ori = None
+            self.q0_nom = None
+            self.g_ori_nom = None
+
         self.get_logger().info(
             f"Loaded ProDMP model from {file_path}: tau_avg={self.tau_avg:.2f}s, "
-            f"mu_w shape={self.mu_w.shape}, sigma_w shape={self.sigma_w.shape}")
+            f"mu_w shape={self.mu_w.shape}, sigma_w shape={self.sigma_w.shape}, "
+            f"has_orientation={self.has_orientation}")
 
     # ------------------------------------------------------------------
     # Subscriber callbacks
     # ------------------------------------------------------------------
     def _ee_callback(self, msg: QpState):
-        """Update current end-effector position from QpState."""
+        """Update current end-effector position (and rotation vector) from QpState."""
         ee_field = f"ee_pose_{self.arm}"
         pose = getattr(msg, ee_field)
         self.ee_position = np.array([
             pose.position.x, pose.position.y, pose.position.z])
 
+        if self.has_orientation:
+            q_current = np.array([
+                pose.orientation.x, pose.orientation.y,
+                pose.orientation.z, pose.orientation.w])
+            q0_inv = _quat_conjugate(self.q0_nom)
+            q_rel = _quat_multiply(q0_inv, q_current)
+            self.ee_rotvec = _quat_to_rotvec(q_rel)
+
     def _human_callback(self, msg: TwistStamped):
-        """Update human twist command."""
+        """Update human linear and angular twist command."""
         self.human_twist = np.array([
             msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z])
+        self.human_angular_twist = np.array([
+            msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z])
         self.human_stamp = self.get_clock().now()
 
     def _prodmp_callback(self, msg: QpTarget):
@@ -222,23 +330,41 @@ class SharedAutonomyArbitrator(Node):
         elapsed = (self.get_clock().now() - self.human_stamp).nanoseconds * 1e-9
         return elapsed < self.human_input_timeout_s
 
-    def _find_nearest_point(self, x_r: np.ndarray) -> int:
-        """Find the index of the closest point on the mean trajectory to x_r."""
-        diffs = self.mu_t - x_r[None, :]  # (N, 3)
-        dists_sq = np.sum(diffs ** 2, axis=1)  # (N,)
-        return int(np.argmin(dists_sq))
+    def _find_nearest_point(self, x_r: np.ndarray, rv_r: np.ndarray = None) -> int:
+        """Find the index of the closest point on the mean trajectory to x_r.
 
-    def _compute_robot_confidence(self, j_star: int) -> float:
-        """C_R = -log(trace(Sigma_j*))"""
-        trace_val = np.trace(self.sigma_t[j_star])
+        Combines position and orientation into a single distance metric,
+        weighted by ``orientation_weight`` (position is meters, orientation
+        is a rotation-vector in radians, so they are not naturally on the
+        same scale). Falls back to position-only search if orientation data
+        is unavailable.
+        """
+        diffs = self.mu_t - x_r[None, :]  # (N, 3)
+        pos_dist_sq = np.sum(diffs ** 2, axis=1)  # (N,)
+
+        if self.has_orientation and rv_r is not None:
+            diffs_ori = self.mu_t_ori - rv_r[None, :]  # (N, 3)
+            ori_dist_sq = np.sum(diffs_ori ** 2, axis=1)  # (N,)
+            combined_dist_sq = pos_dist_sq + self.orientation_weight * ori_dist_sq
+            return int(np.argmin(combined_dist_sq))
+
+        return int(np.argmin(pos_dist_sq))
+
+    def _compute_robot_confidence(self, sigma_j: np.ndarray) -> float:
+        """C_R = -log(trace(Sigma_j*)). Generic over the 3x3 covariance passed in."""
+        trace_val = np.trace(sigma_j)
         # Clamp to avoid log(0)
         trace_val = max(trace_val, 1e-20)
         return -np.log(trace_val)
 
-    def _compute_mahalanobis_distance(self, x_r: np.ndarray, j_star: int) -> float:
-        """M_D = sqrt((x_r - mu_j*)^T Sigma_j*^{-1} (x_r - mu_j*))"""
-        diff = x_r - self.mu_t[j_star]  # (3,)
-        sigma_j = self.sigma_t[j_star]  # (3, 3)
+    def _compute_mahalanobis_distance(self, x: np.ndarray, mu_j: np.ndarray,
+                                      sigma_j: np.ndarray) -> float:
+        """M_D = sqrt((x - mu_j*)^T Sigma_j*^{-1} (x - mu_j*)).
+
+        Generic over position (meters) or rotation-vector (radians) inputs -
+        caller supplies the matching mu_j/sigma_j slice.
+        """
+        diff = x - mu_j  # (3,)
         # Regularize for inversion stability
         sigma_reg = sigma_j + 1e-10 * np.eye(3)
         try:
@@ -249,12 +375,12 @@ class SharedAutonomyArbitrator(Node):
         m_d_sq = float(diff @ sigma_inv @ diff)
         return np.sqrt(max(m_d_sq, 0.0))
 
-    def _scale_C_R(self, C_R: float) -> float:
+    def _scale_C_R(self, C_R: float, C_R_min: float, C_R_max: float) -> float:
         """Scale C_R from [C_R_min, C_R_max] to [-10, 10]."""
         # Linear mapping
-        if self.C_R_max <= self.C_R_min:
+        if C_R_max <= C_R_min:
             return 0.0
-        normalized = (C_R - self.C_R_min) / (self.C_R_max - self.C_R_min)
+        normalized = (C_R - C_R_min) / (C_R_max - C_R_min)
         # Clamp to [0, 1] before scaling
         normalized = max(0.0, min(1.0, normalized))
         return normalized * 20.0 - 10.0  # Map [0,1] -> [-10, 10]
@@ -281,77 +407,109 @@ class SharedAutonomyArbitrator(Node):
             return
 
         x_r = self.ee_position
+        rv_r = self.ee_rotvec if self.has_orientation else None
 
-        # Step 1: Find closest point on mean trajectory
-        j_star = self._find_nearest_point(x_r)
+        # Step 1: Find closest point on mean trajectory using the COMBINED
+        # position+orientation metric. Both channels use this SAME j_star.
+        j_star = self._find_nearest_point(x_r, rv_r)
 
-        # Step 2: Robot confidence
-        C_R = self._compute_robot_confidence(j_star)
-
-        # Check if human input is active
+        # Check if human input is active (shared by both channels)
         human_active = self._is_human_input_active()
 
+        # --------------------------------------------------------------
+        # Linear (position) channel
+        # --------------------------------------------------------------
+        C_R_lin = self._compute_robot_confidence(self.sigma_t[j_star])
+
         if human_active:
-            # Step 3: Mahalanobis distance
-            M_D = self._compute_mahalanobis_distance(x_r, j_star)
-
-            # Step 4: Running average
-            self.M_Da = (self.M_Da * (self.T_f - 1) + M_D) / self.T_f
-
-            # Step 5: Human confidence
-            C_H = np.exp(-self.M_Da / self.q)
-
-            # Step 6: Scale C_R and C_H
-            C_Rs = self._scale_C_R(C_R)
-            C_Hs = self._scale_C_H(C_H)
-
-            # Step 7: Compute alpha
-            self.alpha = self._compute_alpha(C_Rs, C_Hs)
+            M_D_lin = self._compute_mahalanobis_distance(
+                x_r, self.mu_t[j_star], self.sigma_t[j_star])
+            self.M_Da_lin = (self.M_Da_lin * (self.T_f - 1) + M_D_lin) / self.T_f
+            C_H_lin = np.exp(-self.M_Da_lin / self.q_lin)
+            C_Rs_lin = self._scale_C_R(C_R_lin, self.C_R_lin_min, self.C_R_lin_max)
+            C_Hs_lin = self._scale_C_H(C_H_lin)
+            self.alpha_lin = self._compute_alpha(C_Rs_lin, C_Hs_lin)
         else:
-            # No human input - fall back to pure autonomy
-            self.alpha = 1.0
-            self.M_Da = 0.0
-            C_H = 0.0
+            self.alpha_lin = 1.0
+            self.M_Da_lin = 0.0
+            C_H_lin = 0.0
 
-        # Step 8: Blend velocities
-        # ProDMP velocity from the reference generator target
-        v_prodmp = np.array([
+        # --------------------------------------------------------------
+        # Angular (orientation) channel - mirrors the linear channel exactly,
+        # using the orientation trajectory distribution at the SAME j_star.
+        # --------------------------------------------------------------
+        if self.has_orientation:
+            C_R_ang = self._compute_robot_confidence(self.sigma_t_ori[j_star])
+
+            if human_active:
+                M_D_ang = self._compute_mahalanobis_distance(
+                    rv_r, self.mu_t_ori[j_star], self.sigma_t_ori[j_star])
+                self.M_Da_ang = (self.M_Da_ang * (self.T_f - 1) + M_D_ang) / self.T_f
+                C_H_ang = np.exp(-self.M_Da_ang / self.q_ang)
+                C_Rs_ang = self._scale_C_R(C_R_ang, self.C_R_ang_min, self.C_R_ang_max)
+                C_Hs_ang = self._scale_C_H(C_H_ang)
+                self.alpha_ang = self._compute_alpha(C_Rs_ang, C_Hs_ang)
+            else:
+                self.alpha_ang = 1.0
+                self.M_Da_ang = 0.0
+                C_H_ang = 0.0
+        else:
+            # No orientation model - hold orientation at full ProDMP autonomy
+            # (matches the previous "orientation held constant" behavior).
+            C_R_ang = 0.0
+            C_H_ang = 0.0
+            self.alpha_ang = 1.0
+
+        # --------------------------------------------------------------
+        # Step 8: Blend linear and angular velocities SEPARATELY
+        # --------------------------------------------------------------
+        v_prodmp_linear = np.array([
             self.prodmp_target.twist.linear.x,
             self.prodmp_target.twist.linear.y,
             self.prodmp_target.twist.linear.z])
+        v_human_linear = self.human_twist if human_active else np.zeros(3)
+        v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
 
-        v_human = self.human_twist if human_active else np.zeros(3)
-
-        v_cmd = self.alpha * v_prodmp + (1.0 - self.alpha) * v_human
+        # NOTE: prodmp_reference_generator.py currently always publishes
+        # twist.angular = 0 on QpTarget (its rotation-vector-rate integration
+        # is not yet exposed on that message). We still read it here as
+        # v_prodmp_angular so this formula is structurally correct and will
+        # produce real blending as soon as that plumbing is added upstream.
+        v_prodmp_angular = np.array([
+            self.prodmp_target.twist.angular.x,
+            self.prodmp_target.twist.angular.y,
+            self.prodmp_target.twist.angular.z])
+        v_human_angular = self.human_angular_twist if human_active else np.zeros(3)
+        v_cmd_angular = self.alpha_ang * v_prodmp_angular + (1.0 - self.alpha_ang) * v_human_angular
 
         # Publish blended target
         blended_msg = QpTarget()
         blended_msg.header.stamp = self.get_clock().now().to_msg()
         blended_msg.header.frame_id = "base_footprint"
-        # Use ProDMP pose as the position reference (blending is on velocity)
+        # Use ProDMP pose as the position/orientation reference (blending is on velocity)
         blended_msg.pose = self.prodmp_target.pose
-        blended_msg.twist.linear.x = float(v_cmd[0])
-        blended_msg.twist.linear.y = float(v_cmd[1])
-        blended_msg.twist.linear.z = float(v_cmd[2])
-        # Pass through angular velocity from ProDMP target
-        blended_msg.twist.angular.x = self.prodmp_target.twist.angular.x
-        blended_msg.twist.angular.y = self.prodmp_target.twist.angular.y
-        blended_msg.twist.angular.z = self.prodmp_target.twist.angular.z
+        blended_msg.twist.linear.x = float(v_cmd_linear[0])
+        blended_msg.twist.linear.y = float(v_cmd_linear[1])
+        blended_msg.twist.linear.z = float(v_cmd_linear[2])
+        blended_msg.twist.angular.x = float(v_cmd_angular[0])
+        blended_msg.twist.angular.y = float(v_cmd_angular[1])
+        blended_msg.twist.angular.z = float(v_cmd_angular[2])
         blended_msg.duration = self.prodmp_target.duration
         self.pub_blended.publish(blended_msg)
 
         # Publish debug topics
-        alpha_msg = Float64()
-        alpha_msg.data = float(self.alpha)
-        self.pub_alpha.publish(alpha_msg)
+        self._publish_float(self.pub_alpha_lin, self.alpha_lin)
+        self._publish_float(self.pub_alpha_ang, self.alpha_ang)
+        self._publish_float(self.pub_C_R_lin, C_R_lin)
+        self._publish_float(self.pub_C_H_lin, C_H_lin)
+        self._publish_float(self.pub_C_R_ang, C_R_ang)
+        self._publish_float(self.pub_C_H_ang, C_H_ang)
 
-        cr_msg = Float64()
-        cr_msg.data = float(C_R)
-        self.pub_C_R.publish(cr_msg)
-
-        ch_msg = Float64()
-        ch_msg.data = float(C_H)
-        self.pub_C_H.publish(ch_msg)
+    @staticmethod
+    def _publish_float(publisher, value: float):
+        msg = Float64()
+        msg.data = float(value)
+        publisher.publish(msg)
 
 
 def main(args=None):
