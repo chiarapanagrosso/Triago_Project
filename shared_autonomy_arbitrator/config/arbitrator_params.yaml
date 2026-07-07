@@ -94,7 +94,16 @@ shared_autonomy_arbitrator:
     #       trajectory point and is robust to pauses.
     #   'tangent_projection': advance a monotone phase by the tangential
     #       velocity (uses phase_gain / phase_arclength_normalize above).
+    #   'arc_length': project the EE onto the learned path and use the
+    #       cumulative arc length at that point as progress. Best for curved
+    #       reaches that arc away from the goal before returning (measures
+    #       distance ALONG the curve, not to the endpoint). Uses a local
+    #       windowed search (arc_search_window_idx).
     phase_method: "goal_distance"
+    # Half-width [indices] of the local nearest-point search window for the
+    # 'arc_length' method (first tick is global). Larger tolerates faster
+    # motion; smaller is more robust to path self-proximity.
+    arc_search_window_idx: 15
     # Reference orientation std-dev [rad] for the angular covariance->stiffness
     # map (mirrors stiffness_sigma_ref_m for the orientation channel).
     stiffness_sigma_ref_rad: 0.2
