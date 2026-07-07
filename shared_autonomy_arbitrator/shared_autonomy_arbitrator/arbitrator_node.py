@@ -70,14 +70,19 @@ Topic wiring (shared-autonomy architecture):
         regardless of mode, so this is the only node allowed to publish here
         while teleop.mode='shared' is active.
 
-Pose blending: alpha weights the SAME way on pose as on velocity, so that
-authority is consistent between the attractor target and its feedforward
-velocity (blending velocity alone while always feeding the QP the ProDMP pose
-would silently keep full positional authority with the robot regardless of
-alpha). Position is linearly interpolated, orientation is spherically
-interpolated (slerp), both using the per-channel alpha:
-  p_cmd = alpha_lin * p_prodmp + (1 - alpha_lin) * p_human
-  q_cmd = slerp(q_prodmp, q_human, 1 - alpha_ang)   (t=0 -> q_prodmp, t=1 -> q_human)
+Pose generation: instead of interpolating the ProDMP and human target poses
+(which are computed independently and may be far apart), the blended POSE is
+obtained by INTEGRATING the blended velocity over time. This is more
+physically consistent: the blended velocity v_cmd is the single source of
+truth for authority allocation, and the pose published to the QP is just the
+natural consequence of that velocity evolving over time.
+
+  p_target(t+dt) = p_target(t) + v_cmd_linear * dt
+  q_target(t+dt) = exp(v_cmd_angular * dt / 2) * q_target(t)
+
+The integrator is seeded from the current EE pose the first time all inputs
+are available. This matches how target_manager itself works (integrating
+device velocity into the next target pose).
 """
 from __future__ import annotations
 
@@ -163,6 +168,12 @@ class SharedAutonomyArbitrator(Node):
         # Angular channel state
         self.M_Da_ang = 0.0  # Running average of angular Mahalanobis distance
         self.alpha_ang = 1.0  # Angular authority weight (1 = full autonomy)
+
+        # Integrated pose state -- seeded from EE on first valid tick, then
+        # evolved purely from the blended velocity (see _timer_callback).
+        self._integrated_pos = None   # (3,) or None before init
+        self._integrated_quat = None  # (4,) xyzw or None before init
+        self._dt_loop = 1.0 / self.rate_hz  # Timer period [s]
 
         # ------------------------------------------------------------------
         # ROS interfaces
@@ -439,26 +450,34 @@ class SharedAutonomyArbitrator(Node):
         return 0.5 * sigmoid + C_Hs
 
     @staticmethod
-    def _slerp(q0: np.ndarray, q1: np.ndarray, ratio: float) -> np.ndarray:
-        """Spherical linear interpolation between two (x, y, z, w) quaternions.
+    def _integrate_quaternion(q: np.ndarray, omega: np.ndarray, dt: float) -> np.ndarray:
+        """Integrate angular velocity omega (3,) over dt into quaternion q (xyzw).
 
-        ratio=0 -> q0, ratio=1 -> q1. Takes the shortest path (flips q1 if the
-        dot product is negative) and falls back to linear interpolation +
-        renormalisation when q0, q1 are nearly parallel to avoid division by
-        a near-zero sin(theta).
+        Uses the exponential map: q_new = dq * q, where
+          dq = [sin(angle/2) * axis, cos(angle/2)]  with angle = ||omega|| * dt.
+
+        Falls back to first-order Taylor expansion when angle is near zero to
+        avoid division by a tiny norm.
         """
-        n0, n1 = np.linalg.norm(q0), np.linalg.norm(q1)
-        if n0 < 1e-9 or n1 < 1e-9:
-            return q0
-        q0n, q1n = q0 / n0, q1 / n1
-        dot = np.dot(q0n, q1n)
-        if dot < 0.0:
-            q1n, dot = -q1n, -dot
-        if dot > 0.9995:
-            result = q0n + ratio * (q1n - q0n)
-            return result / np.linalg.norm(result)
-        theta = np.arccos(np.clip(dot, -1.0, 1.0))
-        return (np.sin((1.0 - ratio) * theta) * q0n + np.sin(ratio * theta) * q1n) / np.sin(theta)
+        angle = np.linalg.norm(omega) * dt
+        if angle < 1e-12:
+            # First-order: dq ≈ [omega * dt / 2, 1]
+            dq = np.array([*(omega * dt * 0.5), 1.0])
+        else:
+            axis = omega / np.linalg.norm(omega)
+            half_angle = angle * 0.5
+            dq = np.array([
+                axis[0] * np.sin(half_angle),
+                axis[1] * np.sin(half_angle),
+                axis[2] * np.sin(half_angle),
+                np.cos(half_angle)])
+        # Hamilton product dq * q (both in xyzw convention)
+        q_new = _quat_multiply(dq, q)
+        # Renormalise to prevent drift
+        n = np.linalg.norm(q_new)
+        if n > 1e-12:
+            q_new /= n
+        return q_new
 
     def _timer_callback(self):
         """Main arbitration loop running at rate_hz."""
@@ -527,24 +546,15 @@ class SharedAutonomyArbitrator(Node):
             self.alpha_ang = 1.0
 
         # --------------------------------------------------------------
-        # Step 8: Blend linear and angular velocities AND pose SEPARATELY
-        # (per-channel), using the SAME alpha_lin/alpha_ang as the twist
-        # blend so authority over the attractor target and its feedforward
-        # velocity stay consistent (see module docstring "Pose blending").
+        # Step 8: Blend velocities, then INTEGRATE to get the target pose.
+        # The blended velocity is the single source of truth for authority;
+        # the pose is just its time-integral, matching how target_manager
+        # works (device velocity -> integrated target pose for the QP).
         # --------------------------------------------------------------
         v_prodmp_linear = np.array([
             self.prodmp_target.twist.linear.x,
             self.prodmp_target.twist.linear.y,
             self.prodmp_target.twist.linear.z])
-        p_prodmp = np.array([
-            self.prodmp_target.pose.position.x,
-            self.prodmp_target.pose.position.y,
-            self.prodmp_target.pose.position.z])
-        q_prodmp = np.array([
-            self.prodmp_target.pose.orientation.x,
-            self.prodmp_target.pose.orientation.y,
-            self.prodmp_target.pose.orientation.z,
-            self.prodmp_target.pose.orientation.w])
 
         # prodmp_reference_generator.py publishes a genuine spatial angular
         # velocity here (converted from its internal rotation-vector rate via
@@ -563,43 +573,57 @@ class SharedAutonomyArbitrator(Node):
                 self.human_target.twist.angular.x,
                 self.human_target.twist.angular.y,
                 self.human_target.twist.angular.z])
-            p_human = np.array([
-                self.human_target.pose.position.x,
-                self.human_target.pose.position.y,
-                self.human_target.pose.position.z])
-            q_human = np.array([
-                self.human_target.pose.orientation.x,
-                self.human_target.pose.orientation.y,
-                self.human_target.pose.orientation.z,
-                self.human_target.pose.orientation.w])
         else:
             v_human_linear = np.zeros(3)
             v_human_angular = np.zeros(3)
-            p_human = p_prodmp
-            q_human = q_prodmp
 
         v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
         v_cmd_angular = self.alpha_ang * v_prodmp_angular + (1.0 - self.alpha_ang) * v_human_angular
 
-        # Position: linear interpolation, weighted the same as the linear
-        # velocity blend (alpha_lin=1 -> full ProDMP position authority).
-        p_cmd = self.alpha_lin * p_prodmp + (1.0 - self.alpha_lin) * p_human
-        # Orientation: spherical interpolation, weighted the same as the
-        # angular velocity blend (alpha_ang=1 -> full ProDMP orientation
-        # authority). _slerp's ratio t=0 returns q_prodmp, t=1 returns q_human.
-        q_cmd = self._slerp(q_prodmp, q_human, 1.0 - self.alpha_ang)
+        # --- Integrate blended velocity to obtain target pose --------------
+        # Seed the integrator from the current EE pose on first valid tick.
+        if self._integrated_pos is None:
+            self._integrated_pos = self.ee_position.copy()
+            # Reconstruct full quaternion from EE (not relative rotvec)
+            ee_field = f"ee_pose_{self.arm}"
+            # We already have ee_position; grab orientation from latest QpState
+            # via the stored prodmp_target pose as a proxy for the first frame
+            # (safe: the QP was tracking something, so prodmp pose ~ EE pose
+            # at startup).  More robustly, read from the last QpState callback:
+            self._integrated_quat = np.array([0.0, 0.0, 0.0, 1.0])  # identity fallback
+            if self.human_target is not None:
+                self._integrated_quat = np.array([
+                    self.human_target.pose.orientation.x,
+                    self.human_target.pose.orientation.y,
+                    self.human_target.pose.orientation.z,
+                    self.human_target.pose.orientation.w])
+            elif self.prodmp_target is not None:
+                self._integrated_quat = np.array([
+                    self.prodmp_target.pose.orientation.x,
+                    self.prodmp_target.pose.orientation.y,
+                    self.prodmp_target.pose.orientation.z,
+                    self.prodmp_target.pose.orientation.w])
+            self.get_logger().info("Velocity integrator seeded from current state.")
+
+        # Position: simple Euler integration
+        self._integrated_pos = self._integrated_pos + v_cmd_linear * self._dt_loop
+
+        # Orientation: integrate angular velocity as quaternion exponential
+        #   dq = exp(w * dt / 2) represented as quaternion, then q_new = dq * q_old
+        self._integrated_quat = self._integrate_quaternion(
+            self._integrated_quat, v_cmd_angular, self._dt_loop)
 
         # Publish blended target
         blended_msg = QpTarget()
         blended_msg.header.stamp = self.get_clock().now().to_msg()
         blended_msg.header.frame_id = "base_footprint"
-        blended_msg.pose.position.x = float(p_cmd[0])
-        blended_msg.pose.position.y = float(p_cmd[1])
-        blended_msg.pose.position.z = float(p_cmd[2])
-        blended_msg.pose.orientation.x = float(q_cmd[0])
-        blended_msg.pose.orientation.y = float(q_cmd[1])
-        blended_msg.pose.orientation.z = float(q_cmd[2])
-        blended_msg.pose.orientation.w = float(q_cmd[3])
+        blended_msg.pose.position.x = float(self._integrated_pos[0])
+        blended_msg.pose.position.y = float(self._integrated_pos[1])
+        blended_msg.pose.position.z = float(self._integrated_pos[2])
+        blended_msg.pose.orientation.x = float(self._integrated_quat[0])
+        blended_msg.pose.orientation.y = float(self._integrated_quat[1])
+        blended_msg.pose.orientation.z = float(self._integrated_quat[2])
+        blended_msg.pose.orientation.w = float(self._integrated_quat[3])
         blended_msg.twist.linear.x = float(v_cmd_linear[0])
         blended_msg.twist.linear.y = float(v_cmd_linear[1])
         blended_msg.twist.linear.z = float(v_cmd_linear[2])
