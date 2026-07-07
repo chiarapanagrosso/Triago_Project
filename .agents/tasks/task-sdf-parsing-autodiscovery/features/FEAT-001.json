@@ -1,0 +1,25 @@
+{
+  "id": "FEAT-001",
+  "type": "feat",
+  "description": "Create a shared SDF world parser utility module and a single world-agnostic grasp strategies YAML config. The parser extracts all models from an SDF .world file, classifies them as static (obstacles) or dynamic (graspable), and extracts their collision geometry (shape type and dimensions). The grasp strategies config defines grasp parameters per shape type (cylinder, box) rather than per object.",
+  "status": "completed",
+  "steps": [
+    "Create triago_teleop_arms/triago_teleop_arms/sdf_world_parser.py - a pure-Python module that: (a) accepts an SDF file path, (b) parses it with xml.etree.ElementTree, (c) iterates over all <model> elements, (d) reads <static> (default false), (e) extracts the first <collision><geometry> child to determine shape (cylinder/box/sphere) and dimensions (radius, length for cylinder; size x/y/z for box), (f) returns a dict of models with keys: model_name, static (bool), shape_type ('cylinder'|'box'|'sphere'), dimensions (full collision dims - radius+length for cylinder, sx/sy/sz for box), link_name (from the <link name='...'> attribute). Skip models named 'ground_plane', 'sun', or those using <include> with no local geometry. Skip models with no <collision> geometry (e.g. visual-only placement markers).",
+    "Create triago_teleop_arms/config/grasp_strategies.yaml - a single world-agnostic YAML config that defines grasp behavior per shape type. Structure: grasp_strategies: { cylinder: { generator: cylinder_lateral, cylinder_axis_object: [0,0,1], ee_z_direction_object: [0,0,-1], approach_axis_grasp: [1,0,0], grasp_offset_radius_scale: 1.0 (position[0] = radius * scale) }, box: { generator: cylinder_lateral, cylinder_axis_object: [0,0,1], ee_z_direction_object: [0,0,-1], approach_axis_grasp: [1,0,0], grasp_offset_radius_scale: 1.0 (position[0] = max(half_x, half_y)) } }. Also include visualization color defaults: cylinder -> [0.7, 0.0, 0.0, 0.65], box -> [0.0, 0.7, 0.0, 0.65].",
+    "Validate the SDF parser by running it (python3 -c) against both triago_qp_controller/worlds/tutorial.world and handover.world to confirm correct extraction of all models with their shapes and dimensions."
+  ],
+  "acceptance_criteria": [
+    "sdf_world_parser.py can be imported and its parse_world_sdf(path) function returns a list/dict of models with correct shape, dimensions, static flag, and link_name for tutorial.world (work_table=static/box/0.6x0.5x0.7, red_cylinder=dynamic/cylinder/r=0.02/l=0.15, blue_cylinder=dynamic/cylinder/r=0.02/l=0.15, placement_area skipped because visual-only)",
+    "sdf_world_parser.py correctly parses handover.world (picking_table=static/box, placement_platform=static/box, red_cylinder=dynamic/cylinder/r=0.02/l=0.12, blue_cylinder=dynamic/cylinder, green_box=dynamic/box/0.04x0.04x0.08, yellow_cylinder=dynamic/cylinder/r=0.025/l=0.10, orange_box=dynamic/box/0.05x0.03x0.06)",
+    "grasp_strategies.yaml is valid YAML and defines strategies for both cylinder and box shape types",
+    "All new Python files pass AST validation (python3 -c 'import ast; ast.parse(open(f).read())')"
+  ],
+  "verification": [
+    "python3 -c \"import ast; ast.parse(open('/projects/sandbox/Triago_Project/triago_teleop_arms/triago_teleop_arms/sdf_world_parser.py').read()); print('AST OK')\"",
+    "python3 -c \"import yaml; d=yaml.safe_load(open('/projects/sandbox/Triago_Project/triago_teleop_arms/config/grasp_strategies.yaml')); print('YAML OK:', list(d.keys()))\"",
+    "python3 -c \"import sys; sys.path.insert(0, '/projects/sandbox/Triago_Project/triago_teleop_arms'); from triago_teleop_arms.sdf_world_parser import parse_world_sdf; result = parse_world_sdf('/projects/sandbox/Triago_Project/triago_qp_controller/worlds/tutorial.world'); print('Tutorial models:', [m['model_name'] for m in result]); assert any(m['model_name']=='red_cylinder' and m['shape_type']=='cylinder' for m in result)\"",
+    "python3 -c \"import sys; sys.path.insert(0, '/projects/sandbox/Triago_Project/triago_teleop_arms'); from triago_teleop_arms.sdf_world_parser import parse_world_sdf; result = parse_world_sdf('/projects/sandbox/Triago_Project/triago_qp_controller/worlds/handover.world'); print('Handover models:', [m['model_name'] for m in result]); assert len([m for m in result if not m['static']]) == 5\""
+  ],
+  "blocked_reason": null,
+  "findings": "pyyaml not installed in sandbox so YAML validation used structural string checks. All Python AST validation and functional tests pass. Parser correctly handles both tutorial.world (3 models: work_table, red_cylinder, blue_cylinder; placement_area skipped as visual-only) and handover.world (7 models: 2 static tables + 5 dynamic objects; placement_target skipped as visual-only). Material names extracted as portion after 'Gazebo/' prefix."
+}

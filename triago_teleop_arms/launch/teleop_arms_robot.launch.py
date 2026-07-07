@@ -1,13 +1,55 @@
 """Launch TRIAGo arm teleoperation for the real robot."""
 
+import os
+import subprocess
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
-from ament_index_python.packages import get_package_share_directory
-import os
+from launch_ros.parameter_descriptions import ParameterValue
 
+
+HAPTION_STRATEGIES = {'haption_direct', 'haption_clutch', 'haption_joystick'}
+HAPTION_NODE_NAMES = {'/virtuose_server', '/virtuose_server_node_config'}
+HAPTION_TOPICS = {'/virtuose/pose', '/virtuose/velocity', '/virtuose/deadman'}
+
+
+def _ros2_list(kind):
+    try:
+        result = subprocess.run(
+            ['ros2', kind, 'list'],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return set()
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def _haption_server_running():
+    return bool(HAPTION_NODE_NAMES & _ros2_list('node') or HAPTION_TOPICS & _ros2_list('topic'))
+
+
+def _maybe_start_haption_server(context, *args, **kwargs):
+    strategy = context.perform_substitution(LaunchConfiguration('strategy'))
+    if strategy not in HAPTION_STRATEGIES:
+        return []
+
+    if _haption_server_running():
+        return [LogInfo(msg='Haption server already running; reusing existing /virtuose interface.')]
+
+    return [
+        Node(
+            package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
+            output='screen', emulate_tty=True,
+            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
+        )
+    ]
 
 def generate_launch_description():
     share = get_package_share_directory('triago_teleop_arms')
@@ -17,6 +59,10 @@ def generate_launch_description():
     strategy = LaunchConfiguration('strategy')
     feedback = LaunchConfiguration('feedback')
     feedback_config = LaunchConfiguration('feedback_config')
+    # Optional CLI switches to turn the workspace clamp / boundary pulse on
+    # without editing YAML. Both default to 'false' so behaviour is unchanged.
+    pulse = LaunchConfiguration('pulse')
+    workspace = LaunchConfiguration('workspace')
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
     ])
@@ -35,37 +81,46 @@ def generate_launch_description():
                               description='TargetManager ROS parameter YAML file.'),
         DeclareLaunchArgument('joy_config', default_value=joy_default,
                               description='joy_node ROS parameter YAML file.'),
-        DeclareLaunchArgument('start_haption_server', default_value='true',
-                              description='Start haption_interface with Haption strategies.'),
         DeclareLaunchArgument(
             'virtuose_config',
             default_value=os.path.join(haption_interface_share, 'config', 'virtuose_config.yaml'),
             description='virtuose_server_node_config ROS parameter YAML file.'),
         DeclareLaunchArgument('feedback', default_value='none',
-                              description='Haption feedback: none, qp_residual, pose_error, or workspace_boundaries.'),
+                              description='Haption feedback: none, qp_residual, pose_error, workspace_boundaries, or pulse_only.'),
         DeclareLaunchArgument(
             'feedback_config',
             default_value=os.path.join(
                 get_package_share_directory('haption_force_manager'),
                 'config', 'haption_feedback.yaml'),
             description='Haption force-manager ROS parameter YAML file.'),
+        # Enable the one-shot workspace-boundary vibration pulse from the CLI
+        # (overrides feedback.pulse.enabled in feedback_config). Default 'false'
+        # keeps the YAML value (also false), so behaviour is unchanged.
+        DeclareLaunchArgument('pulse', default_value='false',
+                              description='If true, enable the workspace-boundary haptic pulse '
+                                          '(feedback.pulse.enabled) on haption_manager_node.'),
+        # Enable teleop reference clamping (workspace.enabled) from the CLI. The
+        # target_manager loads workspace.* from the config YAML; this overrides
+        # only the master switch. Default 'false' preserves current behaviour.
+        DeclareLaunchArgument('workspace', default_value='false',
+                              description='If true, enable teleop workspace reference clamping '
+                                          '(workspace.enabled) on target_manager.'),
         Node(
             package='triago_teleop_arms', executable='target_manager', name='target_manager',
             output='screen', emulate_tty=True,
+            # workspace.enabled overrides the config YAML so operators can turn on
+            # reference clamping from the CLI without editing YAML (default false).
             parameters=[LaunchConfiguration('config'),
-                        {'strategy': strategy, 'grippers.real.close_mode': close_mode}],
+                        {'strategy': strategy, 'grippers.real.close_mode': close_mode,
+                         'workspace.enabled': ParameterValue(
+                             PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool)}],
         ),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
             parameters=[LaunchConfiguration('joy_config')],
             condition=IfCondition(PythonExpression(["'", strategy, "' == 'joypad'"])),
         ),
-        Node(
-            package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
-            output='screen', emulate_tty=True,
-            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
-            condition=IfCondition(PythonExpression([is_haption, " and '", LaunchConfiguration('start_haption_server'), "' == 'true'"])),
-        ),
+        OpaqueFunction(function=_maybe_start_haption_server),
         Node(
             package='haption_force_manager', executable='haption_force_router',
             name='haption_force_router', output='screen', emulate_tty=True,
@@ -74,7 +129,16 @@ def generate_launch_description():
         Node(
             package='haption_force_manager', executable='haption_manager_node',
             name='haption_force_manager', output='screen', emulate_tty=True,
-            parameters=[feedback_config, {'feedback.strategy': feedback}],
+            # feedback.strategy accepts 'pulse_only' too; the condition below runs
+            # the node for any feedback != 'none' (including pulse_only).
+            # The 'pulse' arg overrides feedback.pulse.enabled from the YAML so the
+            # boundary vibration can be enabled from the CLI (default false).
+            # NOTE: the event topic must match on both sides -- workspace.event.topic
+            # (teleop config) and feedback.pulse.event_topic (feedback config) both
+            # default to 'teleop/workspace_boundary_event', so no remap is needed.
+            parameters=[feedback_config, {'feedback.strategy': feedback},
+                        {'feedback.pulse.enabled': ParameterValue(
+                            PythonExpression(["'", pulse, "' == 'true'"]), value_type=bool)}],
             condition=IfCondition(PythonExpression([
                 is_haption, " and '", feedback, "' != 'none'"
             ])),

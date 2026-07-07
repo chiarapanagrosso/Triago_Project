@@ -106,10 +106,12 @@ class HaptionStrategyClutch(HaptionStrategyBase):
 
     def on_button_single_click(self, button_index: int):
         if button_index == self.gripper_button:
-            # 1. Invert the logical state for the active arm
-            current_state = self.gripper_closed[self.active_arm]
-            self.gripper_closed[self.active_arm] = not current_state
-            action = 'close' if self.gripper_closed[self.active_arm] else 'open'
+            # Query the ACTUAL gripper state instead of a locally-cached toggle,
+            # so a failed grasp attempt (fingers never closed) doesn't leave the
+            # next button press sending 'open' for a gripper that's still open.
+            is_closed = self.manager.is_gripper_closed(self.active_arm)
+            action = 'open' if is_closed else 'close'
+            self.gripper_closed[self.active_arm] = not is_closed
             self.manager.request_gripper(self.active_arm, action, source='haption_clutch')
             self.manager.get_logger().info(f"[{self.active_arm.upper()} GRIPPER] Commanded to: {action.upper()}")
 

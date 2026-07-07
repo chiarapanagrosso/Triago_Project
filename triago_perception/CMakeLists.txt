@@ -12,6 +12,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 1. Find ROS2 packages
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
@@ -55,11 +56,19 @@ install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
 
-# Install Python diagnostic plotters
+install(DIRECTORY config
+  DESTINATION share/${PROJECT_NAME}
+)
+
+# 7. Install Python module (importable by other packages as `from triago_perception.sdf_world_parser import ...`)
+ament_python_install_package(${PROJECT_NAME})
+
+# 8. Install Python scripts (executable nodes)
 install(PROGRAMS
   scripts/perception_diagnostics_plotter.py
   scripts/target_pose_stability_plotter.py
   scripts/perception_groundtruth_plotter.py
+  scripts/gazebo_groundtruth_obstacles.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

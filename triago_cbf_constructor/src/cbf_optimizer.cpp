@@ -52,7 +52,6 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         "[CBF] Safety params: alpha=%.3f, safety_margin=%.3f m, detection_horizon=%.3f m, k_brake=%.3f s",
         alpha_, safety_margin_, detection_horizon_, k_brake_);
 
-    
     robot_description_sub_ = this->create_subscription<std_msgs::msg::String>(
         "/robot_description",
         rclcpp::QoS(rclcpp::KeepLast(1)).transient_local(),
@@ -236,6 +235,16 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         std::bind(&CBFConstructor::obstacleCallback, this, std::placeholders::_1)
     );
 
+    // --- Grasp-State Subscription (from grasp module) ---
+    grasp_state_sub_ = this->create_subscription<triago_cbf_msgs::msg::GraspStateUpdate>(
+        "/grasp_module/grasp_state", 10,
+        std::bind(&CBFConstructor::graspStateCallback, this, std::placeholders::_1)
+    );
+
+    // Initialize arm grasp states
+    arm_grasp_states_["left"] = {0, ""};
+    arm_grasp_states_["right"] = {0, ""};
+
       
 
     // octomap_sub_ = this->create_subscription<octomap_msgs::msg::Octomap>(
@@ -246,6 +255,9 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     buildAutoCapsules();
  
     geom_data_ = pinocchio::GeometryData(geom_model_);
+
+    // Save the baseline collision pairs for later restoration after grasp release.
+    baseline_collision_pairs_ = geom_model_.collisionPairs;
 
     reachable_radius_ = computeReachableRadius();
 
@@ -381,8 +393,25 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
     bool model_changed = false;
 
     for (const auto& marker : msg->markers) {
-        // Construct a unique name (e.g., "table_bbox_0")
-        std::string obs_name = marker.ns + "_" + std::to_string(marker.id);
+        // Use the marker namespace directly as the obstacle name.
+        // The groundtruth node sets ns = gazebo_model_name (e.g., "red_cylinder",
+        // "picking_table"), which is the same identifier the grasp module uses
+        // in GraspStateUpdate.object_id. This ensures both systems refer to the
+        // same obstacle by the same name.
+        std::string obs_name = marker.ns;
+
+        // Handle DELETE action: remove the obstacle from the geometry model.
+        if (marker.action == visualization_msgs::msg::Marker::DELETE) {
+            if (geom_model_.existGeometryName(obs_name)) {
+                // We cannot easily remove a geometry from Pinocchio's geom_model_
+                // at runtime without rebuilding. Instead, move it far away so it
+                // doesn't generate constraints. The grasp module will handle the
+                // actual collision pair management via GraspStateUpdate.
+                pinocchio::GeomIndex geom_id = geom_model_.getGeometryId(obs_name);
+                geom_model_.geometryObjects[geom_id].placement.translation() = Eigen::Vector3d(100, 100, 100);
+            }
+            continue;
+        }
 
         double x = marker.pose.position.x;
         double y = marker.pose.position.y;
@@ -621,11 +650,14 @@ void CBFConstructor::buildAutoCapsules() {
         }
         
         // =========================================================
-        // CASE B: SIMPLIFIED GRIPPER BOUNDING BOX (Allegro Hand)
+        // CASE B: SIMPLIFIED GRIPPER CAPSULE (PAL-pro / Allegro)
         // =========================================================
+        // A capsule aligned along the finger direction (Z) provides a tighter
+        // fit than the previous bounding box: rounded caps eliminate the sharp
+        // corner over-approximation that blocked valid approach angles.
         else if (!cfg.use_urdf_geometry && cfg.name_id.find("gripper") != std::string::npos) {
             
-            // 1. Find the palm link to attach the bounding box
+            // 1. Find the palm link to attach the capsule
             std::string palm_link = "";
             bool is_allegro_hand = false;
             for(const auto& chain : all_chains) {
@@ -639,58 +671,54 @@ void CBFConstructor::buildAutoCapsules() {
                 if(!palm_link.empty()) break;
             }
             
-            // Fallback to the first link if palm_link isn't found (not using allegro hando)
+            // Fallback to the first link if palm_link isn't found
             if (palm_link.empty()) palm_link = all_chains[0][0]; 
 
-            double width_x, thick_y, length_z;
+            double capsule_radius, capsule_half_length;
             if (is_allegro_hand) {
-                // Allegro (current values)
-                width_x  = 0.13;
-                thick_y  = 0.27;
-                length_z = 0.28;
+                // Allegro hand: wider fingers, larger envelope
+                capsule_radius = 0.12;
+                capsule_half_length = 0.06;
             } else {
-                // pal-pro-gripper 
-                width_x  = 0.10; 
-                thick_y  = 0.13;  
-                length_z = 0.17;  
+                // PAL-pro-gripper: narrow parallel-jaw gripper
+                // Capsule covers the closed fingers + palm housing.
+                // radius=0.065 covers the widest cross-section (finger span)
+                // half_length=0.035 gives total capsule length ~0.20m (covers fingertips)
+                capsule_radius = 0.065;
+                capsule_half_length = 0.035;
             }
-
 
             if (model_.existBodyName(palm_link)) {
                 pinocchio::FrameIndex body_id = model_.getBodyId(palm_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
 
-                
-            auto box_shape = std::make_shared<hpp::fcl::Box>(width_x, thick_y, length_z);
+                auto capsule_shape = std::make_shared<hpp::fcl::Capsule>(capsule_radius, capsule_half_length);
 
-            // Offset the box so it starts at the palm and extends over the fingers
-            // Assuming the Z-axis of the palm_link points forward along the fingers.
-            pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
-            if (is_allegro_hand) {
-                if (palm_link.find("left") != std::string::npos)
-                    T_offset.translation() << 0.01, -0.057, 0.03;
-                else if (palm_link.find("right") != std::string::npos)
-                    T_offset.translation() << 0.01, 0.057, 0.03;
-            } else {
-                // pal-pro-gripper offset (more centered, slightly forward)
-                if (palm_link.find("left") != std::string::npos)
-                    T_offset.translation() << 0.00, -0.0, 0.1;
-                else if (palm_link.find("right") != std::string::npos)
-                    T_offset.translation() << 0.00, 0.00, 0.1;
-            }
+                // Offset so the capsule covers from the palm forward over the fingers.
+                // The capsule Z-axis aligns with the finger direction (link local Z).
+                pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
+                if (is_allegro_hand) {
+                    if (palm_link.find("left") != std::string::npos)
+                        T_offset.translation() << 0.01, -0.057, 0.03;
+                    else if (palm_link.find("right") != std::string::npos)
+                        T_offset.translation() << 0.01, 0.057, 0.03;
+                } else {
+                    // PAL-pro-gripper: capsule centered along finger axis
+                    // Slightly further forward (11cm) to cover fingertips fully
+                    T_offset.translation() << 0.00, 0.00, 0.11;
+                }
 
-                //  Place relative to the joint
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
                 pinocchio::SE3 T_world_link = data_.oMf[body_id];
-                pinocchio::SE3 T_world_box = T_world_link * T_offset;
-                pinocchio::SE3 T_joint_box = T_world_joint.actInv(T_world_box);
+                pinocchio::SE3 T_world_capsule = T_world_link * T_offset;
+                pinocchio::SE3 T_joint_capsule = T_world_joint.actInv(T_world_capsule);
 
-                pinocchio::GeometryObject geom(cfg.name_id + "_bbox", joint_id, T_joint_box, box_shape);
+                pinocchio::GeometryObject geom(cfg.name_id + "_bbox", joint_id, T_joint_capsule, capsule_shape);
                 geom.meshColor << 1.0, 0.5, 0.0, 0.6; 
                 geom_model_.addGeometryObject(geom);
 
-                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Simplified Bounding Box on %s.", 
-                    cfg.name_id.c_str(), palm_link.c_str());
+                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Capsule (r=%.3f, hl=%.3f) on %s.", 
+                    cfg.name_id.c_str(), capsule_radius, capsule_half_length, palm_link.c_str());
             }
             
             LOG_DEBUG(std::cout << "bEFORE FOR CICLE building" << std::endl;)
@@ -2190,6 +2218,331 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
 
 
     return result;
+}
+
+// ============================================================================
+// GRASP-STATE COLLISION MANAGEMENT
+// ============================================================================
+
+void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUpdate::SharedPtr msg) {
+    const std::string& arm = msg->arm;
+    const std::string& object_id = msg->object_id;
+    uint8_t phase = msg->grasp_phase;
+
+    if (arm != "left" && arm != "right") {
+        RCLCPP_ERROR(this->get_logger(), "[GraspState] Invalid arm: '%s'", arm.c_str());
+        return;
+    }
+
+    RCLCPP_INFO(this->get_logger(), "[GraspState] arm=%s, object=%s, phase=%d",
+                arm.c_str(), object_id.c_str(), phase);
+
+    // Update pose & register object if needed
+    Eigen::Vector3d position(msg->object_position[0], msg->object_position[1], msg->object_position[2]);
+    Eigen::Quaterniond orientation(msg->object_orientation[3], msg->object_orientation[0],
+                                    msg->object_orientation[1], msg->object_orientation[2]);
+
+    // If object not yet registered in world_objects_, check if obstacleCallback
+    // already added it to geom_model_ (both use the same name: the gazebo_model name).
+    if (world_objects_.find(object_id) == world_objects_.end()) {
+        if (geom_model_.existGeometryName(object_id)) {
+            // Already in geom_model_ from obstacleCallback — link it to world_objects_.
+            pinocchio::GeomIndex geom_id = geom_model_.getGeometryId(object_id);
+            WorldObjectInfo info;
+            info.geom_index = geom_id;
+            info.object_id = object_id;
+            info.shape_type = msg->shape_type;
+            info.dimensions[0] = msg->shape_dimensions[0];
+            info.dimensions[1] = msg->shape_dimensions[1];
+            info.dimensions[2] = msg->shape_dimensions[2];
+            world_objects_[object_id] = info;
+            RCLCPP_INFO(this->get_logger(),
+                "[GraspState] Linked object '%s' to existing geometry (geom_id=%zu)",
+                object_id.c_str(), (size_t)geom_id);
+        } else {
+            // Not in geom_model_ at all — register it fresh.
+            addWorldObject(object_id, msg->shape_type, msg->shape_dimensions.data(), position, orientation);
+        }
+    } else {
+        // Update pose of existing object
+        updateWorldObjectPose(object_id, position, orientation);
+    }
+
+    // State machine per arm
+    arm_grasp_states_[arm].phase = phase;
+    arm_grasp_states_[arm].object_id = object_id;
+
+    switch (phase) {
+        case triago_cbf_msgs::msg::GraspStateUpdate::APPROACHING:
+            // Relax collision between the approaching arm's gripper and the target object
+            // so the QP can bring the end-effector to the object without the CBF blocking it.
+            relaxGripperObjectPairs(arm, object_id);
+            break;
+
+        case triago_cbf_msgs::msg::GraspStateUpdate::ATTACHED:
+            // Object is now attached to the arm. Configure collision pairs:
+            // - No self-collision between object and grasping arm
+            // - Object must avoid collisions with the OTHER arm and other world obstacles
+            configureAttachedObjectPairs(arm, object_id);
+            break;
+
+        case triago_cbf_msgs::msg::GraspStateUpdate::RELEASED:
+            // Object released: restore it as a full world obstacle for both arms
+            restoreObjectCollisionPairs(object_id);
+            arm_grasp_states_[arm].phase = 0;
+            arm_grasp_states_[arm].object_id = "";
+            break;
+
+        case triago_cbf_msgs::msg::GraspStateUpdate::IDLE:
+        default:
+            // No action needed
+            arm_grasp_states_[arm].phase = 0;
+            arm_grasp_states_[arm].object_id = "";
+            break;
+    }
+}
+
+size_t CBFConstructor::addWorldObject(const std::string& object_id,
+                                       uint8_t shape_type,
+                                       const double dimensions[3],
+                                       const Eigen::Vector3d& position,
+                                       const Eigen::Quaterniond& orientation) {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+
+    // Create the FCL collision geometry based on shape type
+    hpp::fcl::CollisionGeometryPtr_t fcl_shape;
+    switch (shape_type) {
+        case 0: // CYLINDER: dimensions = [radius, half_length, 0]
+            fcl_shape.reset(new hpp::fcl::Cylinder(dimensions[0], dimensions[1] * 2.0));
+            break;
+        case 1: // BOX: dimensions = [half_x, half_y, half_z]
+            fcl_shape.reset(new hpp::fcl::Box(dimensions[0] * 2.0, dimensions[1] * 2.0, dimensions[2] * 2.0));
+            break;
+        case 2: // SPHERE: dimensions = [radius, 0, 0]
+            fcl_shape.reset(new hpp::fcl::Sphere(dimensions[0]));
+            break;
+        default:
+            RCLCPP_ERROR(this->get_logger(), "[GraspState] Unknown shape_type=%d for '%s'", shape_type, object_id.c_str());
+            return 0;
+    }
+
+    // Place the object in the world (attached to universe frame, joint 0)
+    pinocchio::SE3 placement(orientation.toRotationMatrix(), position);
+    pinocchio::GeometryObject geom_obj(object_id, 0, placement, fcl_shape);
+    geom_obj.meshColor << 0.8, 0.8, 0.0, 0.4; // Yellow semi-transparent for world obstacles
+
+    size_t new_geom_id = geom_model_.addGeometryObject(geom_obj);
+
+    // Add collision pairs: this object vs ALL robot moving parts
+    for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+        if (i == new_geom_id) continue;
+        const auto& go = geom_model_.geometryObjects[i];
+        // Only pair with moving robot parts (parentJoint > 0)
+        if (go.parentJoint > 0) {
+            geom_model_.addCollisionPair(pinocchio::CollisionPair(i, new_geom_id));
+        }
+    }
+
+    // Also pair with other world objects (so attached objects avoid other obstacles)
+    for (const auto& [other_id, other_info] : world_objects_) {
+        if (other_id == object_id) continue;
+        geom_model_.addCollisionPair(pinocchio::CollisionPair(other_info.geom_index, new_geom_id));
+    }
+
+    // Reinitialize geom_data_ since we added new geometry
+    geom_data_ = pinocchio::GeometryData(geom_model_);
+
+    // Store in tracking map
+    WorldObjectInfo info;
+    info.geom_index = new_geom_id;
+    info.object_id = object_id;
+    info.shape_type = shape_type;
+    info.dimensions[0] = dimensions[0];
+    info.dimensions[1] = dimensions[1];
+    info.dimensions[2] = dimensions[2];
+    world_objects_[object_id] = info;
+
+    // Update baseline to include new object's default pairs
+    baseline_collision_pairs_ = geom_model_.collisionPairs;
+
+    RCLCPP_INFO(this->get_logger(), "[GraspState] Registered world object '%s' (geom_id=%zu, shape=%d)",
+                object_id.c_str(), new_geom_id, shape_type);
+
+    return new_geom_id;
+}
+
+void CBFConstructor::updateWorldObjectPose(const std::string& object_id,
+                                            const Eigen::Vector3d& position,
+                                            const Eigen::Quaterniond& orientation) {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+
+    auto it = world_objects_.find(object_id);
+    if (it == world_objects_.end()) {
+        RCLCPP_WARN(this->get_logger(), "[GraspState] Cannot update pose: '%s' not registered.", object_id.c_str());
+        return;
+    }
+
+    size_t geom_id = it->second.geom_index;
+    geom_model_.geometryObjects[geom_id].placement.translation() = position;
+    geom_model_.geometryObjects[geom_id].placement.rotation() = orientation.toRotationMatrix();
+}
+
+std::vector<size_t> CBFConstructor::getGripperGeomIndices(const std::string& arm) const {
+    std::vector<size_t> indices;
+    std::string gripper_prefix = (arm == "left") ? "left_gripper" : "right_gripper";
+    std::string gripper_alt = (arm == "left") ? "gripper_left" : "gripper_right";
+
+    for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+        const auto& name = geom_model_.geometryObjects[i].name;
+        if (name.find(gripper_prefix) != std::string::npos ||
+            name.find(gripper_alt) != std::string::npos) {
+            indices.push_back(i);
+        }
+    }
+    return indices;
+}
+
+std::vector<size_t> CBFConstructor::getArmGeomIndices(const std::string& arm) const {
+    std::vector<size_t> indices;
+    // Match all geometries belonging to this arm (arm links + wrist + gripper)
+    std::string arm_prefix = (arm == "left") ? "left" : "right";
+
+    for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+        const auto& name = geom_model_.geometryObjects[i].name;
+        if (name.find(arm_prefix) != std::string::npos) {
+            indices.push_back(i);
+        }
+    }
+    return indices;
+}
+
+void CBFConstructor::relaxGripperObjectPairs(const std::string& arm, const std::string& object_id) {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+
+    auto obj_it = world_objects_.find(object_id);
+    if (obj_it == world_objects_.end()) {
+        RCLCPP_WARN(this->get_logger(), "[GraspState] Cannot relax pairs: object '%s' not found.", object_id.c_str());
+        return;
+    }
+
+    size_t obj_geom_id = obj_it->second.geom_index;
+    std::vector<size_t> gripper_indices = getGripperGeomIndices(arm);
+
+    // Remove collision pairs between the gripper and the target object
+    std::vector<pinocchio::CollisionPair> pairs_to_remove;
+    std::vector<pinocchio::CollisionPair> remaining_pairs;
+    remaining_pairs.reserve(geom_model_.collisionPairs.size());
+
+    for (const auto& pair : geom_model_.collisionPairs) {
+        bool involves_object = (pair.first == obj_geom_id || pair.second == obj_geom_id);
+        bool involves_gripper = false;
+        for (size_t gi : gripper_indices) {
+            if (pair.first == gi || pair.second == gi) {
+                involves_gripper = true;
+                break;
+            }
+        }
+
+        if (involves_object && involves_gripper) {
+            pairs_to_remove.push_back(pair);
+        } else {
+            remaining_pairs.push_back(pair);
+        }
+    }
+
+    if (!pairs_to_remove.empty()) {
+        // Store removed pairs for potential restoration
+        removed_pairs_[object_id] = pairs_to_remove;
+        geom_model_.collisionPairs = remaining_pairs;
+        geom_data_ = pinocchio::GeometryData(geom_model_);
+
+        RCLCPP_INFO(this->get_logger(),
+            "[GraspState] APPROACHING: Relaxed %zu collision pairs between %s gripper and '%s'.",
+            pairs_to_remove.size(), arm.c_str(), object_id.c_str());
+    }
+}
+
+void CBFConstructor::configureAttachedObjectPairs(const std::string& arm, const std::string& object_id) {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+
+    auto obj_it = world_objects_.find(object_id);
+    if (obj_it == world_objects_.end()) {
+        RCLCPP_WARN(this->get_logger(), "[GraspState] Cannot configure attached: object '%s' not found.", object_id.c_str());
+        return;
+    }
+
+    size_t obj_geom_id = obj_it->second.geom_index;
+
+    // Get all geometry indices for the grasping arm (arm + wrist + gripper)
+    std::vector<size_t> grasping_arm_indices = getArmGeomIndices(arm);
+
+    // Remove ALL collision pairs between the grasped object and the grasping arm.
+    // The object is now rigidly attached, so self-collision is impossible and
+    // would only generate phantom constraints.
+    std::vector<pinocchio::CollisionPair> remaining_pairs;
+    std::vector<pinocchio::CollisionPair> pairs_removed_for_attach;
+    remaining_pairs.reserve(geom_model_.collisionPairs.size());
+
+    for (const auto& pair : geom_model_.collisionPairs) {
+        bool involves_object = (pair.first == obj_geom_id || pair.second == obj_geom_id);
+        bool involves_grasping_arm = false;
+        if (involves_object) {
+            size_t other = (pair.first == obj_geom_id) ? pair.second : pair.first;
+            for (size_t ai : grasping_arm_indices) {
+                if (other == ai) {
+                    involves_grasping_arm = true;
+                    break;
+                }
+            }
+        }
+
+        if (involves_object && involves_grasping_arm) {
+            pairs_removed_for_attach.push_back(pair);
+        } else {
+            remaining_pairs.push_back(pair);
+        }
+    }
+
+    // Merge the removed pairs with previously stored ones (from approach phase)
+    auto& stored = removed_pairs_[object_id];
+    for (const auto& p : pairs_removed_for_attach) {
+        stored.push_back(p);
+    }
+
+    geom_model_.collisionPairs = remaining_pairs;
+    geom_data_ = pinocchio::GeometryData(geom_model_);
+
+    RCLCPP_INFO(this->get_logger(),
+        "[GraspState] ATTACHED: Object '%s' is now part of %s arm. "
+        "Removed %zu self-collision pairs. Remaining active pairs: %zu. "
+        "Object still avoids: other arm, other obstacles.",
+        object_id.c_str(), arm.c_str(), pairs_removed_for_attach.size(),
+        geom_model_.collisionPairs.size());
+}
+
+void CBFConstructor::restoreObjectCollisionPairs(const std::string& object_id) {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+
+    auto it = removed_pairs_.find(object_id);
+    if (it == removed_pairs_.end() || it->second.empty()) {
+        RCLCPP_INFO(this->get_logger(), "[GraspState] RELEASED: No pairs to restore for '%s'.", object_id.c_str());
+        return;
+    }
+
+    // Restore all previously removed collision pairs for this object
+    for (const auto& pair : it->second) {
+        geom_model_.addCollisionPair(pair);
+    }
+
+    size_t restored_count = it->second.size();
+    removed_pairs_.erase(it);
+
+    // Reinitialize geom_data_ with the restored pairs
+    geom_data_ = pinocchio::GeometryData(geom_model_);
+
+    RCLCPP_INFO(this->get_logger(),
+        "[GraspState] RELEASED: Restored %zu collision pairs for '%s'. Total pairs: %zu.",
+        restored_count, object_id.c_str(), geom_model_.collisionPairs.size());
 }
 
 } // namespace triago_cbfc

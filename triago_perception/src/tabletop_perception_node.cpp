@@ -53,6 +53,7 @@ public:
         objects_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("perception/objects_cloud", 10);
         bbox_publisher_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("perception/bounding_boxes", 10);
         target_pose_publisher_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("perception/target_pose", 10);
+        table_pose_publisher_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("perception/table_pose", 10);
 
         RCLCPP_INFO(this->get_logger(), "Tabletop Perception Node initialized with Memory Tracking.");
     }
@@ -126,6 +127,15 @@ private:
             min_pt_table, max_pt_table, "table_bbox", 0, 0.0, 1.0, 0.0, 
             transformed_msg.header.frame_id, 0.005);
         marker_array.markers.push_back(table_marker);
+
+        geometry_msgs::msg::PoseStamped table_pose_msg;
+        table_pose_msg.header.frame_id = transformed_msg.header.frame_id;
+        table_pose_msg.header.stamp = transformed_msg.header.stamp;
+        table_pose_msg.pose.position.x = (max_pt_table.x + min_pt_table.x) / 2.0;
+        table_pose_msg.pose.position.y = (max_pt_table.y + min_pt_table.y) / 2.0;
+        table_pose_msg.pose.position.z = table_surface_z;
+        table_pose_msg.pose.orientation.w = 1.0;
+        table_pose_publisher_->publish(table_pose_msg);
 
         // 5. Euclidean Cluster Extraction
         std::vector<pcl::PointIndices> cluster_indices;
@@ -379,6 +389,7 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr objects_publisher_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr bbox_publisher_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pose_publisher_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr table_pose_publisher_;
 
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
