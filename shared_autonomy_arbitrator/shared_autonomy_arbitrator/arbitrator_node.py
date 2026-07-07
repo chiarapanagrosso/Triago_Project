@@ -217,6 +217,13 @@ class SharedAutonomyArbitrator(Node):
         # 'goal_distance' phase method.
         self._y0_capture = None
         self._d0_goal = None
+        # Arc-length phase: cumulative path length L[j] along the mean
+        # trajectory (used by the 'arc_length' phase method). _arc_prev_idx
+        # tracks the last projected index for the local windowed search.
+        seg_len = np.linalg.norm(np.diff(self.mu_t, axis=0), axis=1)  # (N-1,)
+        self._arc_len = np.concatenate([[0.0], np.cumsum(seg_len)])   # (N,)
+        self._arc_total = float(self._arc_len[-1]) if self._arc_len[-1] > 1e-9 else 1e-9
+        self._arc_prev_idx = None
 
         # Integrated pose state -- seeded from EE on first valid tick, then
         # evolved purely from the blended velocity (see _timer_callback).
@@ -370,7 +377,19 @@ class SharedAutonomyArbitrator(Node):
         #       unlike accumulating the tangential velocity.
         #   'tangent_projection': the previous method (advance a monotone phase
         #       by the human's tangential velocity).
+        #   'arc_length': project the current EE onto the learned path and use
+        #       the cumulative ARC LENGTH at that point as the progress. Handles
+        #       curved reaches (that arc away from the goal before returning)
+        #       correctly, since it measures distance ALONG the curve, not to
+        #       the endpoint. Uses a local windowed nearest-point search
+        #       (arc_search_window_idx) to stay smooth and avoid snapping across
+        #       near-self-intersections.
         self.declare_parameter('phase_method', 'goal_distance')
+        # Half-width [indices] of the local search window for the 'arc_length'
+        # projection. Larger tolerates faster motion / bigger per-tick jumps;
+        # smaller is more robust to path self-proximity. The first tick uses a
+        # global search to initialise.
+        self.declare_parameter('arc_search_window_idx', 15)
 
         # --- Guidance / arbitration mode ----------------------------------
         # 'haptic_only'        : the QP just follows the human's target
@@ -434,11 +453,12 @@ class SharedAutonomyArbitrator(Node):
         self.phase_gain = gp('phase_gain').get_parameter_value().double_value
         self.phase_arclength_normalize = gp('phase_arclength_normalize').get_parameter_value().bool_value
         self.phase_method = str(gp('phase_method').get_parameter_value().string_value).strip().lower()
-        if self.phase_method not in ('goal_distance', 'tangent_projection'):
+        if self.phase_method not in ('goal_distance', 'tangent_projection', 'arc_length'):
             self.get_logger().warn(
-                f"Unknown phase_method '{self.phase_method}'; expected 'goal_distance' or "
-                f"'tangent_projection'. Falling back to 'goal_distance'.")
+                f"Unknown phase_method '{self.phase_method}'; expected 'goal_distance', "
+                f"'tangent_projection' or 'arc_length'. Falling back to 'goal_distance'.")
             self.phase_method = 'goal_distance'
+        self.arc_search_window = int(gp('arc_search_window_idx').get_parameter_value().integer_value)
         self.guidance_mode = str(gp('guidance_mode').get_parameter_value().string_value).strip().lower()
         if self.guidance_mode not in ('haptic_only', 'haptic_and_blending'):
             self.get_logger().warn(
@@ -696,6 +716,22 @@ class SharedAutonomyArbitrator(Node):
         if self.phase_method == 'tangent_projection':
             self._advance_phase(v_human_linear, human_active)
             return max(0, min(self._n_traj - 1, int(round(self.phase_idx))))
+
+        if self.phase_method == 'arc_length':
+            # Project the EE onto the path via a LOCAL windowed nearest-point
+            # search (global on the first tick), then use that index (its
+            # cumulative arc length is the progress). Windowing keeps the
+            # projection smooth and avoids snapping across path self-proximity.
+            if self._arc_prev_idx is None:
+                lo, hi = 0, self._n_traj - 1
+            else:
+                w = max(1, self.arc_search_window)
+                lo = max(0, self._arc_prev_idx - w)
+                hi = min(self._n_traj - 1, self._arc_prev_idx + w)
+            diffs = self.mu_t[lo:hi + 1] - x_r[None, :]
+            j = lo + int(np.argmin(np.sum(diffs ** 2, axis=1)))
+            self._arc_prev_idx = j
+            return j
 
         # goal_distance
         if self._y0_capture is None:
