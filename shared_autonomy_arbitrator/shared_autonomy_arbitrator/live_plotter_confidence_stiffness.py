@@ -18,9 +18,9 @@ delivered stiffness as a function of the trajectory phase:
     trajectory table and is labelled accordingly. See "Design note" below.
   * Y axis: the per-axis covariance stiffness SCALE in [0,1] published on
     /arbitrator/guidance_stiffness_scale_lin, _ang, plotted as three separate
-    series (one per axis) instead of an average. Pass --linear-stiffness /
-    --angular-stiffness to show the delivered value in physical units
-    (N/m, Nm/rad) instead of the [0,1] scale.
+    series (one per axis) instead of an average. Set the linear_stiffness /
+    angular_stiffness parameters to show the delivered value in physical
+    units (N/m, Nm/rad) instead of the [0,1] scale.
 
 Design note (phase ordering for the line plot): most phase_method
 implementations are monotone by construction, but 'goal_distance' and
@@ -40,13 +40,35 @@ operating point, so you can still read off "at this phase, this much
 stiffness is delivered right now" and confirm the minimum-stiffness floor
 (points never drop below stiffness_scale_min * K_max).
 
+Node vs. script (see Task 1 design note): this file is registered as a
+console_scripts entry point in setup.py (live_plotter_confidence_stiffness)
+and is configured via DECLARED ROS 2 PARAMETERS (linear_stiffness,
+angular_stiffness, max_points) rather than argparse CLI flags, mirroring the
+declare_parameter/get_parameter convention established by arbitrator_node.py
+(_declare_and_read_parameters). This is what makes it a proper ROS 2 node:
+its configuration can be supplied via a launch file's parameters=[...] list
+(see launch/live_plotter_confidence_stiffness.launch.py) or overridden ad hoc
+with `ros2 run shared_autonomy_arbitrator live_plotter_confidence_stiffness
+--ros-args -p max_points:=800`, exactly like any other node in this package -
+neither of which was possible with the previous argparse-based flags. There
+is deliberately NO scripts/ copy of this file any more (the old
+scripts/live_plotter_confidence_stiffness.py duplicate was removed as part of
+this conversion) - see the Task 1 write-up in the PR/commit description for
+the full reasoning; in short, once configuration lives in declared ROS
+parameters, a standalone argparse-driven copy can only ever be a stale
+shadow of this node (it cannot express "launch-file parameters" or
+"ros2 param" at all), so keeping it in sync would just be duplicated
+maintenance for a strictly worse capability set than `ros2 run` already
+provides.
+
 Usage:
-  python3 live_plotter_confidence_stiffness.py
-  python3 live_plotter_confidence_stiffness.py --linear-stiffness 60 --angular-stiffness 0.3
+  ros2 run shared_autonomy_arbitrator live_plotter_confidence_stiffness
+  ros2 run shared_autonomy_arbitrator live_plotter_confidence_stiffness \\
+      --ros-args -p linear_stiffness:=60.0 -p angular_stiffness:=0.3
+  ros2 launch shared_autonomy_arbitrator live_plotter_confidence_stiffness.launch.py
 """
 from __future__ import annotations
 
-import argparse
 import threading
 from collections import deque
 
@@ -68,11 +90,19 @@ _AXIS_COLORS = ('tab:red', 'tab:green', 'tab:blue')
 class PhaseStiffnessCollector(Node):
     """Subscribes to the trajectory phase and delivered-stiffness-scale
     topics and stores per-axis (j*, stiffness_x, stiffness_y, stiffness_z)
-    samples for the animation loop."""
+    samples for the animation loop.
 
-    def __init__(self, max_points: int):
+    Configuration (linear_stiffness / angular_stiffness / max_points) is read
+    from declared ROS 2 parameters, following the exact
+    declare_parameter/get_parameter pattern used by arbitrator_node.py's
+    _declare_and_read_parameters, rather than argparse CLI flags - see the
+    module docstring "Node vs. script" note for why this matters.
+    """
+
+    def __init__(self):
         super().__init__('phase_stiffness_plotter_node')
-        self.max_points = max_points
+
+        self._declare_and_read_parameters()
 
         # Latest scalar/vector values
         self.j_star = 0.0
@@ -80,8 +110,8 @@ class PhaseStiffnessCollector(Node):
         self.stiff_ang = np.array([0.0, 0.0, 0.0])  # per-axis angular stiffness scale [0,1]
 
         # (j_star, stiff_x, stiff_y, stiff_z) history, appended each frame.
-        self.hist_lin = deque(maxlen=max_points)
-        self.hist_ang = deque(maxlen=max_points)
+        self.hist_lin = deque(maxlen=self.max_points)
+        self.hist_ang = deque(maxlen=self.max_points)
 
         self.create_subscription(Float64, '/arbitrator/j_star', self._j_star_cb, 10)
         self.create_subscription(
@@ -89,7 +119,37 @@ class PhaseStiffnessCollector(Node):
         self.create_subscription(
             Vector3, '/arbitrator/guidance_stiffness_scale_ang', self._stiff_ang_cb, 10)
 
-        self.get_logger().info('Phase->per-axis-stiffness mapping collector initialized.')
+        self.get_logger().info(
+            f"Phase->per-axis-stiffness mapping collector initialized. "
+            f"linear_stiffness={self.linear_stiffness}, "
+            f"angular_stiffness={self.angular_stiffness}, max_points={self.max_points}")
+
+    # ------------------------------------------------------------------
+    # Parameter loading
+    # ------------------------------------------------------------------
+    def _declare_and_read_parameters(self):
+        """Declare and read all ROS 2 parameters for this node.
+
+        Mirrors arbitrator_node.py's _declare_and_read_parameters style:
+        declare with sensible standalone defaults, then read via
+        get_parameter(...).get_parameter_value(). This is what lets these
+        values be set from a launch file's parameters=[...] (see
+        launch/live_plotter_confidence_stiffness.launch.py) or via
+        `ros2 param set`/`--ros-args -p`, unlike the previous argparse flags.
+        """
+        # Max linear stiffness [N/m] to convert the [0,1] scale into
+        # physical units. Default 1.0 = show the raw [0,1] scale.
+        self.declare_parameter('linear_stiffness', 1.0)
+        # Max angular stiffness [Nm/rad] to convert the [0,1] scale.
+        # Default 1.0 = show the raw [0,1] scale.
+        self.declare_parameter('angular_stiffness', 1.0)
+        # Number of recent samples kept in the trail (sliding window).
+        self.declare_parameter('max_points', 600)
+
+        gp = self.get_parameter
+        self.linear_stiffness = gp('linear_stiffness').get_parameter_value().double_value
+        self.angular_stiffness = gp('angular_stiffness').get_parameter_value().double_value
+        self.max_points = int(gp('max_points').get_parameter_value().integer_value)
 
     def _j_star_cb(self, msg: Float64):
         self.j_star = msg.data
@@ -114,26 +174,15 @@ def _setup_axis(ax, title, y_label, y_max):
     ax.grid(True, linestyle='--', alpha=0.5)
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description='Live per-axis phase -> delivered-stiffness functional map plotter.')
-    parser.add_argument('--linear-stiffness', type=float, default=1.0,
-                        help='Max linear stiffness [N/m] to convert the scale to physical '
-                             'units (default 1.0 = show the [0,1] scale).')
-    parser.add_argument('--angular-stiffness', type=float, default=1.0,
-                        help='Max angular stiffness [Nm/rad] to convert the scale (default '
-                             '1.0 = show the [0,1] scale).')
-    parser.add_argument('--max-points', type=int, default=600,
-                        help='Number of recent samples kept in the trail.')
-    args = parser.parse_args()
+def main(args=None):
+    rclpy.init(args=args)
+    ros_node = PhaseStiffnessCollector()
 
-    k_lin = args.linear_stiffness
-    k_ang = args.angular_stiffness
+    k_lin = ros_node.linear_stiffness
+    k_ang = ros_node.angular_stiffness
     unit_lin = 'N/m' if k_lin != 1.0 else 'scale [0,1]'
     unit_ang = 'Nm/rad' if k_ang != 1.0 else 'scale [0,1]'
 
-    rclpy.init()
-    ros_node = PhaseStiffnessCollector(max_points=args.max_points)
     spin_thread = threading.Thread(target=rclpy.spin, args=(ros_node,), daemon=True)
     spin_thread.start()
 
