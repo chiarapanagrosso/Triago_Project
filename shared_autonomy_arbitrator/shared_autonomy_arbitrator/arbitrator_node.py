@@ -226,6 +226,42 @@ class SharedAutonomyArbitrator(Node):
         self._arc_prev_idx = None
         # Furthest phase index reached, used by the optional forward-only clamp.
         self._phase_idx_max = 0
+        # 'canonical' phase state (only advanced when phase_method ==
+        # 'canonical', but always initialised so diagnostics publish sane
+        # values regardless of the active method):
+        #   _canonical_s: the canonical phase variable itself, s in (0, 1],
+        #       rolled out online via s_dot = -(alpha_s/tau) * s (the
+        #       DMP's own canonical decay ODE, integrated tick-by-tick rather
+        #       than looked up from the precomputed table - see
+        #       _step_canonical_phase). Starts at 1.0 (task start), decays
+        #       toward 0 (task end), exactly like the table-based phase() in
+        #       prodmp_core.py but advanced in real time and gated by human
+        #       activity.
+        #   _canonical_e: the filtered tracking-error state e from Eq. 13
+        #       (Adaptive Timing for Recovery). Vector in a MIXED unit space
+        #       (position [m] concatenated with weighted orientation
+        #       [rad, pre-scaled by sqrt(orientation_weight)] - see
+        #       _step_canonical_phase for why sqrt is used there), so its
+        #       squared norm below is directly the ||e||^2 of Eq. 14.
+        #   _canonical_tau: the CURRENT effective tau used by the canonical
+        #       decay this tick, after inflation + Eq. 14 modulation + the
+        #       practical tau_max cap. Exposed on /arbitrator/canonical_tau.
+        self._canonical_s = 1.0
+        self._canonical_e = np.zeros(3)
+        self._canonical_tau_nominal = self.tau_avg * self.canonical_tau_inflation
+        self._canonical_tau = self._canonical_tau_nominal
+        # max(1.0, ...) guards against a misconfigured multiplier < 1.0, which
+        # would otherwise cap tau BELOW its own nominal value (impossible
+        # given Eq. 14 only ever adds to tau_nominal) and permanently stall
+        # the phase even at zero tracking error.
+        self._canonical_tau_max = self._canonical_tau_nominal * max(
+            1.0, self.canonical_tau_max_multiplier)
+        # Last table index j reported by the canonical rollout — s starts at
+        # 1.0 (t=0), which maps to table row 0 under the inversion formula in
+        # _step_canonical_phase, so 0 is the correct initial value here too.
+        # Held (not recomputed) across ticks where human_active is False,
+        # implementing the hard idle freeze.
+        self._canonical_j_last = 0
 
         # Integrated pose state -- seeded from EE on first valid tick, then
         # evolved purely from the blended velocity (see _timer_callback).
@@ -257,6 +293,14 @@ class SharedAutonomyArbitrator(Node):
         self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
         self.pub_C_H_ang = self.create_publisher(Float64, '/arbitrator/C_H_ang', 10)
         self.pub_j_star = self.create_publisher(Float64, '/arbitrator/j_star', 10)
+        # Diagnostics for the 'canonical' phase_method (Eq. 13-14 adaptive
+        # timing for recovery) — published every tick regardless of the
+        # active phase_method (harmless/constant when a different method is
+        # active) so tuning a run just means switching phase_method and
+        # looking at the same two topics.
+        self.pub_canonical_tau = self.create_publisher(Float64, '/arbitrator/canonical_tau', 10)
+        self.pub_canonical_error_norm = self.create_publisher(
+            Float64, '/arbitrator/canonical_error_norm', 10)
 
         # Phase-locked guidance target (mu(s), mu_dot(s)) + confidence->gain
         # scalars, consumed by the haption_force_manager trajectory_guidance
@@ -391,6 +435,21 @@ class SharedAutonomyArbitrator(Node):
         #       the endpoint. Uses a local windowed nearest-point search
         #       (arc_search_window_idx) to stay smooth and avoid snapping across
         #       near-self-intersections.
+        #   'canonical': roll out the phase using the DMP's OWN canonical decay
+        #       equation s(t) = exp(-(alpha_s/tau) * t), integrated ONLINE
+        #       tick-by-tick (not looked up from the precomputed table), with
+        #       tau initialised to an INFLATED multiple of the nominal task
+        #       duration (tau_avg) so the phase rolls out slower than the
+        #       demonstrated execution by construction. The phase only
+        #       integrates while the human is actively teleoperating (hard
+        #       freeze when idle, same gate as the other methods), and while
+        #       active, tau is additionally modulated online by the Eq. 13-14
+        #       adaptive-timing-for-recovery law (see canonical_alpha_e/
+        #       canonical_k_c/canonical_tau_inflation/
+        #       canonical_tau_max_multiplier below): growing tracking error
+        #       inflates tau further (slowing down for recovery), small error
+        #       relaxes tau back toward the inflated nominal. See the
+        #       _step_canonical_phase docstring for the full derivation.
         self.declare_parameter('phase_method', 'goal_distance')
         # Which signal the phase AND the human-confidence Mahalanobis are
         # evaluated on:
@@ -415,6 +474,58 @@ class SharedAutonomyArbitrator(Node):
         # always monotone by construction). Default false = phase follows you
         # back when you retreat.
         self.declare_parameter('phase_forward_only', False)
+
+        # --- 'canonical' phase method: adaptive timing for recovery -------
+        # Only used when phase_method == 'canonical'. Implements the paper's
+        # Sec. III-C "Adaptive Timing for Recovery":
+        #   e_dot = alpha_e * (x_actual - x_DMP - e)                  (Eq. 13)
+        #   tau   = tau_nominal_inflated + k_c * ||e||^2              (Eq. 14)
+        # x_actual is the operator's imposed target (same phase_source
+        # signal used everywhere else - teleop_target or robot_ee) and x_DMP
+        # is the DMP's mean output mu(s) at the CURRENT phase index. The raw
+        # instantaneous error is deliberately NOT plugged into Eq. 14
+        # directly - it is first passed through the first-order filter of
+        # Eq. 13, which is what makes the resulting tau change smooth and
+        # bounded rather than a jumpy, noise-sensitive reaction to every small
+        # tracking blip.
+        #
+        # Multiplier applied to tau_avg (the nominal, demonstrated task
+        # duration loaded from the model) to obtain the INFLATED nominal tau
+        # the canonical phase starts from and relaxes back toward when
+        # tracking is good. >1.0 = phase rolls out slower than the
+        # demonstrations by construction, independent of any error coupling.
+        self.declare_parameter('canonical_tau_inflation', 1.5)
+        # Filter gain alpha_e [1/s] for the deviation state e (Eq. 13). Larger
+        # -> e tracks the instantaneous deviation faster (less smoothing,
+        # more responsive but jumpier tau); smaller -> e (and hence tau)
+        # reacts more slowly/smoothly to deviation. Roughly a 1/alpha_e
+        # second time constant.
+        self.declare_parameter('canonical_alpha_e', 2.0)
+        # Gain k_c relating squared filtered-error norm to extra tau (Eq. 14).
+        # Larger -> the same tracking deviation produces a bigger slowdown.
+        # Units are seconds per (position-error-units)^2, where the combined
+        # ||e||^2 mixes meters^2 (position) and weighted radians^2
+        # (orientation) - see canonical error norm construction in
+        # _step_canonical_phase. Needs task-specific tuning.
+        self.declare_parameter('canonical_k_c', 5.0)
+        # Practical hard ceiling on tau for the canonical method, expressed as
+        # a MULTIPLE of the already-inflated nominal tau (tau_nominal =
+        # tau_avg * canonical_tau_inflation). Eq. 14 is unbounded above in the
+        # paper - in theory a sustained large deviation self-limits the phase
+        # asymptotically, but in practice an unbounded tau means a
+        # permanently-parked large deviation (e.g. the operator drifts off
+        # and stays there) would let the phase crawl at an imperceptibly slow
+        # but never-quite-zero rate forever. Capping tau at a hard multiple
+        # of the nominal makes the worst case "phase advances very slowly" a
+        # bounded, predictable behaviour instead of an open-ended one.
+        self.declare_parameter('canonical_tau_max_multiplier', 5.0)
+        # NOTE: the orientation-weighting term needed to combine the position
+        # error [m] and orientation (rotation-vector) error [rad] into the
+        # single scalar ||e||^2 that drives the one shared tau REUSES
+        # 'orientation_weight' above (the same role it already plays in
+        # _find_nearest_point, scaling a radians^2 quantity before summing it
+        # with a meters^2 quantity) rather than introducing a second,
+        # redundant weight parameter to keep tuning.
 
         # --- Guidance / arbitration mode ----------------------------------
         # 'haptic_only'        : the QP just follows the human's target
@@ -485,13 +596,18 @@ class SharedAutonomyArbitrator(Node):
         self.phase_gain = gp('phase_gain').get_parameter_value().double_value
         self.phase_arclength_normalize = gp('phase_arclength_normalize').get_parameter_value().bool_value
         self.phase_method = str(gp('phase_method').get_parameter_value().string_value).strip().lower()
-        if self.phase_method not in ('goal_distance', 'tangent_projection', 'arc_length'):
+        if self.phase_method not in ('goal_distance', 'tangent_projection', 'arc_length', 'canonical'):
             self.get_logger().warn(
                 f"Unknown phase_method '{self.phase_method}'; expected 'goal_distance', "
-                f"'tangent_projection' or 'arc_length'. Falling back to 'goal_distance'.")
+                f"'tangent_projection', 'arc_length' or 'canonical'. Falling back to "
+                f"'goal_distance'.")
             self.phase_method = 'goal_distance'
         self.arc_search_window = int(gp('arc_search_window_idx').get_parameter_value().integer_value)
         self.phase_forward_only = gp('phase_forward_only').get_parameter_value().bool_value
+        self.canonical_tau_inflation = gp('canonical_tau_inflation').get_parameter_value().double_value
+        self.canonical_alpha_e = gp('canonical_alpha_e').get_parameter_value().double_value
+        self.canonical_k_c = gp('canonical_k_c').get_parameter_value().double_value
+        self.canonical_tau_max_multiplier = gp('canonical_tau_max_multiplier').get_parameter_value().double_value
         self.phase_source = str(gp('phase_source').get_parameter_value().string_value).strip().lower()
         if self.phase_source not in ('teleop_target', 'robot_ee'):
             self.get_logger().warn(
@@ -740,7 +856,7 @@ class SharedAutonomyArbitrator(Node):
         return q_new
 
     def _compute_phase_index(self, x_r: np.ndarray, v_human_linear: np.ndarray,
-                             human_active: bool) -> int:
+                             human_active: bool, rv_r: np.ndarray = None) -> int:
         """Return the trajectory index j_star for the current phase.
 
         'goal_distance' (Cai & Liu 2023, Eq. 3): estimate the time-to-go from
@@ -753,7 +869,18 @@ class SharedAutonomyArbitrator(Node):
 
         'tangent_projection': advance a monotone phase by the human's
         tangential velocity (the previous method).
+
+        'canonical': roll out the DMP's own canonical decay ODE online (see
+        _step_canonical_phase), gated hard by human_active and with tau
+        modulated by the Eq. 13-14 adaptive-timing-for-recovery law. Bypasses
+        the shared forward-only/arc-window bookkeeping below because it is a
+        genuinely different kind of phase variable (a decaying ODE state, not
+        a position-derived index) — see _step_canonical_phase for its own
+        (still monotone-by-construction, since s only decays) handling.
         """
+        if self.phase_method == 'canonical':
+            return self._step_canonical_phase(x_r, rv_r, human_active)
+
         if self.phase_method == 'tangent_projection':
             self._advance_phase(v_human_linear, human_active)
             return max(0, min(self._n_traj - 1, int(round(self.phase_idx))))
@@ -826,6 +953,141 @@ class SharedAutonomyArbitrator(Node):
         else:
             d_phase = self.phase_gain * v_tan * self._dt_loop
         self.phase_idx = min(float(self._n_traj - 1), self.phase_idx + d_phase)
+
+    def _step_canonical_phase(self, x_r: np.ndarray, rv_r: np.ndarray,
+                              human_active: bool) -> int:
+        """Roll out the canonical phase ODE online and return the shared j_star.
+
+        This is the SIMPLEST possible phase law requested: the phase is just
+        the DMP's own canonical decay equation s(t) = exp(-(alpha_s/tau) * t),
+        integrated tick-by-tick in REAL TIME (as opposed to every other
+        phase_method here, which derives a table index j from the operator's
+        CURRENT POSITION each tick). tau starts INFLATED relative to the
+        nominal demonstrated duration (tau_avg * canonical_tau_inflation), so
+        by construction the canonical clock runs slower than the
+        demonstrations even with perfect tracking - the operator gets more
+        real time per unit of task progress than the demos took.
+
+        Two independent gating mechanisms are layered on top of that base
+        rollout, per the user's explicit design split:
+          1. HARD FREEZE (idle gate): while the human is not actively
+             teleoperating (human_active is False), ds is EXACTLY zero - we
+             skip the integration step entirely and re-return the last held
+             index. This is "deliberately not moving": no decay, no error
+             filtering, nothing advances. This mirrors the hard idle gate
+             already used by every other phase_method via human_active.
+          2. SOFT ADAPTIVE SLOWDOWN (Eq. 13-14, "Adaptive Timing for
+             Recovery"): while the human IS active but tracking the DMP
+             poorly (large sustained deviation between what they are
+             imposing and what the DMP currently prescribes), tau is
+             inflated FURTHER, slowing the canonical clock down (more real
+             time per unit phase) to give recovery time; when tracking is
+             good, tau relaxes back down toward the inflated nominal and the
+             phase resumes its normal (still inflated-vs-demo) pace.
+        These are deliberately different mechanisms: (1) is a binary
+        stop/go switch on teleoperation itself, (2) is a continuous law on
+        tracking QUALITY while teleoperating. A parked-but-technically-moving
+        operator who tracks badly is handled by (2), not by (1).
+
+        Table-index mapping: mu_t/sigma_t/mu_dot_t (and the orientation
+        equivalents) were precomputed over nominal time using tau_avg (see
+        __init__: `self.core.trajectory_distribution(..., self.tau_avg, ...)`,
+        so table row j corresponds to nominal elapsed time j*dt and nominal
+        phase s_table(j) = exp(-(alpha_s/tau_avg) * j*dt). Rather than
+        precomputing a SECOND table at the inflated/modulated tau (which
+        would also have to be rebuilt every tick as tau changes), we invert
+        the table's own phase formula: given our online s, the equivalent
+        nominal-time table row is
+            t_equiv = -(tau_avg / alpha_s) * ln(s)   =>   j = round(t_equiv / dt).
+        Since s only decreases (tau_eff > 0 always), j is monotone
+        non-decreasing by construction - no separate forward-only clamp is
+        needed for this method.
+        """
+        if not human_active:
+            # Hard freeze: ds = 0 exactly. Do not touch s, e or tau - simply
+            # re-report the index we were already sitting at.
+            return self._canonical_j_last
+
+        # --- Eq. 13: filtered tracking-error state -------------------------
+        # x_DMP is the DMP's mean output at the phase index we are CURRENTLY
+        # sitting at (i.e. computed from last tick's s, before this tick's
+        # advance) - not a future/target index, per the paper's causal
+        # feedback law.
+        j_now = self._canonical_j_last
+        x_dmp_pos = self.mu_t[j_now]
+        err_pos = x_r - x_dmp_pos  # meters
+
+        if self.has_orientation and rv_r is not None and self.mu_t_ori is not None:
+            x_dmp_ori = self.mu_t_ori[j_now]
+            err_ori = rv_r - x_dmp_ori  # radians
+            # Combine position [m] and orientation [rad] deviation into ONE
+            # error vector so a SINGLE tau results (the user's requirement
+            # that the phase stay unique, not split per channel). The two
+            # quantities are not on the same physical scale, so we pre-scale
+            # the orientation part by sqrt(orientation_weight) BEFORE
+            # concatenating: squaring this combined vector later then gives
+            # ||e||^2 = ||e_pos||^2 + orientation_weight * ||e_ori||^2,
+            # exactly mirroring the existing pos_dist_sq + orientation_weight
+            # * ori_dist_sq pattern used in _find_nearest_point, rather than
+            # inventing a new/inconsistent weighting convention.
+            raw_err = np.concatenate([err_pos, np.sqrt(self.orientation_weight) * err_ori])
+        else:
+            raw_err = err_pos
+
+        if self._canonical_e.shape != raw_err.shape:
+            # Defensive resize (e.g. has_orientation state changed at
+            # runtime, which shouldn't happen, but avoids a hard crash).
+            self._canonical_e = np.zeros_like(raw_err)
+
+        # Exact solution of e_dot = alpha_e * (raw_err - e) over one tick,
+        # treating raw_err as constant across dt_loop (standard first-order
+        # low-pass discretisation). Using the exact exponential update
+        # instead of a forward-Euler step keeps the filter stable even if
+        # alpha_e * dt_loop is not small, and is why the raw instantaneous
+        # error never reaches Eq. 14 directly - only this smoothed e does.
+        decay = float(np.exp(-self.canonical_alpha_e * self._dt_loop))
+        self._canonical_e = raw_err + (self._canonical_e - raw_err) * decay
+
+        # --- Eq. 14: error-coupled tau, with a practical safety cap --------
+        err_norm_sq = float(np.dot(self._canonical_e, self._canonical_e))
+        tau_eff = self._canonical_tau_nominal + self.canonical_k_c * err_norm_sq
+        # Eq. 14 is unbounded above in the paper (the authors rely on the
+        # closed-loop dynamics to self-limit asymptotically). In practice a
+        # sustained large/parked deviation would otherwise leave the phase
+        # crawling at an imperceptibly slow but never-quite-zero rate
+        # forever, which is operationally indistinguishable from a stall but
+        # without ever giving up on "recovery". Capping tau at a configured
+        # multiple of the inflated nominal turns that into a bounded,
+        # predictable worst case instead.
+        tau_eff = min(tau_eff, self._canonical_tau_max)
+        self._canonical_tau = tau_eff
+
+        # --- canonical decay step, integrated ONLINE (not table lookup) ----
+        # Exact exponential step of s_dot = -(alpha_s/tau_eff) * s over dt_loop
+        # (tau_eff treated as constant across the tick), rather than a
+        # forward-Euler step, so the roll-out stays numerically well-behaved
+        # regardless of loop rate.
+        if self.alpha_s <= 1e-9 or tau_eff <= 1e-9:
+            # Degenerate configuration (alpha_s misconfigured to ~0, or tau_eff
+            # collapsed to ~0) - the canonical ODE has no well-defined decay
+            # rate. Rather than divide by ~0 below, hold the phase where it is
+            # this tick; this can only happen with a misconfigured alpha_s
+            # (dt/tau parameters are validated elsewhere), not in normal use.
+            return self._canonical_j_last
+
+        self._canonical_s = self._canonical_s * float(
+            np.exp(-(self.alpha_s / tau_eff) * self._dt_loop))
+        s_safe = max(self._canonical_s, 1e-12)  # guard log(0) below
+
+        # Invert the PRECOMPUTED table's own (tau_avg-based) phase formula to
+        # find which table row currently has this canonical phase value.
+        t_equiv = -(self.tau_avg / self.alpha_s) * float(np.log(s_safe))
+        j = int(round(t_equiv / self.dt)) if self.dt > 1e-12 else 0
+        j = max(0, min(self._n_traj - 1, j))
+
+        self._canonical_j_last = j
+        self._phase_idx_max = max(self._phase_idx_max, j)
+        return j
 
     @staticmethod
     def _normalize_confidence(C_R: float, C_R_min: float, C_R_max: float) -> float:
@@ -920,7 +1182,7 @@ class SharedAutonomyArbitrator(Node):
         # Step 1: Determine the shared trajectory point j_star via the selected
         # phase method (goal_distance = spatial progress toward the goal, or
         # tangent_projection = accumulated tangential velocity).
-        j_star = self._compute_phase_index(x_eval, v_human_linear, human_active)
+        j_star = self._compute_phase_index(x_eval, v_human_linear, human_active, rv_eval)
 
         # --------------------------------------------------------------
         # Linear (position) channel
@@ -1105,6 +1367,13 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float(self.pub_C_R_ang, C_R_ang)
         self._publish_float(self.pub_C_H_ang, C_H_ang)
         self._publish_float(self.pub_j_star, float(j_star))
+        # Canonical phase diagnostics (see _step_canonical_phase). Reports
+        # the last computed tau/||e|| regardless of phase_method, which for
+        # any non-'canonical' method just holds at the initial (uninflated-
+        # coupling) values since _step_canonical_phase is never called.
+        self._publish_float(self.pub_canonical_tau, self._canonical_tau)
+        self._publish_float(
+            self.pub_canonical_error_norm, float(np.linalg.norm(self._canonical_e)))
 
     def _publish_phase_method(self):
         msg = String()

@@ -99,6 +99,25 @@ shared_autonomy_arbitrator:
     #       reaches that arc away from the goal before returning (measures
     #       distance ALONG the curve, not to the endpoint). Uses a local
     #       windowed search (arc_search_window_idx).
+    #   'canonical': the simplest possible phase - roll out the DMP's own
+    #       canonical decay equation s(t) = exp(-(alpha_s/tau) * t) online,
+    #       tick-by-tick, INSTEAD of deriving an index from the operator's
+    #       current position each tick like the three methods above. tau
+    #       starts INFLATED relative to the nominal demonstrated duration
+    #       (see canonical_tau_inflation below), so the phase rolls out
+    #       slower than the demonstrations by construction. The phase only
+    #       integrates while the human is actively teleoperating (hard
+    #       freeze when idle, ds=0 exactly - same idle gate as every other
+    #       method); while active, tau is ADDITIONALLY modulated online by
+    #       the "Adaptive Timing for Recovery" law (Eq. 13-14): growing
+    #       tracking error between what the operator imposes and what the
+    #       DMP currently prescribes inflates tau further (more recovery
+    #       time), small error relaxes tau back toward the inflated nominal.
+    #       See canonical_tau_inflation/canonical_alpha_e/canonical_k_c/
+    #       canonical_tau_max_multiplier below for the tunables, and
+    #       arbitrator_node.py's _step_canonical_phase docstring for the
+    #       full derivation and design rationale (idle hard-freeze vs.
+    #       active soft-slowdown are deliberately two separate mechanisms).
     phase_method: "arc_length"
     # Signal the phase AND human-confidence Mahalanobis are evaluated on:
     #   'teleop_target' (default): the reference the operator imposes
@@ -118,6 +137,53 @@ shared_autonomy_arbitrator:
     # rewinding to follow you. Applies to goal_distance and arc_length
     # (tangent_projection is always monotone). Default false = follows you back.
     phase_forward_only: false
+
+    # --- 'canonical' phase method: adaptive timing for recovery -------------
+    # Only used when phase_method: "canonical". Implements the paper's
+    # Sec. III-C "Adaptive Timing for Recovery":
+    #   e_dot = alpha_e * (x_actual - x_DMP - e)              (Eq. 13)
+    #   tau   = tau_nominal_inflated + k_c * ||e||^2          (Eq. 14)
+    # The raw instantaneous tracking error is intentionally NOT plugged into
+    # Eq. 14 directly - it is first smoothed through the first-order filter
+    # of Eq. 13, which is what keeps the resulting tau (and hence phase
+    # speed) change smooth and bounded rather than reacting abruptly to
+    # every small tracking blip.
+    #
+    # Multiplier on tau_avg (the nominal, demonstrated task duration loaded
+    # from the model) giving the INFLATED nominal tau the canonical phase
+    # starts from and relaxes back toward when tracking is good. >1.0 means
+    # the phase rolls out slower than the demonstrations even with perfect
+    # tracking - this is the "simplest possible" slow rollout the operator
+    # asked for, independent of any error coupling.
+    canonical_tau_inflation: 1.5
+    # Filter gain alpha_e [1/s] for the deviation state e in Eq. 13. Larger
+    # -> e tracks the instantaneous deviation faster (less smoothing, more
+    # responsive but jumpier tau); smaller -> smoother/slower reaction.
+    # Roughly a 1/alpha_e second time constant on the error filter.
+    canonical_alpha_e: 2.0
+    # Gain k_c relating squared filtered-error norm to extra tau in Eq. 14.
+    # Larger -> the same tracking deviation produces a bigger slowdown.
+    # ||e||^2 mixes position error [m^2] with orientation error weighted by
+    # orientation_weight [rad^2] (see arbitrator_node.py's
+    # _step_canonical_phase for the exact combination) - needs task-specific
+    # tuning together with orientation_weight.
+    canonical_k_c: 5.0
+    # Practical hard ceiling on tau for the canonical method, as a MULTIPLE
+    # of the already-inflated nominal tau (tau_nominal * canonical_tau_
+    # inflation). Eq. 14 is unbounded above in the paper - the authors rely
+    # on the closed-loop dynamics to self-limit asymptotically - but in
+    # practice an unbounded tau means a permanently-parked large deviation
+    # (operator drifts off and stays there) would leave the phase crawling
+    # at an imperceptibly slow but never-quite-zero rate forever. This cap
+    # turns that worst case into a bounded, predictable "very slow" instead
+    # of an open-ended one.
+    canonical_tau_max_multiplier: 5.0
+    # NOTE: the weight used to combine position error [m] and orientation
+    # (rotation-vector) error [rad] into the single ||e||^2 that drives the
+    # one shared canonical tau REUSES orientation_weight above (the same
+    # meters^2-vs-radians^2 scaling role it already plays in
+    # _find_nearest_point) rather than adding a second, redundant parameter.
+
     # Reference orientation std-dev [rad] for the angular covariance->stiffness
     # map (mirrors stiffness_sigma_ref_m for the orientation channel).
     stiffness_sigma_ref_rad: 0.2
