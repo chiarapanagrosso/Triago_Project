@@ -10,7 +10,8 @@ from launch.actions import (
     SetEnvironmentVariable,
     TimerAction,
     DeclareLaunchArgument,
-    OpaqueFunction
+    OpaqueFunction,
+    GroupAction,
 )
 from launch.substitutions import LaunchConfiguration
 from launch.conditions import IfCondition
@@ -19,6 +20,7 @@ from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from launch.substitutions import PathJoinSubstitution
 from launch.event_handlers import OnProcessExit
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def _default_world_name():
@@ -87,20 +89,29 @@ def generate_launch_description():
     )
 
     world_name = LaunchConfiguration('world_name')
+    randomize_handover_objects = LaunchConfiguration('randomize_handover_objects')
+    handover_random_seed = LaunchConfiguration('handover_random_seed')
     start_base_stabilizer = LaunchConfiguration('start_base_stabilizer')
 
     # 1. Start Gazebo Sim (This includes the PAL tuck_arm node)
-    gazebo_sim = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource([
-            PathJoinSubstitution([
-                FindPackageShare('triago_gazebo'), 'launch', 'triago_gazebo.launch.py'
-            ])
-        ]),
-        launch_arguments=[
-            ('end_effector_left', 'pal-pro-gripper'),
-            ('end_effector_right', 'pal-pro-gripper'),
-            ('world_name', PathJoinSubstitution([custom_worlds_path, world_name])),
-        ]
+    gazebo_sim = GroupAction(
+        scoped=True,
+        actions=[
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource([
+                    PathJoinSubstitution([
+                        FindPackageShare('triago_gazebo'),
+                        'launch',
+                        'triago_gazebo.launch.py'
+                    ])
+                ]),
+                launch_arguments=[
+                    ('end_effector_left', 'pal-pro-gripper'),
+                    ('end_effector_right', 'pal-pro-gripper'),
+                    ('world_name', PathJoinSubstitution([custom_worlds_path, world_name])),
+                ]
+            )
+        ],
     )
 
     # 2. Load TSID Controllers (loads them into memory in an inactive state)
@@ -179,6 +190,27 @@ def generate_launch_description():
         condition=IfCondition(start_base_stabilizer),
     )
 
+    handover_object_randomizer = Node(
+        package='triago_qp_controller',
+        executable='randomize_handover_objects.py',
+        name='handover_object_randomizer',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'world_name': world_name,
+            'seed': ParameterValue(handover_random_seed, value_type=int),
+        }],
+        condition=IfCondition(randomize_handover_objects),
+    )
+
+    # start_handover_object_randomizer = TimerAction(
+    #     period=5.0,
+    #     actions=[
+    #         LogInfo(msg='QP startup complete; randomizing handover objects...'),
+    #         handover_object_randomizer,
+    #     ],
+    # )
+
     # 4. Define custom controller nodes
     cbf_node = Node(
         package='triago_cbf_constructor',
@@ -254,6 +286,7 @@ def generate_launch_description():
                 cbf_node,
                 start_qp_action,
                 groundtruth_obstacles_action,
+                # start_handover_object_randomizer,
             ]
         )
     )
@@ -268,7 +301,7 @@ def generate_launch_description():
                     switch_left_arm,
                     switch_head_arm,
                     rviz_visual,
-                    image_visualizer_node
+                    image_visualizer_node,
                 ]
                 if 'tuck_arm.py' in event.action.cmd[0] or 'tuck_arm' in event.action.name
                 else []
@@ -287,11 +320,18 @@ def generate_launch_description():
             'start_base_stabilizer', default_value='true',
             description='Run the Gazebo-only base stabilizer.'),
         DeclareLaunchArgument(
+            'randomize_handover_objects', default_value='false',
+            description='Randomize graspable object poses on the handover table at startup.'),
+        DeclareLaunchArgument(
+            'handover_random_seed', default_value='-1',
+            description='Seed for handover object randomization. Negative means random each run.'),
+        DeclareLaunchArgument(
             'start_groundtruth_obstacles', default_value='true',
             description='Run the Gazebo ground-truth obstacle publisher '
                         '(simulation stand-in for real perception on '
                         '/perception/bounding_boxes). Set to false once real '
                         'perception (or another source) covers these obstacles.'),
         base_stabilizer,
+        handover_object_randomizer,
         start_simulation_controllers
     ])

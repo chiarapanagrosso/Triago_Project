@@ -370,7 +370,7 @@ class DiscreteBoxGraspSolver:
         # the CBF safety zone, which the table/other-obstacle barrier often
         # prevents. Instead, grasp near the TOP FACE (offset up from center),
         half_height_z = box_dimensions.get('z', 0.08) / 2.0
-        grasp_pos_top = object_position + z_obj * (half_height_z * 0.8)
+        grasp_pos_top = object_position + z_obj * (half_height_z * 0.5)
 
         ee_x_top = -z_obj  # EE X points down toward the object
         top_z_candidates = [x_obj, -x_obj, y_obj, -y_obj]
@@ -436,7 +436,7 @@ class TopDownGraspSolver:
         # Grasp position: slightly below the top face (not at center).
         # This avoids the gripper having to reach deep into the CBF zone.
         # Offset = half_height * 0.2 above center (80% of the way up from center to top).
-        grasp_pos = object_position + z_obj * (self.half_height * 0.8)
+        grasp_pos = object_position + z_obj * (self.half_height * 0.5)
 
         # EE X must point down (-Z_obj) for a top-down approach.
         ee_x = -z_obj

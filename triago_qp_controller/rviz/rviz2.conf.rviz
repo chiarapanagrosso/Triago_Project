@@ -538,14 +538,6 @@ Visualization Manager:
           Value: true
         camera_head_camera_rgbd_link:
           Value: true
-        grasp/blue_cylinder/lateral_from_robot:
-          Value: true
-        grasp/blue_cylinder/lateral_from_robot_pregrasp:
-          Value: true
-        grasp/red_cylinder/lateral_from_robot:
-          Value: true
-        grasp/red_cylinder/lateral_from_robot_pregrasp:
-          Value: true
         gripper_left_base_finger_left_link:
           Value: false
         gripper_left_base_finger_right_link:
@@ -758,14 +750,6 @@ Visualization Manager:
                   {}
             virtual_base_laser_link:
               {}
-          grasp/blue_cylinder/lateral_from_robot:
-            {}
-          grasp/blue_cylinder/lateral_from_robot_pregrasp:
-            {}
-          grasp/red_cylinder/lateral_from_robot:
-            {}
-          grasp/red_cylinder/lateral_from_robot_pregrasp:
-            {}
       Update Interval: 0
       Value: true
     - Class: rviz_default_plugins/MarkerArray
@@ -811,7 +795,7 @@ Visualization Manager:
       Enabled: true
       Name: Left Gripper Target
       Namespaces:
-        left_gripper_target: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -824,7 +808,7 @@ Visualization Manager:
       Enabled: true
       Name: Right Gripper Target
       Namespaces:
-        right_gripper_target: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -841,18 +825,6 @@ Visualization Manager:
       Show Axes: false
       Show Descriptions: true
       Show Visual Aids: false
-      Value: true
-    - Class: rviz_default_plugins/MarkerArray
-      Enabled: true
-      Name: SceneCollisions
-      Namespaces:
-        {}
-      Topic:
-        Depth: 5
-        Durability Policy: Volatile
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /perception/bounding_boxes
       Value: true
     - Alpha: 1
       Autocompute Intensity Bounds: true
@@ -926,9 +898,7 @@ Visualization Manager:
       Enabled: true
       Name: MarkerArray
       Namespaces:
-        grasp_grasp: true
-        grasp_objects: true
-        grasp_pregrasp: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -1013,9 +983,9 @@ Visualization Manager:
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.6264683604240417
-        Y: -0.11660879850387573
-        Z: 0.7191417217254639
+        X: 0.8109248280525208
+        Y: -0.06108923628926277
+        Z: 0.7724031209945679
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false

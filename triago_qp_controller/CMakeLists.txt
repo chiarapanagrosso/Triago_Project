@@ -78,6 +78,7 @@ install(PROGRAMS
   scripts/base_drift_evaluator.py
   scripts/latency_echo.py
   scripts/qp_cost_share_plotter.py
+  scripts/randomize_handover_objects.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
