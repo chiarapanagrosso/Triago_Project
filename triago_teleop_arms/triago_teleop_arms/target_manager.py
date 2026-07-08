@@ -198,7 +198,9 @@ class TargetManager(Node):
             'grasp_module.position_tolerance_m': 0.015,
             'grasp_module.orientation_tolerance_rad': 0.12,
             'grasp_module.approach_duration_s': 2.0,
-            'grasp_module.final_approach_duration_s': 2.0,
+            # Slow enough that the QP tracks the insertion reference (a too-fast
+            # reference's p_real lag was misread as a Gazebo contact).
+            'grasp_module.final_approach_duration_s': 2.5,
             'grasp_module.lift_duration_s': 1.5,
             'grasp_module.timeout_scale': 1.0,
             'grasp_module.min_timeout_margin_s': 1.0,
@@ -239,8 +241,11 @@ class TargetManager(Node):
             # the arm freezes and the fingers close, instead of the QP pushing into
             # the object until the phase times out (which fights Gazebo physics,
             # lags the controller, and nudges the object over).
+            # Require a LONGER sustained stall so a transient QP lag during the
+            # insertion is not misread as a Gazebo contact (Triago-specific
+            # heuristic; the reference detects contact geometrically instead).
             'grasp_module.contact_stall_progress_m': 0.004,
-            'grasp_module.contact_stall_time_s': 0.5,
+            'grasp_module.contact_stall_time_s': 1.2,
             # GRASP_ALIGN centering (before the straight-line insertion). The
             # gripper is first driven onto the object's approach axis at a small
             # standoff so the insertion is a pure straight push and the fingers

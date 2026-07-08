@@ -177,7 +177,10 @@
     grasp_module.position_tolerance_m: 0.015
     grasp_module.orientation_tolerance_rad: 0.12
     grasp_module.approach_duration_s: 1.0
-    grasp_module.final_approach_duration_s: 0.5
+    # Slow the straight-line insertion so the QP can track it (~0.07 m/s). A fast
+    # reference outran the controller and the p_real plateau was misread by the
+    # contact-stall check as a Gazebo contact.
+    grasp_module.final_approach_duration_s: 2.5
     grasp_module.lift_duration_s: 0.6
     # These are absolute phase deadlines, independent of the nominal
     # minimum-jerk trajectory duration. They use ROS time, so slow Gazebo RTF
