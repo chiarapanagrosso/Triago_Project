@@ -34,7 +34,7 @@
     # _ang), so the values below are the MAXIMUM (full-confidence) stiffness.
     # Kept at the same safe level as pose_error since both feed the same
     # max_force_n / router.max_force_n clamps.
-    feedback.trajectory_guidance.linear_stiffness_n_per_m: 30.0
+    feedback.trajectory_guidance.linear_stiffness_n_per_m: 40.0
     # Lowered from 1.0: a uniformly-stiff orientation spring oscillated when a
     # small twist was applied near a high-confidence pose. Per-axis covariance
     # scaling + angular damping keep it stable.
@@ -43,7 +43,7 @@
     # carries the handle along the learned motion (not just to a static point).
     feedback.trajectory_guidance.linear_damping_ns_per_m: 3.0
     # Angular damping REQUIRED for a stable orientation spring (kills oscillation).
-    feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.1
+    feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.3
     # Saturate the position-error norm [m] before applying stiffness, so a large
     # handle-to-path offset cannot produce a violent yank (|F| <= K * this).
     feedback.trajectory_guidance.max_position_error_m: 0.05

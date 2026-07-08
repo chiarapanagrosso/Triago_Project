@@ -66,6 +66,8 @@ public:
         // only if the hardware/frame convention inverts it (device pushes away).
         force_sign_ = declare_parameter<double>(
             "feedback.trajectory_guidance.force_sign", 1.0);
+        enable_torque_ = declare_parameter<bool>(
+            "feedback.trajectory_guidance.enable_torque", false);
 
         // Which pose to spring FROM (the "actual" side of the spring):
         //   'teleop_target' (default): the operator's commanded pose from
@@ -192,31 +194,31 @@ protected:
         // Orientation spring (+ optional damping), scaled by the angular gain.
         // TEMPORARILY DISABLED: the torque feedback caused instability, so the
         // whole angular path is skipped and zero torque is commanded while
-
         Eigen::Vector3d torque = Eigen::Vector3d::Zero();
-        const Eigen::Vector3d k_scale_ang(
-            kscale_ang_x_.load(), kscale_ang_y_.load(), kscale_ang_z_.load());
-        Eigen::Quaterniond target_quaternion = target.orientation;
-        Eigen::Quaterniond actual_quaternion = actual.orientation;
-        if (target_quaternion.dot(actual_quaternion) < 0.0) {
-            actual_quaternion.coeffs() *= -1.0;
+        if(enable_torque_) {            
+            const Eigen::Vector3d k_scale_ang(
+                kscale_ang_x_.load(), kscale_ang_y_.load(), kscale_ang_z_.load());
+            Eigen::Quaterniond target_quaternion = target.orientation;
+            Eigen::Quaterniond actual_quaternion = actual.orientation;
+            if (target_quaternion.dot(actual_quaternion) < 0.0) {
+                actual_quaternion.coeffs() *= -1.0;
+            }
+            // Attractive orientation error (toward the target orientation),
+            // with the angle SATURATED so a small twist can't command a huge
+            // torque, and per-axis covariance scaling + damping for stability.
+            Eigen::AngleAxisd rotation_error(target_quaternion * actual_quaternion.conjugate());
+            double angle = rotation_error.angle();
+            if (angle > M_PI) angle -= 2.0 * M_PI;  // shortest rotation
+            if (max_orientation_error_ > 0.0) {
+                angle = std::max(-max_orientation_error_, std::min(max_orientation_error_, angle));
+            }
+            const Eigen::Vector3d err_vec = rotation_error.axis() * angle;
+            const Eigen::Vector3d vel_err_ang = target.angular_velocity - actual.angular_velocity;
+            for (int axis = 0; axis < 3; ++axis) {
+                torque[axis] = force_sign_ * k_scale_ang[axis] *
+                    (angular_stiffness_ * err_vec[axis] + angular_damping_ * vel_err_ang[axis]);
+            }
         }
-        // Attractive orientation error (toward the target orientation),
-        // with the angle SATURATED so a small twist can't command a huge
-        // torque, and per-axis covariance scaling + damping for stability.
-        Eigen::AngleAxisd rotation_error(target_quaternion * actual_quaternion.conjugate());
-        double angle = rotation_error.angle();
-        if (angle > M_PI) angle -= 2.0 * M_PI;  // shortest rotation
-        if (max_orientation_error_ > 0.0) {
-            angle = std::max(-max_orientation_error_, std::min(max_orientation_error_, angle));
-        }
-        const Eigen::Vector3d err_vec = rotation_error.axis() * angle;
-        const Eigen::Vector3d vel_err_ang = target.angular_velocity - actual.angular_velocity;
-        for (int axis = 0; axis < 3; ++axis) {
-            torque[axis] = force_sign_ * k_scale_ang[axis] *
-                (angular_stiffness_ * err_vec[axis] + angular_damping_ * vel_err_ang[axis]);
-        }
-        
         return wrench(force, torque);
     }
 
