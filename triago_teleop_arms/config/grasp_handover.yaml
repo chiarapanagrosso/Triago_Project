@@ -164,9 +164,11 @@
     # ENTER = tighter (must cross to become feasible)
     grasp_module.grasp_position_threshold_m: 0.10
     grasp_module.grasp_orientation_threshold_rad: 0.6
-    # STAY = looser (once feasible, remains until these are exceeded)
-    grasp_module.grasp_position_threshold_stay_m: 0.15
-    grasp_module.grasp_orientation_threshold_stay_rad: 0.8
+    # STAY = exit threshold: kept just above ENTER so GRASP READY drops as soon
+    # as the EE drifts from the grasp pose (a wide band let a too-disaligned
+    # request fire and then fail in GRASP_ALIGN).
+    grasp_module.grasp_position_threshold_stay_m: 0.115
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.65
     grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
     # Pressing the button within this EE-to-grasp distance of an object held by

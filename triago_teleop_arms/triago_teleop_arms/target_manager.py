@@ -208,8 +208,12 @@ class TargetManager(Node):
             # STAY = once feasible, remains so until these are exceeded (looser)
             'grasp_module.grasp_position_threshold_m': 0.10,
             'grasp_module.grasp_orientation_threshold_rad': 0.6,
-            'grasp_module.grasp_position_threshold_stay_m': 0.15,
-            'grasp_module.grasp_orientation_threshold_stay_rad': 0.8,
+            # STAY (exit) kept close to ENTER so GRASP READY drops as soon as the
+            # EE drifts from the grasp pose -- a wide exit band let the operator
+            # trigger while too disaligned, and the grasp then failed in
+            # GRASP_ALIGN. Small margin above ENTER just prevents flicker.
+            'grasp_module.grasp_position_threshold_stay_m': 0.115,
+            'grasp_module.grasp_orientation_threshold_stay_rad': 0.65,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
             # Handover: max EE-to-grasp-point distance (m) at which pressing the
