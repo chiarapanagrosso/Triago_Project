@@ -136,6 +136,14 @@ private:
     // object -- either a normal release or the "giver" side of a handover.
     void restoreObjectCollisionPairs(const std::string& arm, const std::string& object_id);
 
+    // Re-activates collision pairs that were deferred at release time because
+    // the releasing arm was still geometrically inside/near the just-released
+    // object (restoring them immediately would create an already-violated CBF
+    // barrier and make the QP infeasible). Called every control tick; a pending
+    // group is activated once the arm has moved clear (min distance to the
+    // object exceeds the detection horizon).
+    void processPendingRestorations();
+
     // --- Handover-specific collision management. ---------------------------
     // During a handover the two end-effectors must occupy nearly the same
     // space (both hold the object at once). Relaxing only gripper<->gripper is
@@ -319,6 +327,17 @@ private:
     // the SAME object are tracked independently (only the releasing arm's
     // pairs are restored, not the arm that is still holding the object).
     std::map<std::string, std::vector<pinocchio::CollisionPair>> removed_pairs_;
+
+    // Collision pairs whose restoration was DEFERRED at release time because the
+    // releasing arm was still too close to (or overlapping) the just-released
+    // object. Keyed by "<object_id>@<arm>". processPendingRestorations() adds
+    // each group back once the arm has moved clear, avoiding a QP-infeasible
+    // "born-violated" barrier constraint. Also stores the object geometry index
+    // used to measure clearance.
+    std::map<std::string, std::vector<pinocchio::CollisionPair>> pending_restore_pairs_;
+    // Throttle counter so the (relatively expensive) clearance check does not
+    // run at the full control rate.
+    int pending_restore_tick_ = 0;
 
     // Helper: build the compound key used by removed_pairs_.
     static std::string objectArmKey(const std::string& object_id, const std::string& arm) {
