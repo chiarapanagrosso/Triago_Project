@@ -576,28 +576,6 @@ class SharedAutonomyArbitrator(Node):
         # stiffness map (same form as the linear one, using the orientation
         # rotation-vector covariance).
         self.declare_parameter('stiffness_sigma_ref_rad', 0.2)
-        # Maximum per-axis ANGULAR stiffness scale in [0,1] (ceiling on top of
-        # stiffness_scale_min's floor). ProDMP's position/orientation
-        # covariance is guaranteed to PINCH toward zero near the goal (see
-        # required_settle_time() / prodmp_core.trajectory_distribution: the
-        # settle window exists precisely so the canonical phase decays far
-        # enough for this to happen). Var_axis -> 0 there drives
-        # k_scale_ang = sref2/(sref2+Var) -> 1.0 exactly, i.e. the FULL,
-        # UNSCALED angular_stiffness_nm_per_rad/angular_damping_nms_per_rad
-        # configured on the haptic side. That is precisely the "final
-        # moments of the trajectory, when the variance is very low" regime
-        # in which a quick twist of the handle was observed to oscillate
-        # unpredictably: at k_scale_ang=1 the orientation spring-damper runs
-        # at its highest gain/bandwidth, which is also where the (real,
-        # nonzero) latency between this node's 200 Hz arbitration tick and
-        # the haptic strategy's 250 Hz publish tick eats the most phase
-        # margin. Capping the angular scale strictly below 1.0 keeps the
-        # torque spring out of that unstable high-gain corner even when the
-        # trajectory is maximally confident, while the linear (position)
-        # channel — not implicated in the reported instability — keeps its
-        # original ceiling of 1.0 (see the linear remap in _timer_callback,
-        # which is left using the literal 1.0 ceiling on purpose).
-        self.declare_parameter('stiffness_scale_max_ang', 0.6)
 
         gp = self.get_parameter
         # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by
@@ -667,16 +645,6 @@ class SharedAutonomyArbitrator(Node):
         self.stiffness_sigma_ref_ang = gp('stiffness_sigma_ref_rad').get_parameter_value().double_value
         self.stiffness_scale_min = float(max(0.0, min(1.0,
             gp('stiffness_scale_min').get_parameter_value().double_value)))
-        self.stiffness_scale_max_ang = float(max(0.0, min(1.0,
-            gp('stiffness_scale_max_ang').get_parameter_value().double_value)))
-        # Guard against a misconfigured max <= min, which would otherwise
-        # collapse the angular remap below to a constant (or invert it).
-        if self.stiffness_scale_max_ang <= self.stiffness_scale_min:
-            self.get_logger().warn(
-                f"stiffness_scale_max_ang ({self.stiffness_scale_max_ang}) <= "
-                f"stiffness_scale_min ({self.stiffness_scale_min}); clamping "
-                "stiffness_scale_max_ang to stiffness_scale_min + 0.1.")
-            self.stiffness_scale_max_ang = min(1.0, self.stiffness_scale_min + 0.1)
 
     def _load_model(self, file_path: str):
         """Load the ProDMP .npz model file (position, plus orientation if present)."""
@@ -1383,24 +1351,11 @@ class SharedAutonomyArbitrator(Node):
         self.pub_stiffness_scale_lin.publish(stiffness_msg)
 
         # Per-axis angular stiffness scale from the orientation covariance.
-        # UNLIKE the linear channel above (remapped to [stiffness_scale_min,
-        # 1.0]), the angular ceiling is stiffness_scale_max_ang (< 1.0 by
-        # default): near the goal, Var_axis -> 0 by construction (ProDMP's
-        # covariance pinches at the settled endpoint - see
-        # required_settle_time()/trajectory_distribution()), which would
-        # otherwise drive k_scale_ang -> 1.0, i.e. the torque spring's FULL,
-        # unscaled stiffness/damping right where the guidance loop's phase
-        # margin is thinnest. This is the "canonical phase evaluated at the
-        # final moments of the trajectory, when the variance is very low"
-        # failure mode: a quick twist of the handle there hits maximum
-        # angular gain and rings/oscillates unpredictably. Capping the
-        # ceiling below 1.0 keeps a MARGIN at every phase, including the end.
         if self.has_orientation and self.sigma_t_ori is not None:
             var_diag_ori = np.clip(np.diag(self.sigma_t_ori[j_star]), 0.0, None)
             sref2_ori = self.stiffness_sigma_ref_ang ** 2
-            k_scale_ang = sref2_ori / (sref2_ori + var_diag_ori)  # (3,), each in (0,1]
-            ang_span = self.stiffness_scale_max_ang - self.stiffness_scale_min
-            k_scale_ang = self.stiffness_scale_min + ang_span * k_scale_ang
+            k_scale_ang = sref2_ori / (sref2_ori + var_diag_ori)
+            k_scale_ang = self.stiffness_scale_min + (1.0 - self.stiffness_scale_min) * k_scale_ang
         else:
             k_scale_ang = np.zeros(3)
         stiffness_ang_msg = Vector3()
