@@ -1215,9 +1215,23 @@ class GraspModuleManager:
                 self.manager.get_logger().info(
                     f'{arm} centered; straight-line insertion to {candidate.object_id}.')
             elif state == self.FINAL_APPROACH and self._pose_reached(arm, candidate.grasp_position, candidate.grasp_orientation):
+                # Closure is triggered ONLY by precision positioning over the
+                # grasp pose. _pose_reached requires the EE to be within
+                # position_tolerance of the grasp POSITION and within
+                # orientation_tolerance of the grasp ORIENTATION. Matching the
+                # full grasp orientation guarantees the axis alignment that
+                # matters: for a lateral cylinder grasp the EE Z axis is parallel
+                # to the cylinder axis; for a top-down grasp the EE approach axis
+                # is parallel to the object vertical -- both are baked into
+                # candidate.grasp_orientation.
+                #
+                # The contact-stall trigger (_final_approach_contact) is
+                # intentionally NOT used: a QP lagging behind the insertion
+                # reference produces a p_real plateau that gets misread as a
+                # Gazebo contact, closing the gripper while still mis-positioned.
+                # If the grasp pose cannot be reached, FINAL_APPROACH now times
+                # out and aborts (retreat) instead of closing on a false contact.
                 self._begin_close(arm, candidate, 'grasp pose reached')
-            elif state == self.FINAL_APPROACH and self._final_approach_contact(arm):
-                self._begin_close(arm, candidate, 'approach stalled on contact')
             elif state == self.CLOSE and self.manager.now_seconds() >= self.close_ready_time[arm]:
                 self._attach(arm, candidate)
             elif state == self.LIFT and self._pose_reached(arm, getattr(self.manager, f'p_goal_{arm}'), candidate.grasp_orientation):
@@ -1304,7 +1318,12 @@ class GraspModuleManager:
         return orientation_error <= self.align_orientation_tol
 
     def _final_approach_contact(self, arm) -> bool:
-        """Detect contact during FINAL_APPROACH by loss of forward progress.
+        """DISABLED / currently unused. Closure is now triggered only by precision
+        positioning over the grasp pose (see tick(): the FINAL_APPROACH ->
+        _begin_close transition uses _pose_reached, not this). Kept for reference
+        / possible re-enable behind a flag.
+
+        Detect contact during FINAL_APPROACH by loss of forward progress.
 
         When the gripper meets the object (or, in a handover, the other
         gripper) the QP can no longer advance and the EE position plateaus.
