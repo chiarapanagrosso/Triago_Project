@@ -187,6 +187,22 @@ shared_autonomy_arbitrator:
     # Reference orientation std-dev [rad] for the angular covariance->stiffness
     # map (mirrors stiffness_sigma_ref_m for the orientation channel).
     stiffness_sigma_ref_rad: 0.2
+    # Maximum per-axis ANGULAR stiffness scale in [0,1] (ceiling paired with
+    # stiffness_scale_min's floor). ProDMP's covariance is GUARANTEED to
+    # pinch toward zero near the goal (the settle window in
+    # required_settle_time()/trajectory_distribution() exists precisely so
+    # the canonical phase decays far enough for that to happen), which drives
+    # k_scale_ang = sref2/(sref2+Var) -> 1.0 exactly there - i.e. the FULL,
+    # unscaled angular_stiffness_nm_per_rad/angular_damping_nms_per_rad on the
+    # haptic side, right where the guidance loop's phase margin (arbitrator
+    # 200 Hz vs. haptic 250 Hz latency) is thinnest. This is the root cause of
+    # the unpredictable oscillation seen when the handle is twisted near the
+    # end of the trajectory (canonical phase -> low variance). Keeping this
+    # below 1.0 caps the torque spring's gain even at maximum confidence, so
+    # there is always a stability margin left at the end of the trajectory.
+    # The LINEAR channel is unaffected (kept at ceiling 1.0) since it was not
+    # implicated in the reported instability.
+    stiffness_scale_max_ang: 0.6
 
     # --- Guidance / arbitration mode ---
     # 'haptic_only'        : QP follows the human's target unchanged; guidance
@@ -205,10 +221,14 @@ shared_autonomy_arbitrator:
     # (~0). Set near the trajectory's typical positional spread so the guidance
     # tube tightens where the demonstrations agreed.
     stiffness_sigma_ref_m: 0.02
-    # Minimum per-axis stiffness scale in [0,1]. The covariance map is remapped
-    # to [stiffness_scale_min, 1] so the LOWEST-confidence (highest-variance)
-    # regions still give a feelable minimum pull toward the optimal trajectory
-    # instead of vanishing. 0 = original (can decay to zero); 0.3 = always >=30%
-    # of max stiffness. Raise it (and/or linear_stiffness on the haption side)
-    # if the minimum still isn't feelable.
+    # Minimum per-axis stiffness scale in [0,1], shared by both channels. The
+    # LINEAR covariance map is remapped to [stiffness_scale_min, 1] so the
+    # LOWEST-confidence (highest-variance) regions still give a feelable
+    # minimum pull toward the optimal trajectory instead of vanishing (0 =
+    # original, can decay to zero; 0.3 = always >=30% of max stiffness). The
+    # ANGULAR covariance map is remapped to [stiffness_scale_min,
+    # stiffness_scale_max_ang] instead (see that parameter below) - it does
+    # NOT share the linear channel's ceiling of 1.0. Raise stiffness_scale_min
+    # (and/or linear_stiffness on the haption side) if the linear minimum
+    # still isn't feelable.
     stiffness_scale_min: 0.3
