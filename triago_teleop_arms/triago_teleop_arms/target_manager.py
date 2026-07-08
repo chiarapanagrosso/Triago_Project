@@ -165,6 +165,14 @@ class TargetManager(Node):
             'grasp_module.left.ee_link': 'gripper_left_base_link',
             'grasp_module.right.ee_link': 'gripper_right_base_link',
             'grasp_module.pregrasp_distance_m': 0.08,
+            # Distance the gripper backs straight out along its approach axis on
+            # release/abort BEFORE the CBF gripper<->object collision pair is
+            # restored. Must exceed the gripper collision-capsule forward extent
+            # (plus the object radius + CBF safety margin), otherwise the pair is
+            # restored while the capsule still overlaps the object and the CBF
+            # barrier is born already-violated (QP infeasible / EMERGENCY STOP).
+            # The pregrasp/GRASP-READY pose is NOT far enough for this.
+            'grasp_module.release_retreat_distance_m': 0.22,
             # Small absolute offset above the object CENTER used only for
             # top-down grasp poses (cylinder top-down and box top-down faces).
             # Kept smaller than pregrasp_distance_m since the grasp pose for

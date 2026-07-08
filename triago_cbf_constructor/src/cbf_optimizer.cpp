@@ -1793,13 +1793,6 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     int pair_indx_min_ = -1;
     double detection_horizon = detection_horizon_; 
 
-    // Re-activate any collision pairs that were deferred at release time, once
-    // the releasing arm has moved clear of the object. Throttled (~10 Hz) and
-    // only when something is actually pending, so it adds no steady-state cost.
-    if (!pending_restore_pairs_.empty() && (++pending_restore_tick_ % 20 == 0)) {
-        processPendingRestorations();
-    }
-
     // --- 2. UPDATE KINEMATICS & DISTANCES ---
     pinocchio::forwardKinematics(model_, data_, q_local);
     pinocchio::updateFramePlacements(model_, data_);
@@ -2490,10 +2483,6 @@ std::vector<size_t> CBFConstructor::getArmGeomIndices(const std::string& arm) co
 void CBFConstructor::relaxGripperObjectPairs(const std::string& arm, const std::string& object_id) {
     std::lock_guard<std::mutex> lock(geom_mutex_);
 
-    // We are (re-)approaching this object with this arm: cancel any deferred
-    // restore for it so a pending group cannot re-activate mid-approach.
-    pending_restore_pairs_.erase(objectArmKey(object_id, arm));
-
     auto obj_it = world_objects_.find(object_id);
     if (obj_it == world_objects_.end()) {
         RCLCPP_WARN(this->get_logger(), "[GraspState] Cannot relax pairs: object '%s' not found.", object_id.c_str());
@@ -2551,9 +2540,6 @@ void CBFConstructor::relaxGripperObjectPairs(const std::string& arm, const std::
 
 void CBFConstructor::configureAttachedObjectPairs(const std::string& arm, const std::string& object_id) {
     std::lock_guard<std::mutex> lock(geom_mutex_);
-
-    // The object is (re-)attached to this arm: cancel any deferred restore for it.
-    pending_restore_pairs_.erase(objectArmKey(object_id, arm));
 
     auto obj_it = world_objects_.find(object_id);
     if (obj_it == world_objects_.end()) {
@@ -2658,19 +2644,6 @@ void CBFConstructor::restoreObjectCollisionPairs(const std::string& arm, const s
         }
     }
 
-    // The RELEASING arm's own links (gripper/wrist/arm) are typically still
-    // touching or overlapping the just-released object at this instant -- the
-    // gripper capsule is large and sits right on the object. Re-adding those
-    // pairs NOW would create a barrier constraint that is already violated
-    // (h < 0), which drives the QP infeasible ("maximum iterations" / EMERGENCY
-    // STOP). Defer them: they are re-activated by processPendingRestorations()
-    // once the arm has moved clear. Every OTHER pair (other arm, torso, base,
-    // head, world objects) is safe to restore immediately.
-    std::set<size_t> releasing_arm_set;
-    for (size_t gi : getArmGeomIndices(arm)) {
-        releasing_arm_set.insert(gi);
-    }
-
     // Deterministic rebuild: strip every existing pair that involves the object,
     // then re-pair it against every robot moving link (parentJoint > 0) except
     // any arm still holding it, plus every other world object. This is
@@ -2683,19 +2656,14 @@ void CBFConstructor::restoreObjectCollisionPairs(const std::string& arm, const s
         }
     }
 
-    std::vector<pinocchio::CollisionPair> deferred;
     size_t restored_count = 0;
     for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
         if (i == obj_geom_id) continue;
         if (skip_indices.count(i)) continue;
         const auto& go = geom_model_.geometryObjects[i];
         if (go.parentJoint > 0) {  // robot moving link (arm/gripper/wrist/torso/head/base)
-            if (releasing_arm_set.count(i)) {
-                deferred.emplace_back(i, obj_geom_id);  // restore once clear
-            } else {
-                rebuilt.emplace_back(i, obj_geom_id);
-                ++restored_count;
-            }
+            rebuilt.emplace_back(i, obj_geom_id);
+            ++restored_count;
         }
     }
 
@@ -2709,88 +2677,9 @@ void CBFConstructor::restoreObjectCollisionPairs(const std::string& arm, const s
     geom_model_.collisionPairs = rebuilt;
     geom_data_ = pinocchio::GeometryData(geom_model_);
 
-    const std::string pending_key = objectArmKey(object_id, arm);
-    if (!deferred.empty()) {
-        pending_restore_pairs_[pending_key] = deferred;
-    } else {
-        pending_restore_pairs_.erase(pending_key);
-    }
-
     RCLCPP_INFO(this->get_logger(),
-        "[GraspState] RELEASED: Restored %zu object collision pairs for '%s' (%s); "
-        "deferred %zu %s-arm pairs until the arm clears the object. Total pairs: %zu.",
-        restored_count, object_id.c_str(), arm.c_str(), deferred.size(), arm.c_str(),
-        geom_model_.collisionPairs.size());
-}
-
-void CBFConstructor::processPendingRestorations() {
-    std::lock_guard<std::mutex> lock(geom_mutex_);
-    if (pending_restore_pairs_.empty()) return;
-
-    // Snapshot the current configuration.
-    Eigen::VectorXd q;
-    {
-        std::lock_guard<std::mutex> state_lock(state_mutex_);
-        q = current_q_;
-    }
-    if (q.size() != model_.nq) return;
-
-    // Temporarily append every pending pair, evaluate distances at the current
-    // configuration, and keep only the groups whose arm has moved clear.
-    const size_t base_count = geom_model_.collisionPairs.size();
-    std::vector<std::pair<std::string, std::pair<size_t, size_t>>> ranges;
-    ranges.reserve(pending_restore_pairs_.size());
-    for (const auto& [key, pairs] : pending_restore_pairs_) {
-        const size_t start = geom_model_.collisionPairs.size();
-        for (const auto& cp : pairs) {
-            geom_model_.collisionPairs.push_back(cp);
-        }
-        ranges.push_back({key, {start, geom_model_.collisionPairs.size()}});
-    }
-
-    geom_data_ = pinocchio::GeometryData(geom_model_);
-    pinocchio::forwardKinematics(model_, data_, q);
-    pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q);
-    pinocchio::computeDistances(geom_model_, geom_data_);
-
-    // A group is safe to re-activate once its closest distance exceeds the
-    // detection horizon: the barrier is then born inactive (slack) and engages
-    // smoothly if the arm approaches again -- never as an already-violated one.
-    const double clearance = detection_horizon_;
-    std::set<std::string> to_activate;
-    for (const auto& [key, range] : ranges) {
-        double min_d = 1e9;
-        for (size_t k = range.first; k < range.second; ++k) {
-            min_d = std::min(min_d, geom_data_.distanceResults[k].min_distance);
-        }
-        if (min_d > clearance) {
-            to_activate.insert(key);
-        }
-    }
-
-    // Rebuild collisionPairs = the base pairs + only the groups now clear.
-    std::vector<pinocchio::CollisionPair> rebuilt(
-        geom_model_.collisionPairs.begin(),
-        geom_model_.collisionPairs.begin() + base_count);
-    for (const auto& [key, pairs] : pending_restore_pairs_) {
-        if (to_activate.count(key)) {
-            for (const auto& cp : pairs) {
-                rebuilt.push_back(cp);
-            }
-        }
-    }
-    geom_model_.collisionPairs = rebuilt;
-    geom_data_ = pinocchio::GeometryData(geom_model_);
-
-    for (const auto& key : to_activate) {
-        auto it = pending_restore_pairs_.find(key);
-        const size_t n = (it != pending_restore_pairs_.end()) ? it->second.size() : 0;
-        pending_restore_pairs_.erase(key);
-        RCLCPP_INFO(this->get_logger(),
-            "[GraspState] Deferred restore complete: re-activated %zu collision pair(s) for '%s' "
-            "(arm cleared the object). Total pairs: %zu.",
-            n, key.c_str(), geom_model_.collisionPairs.size());
-    }
+        "[GraspState] RELEASED: Rebuilt %zu object collision pairs for '%s' (%s). Total pairs: %zu.",
+        restored_count, object_id.c_str(), arm.c_str(), geom_model_.collisionPairs.size());
 }
 
 // =========================================================================

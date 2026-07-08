@@ -507,6 +507,12 @@ class GraspModuleManager:
     # collision pairs. Mechanically similar to ABORT_RETREAT but semantically
     # a success path (the giver's fingers were closed and are opened here).
     HANDOVER_DEPART = 'HANDOVER_DEPART'
+    # Normal release: after the object is detached, the (now empty) gripper backs
+    # straight out along its approach axis to a clear standoff BEFORE RELEASED is
+    # published, so the CBF restores the gripper<->object pair only once the
+    # gripper no longer overlaps the just-placed object. Same retreat-then-restore
+    # discipline as ABORT_RETREAT / HANDOVER_DEPART.
+    RELEASE_RETREAT = 'RELEASE_RETREAT'
     ERROR = 'ERROR'
 
     def __init__(self, manager):
@@ -531,6 +537,12 @@ class GraspModuleManager:
             'right': str(manager.param('grasp_module.right.ee_link')),
         }
         self.pregrasp_distance = float(manager.param('grasp_module.pregrasp_distance_m'))
+        # How far the gripper backs out along its approach axis on release/abort
+        # BEFORE RELEASED is published (which tells the CBF to restore the
+        # gripper<->object collision pair). Must clear the gripper collision
+        # capsule so the restored barrier is not born already-violated.
+        self.release_retreat_distance = float(
+            manager.param('grasp_module.release_retreat_distance_m'))
         # Top-down pregrasp offset above the grasp pose. Kept smaller than the
         # lateral pregrasp_distance because the grasp pose for top-down grasps
         # is already shifted up (toward the top face) to stay clear of the CBF
@@ -1172,6 +1184,11 @@ class GraspModuleManager:
             if state == self.HANDOVER_DEPART:
                 self._tick_handover_departure(arm)
                 continue
+            if state == self.RELEASE_RETREAT:
+                # Same completion logic as an abort-retreat: on arrival, publish
+                # RELEASED (restoring CBF pairs) and go IDLE.
+                self._tick_abort_retreat(arm)
+                continue
             if self.manager.now_seconds() > self.deadline[arm]:
                 self._initiate_retreat(arm, f'{state} timed out. {self._target_error_summary(arm)}')
                 continue
@@ -1764,15 +1781,22 @@ class GraspModuleManager:
         if not response.success:
             self._fail(arm, f'Detach rejected: {response.message}')
             return
-        # Notify CBF: object is RELEASED (before clearing local state)
         released_candidate = self.attached[arm]
-        if released_candidate is not None:
-            self._publish_grasp_state(arm, released_candidate.object_id, GraspStateUpdate.RELEASED)
-        self.attached[arm] = None
-        self.context[arm] = None
-        self.state[arm] = self.IDLE
-        self.manager._command_gripper_fingers(arm, 'open')
-        self.manager.release_motion(arm, 'grasp_module')
+        if released_candidate is None:
+            # Nothing was actually held; just open and go idle.
+            self.attached[arm] = None
+            self.context[arm] = None
+            self.state[arm] = self.IDLE
+            self.manager._command_gripper_fingers(arm, 'open')
+            self.manager.release_motion(arm, 'grasp_module')
+            return
+        # Do NOT publish RELEASED yet. The gripper is still wrapped around the
+        # just-placed object, so telling the CBF to restore the gripper<->object
+        # pair now would create a barrier that is already violated (the gripper
+        # capsule overlaps the object) -> QP infeasible -> EMERGENCY STOP. First
+        # back the (now open) gripper straight out to a clear standoff; RELEASED
+        # is published only once that retreat completes.
+        self._initiate_release_retreat(arm, released_candidate)
 
     def _object_holder(self, object_id: str) -> str | None:
         """Return the arm ('left'/'right') currently holding ``object_id``, else None.
@@ -1944,9 +1968,10 @@ class GraspModuleManager:
 
         rotation = Rotation.from_quat(current_quat).as_matrix()
         # Gripper local +X points toward the object (the approach direction);
-        # retreat is the reverse, by one pregrasp distance.
+        # retreat is the reverse, far enough to clear the gripper collision
+        # capsule so RELEASED can safely restore the CBF pairs.
         approach_dir_world = rotation[:, 0]
-        self.retreat_target[giver] = current_pos - approach_dir_world * self.pregrasp_distance
+        self.retreat_target[giver] = current_pos - approach_dir_world * self.release_retreat_distance
         self.retreat_start_time[giver] = self.manager.now_seconds()
         # Keep the giver's own candidate context so RELEASED is published for
         # the correct object_id when the retreat completes.
@@ -1982,11 +2007,51 @@ class GraspModuleManager:
             self.retreat_target[giver] = None
             self.manager.release_motion(giver, 'grasp_module')
 
+    def _initiate_release_retreat(self, arm: str, candidate: GraspCandidate) -> None:
+        """After a successful detach, back the (now open) gripper straight out
+        along its approach axis to a clear standoff, THEN publish RELEASED.
+
+        The object is already detached; ``candidate`` is kept in
+        ``self.context[arm]`` only so the correct object_id is published when the
+        retreat completes (via :meth:`_tick_abort_retreat`). Deferring RELEASED to
+        that point means the CBF restores the gripper<->object collision pair only
+        once the gripper capsule no longer overlaps the just-placed object.
+        """
+        current_pos = getattr(self.manager, f'p_real_{arm}')
+        current_quat = getattr(self.manager, f'q_real_{arm}')
+
+        # The object is no longer attached; open the empty gripper as it backs off.
+        self.attached[arm] = None
+        self.manager._command_gripper_fingers(arm, 'open')
+
+        if current_pos is None or current_quat is None:
+            # No pose feedback: restore immediately and idle (best effort).
+            self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.RELEASED)
+            self.context[arm] = None
+            self.state[arm] = self.IDLE
+            self.manager.release_motion(arm, 'grasp_module')
+            return
+
+        rotation = Rotation.from_quat(current_quat).as_matrix()
+        # Gripper local +X points toward the object (approach direction); retreat
+        # is the reverse, far enough to clear the gripper collision capsule.
+        approach_dir_world = rotation[:, 0]
+        self.retreat_target[arm] = current_pos - approach_dir_world * self.release_retreat_distance
+        self.retreat_start_time[arm] = self.manager.now_seconds()
+        self.context[arm] = candidate
+        self.state[arm] = self.RELEASE_RETREAT
+        self.manager.set_goal_pose(
+            arm, *self.retreat_target[arm], *current_quat,
+            duration_s=self.retreat_duration, source='grasp_module')
+        self.manager.get_logger().info(
+            f'{arm} released {candidate.object_id}; backing out '
+            f'{self.release_retreat_distance:.2f} m before restoring CBF collision pairs.')
+
     def _initiate_retreat(self, arm: str, reason: str) -> None:
         """Start an abort-retreat: back out along the reverse approach axis.
 
         Called on timeout or failure during PREGRASP/FINAL_APPROACH/CLOSE.
-        The arm retreats to the pregrasp position (away from the object) while
+        The arm retreats to a clear standoff (away from the object) while
         keeping the CBF gripper<->object pair relaxed to avoid an immediate
         collision violation.
 
@@ -1997,16 +2062,23 @@ class GraspModuleManager:
         """
         candidate = self.context[arm]
         self.manager.get_logger().warn(
-            f'{arm} grasp transaction aborting: {reason}. Retreating to pregrasp.')
+            f'{arm} grasp transaction aborting: {reason}. Retreating to a clear standoff.')
 
-        # Set retreat target to the pregrasp position (where we came from)
+        # Retreat far enough along the reverse approach axis to clear the gripper
+        # collision capsule from the object, so RELEASED can safely restore the
+        # CBF gripper<->object pair when the retreat completes. The pregrasp pose
+        # (0.05-0.08 m out) is NOT far enough for the ~0.14 m gripper capsule.
         if candidate is not None:
-            self.retreat_target[arm] = candidate.pregrasp_position.copy()
+            axis = self._insertion_axis(candidate)  # unit pregrasp -> grasp (approach)
+            self.retreat_target[arm] = (
+                np.asarray(candidate.grasp_position, dtype=float)
+                - axis * self.release_retreat_distance)
         else:
-            # Fallback: just move up
+            # Fallback: just move up by the clearance distance.
             current_pos = getattr(self.manager, f'p_real_{arm}')
             if current_pos is not None:
-                self.retreat_target[arm] = current_pos + self.table_normal * self.pregrasp_distance
+                self.retreat_target[arm] = (
+                    current_pos + self.table_normal * self.release_retreat_distance)
             else:
                 self.retreat_target[arm] = None
 
@@ -2034,7 +2106,7 @@ class GraspModuleManager:
 
         if retreat_done:
             self.manager.get_logger().info(
-                f'{arm} abort-retreat complete. Restoring CBF collision pairs.')
+                f'{arm} retreat complete (arm clear of object). Restoring CBF collision pairs.')
             # Now safe to restore CBF pairs (arm is clear of the object)
             if candidate is not None:
                 self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.RELEASED)

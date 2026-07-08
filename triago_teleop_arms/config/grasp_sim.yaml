@@ -155,6 +155,10 @@
     grasp_module.right.ee_link: arm_right_7_link
 
     grasp_module.pregrasp_distance_m: 0.08
+    # How far the gripper backs straight out along its approach axis on
+    # release/abort before the CBF restores the gripper<->object collision pair.
+    # Must clear the gripper collision capsule (~0.14 m) + object + safety margin.
+    grasp_module.release_retreat_distance_m: 0.22
     # Small absolute offset above the object center used only for top-down
     # grasp poses (cylinder top-down and box top-down faces).
     grasp_module.top_down_pregrasp_distance_m: 0.05
