@@ -301,6 +301,20 @@ class SharedAutonomyArbitrator(Node):
         self.pub_canonical_tau = self.create_publisher(Float64, '/arbitrator/canonical_tau', 10)
         self.pub_canonical_error_norm = self.create_publisher(
             Float64, '/arbitrator/canonical_error_norm', 10)
+        # The canonical ODE's OWN phase value s in (0, 1] (self._canonical_s).
+        # This is NOT the same thing as /arbitrator/j_star: j_star is a table
+        # INDEX shared by every phase_method (goal_distance, tangent_projection,
+        # arc_length, canonical alike), whereas canonical_phase_s is the raw
+        # decaying state variable that the 'canonical' method's own ODE
+        # integrates online (see _step_canonical_phase). Diagnosing the
+        # idle-freeze / soft-slowdown / good-tracking regimes described in
+        # that docstring requires looking at s(t) directly, not at j_star
+        # (which is only a re-quantised/inverted view of s onto the
+        # tau_avg-based lookup table). Published every tick, same as the
+        # other two canonical diagnostics above (harmless/constant when a
+        # different phase_method is active).
+        self.pub_canonical_phase_s = self.create_publisher(
+            Float64, '/arbitrator/canonical_phase_s', 10)
 
         # Phase-locked guidance target (mu(s), mu_dot(s)) + confidence->gain
         # scalars, consumed by the haption_force_manager trajectory_guidance
@@ -1374,6 +1388,7 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float(self.pub_canonical_tau, self._canonical_tau)
         self._publish_float(
             self.pub_canonical_error_norm, float(np.linalg.norm(self._canonical_e)))
+        self._publish_float(self.pub_canonical_phase_s, float(self._canonical_s))
 
     def _publish_phase_method(self):
         msg = String()
