@@ -100,6 +100,15 @@ shared_autonomy_arbitrator:
     #       distance ALONG the curve, not to the endpoint). Uses a local
     #       windowed search (arc_search_window_idx).
     phase_method: "arc_length"
+    # Signal the phase AND human-confidence Mahalanobis are evaluated on:
+    #   'teleop_target' (default): the reference the operator imposes
+    #       (/teleop/target_state/<arm>) — the SAME signal the guidance spring
+    #       anchors to and the blend acts on, so phase / mu(s) / feedback stay
+    #       consistent and the QP tracking lag is kept OUT of the guidance loop
+    #       (EE-based phase closes the loop through the controller lag ->
+    #       unstable/confusing feedback).
+    #   'robot_ee': the real end-effector pose (/qp_debug/ee_real).
+    phase_source: "teleop_target"
     # Half-width [indices] of the local nearest-point search window for the
     # 'arc_length' method (first tick is global). Larger tolerates faster
     # motion; smaller is more robust to path self-proximity.

@@ -392,6 +392,17 @@ class SharedAutonomyArbitrator(Node):
         #       (arc_search_window_idx) to stay smooth and avoid snapping across
         #       near-self-intersections.
         self.declare_parameter('phase_method', 'goal_distance')
+        # Which signal the phase AND the human-confidence Mahalanobis are
+        # evaluated on:
+        #   'teleop_target' (default): the reference the operator is IMPOSING
+        #       (/teleop/target_state/<arm>). This is the same signal the
+        #       guidance spring anchors to and the blend acts on, so the phase,
+        #       mu(s) and the feedback are all consistent. Crucially it removes
+        #       the QP tracking lag from the guidance loop: evaluating the phase
+        #       on the real EE closes the loop guidance->handle->EE through the
+        #       controller's lag, which causes confusing/unstable feedback.
+        #   'robot_ee': the real end-effector pose (/qp_debug/ee_real).
+        self.declare_parameter('phase_source', 'teleop_target')
         # Half-width [indices] of the local search window for the 'arc_length'
         # projection. Larger tolerates faster motion / bigger per-tick jumps;
         # smaller is more robust to path self-proximity. The first tick uses a
@@ -481,6 +492,12 @@ class SharedAutonomyArbitrator(Node):
             self.phase_method = 'goal_distance'
         self.arc_search_window = int(gp('arc_search_window_idx').get_parameter_value().integer_value)
         self.phase_forward_only = gp('phase_forward_only').get_parameter_value().bool_value
+        self.phase_source = str(gp('phase_source').get_parameter_value().string_value).strip().lower()
+        if self.phase_source not in ('teleop_target', 'robot_ee'):
+            self.get_logger().warn(
+                f"Unknown phase_source '{self.phase_source}'; expected 'teleop_target' or "
+                f"'robot_ee'. Falling back to 'teleop_target'.")
+            self.phase_source = 'teleop_target'
         self.guidance_mode = str(gp('guidance_mode').get_parameter_value().string_value).strip().lower()
         if self.guidance_mode not in ('haptic_only', 'haptic_and_blending'):
             self.get_logger().warn(
@@ -862,9 +879,6 @@ class SharedAutonomyArbitrator(Node):
                 self.pub_blended.publish(self.human_target)
             return
 
-        x_r = self.ee_position
-        rv_r = self.ee_rotvec if self.has_orientation else None
-
         # Check if human input is active (shared by both channels)
         human_active = self._is_human_input_active()
 
@@ -883,10 +897,30 @@ class SharedAutonomyArbitrator(Node):
             v_human_linear = np.zeros(3)
             v_human_angular = np.zeros(3)
 
+        # Evaluation pose: the phase AND the human-confidence Mahalanobis are
+        # computed on the REFERENCE the operator is imposing (the teleop target)
+        # when phase_source == 'teleop_target', so they stay consistent with the
+        # guidance spring / blend and do NOT close the loop through the QP's
+        # tracking lag (which is what destabilised EE-based phase). Falls back to
+        # the real EE if no teleop target has arrived yet, or if 'robot_ee'.
+        if self.phase_source == 'teleop_target' and self.human_target is not None:
+            hp = self.human_target.pose.position
+            x_eval = np.array([hp.x, hp.y, hp.z])
+            if self.has_orientation:
+                hq = self.human_target.pose.orientation
+                q_rel = _quat_multiply(
+                    _quat_conjugate(self.q0_nom), np.array([hq.x, hq.y, hq.z, hq.w]))
+                rv_eval = _quat_to_rotvec(q_rel)
+            else:
+                rv_eval = None
+        else:
+            x_eval = self.ee_position
+            rv_eval = self.ee_rotvec if self.has_orientation else None
+
         # Step 1: Determine the shared trajectory point j_star via the selected
         # phase method (goal_distance = spatial progress toward the goal, or
         # tangent_projection = accumulated tangential velocity).
-        j_star = self._compute_phase_index(x_r, v_human_linear, human_active)
+        j_star = self._compute_phase_index(x_eval, v_human_linear, human_active)
 
         # --------------------------------------------------------------
         # Linear (position) channel
@@ -895,7 +929,7 @@ class SharedAutonomyArbitrator(Node):
 
         if human_active:
             M_D_lin = self._compute_mahalanobis_distance(
-                x_r, self.mu_t[j_star], self.sigma_t[j_star])
+                x_eval, self.mu_t[j_star], self.sigma_t[j_star])
             self.M_Da_lin = (self.M_Da_lin * (self.T_f - 1) + M_D_lin) / self.T_f
             C_H_lin = np.exp(-self.M_Da_lin / self.q_lin)
             C_Rs_lin = self._scale_C_R(C_R_lin, self.C_R_lin_min, self.C_R_lin_max)
@@ -918,7 +952,7 @@ class SharedAutonomyArbitrator(Node):
 
             if human_active:
                 M_D_ang = self._compute_mahalanobis_distance(
-                    rv_r, self.mu_t_ori[j_star], self.sigma_t_ori[j_star])
+                    rv_eval, self.mu_t_ori[j_star], self.sigma_t_ori[j_star])
                 self.M_Da_ang = (self.M_Da_ang * (self.T_f - 1) + M_D_ang) / self.T_f
                 C_H_ang = np.exp(-self.M_Da_ang / self.q_ang)
                 C_Rs_ang = self._scale_C_R(C_R_ang, self.C_R_ang_min, self.C_R_ang_max)
