@@ -62,6 +62,33 @@ public:
         // command a huge restoring torque (a cause of the oscillation).
         max_orientation_error_ = declare_parameter<double>(
             "feedback.trajectory_guidance.max_orientation_error_rad", 0.2);
+        // Saturate the angular VELOCITY error norm [rad/s] before applying
+        // angular damping. The angle term above bounds the STIFFNESS
+        // contribution, but a fast twist of the handle near the trajectory
+        // goal — where the arbitrator's per-axis angular stiffness scale
+        // saturates near its ceiling because the ProDMP covariance pinches
+        // to ~0 there (see shared_autonomy_arbitrator's
+        // stiffness_scale_max_ang) — could still drive an unbounded DAMPING
+        // torque proportional to the raw twist rate. This was the actual
+        // failure mode reported: torque feedback oscillating unpredictably
+        // when the canonical phase is near the end of the trajectory (low
+        // variance) and the operator twists the handle. Bounding the
+        // velocity-error norm here closes that gap.
+        max_angular_velocity_error_ = declare_parameter<double>(
+            "feedback.trajectory_guidance.max_angular_velocity_error_rad_s", 1.0);
+        // Low-pass filter coefficient for the OUTPUT torque, matching the
+        // lpf_alpha pattern already used by qp_residual_strategy and
+        // workspace_boundaries_strategy. The orientation spring/damper here
+        // is a feedback loop closed through the arbitrator's mid-frequency
+        // (200 Hz) phase/covariance updates and the haptic layer's own
+        // publish rate; without any filtering a stiff, low-damping-margin
+        // corner of that loop (near-zero covariance, i.e. near the end of
+        // the trajectory) can ring. Filtering the commanded torque removes
+        // the high-frequency content driving that ring without materially
+        // affecting the perceived (low-frequency) guidance pull. 1.0 = no
+        // filtering (previous behaviour).
+        angular_lpf_alpha_ = declare_parameter<double>(
+            "feedback.trajectory_guidance.angular_lpf_alpha", 0.3);
         // Force direction sign. +1 => attractive (pull TOWARD mu(s)); set -1
         // only if the hardware/frame convention inverts it (device pushes away).
         force_sign_ = declare_parameter<double>(
@@ -213,11 +240,31 @@ protected:
                 angle = std::max(-max_orientation_error_, std::min(max_orientation_error_, angle));
             }
             const Eigen::Vector3d err_vec = rotation_error.axis() * angle;
-            const Eigen::Vector3d vel_err_ang = target.angular_velocity - actual.angular_velocity;
+            Eigen::Vector3d vel_err_ang = target.angular_velocity - actual.angular_velocity;
+            // Saturate the angular-velocity-error NORM [rad/s], mirroring the
+            // position/orientation error saturations above. Without this, a
+            // fast twist of the handle can command an unbounded damping
+            // torque — the failure mode observed when the canonical phase
+            // is near the end of the trajectory (k_scale_ang near its
+            // ceiling because the ProDMP covariance has pinched to ~0),
+            // since that is exactly where the damping gain is highest.
+            const double vel_err_ang_norm = vel_err_ang.norm();
+            if (max_angular_velocity_error_ > 0.0 && vel_err_ang_norm > max_angular_velocity_error_) {
+                vel_err_ang *= (max_angular_velocity_error_ / vel_err_ang_norm);
+            }
+            Eigen::Vector3d raw_torque;
             for (int axis = 0; axis < 3; ++axis) {
-                torque[axis] = force_sign_ * k_scale_ang[axis] *
+                raw_torque[axis] = force_sign_ * k_scale_ang[axis] *
                     (angular_stiffness_ * err_vec[axis] + angular_damping_ * vel_err_ang[axis]);
             }
+            // Low-pass filter the commanded torque to remove the
+            // high-frequency content that rings when the loop's phase
+            // margin is thin (near-zero covariance / near-ceiling stiffness
+            // scale, i.e. near the trajectory goal). angular_lpf_alpha_=1.0
+            // reduces to the previous unfiltered behaviour.
+            filtered_torque_ = angular_lpf_alpha_ * raw_torque
+                + (1.0 - angular_lpf_alpha_) * filtered_torque_;
+            torque = filtered_torque_;
         }
         return wrench(force, torque);
     }
@@ -293,10 +340,13 @@ private:
     double angular_damping_{0.0};
     double max_position_error_{0.05};
     double max_orientation_error_{0.2};
+    double max_angular_velocity_error_{1.0};
+    double angular_lpf_alpha_{0.3};
     double force_sign_{1.0};
     std::string error_source_{"teleop_target"};
     bool use_teleop_source_{true};
     bool enable_torque_{false};
+    Eigen::Vector3d filtered_torque_{Eigen::Vector3d::Zero()};
     std::atomic<double> gain_lin_{0.0};
     std::atomic<double> gain_ang_{0.0};
     std::atomic<double> kscale_x_{1.0};

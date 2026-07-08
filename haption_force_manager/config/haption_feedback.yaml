@@ -50,12 +50,38 @@
     # Saturate the orientation-error angle [rad] so a small twist near a
     # high-confidence pose cannot command a huge restoring torque.
     feedback.trajectory_guidance.max_orientation_error_rad: 0.2
+    # Saturate the angular VELOCITY error norm [rad/s] before applying
+    # angular damping. This is what was missing: near the END of the
+    # trajectory the canonical phase's covariance pinches toward zero (by
+    # construction - see shared_autonomy_arbitrator's
+    # stiffness_scale_max_ang), which pushes the per-axis angular stiffness
+    # scale toward its ceiling; a fast twist of the handle there was driving
+    # an unbounded damping torque and the reported unpredictable oscillation.
+    feedback.trajectory_guidance.max_angular_velocity_error_rad_s: 1.0
+    # Low-pass filter coefficient applied to the commanded TORQUE (same
+    # pattern as feedback.qp_residual.lpf_alpha / feedback.workspace_
+    # boundaries.lpf_alpha). Damps the high-frequency ringing that appears
+    # when the guidance loop's phase margin is thinnest (near-zero
+    # covariance / near-ceiling stiffness scale, i.e. near the trajectory
+    # goal) without materially affecting the perceived low-frequency pull.
+    # 1.0 = no filtering.
+    feedback.trajectory_guidance.angular_lpf_alpha: 0.3
     # Force direction: +1 attractive (pull TOWARD the path); set -1 only if the
     # hardware/frame convention inverts it (device pushes away from the path).
     feedback.trajectory_guidance.force_sign: 1.0
-    # Torque (orientation) feedback is DISABLED for now: it caused instability.
-    # Zero torque is commanded regardless of the angular stiffness/gain until
-    # this is set true (re-enable once orientation guidance is stabilised).
+    # Torque (orientation) feedback is DISABLED by default: it previously
+    # caused instability. Root cause identified: near the FINAL moments of
+    # the trajectory the canonical phase's covariance pinches toward zero by
+    # construction, which drove the arbitrator's per-axis angular stiffness
+    # scale to its ceiling (1.0, i.e. full unscaled stiffness/damping) right
+    # where a fast twist could also feed an unbounded damping torque -
+    # together an unstable high-gain corner of the loop. Mitigated by (1)
+    # capping the arbitrator's angular stiffness-scale ceiling below 1.0
+    # (stiffness_scale_max_ang), (2) saturating the angular-velocity-error
+    # norm here (max_angular_velocity_error_rad_s), and (3) low-pass
+    # filtering the commanded torque (angular_lpf_alpha). Zero torque is
+    # still commanded regardless of the angular stiffness/gain until this is
+    # set true - re-enable and validate on hardware before flipping it.
     feedback.trajectory_guidance.enable_torque: false
     # Spring anchor: 'teleop_target' (operator's commanded handle pose, so the
     # pull resists the operator's deviation and is felt even when the robot
