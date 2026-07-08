@@ -10,8 +10,23 @@ bars for both position and orientation channels.
 
 Layout (GridSpec 4 rows):
   Row 1 (3 subplots): Learned trajectory per dimension (X, Y, Z) vs phase s,
-         with mean, +/-2sigma envelope, phase-point j* vertical line, and the
-         current EE marker.
+         with mean, +/-2sigma envelope, and three per-dimension markers:
+           - RED dot    : the reference/target position currently commanded
+                          on /qp/target_state/<arm> (QpTarget) -- i.e. what
+                          the arm is being told to do right now.
+           - GREEN dot  : the actual end-effector position from
+                          /qp_debug/ee_real (QpState) -- i.e. where the arm
+                          physically is right now. Comparing red vs green at
+                          a glance shows tracking error.
+           - VIOLET dot : the point ON the learned mean trajectory itself,
+                          (s_jstar, mu_t[j_star, d]), at the current estimated
+                          phase j* (from /arbitrator/j_star). This is "what
+                          the model believes the trajectory looks like right
+                          here", distinct from either the target or the real
+                          EE. A faint light-gray vertical guideline at s_jstar
+                          is also drawn purely as a cross-subplot alignment
+                          aid (no data value of its own -- the violet dot's
+                          x-coordinate already carries that information).
   Row 2 (1 subplot) : Tangent-projection PROGRESS PHASE over time
          (j*/N, monotone) - shows how the phase advances as the operator moves.
   Row 3 (2 subplots): Confidence time series (C_R robot / C_H human, for the
@@ -37,7 +52,7 @@ from matplotlib.gridspec import GridSpec
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Float64, String
-from triago_qp_msgs.msg import QpState
+from triago_qp_msgs.msg import QpState, QpTarget
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 
@@ -60,7 +75,13 @@ class SharedAutonomyDataCollector(Node):
         self.latest_j_star = 0.0
         self.latest_alpha_lin = 0.0
         self.latest_alpha_ang = 0.0
-        self.latest_ee_pos = np.zeros(3)  # [x, y, z]
+        self.latest_ee_pos = np.zeros(3)  # [x, y, z] - actual EE position (/qp_debug/ee_real)
+        self.latest_target_pos = np.zeros(3)  # [x, y, z] - reference/target position
+        # (/qp/target_state/<arm>), i.e. what the QP is currently being commanded
+        # toward. This is DIFFERENT from latest_ee_pos: the target can be ahead of
+        # (or behind) the real EE whenever the QP controller has residual tracking
+        # lag, which is exactly the discrepancy Row 1's red-vs-green markers exist
+        # to make visible.
         self.phase_method = "?"  # active phase behaviour, from /arbitrator/phase_method
 
         # Time-series deques for confidence plots
@@ -95,6 +116,14 @@ class SharedAutonomyDataCollector(Node):
             Float64, '/arbitrator/C_H_ang', self._c_h_ang_cb, 10)
         self.create_subscription(
             QpState, '/qp_debug/ee_real', self._ee_cb, 10)
+        # Reference/target pose currently being commanded to the QP controller.
+        # Same topic/message convention used throughout this package (see
+        # arbitrator_node.py's blended_target_topic, which defaults to exactly
+        # this f'/qp/target_state/{self.arm}' string) -- QpTarget.pose.position
+        # is the field we need, mirroring latest_ee_pos's use of QpState's
+        # pose.position.
+        self.create_subscription(
+            QpTarget, f'/qp/target_state/{self.arm}', self._target_cb, 10)
         self.create_subscription(
             String, '/arbitrator/phase_method', self._phase_method_cb, 10)
 
@@ -135,6 +164,10 @@ class SharedAutonomyDataCollector(Node):
         pose = getattr(msg, f'ee_pose_{self.arm}')
         self.latest_ee_pos = np.array([
             pose.position.x, pose.position.y, pose.position.z])
+
+    def _target_cb(self, msg: QpTarget):
+        self.latest_target_pos = np.array([
+            msg.pose.position.x, msg.pose.position.y, msg.pose.position.z])
 
     def _phase_method_cb(self, msg: String):
         self.phase_method = msg.data
@@ -276,8 +309,30 @@ def main():
 
     # Static trajectory elements (drawn once)
     traj_lines_mean = []
-    traj_vlines = []
+    # Three per-dimension marker sets, one per Row 1 subplot:
+    #   traj_target_markers - RED dot   at the commanded reference/target
+    #       position (/qp/target_state/<arm>), i.e. what the arm is being
+    #       told to do right now.
+    #   traj_ee_markers      - GREEN dot at the actual EE position
+    #       (/qp_debug/ee_real), i.e. where the arm physically is right now.
+    #       Red vs. green side by side makes tracking error/lag visible.
+    #   traj_phase_markers   - VIOLET dot sitting ON the learned mean
+    #       trajectory curve at (s_jstar, mu_t[j_star, d]) -- "what the model
+    #       believes the trajectory looks like at the current phase j*",
+    #       distinct from both the target and the real EE. Replaces the old
+    #       full-height green vertical line: a point on the curve carries the
+    #       same phase (x-coordinate) information without implying the mean
+    #       trajectory value is somehow special across the whole y-range.
+    traj_target_markers = []
     traj_ee_markers = []
+    traj_phase_markers = []
+    # Optional faint alignment guideline (not part of the data, no legend
+    # entry) marking s_jstar across all three subplots at a glance, purely
+    # because a single point can be harder to eyeball simultaneously across
+    # three separate axes than a full vertical line was. Uses a neutral
+    # low-alpha gray so it can't be confused with the removed green line or
+    # with the new green EE marker.
+    traj_phase_guidelines = []
 
     for d in range(3):
         ax = ax_traj[d]
@@ -297,14 +352,29 @@ def main():
             mu_t[:, d] + 2.0 * std_t[:, d],
             alpha=0.25, color='steelblue', label='+/- 2 sigma')
 
-        # Vertical line for the phase point j* (initially at 0)
-        vline = ax.axvline(0, color='green', linewidth=1.5, linestyle='-',
-                           label='phase point j*')
-        traj_vlines.append(vline)
+        # Faint neutral-color alignment guideline at s_jstar (no legend entry
+        # -- purely a visual aid to eyeball the same phase across all three
+        # X/Y/Z subplots at once, now that the vertical line has been
+        # replaced by a point marker on the curve).
+        guideline = ax.axvline(0, color='lightgray', linewidth=1.0,
+                               linestyle='-', alpha=0.6, zorder=1)
+        traj_phase_guidelines.append(guideline)
 
-        # Horizontal marker for current EE position
-        marker, = ax.plot([], [], 'ro', markersize=8, label='EE position')
-        traj_ee_markers.append(marker)
+        # RED dot: reference/target position currently commanded to the QP
+        # (from /qp/target_state/<arm>).
+        target_marker, = ax.plot([], [], 'ro', markersize=8, label='target position')
+        traj_target_markers.append(target_marker)
+
+        # GREEN dot: actual EE position (from /qp_debug/ee_real).
+        ee_marker, = ax.plot([], [], 'go', markersize=8, label='actual EE position')
+        traj_ee_markers.append(ee_marker)
+
+        # VIOLET dot: point on the mean trajectory curve at the current
+        # phase j*, i.e. (s_jstar, mu_t[j_star, d]).
+        phase_marker, = ax.plot([], [], 'o', color='darkviolet', markersize=8,
+                                markeredgecolor='black', markeredgewidth=0.5,
+                                label='mean trajectory at current phase (j*)')
+        traj_phase_markers.append(phase_marker)
 
         ax.legend(loc='upper right', fontsize=7)
 
@@ -350,12 +420,23 @@ def main():
     def update(frame):
         j_star = int(np.clip(ros_node.latest_j_star, 0, n_points - 1))
         ee_pos = ros_node.latest_ee_pos.copy()
+        target_pos = ros_node.latest_target_pos.copy()
         s_jstar = s_axis[j_star]  # Phase value at j*
+        mu_jstar = mu_t[j_star]  # (3,) mean trajectory value at the current phase
 
-        # Row 1: Update j* vertical line and EE marker
+        # Row 1: move the three per-dimension markers to their current values.
+        #   - red   -> commanded target position (target_pos), any phase-s.
+        #   - green -> actual EE position (ee_pos), any phase-s.
+        #   - violet-> mean trajectory evaluated AT s_jstar (mu_jstar[d]),
+        #              i.e. the point on the learned curve itself, not the
+        #              target or the real EE.
+        # All three are plotted at x=s_jstar so they line up vertically with
+        # the (faint) alignment guideline for easy visual comparison.
         for d in range(3):
-            traj_vlines[d].set_xdata([s_jstar, s_jstar])
+            traj_phase_guidelines[d].set_xdata([s_jstar, s_jstar])
+            traj_target_markers[d].set_data([s_jstar], [target_pos[d]])
             traj_ee_markers[d].set_data([s_jstar], [ee_pos[d]])
+            traj_phase_markers[d].set_data([s_jstar], [mu_jstar[d]])
 
         # Row 2: Tangent-projection progress phase over time (j*/N).
         # A monotone rising line means the phase advances smoothly as the
