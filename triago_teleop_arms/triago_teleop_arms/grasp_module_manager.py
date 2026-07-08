@@ -1538,13 +1538,15 @@ class GraspModuleManager:
         self._publish_continuous_tracking_visualization()
 
     def _publish_continuous_tracking_visualization(self) -> None:
-        """Publish gripper-like markers and a GRASP READY text at the tracked pre-grasp pose.
+        """Publish gripper-like markers and a GRASP READY text at the tracked GRASP pose.
 
-        The visualization always shows the pre-grasp pose (the position the
-        gripper slides to before the final approach).  During an active grasp
-        transaction (states PREGRASP, FINAL_APPROACH, CLOSE, ATTACH, LIFT),
-        the frozen pre-grasp marker remains visible and an additional sphere
-        marker indicates the grasp target (contact position).
+        The gripper markers are drawn at the GRASP (contact) pose -- the exact
+        pose the GRASP READY feasibility test compares the EE against
+        (position_error is measured to grasp_position). This way the marker the
+        operator lines up with is the one that actually fires GRASP READY, rather
+        than the stepped-back pre-grasp pose. During an active grasp transaction
+        (states PREGRASP, FINAL_APPROACH, CLOSE, ATTACH, LIFT) the gold marker is
+        hidden and a sphere marks the grasp contact target.
         """
         markers = MarkerArray()
         stamp = self.manager.get_clock().now().to_msg()
@@ -1558,7 +1560,13 @@ class GraspModuleManager:
 
             if tracked is not None:
                 # Show the pre-grasp pose (primary tracked/visualized pose).
-                position = tracked['pregrasp_position']
+                # Show the GRASP (contact) pose -- the exact pose the GRASP READY
+                # condition is evaluated against: position_error is measured to
+                # grasp_position (not the pregrasp), and the orientation is shared
+                # with the pregrasp because the approach is a pure translation
+                # along the approach axis. This way the operator aligns the EE to
+                # the marker that actually decides feasibility.
+                position = tracked['grasp_position']
                 orientation = tracked['pregrasp_orientation']
 
                 # DEBUG: Log when feasible but visualization is about to show it
@@ -1568,7 +1576,6 @@ class GraspModuleManager:
                         f'pos_err={tracked.get("position_error", -1):.3f} '
                         f'ori_err={tracked.get("orientation_error", -1):.3f}',
                         throttle_duration_sec=2.0)
-                orientation = tracked['pregrasp_orientation']
 
                 # Gripper-like visualization (CUBE markers, gold/yellow color).
                 # Only show when NOT in a grasp transaction; delete otherwise.
