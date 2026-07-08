@@ -30,7 +30,7 @@ namespace haption_force_manager {
 // commanded handle pose/velocity (teleop target), sat() saturates the position
 // error norm so a large offset cannot produce a violent yank, and the velocity
 // term makes the device MIMIC the trajectory's motion rather than snap to a
-// static point. Torque (orientation) is disabled by default (see enable_torque).
+// static point.
 class TrajectoryGuidanceStrategy final : public HapticStrategyBase {
 public:
     explicit TrajectoryGuidanceStrategy(const rclcpp::NodeOptions & options)
@@ -80,12 +80,6 @@ public:
             "feedback.trajectory_guidance.error_source", "teleop_target");
         use_teleop_source_ = (error_source_ != "robot_ee");
 
-        // Torque (orientation) feedback is DISABLED by default: it currently
-        // introduces instability. When false, zero torque is commanded
-        // regardless of the angular stiffness/gain. Re-enable once the
-        // orientation guidance is stabilised.
-        enable_torque_ = declare_parameter<bool>(
-            "feedback.trajectory_guidance.enable_torque", false);
 
         left_target_sub_ = create_subscription<triago_qp_msgs::msg::QpTarget>(
             declare_parameter<std::string>(
@@ -198,32 +192,31 @@ protected:
         // Orientation spring (+ optional damping), scaled by the angular gain.
         // TEMPORARILY DISABLED: the torque feedback caused instability, so the
         // whole angular path is skipped and zero torque is commanded while
-        // enable_torque_ is false (feedback.trajectory_guidance.enable_torque).
+
         Eigen::Vector3d torque = Eigen::Vector3d::Zero();
-        if (enable_torque_) {
-            const Eigen::Vector3d k_scale_ang(
-                kscale_ang_x_.load(), kscale_ang_y_.load(), kscale_ang_z_.load());
-            Eigen::Quaterniond target_quaternion = target.orientation;
-            Eigen::Quaterniond actual_quaternion = actual.orientation;
-            if (target_quaternion.dot(actual_quaternion) < 0.0) {
-                actual_quaternion.coeffs() *= -1.0;
-            }
-            // Attractive orientation error (toward the target orientation),
-            // with the angle SATURATED so a small twist can't command a huge
-            // torque, and per-axis covariance scaling + damping for stability.
-            Eigen::AngleAxisd rotation_error(target_quaternion * actual_quaternion.conjugate());
-            double angle = rotation_error.angle();
-            if (angle > M_PI) angle -= 2.0 * M_PI;  // shortest rotation
-            if (max_orientation_error_ > 0.0) {
-                angle = std::max(-max_orientation_error_, std::min(max_orientation_error_, angle));
-            }
-            const Eigen::Vector3d err_vec = rotation_error.axis() * angle;
-            const Eigen::Vector3d vel_err_ang = target.angular_velocity - actual.angular_velocity;
-            for (int axis = 0; axis < 3; ++axis) {
-                torque[axis] = force_sign_ * k_scale_ang[axis] *
-                    (angular_stiffness_ * err_vec[axis] + angular_damping_ * vel_err_ang[axis]);
-            }
+        const Eigen::Vector3d k_scale_ang(
+            kscale_ang_x_.load(), kscale_ang_y_.load(), kscale_ang_z_.load());
+        Eigen::Quaterniond target_quaternion = target.orientation;
+        Eigen::Quaterniond actual_quaternion = actual.orientation;
+        if (target_quaternion.dot(actual_quaternion) < 0.0) {
+            actual_quaternion.coeffs() *= -1.0;
         }
+        // Attractive orientation error (toward the target orientation),
+        // with the angle SATURATED so a small twist can't command a huge
+        // torque, and per-axis covariance scaling + damping for stability.
+        Eigen::AngleAxisd rotation_error(target_quaternion * actual_quaternion.conjugate());
+        double angle = rotation_error.angle();
+        if (angle > M_PI) angle -= 2.0 * M_PI;  // shortest rotation
+        if (max_orientation_error_ > 0.0) {
+            angle = std::max(-max_orientation_error_, std::min(max_orientation_error_, angle));
+        }
+        const Eigen::Vector3d err_vec = rotation_error.axis() * angle;
+        const Eigen::Vector3d vel_err_ang = target.angular_velocity - actual.angular_velocity;
+        for (int axis = 0; axis < 3; ++axis) {
+            torque[axis] = force_sign_ * k_scale_ang[axis] *
+                (angular_stiffness_ * err_vec[axis] + angular_damping_ * vel_err_ang[axis]);
+        }
+        
         return wrench(force, torque);
     }
 
