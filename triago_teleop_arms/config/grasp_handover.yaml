@@ -128,14 +128,16 @@
     grasp_module.left.ee_link: arm_left_7_link
     grasp_module.right.ee_link: arm_right_7_link
 
-    grasp_module.pregrasp_distance_m: 0.08
+    # PRE-GRASP standoff: GRASP READY is measured against this pose, so it must
+    # be a CLEAR hover point (gripper capsule ~0.14 m must not overlap the
+    # object, or the active CBF fights the operator reaching it).
+    grasp_module.pregrasp_distance_m: 0.18
     # How far the gripper backs straight out along its approach axis on
     # release/abort before the CBF restores the gripper<->object collision pair.
     # Must clear the gripper collision capsule (~0.14 m) + object + safety margin.
     grasp_module.release_retreat_distance_m: 0.22
-    # Small absolute offset above the object center used only for top-down
-    # grasp poses (cylinder top-down and box top-down faces).
-    grasp_module.top_down_pregrasp_distance_m: 0.05
+    # Top-down standoff (above the object). Also a clear hover point.
+    grasp_module.top_down_pregrasp_distance_m: 0.18
     grasp_module.lift_distance_m: 0.08
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
@@ -160,15 +162,15 @@
     # --- Continuous grasp manifold parameters ---
     # Pre-filter: only compute grasp poses for objects within this radius.
     grasp_module.manifold_activation_radius_m: 0.35
-    # Hysteresis thresholds for GRASP READY:
+    # Hysteresis thresholds for GRASP READY, measured against the PRE-GRASP
+    # (standoff) pose. Values mirror the reference state machine
+    # (POS/ANG_ERR_ENTER and POS/ANG_ERR_STAY).
     # ENTER = tighter (must cross to become feasible)
-    grasp_module.grasp_position_threshold_m: 0.10
-    grasp_module.grasp_orientation_threshold_rad: 0.6
-    # STAY = exit threshold: kept just above ENTER so GRASP READY drops as soon
-    # as the EE drifts from the grasp pose (a wide band let a too-disaligned
-    # request fire and then fail in GRASP_ALIGN).
-    grasp_module.grasp_position_threshold_stay_m: 0.115
-    grasp_module.grasp_orientation_threshold_stay_rad: 0.65
+    grasp_module.grasp_position_threshold_m: 0.06
+    grasp_module.grasp_orientation_threshold_rad: 0.20
+    # STAY = looser (once feasible, remains until these are exceeded)
+    grasp_module.grasp_position_threshold_stay_m: 0.09
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.28
     grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
     # Pressing the button within this EE-to-grasp distance of an object held by

@@ -164,7 +164,15 @@ class TargetManager(Node):
             'grasp_module.detach_service': '/DETACHLINK',
             'grasp_module.left.ee_link': 'gripper_left_base_link',
             'grasp_module.right.ee_link': 'gripper_right_base_link',
-            'grasp_module.pregrasp_distance_m': 0.08,
+            # PRE-GRASP standoff distance. Now that GRASP READY is measured
+            # against the pre-grasp pose (mirroring the reference), this is the
+            # pose the operator commits from -- it must be a CLEAR hover point,
+            # i.e. far enough back that the ~0.14 m gripper collision capsule does
+            # not overlap the object (otherwise the still-active CBF fights the
+            # operator trying to reach it). The reference's 0.05 m standoff works
+            # only because its gripper is small; Triago's larger capsule needs a
+            # deeper standoff.
+            'grasp_module.pregrasp_distance_m': 0.18,
             # Distance the gripper backs straight out along its approach axis on
             # release/abort BEFORE the CBF gripper<->object collision pair is
             # restored. Must exceed the gripper collision-capsule forward extent
@@ -177,7 +185,7 @@ class TargetManager(Node):
             # top-down grasp poses (cylinder top-down and box top-down faces).
             # Kept smaller than pregrasp_distance_m since the grasp pose for
             # top-down approaches is already shifted toward the top face.
-            'grasp_module.top_down_pregrasp_distance_m': 0.05,
+            'grasp_module.top_down_pregrasp_distance_m': 0.18,
             'grasp_module.lift_distance_m': 0.12,
             'grasp_module.table_normal': [0.0, 0.0, 1.0],
             # Transform from the Gazebo model origin to the QP base frame.
@@ -206,14 +214,12 @@ class TargetManager(Node):
             # Hysteresis thresholds for GRASP READY:
             # ENTER = must cross these to become feasible (tighter)
             # STAY = once feasible, remains so until these are exceeded (looser)
-            'grasp_module.grasp_position_threshold_m': 0.10,
-            'grasp_module.grasp_orientation_threshold_rad': 0.6,
-            # STAY (exit) kept close to ENTER so GRASP READY drops as soon as the
-            # EE drifts from the grasp pose -- a wide exit band let the operator
-            # trigger while too disaligned, and the grasp then failed in
-            # GRASP_ALIGN. Small margin above ENTER just prevents flicker.
-            'grasp_module.grasp_position_threshold_stay_m': 0.115,
-            'grasp_module.grasp_orientation_threshold_stay_rad': 0.65,
+            # Values mirror the reference state machine (POS_ERR_ENTER/STAY,
+            # ANG_ERR_ENTER/STAY). Measured against the PRE-GRASP (standoff) pose.
+            'grasp_module.grasp_position_threshold_m': 0.06,
+            'grasp_module.grasp_orientation_threshold_rad': 0.20,
+            'grasp_module.grasp_position_threshold_stay_m': 0.09,
+            'grasp_module.grasp_orientation_threshold_stay_rad': 0.28,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
             # Handover: max EE-to-grasp-point distance (m) at which pressing the
@@ -235,11 +241,14 @@ class TargetManager(Node):
             # gripper is first driven onto the object's approach axis at a small
             # standoff so the insertion is a pure straight push and the fingers
             # straddle the object instead of sweeping into its side.
-            'grasp_module.align_centering_tol_m': 0.02,
-            'grasp_module.align_orientation_tol_rad': 0.15,
+            # Align tolerances mirror the reference (ALIGN_CENTERING_TOL,
+            # ALIGN_ANG_TOL, ALIGN_TIMEOUT_S -- relaxed ~10% so an achievable
+            # alignment does not time out and abort).
+            'grasp_module.align_centering_tol_m': 0.025,
+            'grasp_module.align_orientation_tol_rad': 0.143,
             'grasp_module.align_standoff_m': 0.03,
             'grasp_module.align_duration_s': 1.0,
-            'grasp_module.align_timeout_s': 8.0,
+            'grasp_module.align_timeout_s': 12.0,
             'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',

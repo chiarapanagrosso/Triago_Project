@@ -1395,8 +1395,12 @@ class GraspModuleManager:
                     pregrasp_pos, pregrasp_ori, grasp_pos = manifold.solve(
                         ee_position, object_position, object_orientation)
 
-                    # Compute pose error: how far is the EE from the grasp pose?
-                    position_error = float(np.linalg.norm(ee_position - grasp_pos))
+                    # GRASP READY is measured against the PRE-GRASP (standoff)
+                    # pose, mirroring the reference state machine (alignment is
+                    # measured against the standoff goal, not the contact pose).
+                    # The operator commits from the clear standoff; the tight
+                    # centering onto the contact happens later in GRASP_ALIGN.
+                    position_error = float(np.linalg.norm(ee_position - pregrasp_pos))
                     orientation_error = float(
                         (Rotation.from_quat(pregrasp_ori).inv()
                          * Rotation.from_quat(ee_orientation)).magnitude())
@@ -1439,7 +1443,8 @@ class GraspModuleManager:
                 candidates = solver.solve(object_position, object_orientation, box_dims)
 
                 for pregrasp_pos, grasp_ori, grasp_pos in candidates:
-                    position_error = float(np.linalg.norm(ee_position - grasp_pos))
+                    # Measure GRASP READY against the PRE-GRASP (standoff) pose.
+                    position_error = float(np.linalg.norm(ee_position - pregrasp_pos))
                     orientation_error = float(
                         (Rotation.from_quat(grasp_ori).inv()
                          * Rotation.from_quat(ee_orientation)).magnitude())
@@ -1479,7 +1484,8 @@ class GraspModuleManager:
                 pregrasp_pos, grasp_ori, grasp_pos = solver.solve(
                     ee_position, ee_orientation, object_position, object_orientation)
 
-                position_error = float(np.linalg.norm(ee_position - grasp_pos))
+                # Measure GRASP READY against the PRE-GRASP (standoff) pose.
+                position_error = float(np.linalg.norm(ee_position - pregrasp_pos))
                 orientation_error = float(
                     (Rotation.from_quat(grasp_ori).inv()
                      * Rotation.from_quat(ee_orientation)).magnitude())
@@ -1500,8 +1506,9 @@ class GraspModuleManager:
                     }
 
             self.continuous_tracking[arm] = best_result
-            # Grasp is feasible ONLY if the EE pose error relative to the
-            # computed grasp pose is within thresholds.
+            # GRASP READY is feasible ONLY if the EE pose error relative to the
+            # PRE-GRASP (standoff) pose is within thresholds (see position_error
+            # above, measured to pregrasp_pos -- mirrors the reference).
             # HYSTERESIS: use tighter thresholds to ENTER feasibility, looser to STAY.
             if best_result is not None:
                 pos_err = best_result['position_error']
@@ -1538,15 +1545,16 @@ class GraspModuleManager:
         self._publish_continuous_tracking_visualization()
 
     def _publish_continuous_tracking_visualization(self) -> None:
-        """Publish gripper-like markers and a GRASP READY text at the tracked GRASP pose.
+        """Publish gripper-like markers and a GRASP READY text at the PRE-GRASP pose.
 
-        The gripper markers are drawn at the GRASP (contact) pose -- the exact
-        pose the GRASP READY feasibility test compares the EE against
-        (position_error is measured to grasp_position). This way the marker the
-        operator lines up with is the one that actually fires GRASP READY, rather
-        than the stepped-back pre-grasp pose. During an active grasp transaction
-        (states PREGRASP, FINAL_APPROACH, CLOSE, ATTACH, LIFT) the gold marker is
-        hidden and a sphere marks the grasp contact target.
+        The gripper markers are drawn at the PRE-GRASP (standoff) pose -- the
+        exact pose the GRASP READY feasibility test compares the EE against
+        (position_error is measured to pregrasp_position), mirroring the
+        reference state machine. The operator lines the EE up with this standoff
+        marker to commit; the tight centering onto the contact pose happens
+        afterwards in GRASP_ALIGN. During an active grasp transaction (states
+        PREGRASP, FINAL_APPROACH, CLOSE, ATTACH, LIFT) the gold marker is hidden
+        and a sphere marks the grasp contact target.
         """
         markers = MarkerArray()
         stamp = self.manager.get_clock().now().to_msg()
@@ -1560,13 +1568,12 @@ class GraspModuleManager:
 
             if tracked is not None:
                 # Show the pre-grasp pose (primary tracked/visualized pose).
-                # Show the GRASP (contact) pose -- the exact pose the GRASP READY
-                # condition is evaluated against: position_error is measured to
-                # grasp_position (not the pregrasp), and the orientation is shared
-                # with the pregrasp because the approach is a pure translation
-                # along the approach axis. This way the operator aligns the EE to
-                # the marker that actually decides feasibility.
-                position = tracked['grasp_position']
+                # Show the PRE-GRASP (standoff) pose -- the exact pose the GRASP
+                # READY condition is evaluated against (position_error is measured
+                # to pregrasp_position). Mirrors the reference: the operator lines
+                # the EE up with the standoff marker to commit; the tight centering
+                # onto the contact pose happens afterwards in GRASP_ALIGN.
+                position = tracked['pregrasp_position']
                 orientation = tracked['pregrasp_orientation']
 
                 # DEBUG: Log when feasible but visualization is about to show it
