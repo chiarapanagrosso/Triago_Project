@@ -111,7 +111,8 @@ from std_msgs.msg import Float64, String
 from triago_qp_msgs.msg import QpState, QpTarget
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
-from prodmp_processing.prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
+from prodmp_processing.prodmp_extractor import (
+    _quat_conjugate, _quat_multiply, _quat_to_rotvec, rotvec_rate_to_angular_velocity)
 
 
 class SharedAutonomyArbitrator(Node):
@@ -172,7 +173,11 @@ class SharedAutonomyArbitrator(Node):
             _, self.mu_dot_t_ori, _ = self.core.velocity_distribution(
                 self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
                 self.tau_avg, n_steps=n_steps)
-            # mu_dot_t_ori: (N, 3) — mean angular velocity (rotvec rate) at each point
+            # mu_dot_t_ori: (N, 3) — d(rv)/dt, the rotation-vector-space rate
+            # at each point. NOT a physical angular velocity by itself - see
+            # the SO(3) right-Jacobian conversion at its point of use below
+            # (rotvec_rate_to_angular_velocity) before this is published or
+            # used as an actual omega anywhere.
         else:
             self.mu_t_ori = None
             self.sigma_t_ori = None
@@ -1288,7 +1293,37 @@ class SharedAutonomyArbitrator(Node):
         v_prodmp_linear = self.mu_dot_t[j_star]  # (3,)
 
         if self.has_orientation and self.mu_dot_t_ori is not None:
-            v_prodmp_angular = self.mu_dot_t_ori[j_star]  # (3,) rotvec rate
+            # BUG FIX: mu_dot_t_ori[j_star] is d(rv)/dt - the rate of change of
+            # the ROTATION-VECTOR tangent-space state, NOT a physical angular
+            # velocity. The two only coincide in the limit rv -> 0 (start of
+            # the trajectory). q(t) = q0_nom * exp(rv(t)) means the true
+            # spatial angular velocity is omega = R(t) @ J_r(rv) @ rv_dot (the
+            # SO(3) right-Jacobian map - see prodmp_extractor.
+            # rotvec_rate_to_angular_velocity, already used correctly by
+            # prodmp_reference_generator.py for exactly this reason).
+            # ||rv|| is LARGEST near the END of the trajectory (rv -> g_ori_nom,
+            # the total accumulated reorientation), which is exactly where the
+            # covariance also pinches toward zero and the haptic stiffness
+            # scale saturates toward its ceiling. So the raw (uncorrected)
+            # rv_dot published here was WRONGEST (largest Jacobian deviation
+            # from a true angular velocity, in both magnitude AND direction)
+            # at precisely the phase where the torque spring runs hardest.
+            # Downstream, haption's trajectory_guidance_strategy computes
+            # vel_err_ang = target.angular_velocity - actual.angular_velocity
+            # and feeds it straight into the damping torque; subtracting a
+            # genuine angular velocity (actual, from target_manager's proper
+            # quaternion integration) from this non-physical tangent-space
+            # rate does not just get the magnitude wrong - the mismatch
+            # direction rotates with phase, so the "damping" term can be
+            # misaligned with the real angular velocity error it is supposed
+            # to oppose. That misalignment is velocity-dependent (only shows
+            # up when the operator actually moves/twists the handle) and
+            # phase-dependent (worst at the end of the trajectory) - i.e.
+            # exactly the reported failure mode. Converting to a genuine
+            # angular velocity here, at the source, fixes the quantity itself
+            # rather than just bounding how badly a wrong quantity can misbehave.
+            v_prodmp_angular = rotvec_rate_to_angular_velocity(
+                self.mu_t_ori[j_star], self.mu_dot_t_ori[j_star], self.q0_nom)
         else:
             v_prodmp_angular = np.zeros(3)
 
