@@ -2525,6 +2525,16 @@ void CBFConstructor::relaxGripperObjectPairs(const std::string& arm, const std::
         RCLCPP_INFO(this->get_logger(),
             "[GraspState] APPROACHING: Relaxed %zu collision pairs between %s gripper and '%s'.",
             pairs_to_remove.size(), arm.c_str(), object_id.c_str());
+    } else {
+        // No gripper<->object pair was found to relax. This is almost always a
+        // symptom of a problem (object not paired with the gripper geometry, a
+        // stale geometry index, or a prior release that failed to restore the
+        // pair), so surface it instead of silently succeeding.
+        RCLCPP_WARN(this->get_logger(),
+            "[GraspState] APPROACHING: No gripper<->object collision pairs found to relax "
+            "for %s gripper and '%s' (obj_geom_id=%zu, %zu gripper geoms). The gripper<->object "
+            "collision was likely never active -- check object registration/restoration.",
+            arm.c_str(), object_id.c_str(), obj_geom_id, gripper_indices.size());
     }
 }
 
@@ -2591,27 +2601,84 @@ void CBFConstructor::configureAttachedObjectPairs(const std::string& arm, const 
 void CBFConstructor::restoreObjectCollisionPairs(const std::string& arm, const std::string& object_id) {
     std::lock_guard<std::mutex> lock(geom_mutex_);
 
-    const std::string key = objectArmKey(object_id, arm);
-    auto it = removed_pairs_.find(key);
-    if (it == removed_pairs_.end() || it->second.empty()) {
-        RCLCPP_INFO(this->get_logger(), "[GraspState] RELEASED: No pairs to restore for '%s' (%s).",
-                    object_id.c_str(), arm.c_str());
+    // Drop any stale per-arm bookkeeping. The rebuild below does NOT rely on it:
+    // the previous approach (store the removed CollisionPair objects, then
+    // addCollisionPair() them back on release) proved fragile. Pinocchio's
+    // addCollisionPair() skips any pair that existCollisionPair() considers
+    // already-present, and CollisionPair equality is order-independent, so the
+    // round-trip could silently fail to re-insert the pairs -- leaving the
+    // gripper<->object and arm<->object collisions permanently unenforced after
+    // release (observed: "Restored N" logged but the active pair count did not
+    // grow, and the next approach found nothing to relax). We now rebuild the
+    // object's pairs deterministically instead.
+    removed_pairs_.erase(objectArmKey(object_id, arm));
+
+    // Re-resolve the object's geometry index fresh (defends against a stale
+    // cached index) and confirm the geometry still exists.
+    if (!geom_model_.existGeometryName(object_id)) {
+        RCLCPP_WARN(this->get_logger(),
+            "[GraspState] RELEASED: geometry '%s' not found; cannot restore pairs (%s).",
+            object_id.c_str(), arm.c_str());
         return;
     }
-
-    // Restore all previously removed collision pairs for this arm/object.
-    for (const auto& pair : it->second) {
-        geom_model_.addCollisionPair(pair);
+    const size_t obj_geom_id = geom_model_.getGeometryId(object_id);
+    auto obj_it = world_objects_.find(object_id);
+    if (obj_it != world_objects_.end()) {
+        obj_it->second.geom_index = obj_geom_id;  // refresh cached index
     }
 
-    size_t restored_count = it->second.size();
-    removed_pairs_.erase(it);
+    // If the OTHER arm still holds this object (e.g. the receiver mid-handover
+    // while this giver releases), do NOT re-pair the object against that arm's
+    // links -- the object is rigidly attached to it and those pairs would be
+    // permanent phantom self-collisions. Collect that arm's geom indices to skip.
+    const std::string other_arm = (arm == "left") ? "right" : "left";
+    std::set<size_t> skip_indices;
+    {
+        auto other_it = arm_grasp_states_.find(other_arm);
+        if (other_it != arm_grasp_states_.end()
+            && other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::ATTACHED
+            && other_it->second.object_id == object_id) {
+            for (size_t gi : getArmGeomIndices(other_arm)) {
+                skip_indices.insert(gi);
+            }
+        }
+    }
 
-    // Reinitialize geom_data_ with the restored pairs
+    // Deterministic rebuild: strip every existing pair that involves the object,
+    // then re-pair it against every robot moving link (parentJoint > 0) except
+    // any arm still holding it, plus every other world object. This is
+    // idempotent and immune to the add/remove bookkeeping drift.
+    std::vector<pinocchio::CollisionPair> rebuilt;
+    rebuilt.reserve(geom_model_.collisionPairs.size() + 16);
+    for (const auto& p : geom_model_.collisionPairs) {
+        if (p.first != obj_geom_id && p.second != obj_geom_id) {
+            rebuilt.push_back(p);
+        }
+    }
+
+    size_t restored_count = 0;
+    for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+        if (i == obj_geom_id) continue;
+        if (skip_indices.count(i)) continue;
+        const auto& go = geom_model_.geometryObjects[i];
+        if (go.parentJoint > 0) {  // robot moving link (arm/gripper/wrist/torso/head/base)
+            rebuilt.emplace_back(i, obj_geom_id);
+            ++restored_count;
+        }
+    }
+
+    // Keep the object paired with the other world objects it must still avoid.
+    for (const auto& [other_id, other_info] : world_objects_) {
+        if (other_id == object_id) continue;
+        rebuilt.emplace_back(other_info.geom_index, obj_geom_id);
+        ++restored_count;
+    }
+
+    geom_model_.collisionPairs = rebuilt;
     geom_data_ = pinocchio::GeometryData(geom_model_);
 
     RCLCPP_INFO(this->get_logger(),
-        "[GraspState] RELEASED: Restored %zu collision pairs for '%s' (%s). Total pairs: %zu.",
+        "[GraspState] RELEASED: Rebuilt %zu object collision pairs for '%s' (%s). Total pairs: %zu.",
         restored_count, object_id.c_str(), arm.c_str(), geom_model_.collisionPairs.size());
 }
 
@@ -2703,11 +2770,28 @@ void CBFConstructor::restoreHandoverContactPairs(const std::string& object_id) {
         return;
     }
 
+    // Append the relaxed end-effector<->end-effector pairs back directly rather
+    // than via addCollisionPair(): that helper silently skips pairs it thinks
+    // already exist (order-independent equality) and, in practice, could fail
+    // to re-insert them -- the same defect that broke object-pair restoration.
+    // A manual presence check + push_back guarantees the pairs are enforced again.
+    std::vector<pinocchio::CollisionPair> updated = geom_model_.collisionPairs;
+    size_t restored_count = 0;
     for (const auto& pair : it->second) {
-        geom_model_.addCollisionPair(pair);
+        bool present = false;
+        for (const auto& e : updated) {
+            if ((e.first == pair.first && e.second == pair.second) ||
+                (e.first == pair.second && e.second == pair.first)) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) {
+            updated.push_back(pair);
+            ++restored_count;
+        }
     }
-
-    size_t restored_count = it->second.size();
+    geom_model_.collisionPairs = updated;
     handover_contact_pairs_.erase(it);
 
     geom_data_ = pinocchio::GeometryData(geom_model_);
