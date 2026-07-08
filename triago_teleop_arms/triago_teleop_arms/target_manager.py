@@ -186,7 +186,9 @@ class TargetManager(Node):
             # Kept smaller than pregrasp_distance_m since the grasp pose for
             # top-down approaches is already shifted toward the top face.
             'grasp_module.top_down_pregrasp_distance_m': 0.18,
-            'grasp_module.lift_distance_m': 0.12,
+            # Short "break contact with the table" raise -- kept small so the arm
+            # can actually reach it instead of stalling short and timing out.
+            'grasp_module.lift_distance_m': 0.05,
             'grasp_module.table_normal': [0.0, 0.0, 1.0],
             # Transform from the Gazebo model origin to the QP base frame.
             # TRIAGo currently spawns with base_footprint coincident with its
@@ -203,7 +205,9 @@ class TargetManager(Node):
             'grasp_module.pregrasp_timeout_s': 15.0,
             'grasp_module.final_approach_timeout_s': 15.0,
             'grasp_module.close_timeout_s': 5.0,
-            'grasp_module.lift_timeout_s': 10.0,
+            # On lift timeout with the object attached, the grasp is treated as
+            # successful (enter HOLD), so this deadline is just a short fallback.
+            'grasp_module.lift_timeout_s': 5.0,
             'grasp_module.reference_frame': 'base_footprint',
             'grasp_module.visualization_topic': '/grasp_module/markers',
             'grasp_module.grasp_state_topic': '/grasp_module/grasp_state',

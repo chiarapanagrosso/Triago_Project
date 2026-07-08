@@ -1190,6 +1190,21 @@ class GraspModuleManager:
                 self._tick_abort_retreat(arm)
                 continue
             if self.manager.now_seconds() > self.deadline[arm]:
+                if state == self.LIFT and self.attached[arm] is not None:
+                    # The lift did not fully complete, but the object IS attached
+                    # -- the grasp itself already succeeded. Do NOT abort/retreat
+                    # and do NOT publish RELEASED: the object is still physically
+                    # in the gripper, so restoring its CBF collision pairs (as a
+                    # release would) is wrong, and we must NOT forget we are
+                    # holding it. Treat a partial lift as success and enter HOLD.
+                    held = self.attached[arm]
+                    self.state[arm] = self.HOLD
+                    self.manager.release_motion(arm, 'grasp_module')
+                    self.manager.get_logger().warn(
+                        f'{arm} LIFT incomplete ({self._target_error_summary(arm)}) but '
+                        f'{held.object_id} is attached; entering HOLD (object kept, '
+                        f'CBF stays in ATTACHED config -- not restored).')
+                    continue
                 self._initiate_retreat(arm, f'{state} timed out. {self._target_error_summary(arm)}')
                 continue
             candidate = self.context[arm]

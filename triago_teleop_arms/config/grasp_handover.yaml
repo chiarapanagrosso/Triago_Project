@@ -138,7 +138,10 @@
     grasp_module.release_retreat_distance_m: 0.22
     # Top-down standoff (above the object). Also a clear hover point.
     grasp_module.top_down_pregrasp_distance_m: 0.18
-    grasp_module.lift_distance_m: 0.08
+    # Short "break contact with the table" raise. Kept small so the arm can
+    # actually reach it (a longer lift stalls short of the target near the CBF
+    # barrier / joint limits and only times out).
+    grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
@@ -152,7 +155,9 @@
     grasp_module.pregrasp_timeout_s: 30.0
     grasp_module.final_approach_timeout_s: 20.0
     grasp_module.close_timeout_s: 5.0
-    grasp_module.lift_timeout_s: 20.0
+    # Short lift deadline: on timeout with the object attached the grasp is
+    # treated as successful (enter HOLD), so a long deadline just delays that.
+    grasp_module.lift_timeout_s: 5.0
     grasp_module.reference_frame: base_footprint
     grasp_module.visualization_topic: /grasp_module/markers
 
