@@ -196,7 +196,7 @@ class TargetManager(Node):
             'grasp_module.model_to_base_translation': [0.0, 0.0, 0.0],
             'grasp_module.model_to_base_rpy': [0.0, 0.0, 0.0],
             'grasp_module.position_tolerance_m': 0.015,
-            'grasp_module.orientation_tolerance_rad': 0.12,
+            'grasp_module.orientation_tolerance_rad': 0.10,
             'grasp_module.approach_duration_s': 2.0,
             # Slow enough that the QP tracks the insertion reference (a too-fast
             # reference's p_real lag was misread as a Gazebo contact).
@@ -205,7 +205,7 @@ class TargetManager(Node):
             'grasp_module.timeout_scale': 1.0,
             'grasp_module.min_timeout_margin_s': 1.0,
             'grasp_module.pregrasp_timeout_s': 15.0,
-            'grasp_module.final_approach_timeout_s': 15.0,
+            'grasp_module.final_approach_timeout_s': 30.0,
             'grasp_module.close_timeout_s': 5.0,
             # On lift timeout with the object attached, the grasp is treated as
             # successful (enter HOLD), so this deadline is just a short fallback.

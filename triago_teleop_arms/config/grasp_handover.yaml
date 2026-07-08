@@ -142,8 +142,13 @@
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
-    grasp_module.position_tolerance_m: 0.06
-    grasp_module.orientation_tolerance_rad: 0.20
+    # Closure fires only on precision positioning over the grasp pose, so these
+    # gate how precisely the EE must sit on the grasp pose (position) and how
+    # well the EE axis must align with the object axis (orientation) before the
+    # fingers close. Tightened for a more precise grasp; final_approach_timeout_s
+    # is raised to give the slow insertion time to converge to them.
+    grasp_module.position_tolerance_m: 0.02
+    grasp_module.orientation_tolerance_rad: 0.10
     grasp_module.approach_duration_s: 1.0
     # Slow the straight-line insertion so the QP can actually track the
     # reference. A fast reference (0.5 s over the ~0.18 m insertion => ~0.36 m/s)
@@ -154,7 +159,10 @@
     grasp_module.timeout_scale: 1.0
     grasp_module.min_timeout_margin_s: 2.0
     grasp_module.pregrasp_timeout_s: 30.0
-    grasp_module.final_approach_timeout_s: 20.0
+    # Raised to accommodate the tighter position/orientation tolerances: with the
+    # slow (~0.07 m/s) insertion the QP needs time to converge onto the grasp
+    # pose within tolerance before closure triggers.
+    grasp_module.final_approach_timeout_s: 30.0
     grasp_module.close_timeout_s: 5.0
     # Short lift deadline: on timeout with the object attached the grasp is
     # treated as successful (enter HOLD), so a long deadline just delays that.
