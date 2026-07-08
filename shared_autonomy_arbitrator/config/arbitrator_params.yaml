@@ -99,7 +99,7 @@ shared_autonomy_arbitrator:
     #       reaches that arc away from the goal before returning (measures
     #       distance ALONG the curve, not to the endpoint). Uses a local
     #       windowed search (arc_search_window_idx).
-    phase_method: "goal_distance"
+    phase_method: "arc_length"
     # Half-width [indices] of the local nearest-point search window for the
     # 'arc_length' method (first tick is global). Larger tolerates faster
     # motion; smaller is more robust to path self-proximity.
