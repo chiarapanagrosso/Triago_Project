@@ -161,10 +161,13 @@ def generate_launch_description():
         DeclareLaunchArgument('feedback', default_value='none',
                               description='Haption feedback STRATEGY selector (this starts the '
                                           'haption_force_manager node): none, qp_residual, '
-                                          'pose_error, workspace_boundaries, pulse_only, or '
-                                          'trajectory_guidance. Use feedback:=trajectory_guidance '
-                                          'for shared-autonomy haptic guidance. Do NOT confuse '
-                                          'with feedback_config (the YAML file path).'),
+                                          'pose_error, workspace_boundaries, pulse_only, '
+                                          'trajectory_guidance, or blended_guidance. Use '
+                                          'feedback:=trajectory_guidance to spring toward the '
+                                          'ProDMP mean mu(s), or feedback:=blended_guidance to '
+                                          'spring toward the arbitrator blended command (pair '
+                                          'with guidance_mode:=haptic_and_blending). Do NOT '
+                                          'confuse with feedback_config (the YAML file path).'),
         DeclareLaunchArgument(
             'feedback_config',
             default_value=os.path.join(
