@@ -67,7 +67,7 @@ public:
         force_sign_ = declare_parameter<double>(
             "feedback.trajectory_guidance.force_sign", 1.0);
         enable_torque_ = declare_parameter<bool>(
-            "feedback.trajectory_guidance.enable_torque", false);
+            "feedback.trajectory_guidance.enable_torque", true);
 
         // Which pose to spring FROM (the "actual" side of the spring):
         //   'teleop_target' (default): the operator's commanded pose from
