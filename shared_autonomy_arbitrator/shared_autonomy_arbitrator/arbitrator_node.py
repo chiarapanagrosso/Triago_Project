@@ -63,13 +63,23 @@ Topic wiring (shared-autonomy architecture):
         now carries pose too, not just a velocity command, so both the
         position/orientation AND the linear/angular velocity are blended.
   * [REMOVED] prodmp_target_topic -- the arbitrator no longer subscribes to
-        a separate ProDMP reference generator node. Instead, v_prodmp is
-        computed internally as a PHASE-TRIGGERED lookup: at each tick the
-        arbitrator finds the nearest point j* on the precomputed mean
-        trajectory and reads the mean velocity mu_dot_t[j*] directly from
-        the precomputed trajectory distribution. This eliminates the clock
-        desynchronisation problem where the reference generator would run
-        ahead of (or behind) the human's actual progress along the task.
+        the STREAMED ProDMP reference. Instead, v_prodmp is computed internally
+        as a PHASE-TRIGGERED lookup: at each tick the arbitrator finds the
+        point j* via the phase variable and reads the mean velocity
+        mu_dot_t[j*] directly from its own precomputed trajectory
+        distribution. This eliminates the clock desynchronisation problem
+        where the reference generator would run ahead of (or behind) the
+        human's actual progress along the task.
+  * generalization_topic (/prodmp/generalization/<arm>, Float64MultiArray,
+        LATCHED) -- the reference generator's resolved goal GENERALIZATION
+        (start, goal, orientation goal, tau). The arbitrator's own trajectory
+        distribution (mu_t/mu_dot_t/sigma_t) is rebuilt from this via the same
+        gamma/R spatial scaling the reference generator uses, so arbitration +
+        haptic feedback track the SAME generalized path shown in RViz. Without
+        this the tables would be the raw offline nominal (trained start/goal),
+        which pulls the handle to the OFFLINE goal even when the motion has
+        been generalized to a different (e.g. perception/grasp-derived) goal.
+        The arbitration loop no-ops until the first broadcast arrives.
   * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- the FINAL
         blended command. The QP controller always listens on this topic
         regardless of mode, so this is the only node allowed to publish here
@@ -94,9 +104,11 @@ rollout on its own clock (which desynchronises from the human), the
 arbitrator looks up v_prodmp = mu_dot_t[j*] from the precomputed mean
 velocity distribution at the nearest trajectory point. The reference is
 always contextually relevant to where the human actually is right now.
-The prodmp_reference_generator node is NOT needed for the arbitrator to
-function — it can still be launched separately for RViz visualisation of the
-planned trajectory, but it is not in the arbitration data path.
+The prodmp_reference_generator node IS required at startup: it owns goal
+selection (including any perception/grasp-derived goal) and broadcasts the
+resolved generalization (see generalization_topic above) that the arbitrator
+rebuilds its tables from. It is not in the per-tick streamed data path, but
+the arbitrator will wait for its one-shot latched broadcast before arbitrating.
 """
 from __future__ import annotations
 
@@ -105,6 +117,7 @@ import os
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 
 from geometry_msgs.msg import Vector3
 from std_msgs.msg import Float64, Float64MultiArray, String
@@ -143,57 +156,43 @@ class SharedAutonomyArbitrator(Node):
             basis_width=self.basis_width,
             dt=self.dt))
 
-        # Precompute mean trajectory and covariance along the trajectory.
-        # n_steps is shared between the position and orientation
-        # distributions so j* found on one is guaranteed to index validly
-        # (and at the same point in time/phase) into the other.
-        settle = required_settle_time(self.alpha_s, self.tau_avg, 1e-4)
-        n_steps = int((self.tau_avg + settle) / self.dt) + 1
-        _, self.mu_t, self.sigma_t = self.core.trajectory_distribution(
-            self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
-            self.tau_avg, n_steps=n_steps)
-        # mu_t: (N, 3), sigma_t: (N, 3, 3)
-
-        # Precompute mean VELOCITY along the trajectory — this is the phase-
-        # triggered ProDMP reference. Instead of running an independent DMP
-        # rollout on its own clock (which desynchronises from the human), the
-        # arbitrator looks up v_prodmp = mu_dot_t[j*] at the nearest point to
-        # the current EE. The reference is always contextually relevant to
-        # where the human actually is, not to some autonomous clock.
-        _, self.mu_dot_t, _ = self.core.velocity_distribution(
-            self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
-            self.tau_avg, n_steps=n_steps)
-        # mu_dot_t: (N, 3) — mean linear velocity at each trajectory point
-
-        if self.has_orientation:
-            _, self.mu_t_ori, self.sigma_t_ori = self.core.trajectory_distribution(
-                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
-                self.tau_avg, n_steps=n_steps)
-            # mu_t_ori: (N, 3) rotation vectors relative to q0_nom, sigma_t_ori: (N, 3, 3)
-            _, self.mu_dot_t_ori, _ = self.core.velocity_distribution(
-                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), self.g_ori_nom,
-                self.tau_avg, n_steps=n_steps)
-            # mu_dot_t_ori: (N, 3) — d(rv)/dt, the rotation-vector-space rate
-            # at each point. NOT a physical angular velocity by itself - see
-            # the SO(3) right-Jacobian conversion at its point of use below
-            # (rotvec_rate_to_angular_velocity) before this is published or
-            # used as an actual omega anywhere.
-        else:
-            self.mu_t_ori = None
-            self.sigma_t_ori = None
-            self.mu_dot_t_ori = None
-
-        self.get_logger().info(
-            f"Precomputed trajectory distribution: {self.mu_t.shape[0]} points, "
-            f"tau_avg={self.tau_avg:.2f}s, has_orientation={self.has_orientation}")
-
-        # Diagnostic: report the ACTUAL range of the raw robot confidence
-        # C_R = -log(trace(Sigma)) over the whole trajectory. The confidence->
-        # stiffness gain saturates unless C_R_*_min/max bracket this range, so
-        # this tells the operator what to set the bounds to (see
-        # arbitrator_params.yaml). If the current bounds do not overlap the
-        # real range, the gain is pinned at 0 or 1 everywhere (no modulation).
-        self._report_confidence_range()
+        # ------------------------------------------------------------------
+        # Trajectory distribution: built LAZILY from the reference generator's
+        # goal-GENERALIZATION broadcast, NOT from the raw offline nominal.
+        # ------------------------------------------------------------------
+        # Previously this precomputed mu_t/mu_dot_t/sigma_t directly from the
+        # nominal (y0_nom, g_nom) loaded from the .npz. That is the offline
+        # trajectory — it ends at the TRAINED goal and starts at the TRAINED
+        # start, ignoring both the live EE anchor and any perception/grasp-
+        # derived goal. The reference generator (prodmp_reference_generator),
+        # however, generalizes the motion to the current EE start and the
+        # actual goal (Eq. 5/6 spatial scaling) and publishes that on
+        # /prodmp/generalization/<arm>. Using the nominal here made the haptic
+        # guidance / blend pull toward the OFFLINE goal even though RViz showed
+        # the generalized path to the real goal (the reported bug).
+        #
+        # So we now DEFER the table build until that broadcast arrives and then
+        # reconstruct the SAME generalized trajectory the reference generator
+        # rolls out. All tables/phase state live behind self._tables_ready and
+        # are (re)built in _rebuild_tables(); the arbitration loop no-ops until
+        # then.
+        self.mu_t = None
+        self.sigma_t = None
+        self.mu_dot_t = None
+        self.mu_t_ori = None
+        self.sigma_t_ori = None
+        self.mu_dot_t_ori = None
+        self._n_traj = 0
+        self._tables_ready = False
+        # Generalized start/goal/tau in effect (set by _rebuild_tables). Default
+        # to the nominal so any diagnostic reading them before the broadcast is
+        # still sane.
+        self.gen_start = np.array(self.y0_nom, dtype=float)
+        self.current_goal = np.array(self.g_nom, dtype=float)
+        self.current_g_ori = (np.array(self.g_ori_nom, dtype=float)
+                              if self.has_orientation else np.zeros(3))
+        self.gen_tau = float(self.tau_avg)
+        self._last_generalization = None  # dedupe identical broadcasts
 
         # ------------------------------------------------------------------
         # State variables
@@ -213,66 +212,29 @@ class SharedAutonomyArbitrator(Node):
         self.M_Da_ang = 0.0  # Running average of angular Mahalanobis distance
         self.alpha_ang = 1.0  # Angular authority weight (1 = full autonomy)
 
-        # Phase (progress) state: continuous index into the trajectory arrays,
-        # strictly non-decreasing, advanced by the human's tangential velocity.
+        # Phase / canonical / integrator state. These depend on the trajectory
+        # tables (self._n_traj, self._arc_len) and on the generalized tau, so
+        # they are fully (re)initialised by _reset_phase_state() every time the
+        # generalized tables are (re)built from a generalization broadcast. The
+        # defaults below only exist so the object is well-formed before the
+        # first broadcast (the arbitration loop no-ops until _tables_ready).
+        self._dt_loop = 1.0 / self.rate_hz  # Timer period [s]
         self.phase_idx = 0.0
-        self._n_traj = self.mu_t.shape[0]
-        # Goal-distance phase state: initial EE position (y_0) captured at the
-        # first tick, and the initial distance to the goal (d_0). Used by the
-        # 'goal_distance' phase method.
         self._y0_capture = None
         self._d0_goal = None
-        # Arc-length phase: cumulative path length L[j] along the mean
-        # trajectory (used by the 'arc_length' phase method). _arc_prev_idx
-        # tracks the last projected index for the local windowed search.
-        seg_len = np.linalg.norm(np.diff(self.mu_t, axis=0), axis=1)  # (N-1,)
-        self._arc_len = np.concatenate([[0.0], np.cumsum(seg_len)])   # (N,)
-        self._arc_total = float(self._arc_len[-1]) if self._arc_len[-1] > 1e-9 else 1e-9
+        self._arc_len = None
+        self._arc_total = 1e-9
         self._arc_prev_idx = None
-        # Furthest phase index reached, used by the optional forward-only clamp.
         self._phase_idx_max = 0
-        # 'canonical' phase state (only advanced when phase_method ==
-        # 'canonical', but always initialised so diagnostics publish sane
-        # values regardless of the active method):
-        #   _canonical_s: the canonical phase variable itself, s in (0, 1],
-        #       rolled out online via s_dot = -(alpha_s/tau) * s (the
-        #       DMP's own canonical decay ODE, integrated tick-by-tick rather
-        #       than looked up from the precomputed table - see
-        #       _step_canonical_phase). Starts at 1.0 (task start), decays
-        #       toward 0 (task end), exactly like the table-based phase() in
-        #       prodmp_core.py but advanced in real time and gated by human
-        #       activity.
-        #   _canonical_e: the filtered tracking-error state e from Eq. 13
-        #       (Adaptive Timing for Recovery). Vector in a MIXED unit space
-        #       (position [m] concatenated with weighted orientation
-        #       [rad, pre-scaled by sqrt(orientation_weight)] - see
-        #       _step_canonical_phase for why sqrt is used there), so its
-        #       squared norm below is directly the ||e||^2 of Eq. 14.
-        #   _canonical_tau: the CURRENT effective tau used by the canonical
-        #       decay this tick, after inflation + Eq. 14 modulation + the
-        #       practical tau_max cap. Exposed on /arbitrator/canonical_tau.
         self._canonical_s = 1.0
         self._canonical_e = np.zeros(3)
         self._canonical_tau_nominal = self.tau_avg * self.canonical_tau_inflation
         self._canonical_tau = self._canonical_tau_nominal
-        # max(1.0, ...) guards against a misconfigured multiplier < 1.0, which
-        # would otherwise cap tau BELOW its own nominal value (impossible
-        # given Eq. 14 only ever adds to tau_nominal) and permanently stall
-        # the phase even at zero tracking error.
         self._canonical_tau_max = self._canonical_tau_nominal * max(
             1.0, self.canonical_tau_max_multiplier)
-        # Last table index j reported by the canonical rollout — s starts at
-        # 1.0 (t=0), which maps to table row 0 under the inversion formula in
-        # _step_canonical_phase, so 0 is the correct initial value here too.
-        # Held (not recomputed) across ticks where human_active is False,
-        # implementing the hard idle freeze.
         self._canonical_j_last = 0
-
-        # Integrated pose state -- seeded from EE on first valid tick, then
-        # evolved purely from the blended velocity (see _timer_callback).
         self._integrated_pos = None   # (3,) or None before init
         self._integrated_quat = None  # (4,) xyzw or None before init
-        self._dt_loop = 1.0 / self.rate_hz  # Timer period [s]
 
         # ------------------------------------------------------------------
         # ROS interfaces
@@ -288,6 +250,16 @@ class SharedAutonomyArbitrator(Node):
         # rollout is needed for the arbitration loop.
         self.sub_active_arm = self.create_subscription(
             String, self.active_arm_topic, self._active_arm_callback, 10)
+        # Goal-generalization broadcast from prodmp_reference_generator. LATCHED
+        # (transient_local) QoS so we still receive the last broadcast even if
+        # the arbitrator subscribes after the reference generator has already
+        # published it. Rebuilds the generalized trajectory tables on receipt.
+        gen_qos = QoSProfile(
+            depth=1, history=HistoryPolicy.KEEP_LAST,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.sub_generalization = self.create_subscription(
+            Float64MultiArray, self.generalization_topic,
+            self._generalization_callback, gen_qos)
 
         # Publishers
         self.pub_blended = self.create_publisher(QpTarget, self.blended_target_topic, 10)
@@ -597,6 +569,12 @@ class SharedAutonomyArbitrator(Node):
         # (so you can FEEL where the blend would send the arm before enabling
         # it on the QP). '' -> derived below as /arbitrator/blended_reference/<arm>.
         self.declare_parameter('blended_reference_topic', '')
+        # Goal-generalization broadcast from prodmp_reference_generator (start,
+        # goal, orientation goal, tau of the actually-generalized trajectory).
+        # The arbitrator rebuilds its trajectory tables from this so arbitration
+        # and haptic feedback track the SAME generalized path shown in RViz
+        # (not the offline nominal). '' -> derived as /prodmp/generalization/<arm>.
+        self.declare_parameter('generalization_topic', '')
         # Reference position std-dev [m] for the covariance->stiffness map
         # k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis(s)). At Var = sigma_ref^2
         # the per-axis stiffness scale is 0.5; Var << sigma_ref^2 -> ~1 (stiff),
@@ -682,6 +660,9 @@ class SharedAutonomyArbitrator(Node):
         blended_reference_topic = gp('blended_reference_topic').get_parameter_value().string_value
         self.blended_reference_topic = (
             blended_reference_topic or f'/arbitrator/blended_reference/{self.arm}')
+        gen_topic = gp('generalization_topic').get_parameter_value().string_value
+        self.generalization_topic = (
+            gen_topic or f'/prodmp/generalization/{self.arm}')
         self.stiffness_sigma_ref = gp('stiffness_sigma_ref_m').get_parameter_value().double_value
         self.stiffness_sigma_ref_ang = gp('stiffness_sigma_ref_rad').get_parameter_value().double_value
         self.stiffness_scale_min = float(max(0.0, min(1.0,
@@ -762,6 +743,113 @@ class SharedAutonomyArbitrator(Node):
                     "[C_R range] angular bounds do NOT overlap the real C_R range -> "
                     "guidance gain is pinned (no modulation). Set C_R_ang_min/max to "
                     f"about [{loa:.1f}, {hia:.1f}].")
+
+    # ------------------------------------------------------------------
+    # Goal-generalization: rebuild the trajectory tables from the broadcast
+    # ------------------------------------------------------------------
+    def _generalization_callback(self, msg: Float64MultiArray):
+        """Rebuild the generalized trajectory tables from the reference
+        generator's broadcast (see the publisher in prodmp_reference_generator).
+
+        Layout (11 floats): start_pos(3), goal(3), g_ori_rotvec(3), tau(1),
+        has_orientation(1). Identical consecutive broadcasts are ignored so a
+        latched re-delivery does not reset the phase mid-run.
+        """
+        data = list(msg.data)
+        if len(data) < 10:
+            self.get_logger().warn(
+                f"Ignoring malformed generalization broadcast (len={len(data)}, "
+                f"expected >= 10).")
+            return
+        if self._last_generalization is not None and np.allclose(
+                np.array(data[:10]), np.array(self._last_generalization[:10]), atol=1e-9):
+            return  # unchanged (latched redelivery) — keep current phase state
+
+        start_pos = np.array(data[0:3], dtype=float)
+        goal_pos = np.array(data[3:6], dtype=float)
+        g_ori = np.array(data[6:9], dtype=float)
+        tau = float(data[9]) if data[9] > 1e-6 else float(self.tau_avg)
+
+        self._last_generalization = data
+        self._rebuild_tables(start_pos, goal_pos, g_ori, tau)
+
+    def _rebuild_tables(self, start_pos: np.ndarray, goal_pos: np.ndarray,
+                        g_ori: np.ndarray, tau: float):
+        """(Re)build mu(s)/mu_dot(s)/Sigma(s) for the GENERALIZED trajectory.
+
+        Position uses the gamma/R spatial generalization (Eq. 5/6) from the
+        trained (y0_nom -> g_nom) onto the live (start_pos -> goal_pos), so the
+        tables match exactly the rollout the reference generator integrates and
+        draws in RViz. Orientation is NOT spatially scaled (same convention as
+        the reference generator): it just re-targets the orientation goal g_ori.
+        """
+        settle = required_settle_time(self.alpha_s, tau, 1e-4)
+        n_steps = int((tau + settle) / self.dt) + 1
+
+        _, self.mu_t, self.sigma_t = self.core.generalized_trajectory_distribution(
+            self.mu_w, self.sigma_w, start_pos, goal_pos,
+            self.y0_nom, self.g_nom, tau, n_steps=n_steps)
+        _, self.mu_dot_t, _ = self.core.generalized_velocity_distribution(
+            self.mu_w, self.sigma_w, start_pos, goal_pos,
+            self.y0_nom, self.g_nom, tau, n_steps=n_steps)
+
+        if self.has_orientation:
+            # Orientation: re-target the goal only (no spatial scaling), exactly
+            # as prodmp_reference_generator integrates it. Start is rv=0 relative
+            # to q0_nom in both nodes.
+            _, self.mu_t_ori, self.sigma_t_ori = self.core.trajectory_distribution(
+                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), g_ori,
+                tau, n_steps=n_steps)
+            _, self.mu_dot_t_ori, _ = self.core.velocity_distribution(
+                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), g_ori,
+                tau, n_steps=n_steps)
+        else:
+            self.mu_t_ori = None
+            self.sigma_t_ori = None
+            self.mu_dot_t_ori = None
+
+        self.gen_start = start_pos
+        self.current_goal = goal_pos
+        self.current_g_ori = g_ori if self.has_orientation else np.zeros(3)
+        self.gen_tau = tau
+        self._n_traj = self.mu_t.shape[0]
+        self._reset_phase_state()
+        self._tables_ready = True
+
+        self.get_logger().info(
+            f"Rebuilt GENERALIZED trajectory: {self._n_traj} points, tau={tau:.2f}s, "
+            f"start={np.round(start_pos, 3)}, goal={np.round(goal_pos, 3)}, "
+            f"has_orientation={self.has_orientation}. Arbitration now tracks the "
+            f"goal-generalized path (not the offline nominal).")
+        self._report_confidence_range()
+
+    def _reset_phase_state(self):
+        """Reset all phase / canonical / integrator state to the start of a
+        (re)generalized trajectory. Requires self._n_traj and self.gen_tau."""
+        self.phase_idx = 0.0
+        self._y0_capture = None
+        self._d0_goal = None
+        seg_len = np.linalg.norm(np.diff(self.mu_t, axis=0), axis=1)  # (N-1,)
+        self._arc_len = np.concatenate([[0.0], np.cumsum(seg_len)])   # (N,)
+        self._arc_total = float(self._arc_len[-1]) if self._arc_len[-1] > 1e-9 else 1e-9
+        self._arc_prev_idx = None
+        self._phase_idx_max = 0
+        self._canonical_s = 1.0
+        self._canonical_e = np.zeros(3)
+        self._canonical_tau_nominal = self.gen_tau * self.canonical_tau_inflation
+        self._canonical_tau = self._canonical_tau_nominal
+        self._canonical_tau_max = self._canonical_tau_nominal * max(
+            1.0, self.canonical_tau_max_multiplier)
+        self._canonical_j_last = 0
+        # Re-seed the blended-reference integrator from the current EE on the
+        # next tick (a new generalization means a new trajectory to shadow).
+        self._integrated_pos = None
+        self._integrated_quat = None
+        # Reset the linear/angular arbitration running state too.
+        self.M_Da_lin = 0.0
+        self.M_Da_ang = 0.0
+        self.alpha_lin = 1.0
+        self.alpha_ang = 1.0
 
     # ------------------------------------------------------------------
     # Subscriber callbacks
@@ -962,14 +1050,16 @@ class SharedAutonomyArbitrator(Node):
             # goal_distance
             if self._y0_capture is None:
                 self._y0_capture = x_r.copy()
-                self._d0_goal = float(np.linalg.norm(self._y0_capture - self.g_nom))
+                self._d0_goal = float(np.linalg.norm(self._y0_capture - self.current_goal))
             d0 = self._d0_goal if (self._d0_goal is not None and self._d0_goal > 1e-6) else 1e-6
-            d_now = float(np.linalg.norm(x_r - self.g_nom))
+            d_now = float(np.linalg.norm(x_r - self.current_goal))
             ratio = max(0.0, min(1.0, d_now / d0))       # 1 at start, 0 at goal
             progress = 1.0 - ratio                        # 0 at start, 1 at goal
-            # Map progress to the nominal-duration index (tau_avg / dt); the
-            # tail beyond that index is the goal-settle padding.
-            j = int(round(progress * (self.tau_avg / self.dt)))
+            # Map progress to the generalized-duration index (gen_tau / dt); the
+            # tail beyond that index is the goal-settle padding. current_goal and
+            # gen_tau come from the reference generator's generalization broadcast
+            # so this tracks the ACTUAL goal, not the offline nominal g_nom.
+            j = int(round(progress * (self.gen_tau / self.dt)))
 
         j = max(0, min(self._n_traj - 1, j))
         # Optional forward-only clamp: retreating HOLDS the phase at the
@@ -1193,6 +1283,19 @@ class SharedAutonomyArbitrator(Node):
         # v_prodmp comes from the precomputed trajectory velocity table at j*.
         if self.ee_position is None:
             return
+        # The trajectory tables are built lazily from the reference generator's
+        # goal-generalization broadcast (see _generalization_callback). Until
+        # that arrives, we have no generalized reference to guide toward, so we
+        # do NOT emit guidance/blend (which would otherwise fall back to the
+        # wrong offline nominal). Log once so a missing broadcast is visible.
+        if not self._tables_ready:
+            if not getattr(self, '_warned_no_tables', False):
+                self.get_logger().warn(
+                    f"Waiting for goal-generalization broadcast on "
+                    f"{self.generalization_topic} before arbitrating "
+                    f"(is prodmp_reference_generator running?).")
+                self._warned_no_tables = True
+            return
 
         # Only blend when active arm matches configured arm
         if self.active_arm is not None and self.active_arm != self.arm:
@@ -1383,7 +1486,7 @@ class SharedAutonomyArbitrator(Node):
         guidance_msg.twist.angular.x = float(v_prodmp_angular[0])
         guidance_msg.twist.angular.y = float(v_prodmp_angular[1])
         guidance_msg.twist.angular.z = float(v_prodmp_angular[2])
-        guidance_msg.duration = self.tau_avg
+        guidance_msg.duration = self.gen_tau
         self.pub_guidance.publish(guidance_msg)
         self._publish_float(self.pub_gain_lin, gain_lin)
         self._publish_float(self.pub_gain_ang, gain_ang)
@@ -1455,7 +1558,7 @@ class SharedAutonomyArbitrator(Node):
         blended_msg.twist.angular.x = float(v_cmd_angular[0])
         blended_msg.twist.angular.y = float(v_cmd_angular[1])
         blended_msg.twist.angular.z = float(v_cmd_angular[2])
-        blended_msg.duration = self.tau_avg
+        blended_msg.duration = self.gen_tau
         # Always publish the blended reference for the haptic support layer.
         self.pub_blended_ref.publish(blended_msg)
 
