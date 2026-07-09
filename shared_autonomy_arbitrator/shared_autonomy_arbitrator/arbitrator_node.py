@@ -325,6 +325,12 @@ class SharedAutonomyArbitrator(Node):
         # scalars, consumed by the haption_force_manager trajectory_guidance
         # strategy to render the spring-damper pull on the handle.
         self.pub_guidance = self.create_publisher(QpTarget, self.guidance_target_topic, 10)
+        # Blended reference (integrated blended pose + blended twist v_cmd),
+        # published every tick for the 'blended_guidance' haptic support
+        # strategy (and for plotting). Decoupled from the QP command topic so
+        # the blend can be FELT even when it is not being sent to the robot.
+        self.pub_blended_ref = self.create_publisher(
+            QpTarget, self.blended_reference_topic, 10)
         self.pub_gain_lin = self.create_publisher(Float64, '/arbitrator/guidance_gain_lin', 10)
         self.pub_gain_ang = self.create_publisher(Float64, '/arbitrator/guidance_gain_ang', 10)
         # Per-axis position stiffness SCALE in [0,1] from the covariance at the
@@ -559,6 +565,15 @@ class SharedAutonomyArbitrator(Node):
         # haption_force_manager trajectory_guidance strategy. '' -> derived
         # below as /arbitrator/guidance_target/<arm>.
         self.declare_parameter('guidance_target_topic', '')
+        # Blended reference (integrated pose from v_cmd + blended twist),
+        # published EVERY tick for the haption_force_manager 'blended_guidance'
+        # support strategy so the handle can be sprung toward the command the
+        # arbitrator actually blends. This is the SAME command forwarded to the
+        # QP when guidance_mode == 'haptic_and_blending'; publishing it on its
+        # own topic lets the haptic layer render the blend regardless of mode
+        # (so you can FEEL where the blend would send the arm before enabling
+        # it on the QP). '' -> derived below as /arbitrator/blended_reference/<arm>.
+        self.declare_parameter('blended_reference_topic', '')
         # Reference position std-dev [m] for the covariance->stiffness map
         # k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis(s)). At Var = sigma_ref^2
         # the per-axis stiffness scale is 0.5; Var << sigma_ref^2 -> ~1 (stiff),
@@ -641,6 +656,9 @@ class SharedAutonomyArbitrator(Node):
             self.guidance_mode = 'haptic_only'
         guidance_target_topic = gp('guidance_target_topic').get_parameter_value().string_value
         self.guidance_target_topic = guidance_target_topic or f'/arbitrator/guidance_target/{self.arm}'
+        blended_reference_topic = gp('blended_reference_topic').get_parameter_value().string_value
+        self.blended_reference_topic = (
+            blended_reference_topic or f'/arbitrator/blended_reference/{self.arm}')
         self.stiffness_sigma_ref = gp('stiffness_sigma_ref_m').get_parameter_value().double_value
         self.stiffness_sigma_ref_ang = gp('stiffness_sigma_ref_rad').get_parameter_value().double_value
         self.stiffness_scale_min = float(max(0.0, min(1.0,
@@ -1365,48 +1383,60 @@ class SharedAutonomyArbitrator(Node):
         self.pub_stiffness_scale_ang.publish(stiffness_ang_msg)
 
         # --------------------------------------------------------------
+        # Blended reference (integrated blended velocity -> shadow target pose).
+        # This runs in EVERY mode: the blended velocity v_cmd is integrated into
+        # a shadow pose seeded once from the current EE, and published on
+        # /arbitrator/blended_reference/<arm> so the 'blended_guidance' haptic
+        # strategy can spring the handle toward it. Whether this same command is
+        # ALSO forwarded to the QP is gated by guidance_mode below, so the blend
+        # can be felt (haptic support) without necessarily driving the robot.
+        # --------------------------------------------------------------
+        # Seed the integrator from the current EE pose on the first valid tick.
+        if self._integrated_pos is None:
+            self._integrated_pos = self.ee_position.copy()
+            self._integrated_quat = (self.ee_quaternion.copy()
+                                     if self.ee_quaternion is not None
+                                     else np.array([0.0, 0.0, 0.0, 1.0]))
+            self.get_logger().info("Velocity integrator seeded from current EE state.")
+
+        self._integrated_pos = self._integrated_pos + v_cmd_linear * self._dt_loop
+        self._integrated_quat = self._integrate_quaternion(
+            self._integrated_quat, v_cmd_angular, self._dt_loop)
+
+        blended_msg = QpTarget()
+        blended_msg.header.stamp = self.get_clock().now().to_msg()
+        blended_msg.header.frame_id = "base_footprint"
+        blended_msg.pose.position.x = float(self._integrated_pos[0])
+        blended_msg.pose.position.y = float(self._integrated_pos[1])
+        blended_msg.pose.position.z = float(self._integrated_pos[2])
+        blended_msg.pose.orientation.x = float(self._integrated_quat[0])
+        blended_msg.pose.orientation.y = float(self._integrated_quat[1])
+        blended_msg.pose.orientation.z = float(self._integrated_quat[2])
+        blended_msg.pose.orientation.w = float(self._integrated_quat[3])
+        blended_msg.twist.linear.x = float(v_cmd_linear[0])
+        blended_msg.twist.linear.y = float(v_cmd_linear[1])
+        blended_msg.twist.linear.z = float(v_cmd_linear[2])
+        blended_msg.twist.angular.x = float(v_cmd_angular[0])
+        blended_msg.twist.angular.y = float(v_cmd_angular[1])
+        blended_msg.twist.angular.z = float(v_cmd_angular[2])
+        blended_msg.duration = self.tau_avg
+        # Always publish the blended reference for the haptic support layer.
+        self.pub_blended_ref.publish(blended_msg)
+
+        # --------------------------------------------------------------
         # QP command output.
-        #  * haptic_only        : the QP follows the human's raw target; the
-        #                         operator keeps full command authority and
-        #                         only FEELS the guidance through the handle.
-        #  * haptic_and_blending: additionally integrate the confidence-blended
-        #                         velocity into the QP target (original path).
+        #  * haptic_and_blending: forward the blended command to the QP (the
+        #                         actual input blending).
+        #  * haptic_only        : the QP follows the human's raw target
+        #                         (pass-through); the blend is computed and
+        #                         published as the blended reference (so it can
+        #                         be FELT via 'blended_guidance') but is NEVER
+        #                         sent to the robot.
         # --------------------------------------------------------------
         if self.guidance_mode == 'haptic_and_blending':
-            # Seed the integrator from the current EE pose on first valid tick.
-            if self._integrated_pos is None:
-                self._integrated_pos = self.ee_position.copy()
-                self._integrated_quat = (self.ee_quaternion.copy()
-                                         if self.ee_quaternion is not None
-                                         else np.array([0.0, 0.0, 0.0, 1.0]))
-                self.get_logger().info("Velocity integrator seeded from current EE state.")
-
-            self._integrated_pos = self._integrated_pos + v_cmd_linear * self._dt_loop
-            self._integrated_quat = self._integrate_quaternion(
-                self._integrated_quat, v_cmd_angular, self._dt_loop)
-
-            blended_msg = QpTarget()
-            blended_msg.header.stamp = self.get_clock().now().to_msg()
-            blended_msg.header.frame_id = "base_footprint"
-            blended_msg.pose.position.x = float(self._integrated_pos[0])
-            blended_msg.pose.position.y = float(self._integrated_pos[1])
-            blended_msg.pose.position.z = float(self._integrated_pos[2])
-            blended_msg.pose.orientation.x = float(self._integrated_quat[0])
-            blended_msg.pose.orientation.y = float(self._integrated_quat[1])
-            blended_msg.pose.orientation.z = float(self._integrated_quat[2])
-            blended_msg.pose.orientation.w = float(self._integrated_quat[3])
-            blended_msg.twist.linear.x = float(v_cmd_linear[0])
-            blended_msg.twist.linear.y = float(v_cmd_linear[1])
-            blended_msg.twist.linear.z = float(v_cmd_linear[2])
-            blended_msg.twist.angular.x = float(v_cmd_angular[0])
-            blended_msg.twist.angular.y = float(v_cmd_angular[1])
-            blended_msg.twist.angular.z = float(v_cmd_angular[2])
-            blended_msg.duration = self.tau_avg
             self.pub_blended.publish(blended_msg)
-        else:
-            # haptic_only: pass the human's target straight to the QP.
-            if self.human_target is not None:
-                self.pub_blended.publish(self.human_target)
+        elif self.human_target is not None:
+            self.pub_blended.publish(self.human_target)
 
         # Publish debug topics
         self._publish_float(self.pub_alpha_lin, self.alpha_lin)
