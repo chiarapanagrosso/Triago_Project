@@ -25,8 +25,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'arbitrator_node = shared_autonomy_arbitrator.arbitrator_node:main',
-            'arbitrator_rviz_visualizer = shared_autonomy_arbitrator.rviz_trajectory_visualizer:main',
+            'arbitrator_node = shared_autonomy_arbitrator.arbitrator_node_with_markers:main',
             'live_plotter_shared_autonomy = shared_autonomy_arbitrator.live_plotter_shared_autonomy:main',
             'live_plotter_confidence_stiffness = shared_autonomy_arbitrator.live_plotter_confidence_stiffness:main',
             'live_plotter_canonical_phase = shared_autonomy_arbitrator.live_plotter_canonical_phase:main',
