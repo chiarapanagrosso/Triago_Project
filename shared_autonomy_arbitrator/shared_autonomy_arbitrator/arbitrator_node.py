@@ -1474,21 +1474,41 @@ class SharedAutonomyArbitrator(Node):
 
         # --------------------------------------------------------------
         # Step 8: Blend velocities, then INTEGRATE to get the target pose.
-        # v_prodmp is computed via a CLOSED-LOOP DMP transformation system
-        # evaluation fed with the USER's position/velocity (not the robot
-        # EE). This makes the autonomous component reactive to the human's
-        # actual state rather than blindly replaying a precomputed velocity.
-        #   tau^2 * v_dot = K*(g - x_user) - D*tau*v_dmp + f_real(s)
-        # mirroring core.rollout(): the elastic term is anchored at the USER's
-        # position x_user (so the DMP is driven by the operator's real state),
-        # but the damping acts on the DMP's OWN velocity state v_dmp, NOT on the
-        # user's velocity. This is what makes v_dmp a STABLE damped attractor:
-        # damping the user's velocity instead leaves v_dmp an UNDAMPED
-        # integrator that winds up (diverges) the instant the operator holds a
-        # displaced reference. Integrated tick-by-tick (Euler) into
-        # v_prodmp_linear; for a held reference it settles to the bounded
-        # quasi-steady velocity [K*(g - x_user) + f]/(D*tau).
+        # v_prodmp is the CLOSED-LOOP DMP transformation system evaluated on the
+        # COMMANDED BLENDED REFERENCE x_ref (the pose this node integrates and
+        # sends to the QP) -- NOT on the raw user target, and NOT on the laggy
+        # robot EE. This closes the DMP's position loop on the exact pose its
+        # own output drives, so it is a genuine dynamical system:
+        #   tau^2 * v_dot = K*(g - x_ref) - D*tau*v_dmp + f_real(s)
+        #   x_ref += v_cmd * dt,   v_cmd = alpha*v_dmp + (1-alpha)*v_human
+        # The elastic term K*(g - x_ref) provably pulls x_ref to the goal, the
+        # forcing f(s) adds the learned shape, and the human enters ONLY through
+        # (1-alpha)*v_human (policy blending). The damping acts on the DMP's OWN
+        # velocity state v_dmp, so it is a stable damped attractor. The
+        # confidence/phase stay USER-driven (x_eval), so operator intent still
+        # governs authority -- only the attractor's position argument is the
+        # commanded reference.
         # --------------------------------------------------------------
+        # Seed the reference integrator from the current EE on the first valid
+        # tick so its pose can close the attractor loop from tick one (the same
+        # seed the blended-reference integrator uses below).
+        if self._integrated_pos is None:
+            self._integrated_pos = self.ee_position.copy()
+            self._integrated_quat = (self.ee_quaternion.copy()
+                                     if self.ee_quaternion is not None
+                                     else np.array([0.0, 0.0, 0.0, 1.0]))
+            self.get_logger().info("Velocity integrator seeded from current EE state.")
+
+        # PREVIOUS tick's commanded reference = this tick's DMP position argument
+        # (the loop closes across ticks). Orientation as a rotation vector
+        # relative to q0_nom, matching the model/attractor convention.
+        x_ref = self._integrated_pos
+        if self.has_orientation:
+            rv_ref = _quat_to_rotvec(
+                _quat_multiply(_quat_conjugate(self.q0_nom), self._integrated_quat))
+        else:
+            rv_ref = None
+
         # Canonical phase at j_star
         _s = float(np.exp(-(self.alpha_s / self.gen_tau) * j_star * self.dt))
 
@@ -1506,32 +1526,32 @@ class SharedAutonomyArbitrator(Node):
         _D = self.alpha_z
         _tau = self.gen_tau
 
-        # Closed-loop DMP acceleration (position): spring anchored at the USER's
-        # position x_eval, damping on the DMP's OWN velocity state (stable).
-        _v_dot_lin = (_K * (self.current_goal - x_eval)
+        # Closed-loop DMP acceleration (position): spring anchored at the
+        # COMMANDED REFERENCE x_ref, damping on the DMP's OWN velocity state.
+        _v_dot_lin = (_K * (self.current_goal - x_ref)
                       - _D * _tau * self._v_prodmp_state
                       + _f_real_pos) / (_tau ** 2)
         # Euler-integrate the damped velocity state.
         self._v_prodmp_state += _v_dot_lin * self._dt_loop
         v_prodmp_linear = self._v_prodmp_state.copy()
 
-        if self.has_orientation and self.mu_w_ori is not None and rv_eval is not None:
+        if self.has_orientation and self.mu_w_ori is not None and rv_ref is not None:
             # -- Orientation forcing (no spatial scaling for rotvec) --
             _f_d_ori = _psi @ self.mu_w_ori.T  # (3,)
 
             # Same closed-loop attractor in rotation-vector space: spring toward
-            # the orientation goal from the USER's current orientation rv_eval,
-            # damped on the DMP's OWN rotvec-rate state (NOT the user's rate),
-            # so it is a stable attractor rather than an undamped integrator.
-            _v_dot_ori = (_K * (self.current_g_ori - rv_eval)
+            # the orientation goal from the COMMANDED REFERENCE orientation
+            # rv_ref, damped on the DMP's OWN rotvec-rate state (stable).
+            _v_dot_ori = (_K * (self.current_g_ori - rv_ref)
                           - _D * _tau * self._v_prodmp_ori_state
                           + _f_d_ori) / (_tau ** 2)
             # Euler-integrate the damped orientation velocity (rotvec-rate) state.
             self._v_prodmp_ori_state += _v_dot_ori * self._dt_loop
 
-            # Convert integrated rotvec-rate to spatial angular velocity.
+            # Convert the integrated rotvec-rate to a spatial angular velocity
+            # at the reference orientation.
             v_prodmp_angular = rotvec_rate_to_angular_velocity(
-                rv_eval, self._v_prodmp_ori_state, self.q0_nom)
+                rv_ref, self._v_prodmp_ori_state, self.q0_nom)
         else:
             v_prodmp_angular = np.zeros(3)
 
@@ -1613,14 +1633,9 @@ class SharedAutonomyArbitrator(Node):
         # ALSO forwarded to the QP is gated by guidance_mode below, so the blend
         # can be felt (haptic support) without necessarily driving the robot.
         # --------------------------------------------------------------
-        # Seed the integrator from the current EE pose on the first valid tick.
-        if self._integrated_pos is None:
-            self._integrated_pos = self.ee_position.copy()
-            self._integrated_quat = (self.ee_quaternion.copy()
-                                     if self.ee_quaternion is not None
-                                     else np.array([0.0, 0.0, 0.0, 1.0]))
-            self.get_logger().info("Velocity integrator seeded from current EE state.")
-
+        # (The reference integrator was already seeded from the current EE
+        # before the DMP block, so x_ref could close the attractor loop this
+        # tick. Here we just advance it with the blended command.)
         self._integrated_pos = self._integrated_pos + v_cmd_linear * self._dt_loop
         self._integrated_quat = self._integrate_quaternion(
             self._integrated_quat, v_cmd_angular, self._dt_loop)
