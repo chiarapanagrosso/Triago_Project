@@ -125,7 +125,8 @@ from triago_qp_msgs.msg import QpState, QpTarget
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 from prodmp_processing.prodmp_extractor import (
-    _quat_conjugate, _quat_multiply, _quat_to_rotvec, rotvec_rate_to_angular_velocity)
+    _quat_conjugate, _quat_multiply, _quat_to_rotvec,
+    angular_velocity_to_rotvec_rate, rotvec_rate_to_angular_velocity)
 
 
 class SharedAutonomyArbitrator(Node):
@@ -236,6 +237,8 @@ class SharedAutonomyArbitrator(Node):
         self._canonical_j_last = 0
         self._integrated_pos = None   # (3,) or None before init
         self._integrated_quat = None  # (4,) xyzw or None before init
+        self._v_prodmp_state = np.zeros(3)      # closed-loop DMP velocity state (linear)
+        self._v_prodmp_ori_state = np.zeros(3)  # closed-loop DMP velocity state (orientation)
 
         # ------------------------------------------------------------------
         # ROS interfaces
@@ -847,6 +850,8 @@ class SharedAutonomyArbitrator(Node):
         # next tick (a new generalization means a new trajectory to shadow).
         self._integrated_pos = None
         self._integrated_quat = None
+        self._v_prodmp_state = np.zeros(3)
+        self._v_prodmp_ori_state = np.zeros(3)
         # Reset the linear/angular arbitration running state too.
         self.M_Da_lin = 0.0
         self.M_Da_ang = 0.0
@@ -1456,46 +1461,56 @@ class SharedAutonomyArbitrator(Node):
 
         # --------------------------------------------------------------
         # Step 8: Blend velocities, then INTEGRATE to get the target pose.
-        # v_prodmp is looked up from the precomputed mean velocity at j*
-        # (phase-triggered reference): it's always the velocity the learned
-        # trajectory prescribes at the point nearest to the current EE,
-        # regardless of any independent clock. No separate reference
-        # generator rollout is needed.
+        # v_prodmp is computed via a CLOSED-LOOP DMP transformation system
+        # evaluation fed with the USER's position/velocity (not the robot
+        # EE). This makes the autonomous component reactive to the human's
+        # actual state rather than blindly replaying a precomputed velocity.
+        #   tau * v_dot = K*(g - x_user) - D*v_user + f_real(s)
+        # The acceleration is integrated tick-by-tick (Euler) into a
+        # velocity state that becomes v_prodmp_linear.
         # --------------------------------------------------------------
-        v_prodmp_linear = self.mu_dot_t[j_star]  # (3,)
+        # Canonical phase at j_star
+        _s = float(np.exp(-(self.alpha_s / self.gen_tau) * j_star * self.dt))
 
-        if self.has_orientation and self.mu_dot_t_ori is not None:
-            # BUG FIX: mu_dot_t_ori[j_star] is d(rv)/dt - the rate of change of
-            # the ROTATION-VECTOR tangent-space state, NOT a physical angular
-            # velocity. The two only coincide in the limit rv -> 0 (start of
-            # the trajectory). q(t) = q0_nom * exp(rv(t)) means the true
-            # spatial angular velocity is omega = R(t) @ J_r(rv) @ rv_dot (the
-            # SO(3) right-Jacobian map - see prodmp_extractor.
-            # rotvec_rate_to_angular_velocity, already used correctly by
-            # prodmp_reference_generator.py for exactly this reason).
-            # ||rv|| is LARGEST near the END of the trajectory (rv -> g_ori_nom,
-            # the total accumulated reorientation), which is exactly where the
-            # covariance also pinches toward zero and the haptic stiffness
-            # scale saturates toward its ceiling. So the raw (uncorrected)
-            # rv_dot published here was WRONGEST (largest Jacobian deviation
-            # from a true angular velocity, in both magnitude AND direction)
-            # at precisely the phase where the torque spring runs hardest.
-            # Downstream, haption's trajectory_guidance_strategy computes
-            # vel_err_ang = target.angular_velocity - actual.angular_velocity
-            # and feeds it straight into the damping torque; subtracting a
-            # genuine angular velocity (actual, from target_manager's proper
-            # quaternion integration) from this non-physical tangent-space
-            # rate does not just get the magnitude wrong - the mismatch
-            # direction rotates with phase, so the "damping" term can be
-            # misaligned with the real angular velocity error it is supposed
-            # to oppose. That misalignment is velocity-dependent (only shows
-            # up when the operator actually moves/twists the handle) and
-            # phase-dependent (worst at the end of the trajectory) - i.e.
-            # exactly the reported failure mode. Converting to a genuine
-            # angular velocity here, at the source, fixes the quantity itself
-            # rather than just bounding how badly a wrong quantity can misbehave.
+        # Basis activation at this phase
+        _psi = self.core.basis(np.array([_s]))[0]  # (num_basis,)
+
+        # -- Position forcing with spatial scaling --
+        _f_d_pos = _psi @ self.mu_w.T  # (3,) raw forcing per dim
+        _gamma, _R = ProDMP.spatial_scaling(
+            self.gen_start, self.current_goal, self.y0_nom, self.g_nom)
+        _f_real_pos = _gamma * (_R @ _f_d_pos)  # (3,)
+
+        # DMP gains
+        _K = self.alpha_z * self.core.cfg.beta_z
+        _D = self.alpha_z
+
+        # Closed-loop DMP acceleration (position)
+        _v_dot_lin = (_K * (self.current_goal - x_eval)
+                      - _D * v_human_linear
+                      + _f_real_pos) / self.gen_tau
+        # Euler-integrate the velocity state
+        self._v_prodmp_state += _v_dot_lin * self._dt_loop
+        v_prodmp_linear = self._v_prodmp_state.copy()
+
+        if self.has_orientation and self.mu_w_ori is not None and rv_eval is not None:
+            # -- Orientation forcing (no spatial scaling for rotvec) --
+            _f_d_ori = _psi @ self.mu_w_ori.T  # (3,)
+
+            # Convert user's spatial angular velocity to rotation-vector rate
+            _rv_dot_user = angular_velocity_to_rotvec_rate(
+                rv_eval, v_human_angular, self.q0_nom)
+
+            # Closed-loop DMP acceleration (orientation, in rotvec space)
+            _v_dot_ori = (_K * (self.current_g_ori - rv_eval)
+                          - _D * _rv_dot_user
+                          + _f_d_ori) / self.gen_tau
+            # Euler-integrate the orientation velocity state
+            self._v_prodmp_ori_state += _v_dot_ori * self._dt_loop
+
+            # Convert integrated rotvec-rate to spatial angular velocity
             v_prodmp_angular = rotvec_rate_to_angular_velocity(
-                self.mu_t_ori[j_star], self.mu_dot_t_ori[j_star], self.q0_nom)
+                rv_eval, self._v_prodmp_ori_state, self.q0_nom)
         else:
             v_prodmp_angular = np.zeros(3)
 
