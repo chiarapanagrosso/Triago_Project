@@ -69,7 +69,7 @@ qp_controller_node:
 
     # constant-mode gains (linear rate); these reproduce the original behaviour
     clf_k_gamma_pos: 10.0
-    clf_k_gamma_rot: 8.0
+    clf_k_gamma_rot: 10.0
 
     # atan-mode gains (used only when clf_gamma_type == "atan")
     clf_k_gamma1_pos: 10.0   # outer gain (rate ceiling = k1 * pi/2)
