@@ -285,6 +285,105 @@ class ProDMP:
             sigma_dot_t[:, d, d] = np.clip(var, 0.0, None)
         return t, mu_dot_t, sigma_dot_t
 
+    # ------------------------------------------------------------------
+    # Goal-GENERALIZED distributions (Eq. 5/6 spatial scaling applied)
+    # ------------------------------------------------------------------
+    # trajectory_distribution / velocity_distribution above return the
+    # distribution in the DEMONSTRATION frame only: they call rollout() with
+    # y0_d=y0, g_d=g (=> gamma=1, R=I), so the forcing term is NOT rotated or
+    # scaled. That is correct when y0/g equal the trained start/goal, but it is
+    # the WRONG trajectory once the motion is generalized to a new start/goal
+    # (the case that matters for shared autonomy: the reference generator
+    # anchors at the live EE and, optionally, a perception/grasp-derived goal).
+    #
+    # rollout() already generalizes the MEAN correctly via f_real = gamma R f_d.
+    # Because the transformation system is LINEAR in the forcing and gamma*R is
+    # a constant matrix, the whole forcing response factorizes as
+    #   y_forcing(t)   = gamma * R @ (P(t)    @ w)
+    #   ydot_forcing(t)= gamma * R @ (Pdot(t) @ w)
+    # so the generalized mean is the zero-weight (homogeneous+goal) rollout plus
+    # gamma*R applied to the nominal forcing response, and the generalized
+    # covariance is the SAME linear map applied to the (Gaussian) forcing
+    # distribution: Sigma_gen = (gamma R) Sigma_nom (gamma R)^T. The homogeneous
+    # part carries no weight uncertainty, so it does not enter the covariance.
+    #
+    # These helpers exist so the arbitrator can build EXACTLY the same
+    # generalized trajectory the reference generator rolls out (and shows in
+    # RViz), rather than the nominal one. Orientation is intentionally NOT
+    # spatially scaled anywhere (see prodmp_reference_generator), so orientation
+    # channels keep using trajectory_distribution/velocity_distribution with the
+    # (possibly re-targeted) orientation goal directly.
+    def _generalized_moments(self, mu_w, sigma_w, y0, g, y0_d, g_d, tau,
+                             basis_matrix, base_traj):
+        """Shared core for the generalized position/velocity distributions.
+
+        basis_matrix is P (position) or Pdot (velocity); base_traj is the
+        matching zero-weight rollout output (pos or vel). Returns (mu, sigma)
+        with gamma/R applied to both mean forcing and covariance.
+        """
+        gamma, R = self.spatial_scaling(y0, g, y0_d, g_d)
+        Rs = gamma * R  # combined scale+rotation applied to the forcing
+        N = base_traj.shape[0]
+        # Nominal (demo-frame) forcing mean per source dimension -> (N, 3).
+        mu_forcing = np.stack([basis_matrix @ mu_w[d] for d in range(3)], axis=1)
+        mu_t = base_traj + mu_forcing @ Rs.T
+        # Nominal per-axis forcing variance -> diagonal covariance per step,
+        # then rotate/scale into the generalized frame (becomes full 3x3).
+        var = np.stack(
+            [np.einsum("ni,ij,nj->n", basis_matrix, sigma_w[d], basis_matrix)
+             for d in range(3)], axis=1)  # (N, 3)
+        sigma_t = np.zeros((N, 3, 3))
+        for n in range(N):
+            S = np.diag(np.clip(var[n], 0.0, None))
+            sigma_t[n] = Rs @ S @ Rs.T
+        return mu_t, sigma_t
+
+    def generalized_trajectory_distribution(
+            self, mu_w: np.ndarray, sigma_w: np.ndarray,
+            y0: np.ndarray, g: np.ndarray, y0_d: np.ndarray, g_d: np.ndarray,
+            tau: float, n_steps: Optional[int] = None, settle: float = 0.0
+            ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """trajectory_distribution generalized to a new start/goal (y0->g),
+        spatially scaled from the demonstrated (y0_d->g_d) via gamma/R.
+
+        The returned mean equals rollout(mu_w, tau, y0, g, y0_d, g_d) exactly,
+        and the covariance is transformed consistently as (gamma R) Sigma
+        (gamma R)^T (so it is generally a full, non-diagonal 3x3 per step).
+        """
+        mu_w = np.asarray(mu_w, dtype=float)
+        sigma_w = np.asarray(sigma_w, dtype=float)
+        dt = self.cfg.dt
+        if n_steps is None:
+            n_steps = int((tau + settle) / dt) + 1
+        t, P, _ = self.position_basis(tau, n_steps=n_steps)
+        _, y_base, _ = self.rollout(np.zeros_like(mu_w), tau, y0, g,
+                                    y0_d=y0_d, g_d=g_d, n_steps=n_steps)
+        mu_t, sigma_t = self._generalized_moments(
+            mu_w, sigma_w, y0, g, y0_d, g_d, tau, P, y_base)
+        return t, mu_t, sigma_t
+
+    def generalized_velocity_distribution(
+            self, mu_w: np.ndarray, sigma_w: np.ndarray,
+            y0: np.ndarray, g: np.ndarray, y0_d: np.ndarray, g_d: np.ndarray,
+            tau: float, n_steps: Optional[int] = None, settle: float = 0.0
+            ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """velocity_distribution generalized to a new start/goal via gamma/R.
+
+        Companion to generalized_trajectory_distribution, using the velocity
+        response basis Pdot and the zero-weight velocity rollout.
+        """
+        mu_w = np.asarray(mu_w, dtype=float)
+        sigma_w = np.asarray(sigma_w, dtype=float)
+        dt = self.cfg.dt
+        if n_steps is None:
+            n_steps = int((tau + settle) / dt) + 1
+        t, _, Pdot = self.position_basis(tau, n_steps=n_steps)
+        _, _, ydot_base = self.rollout(np.zeros_like(mu_w), tau, y0, g,
+                                       y0_d=y0_d, g_d=g_d, n_steps=n_steps)
+        mu_dot_t, sigma_dot_t = self._generalized_moments(
+            mu_w, sigma_w, y0, g, y0_d, g_d, tau, Pdot, ydot_base)
+        return t, mu_dot_t, sigma_dot_t
+
     def condition_via_point(self, mu_w: np.ndarray, sigma_w: np.ndarray,
                             t_star: float, y_star: np.ndarray,
                             tau: float, y0: np.ndarray, g: np.ndarray,
