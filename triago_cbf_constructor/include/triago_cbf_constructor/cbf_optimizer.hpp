@@ -130,12 +130,33 @@ private:
     // self-collide with the grasping arm.
     void configureAttachedObjectPairs(const std::string& arm, const std::string& object_id);
 
-    // Restores all collision pairs for a released object (it becomes a full
-    // world obstacle again for both arms).
-    void restoreObjectCollisionPairs(const std::string& object_id);
+    // Restores the collision pairs removed for ``arm``'s interaction with
+    // ``object_id`` (both the approach-phase gripper<->object relax and the
+    // attach-phase arm<->object removal). Called when ``arm`` releases the
+    // object -- either a normal release or the "giver" side of a handover.
+    void restoreObjectCollisionPairs(const std::string& arm, const std::string& object_id);
+
+    // --- Handover-specific collision management. ---------------------------
+    // During a handover the two end-effectors must occupy nearly the same
+    // space (both hold the object at once). Relaxing only gripper<->gripper is
+    // not enough: gripper<->wrist and wrist<->wrist cross-arm pairs also
+    // survive defineCollisionPairs() and would still block the approach. This
+    // relaxes every collision pair between the two arms' end-effector regions
+    // (gripper + wrist) for the duration of the transfer.
+    void relaxHandoverContactPairs(const std::string& giver, const std::string& receiver,
+                                   const std::string& object_id);
+
+    // Restores the end-effector<->end-effector collision pairs relaxed for a
+    // handover of ``object_id`` once the giver has physically retreated clear
+    // of the receiver. No-op if no handover relaxation is on record.
+    void restoreHandoverContactPairs(const std::string& object_id);
 
     // Helper: Identifies which geometry indices belong to a given arm's gripper.
     std::vector<size_t> getGripperGeomIndices(const std::string& arm) const;
+
+    // Helper: geometry indices of an arm's end-effector contact region used for
+    // handover relaxation -- the gripper plus the wrist links of that arm.
+    std::vector<size_t> getHandoverContactGeomIndices(const std::string& arm) const;
 
     // Helper: Identifies which geometry indices belong to a given arm (all links).
     std::vector<size_t> getArmGeomIndices(const std::string& arm) const;
@@ -293,8 +314,21 @@ private:
     std::map<std::string, ArmGraspState> arm_grasp_states_;
 
     // Stores the set of collision pairs that were REMOVED during approach/attach
-    // so they can be restored upon release. Keyed by object_id.
+    // so they can be restored upon release. Keyed by "<object_id>@<arm>" so
+    // that, during a handover, the giver's and receiver's removed pairs for
+    // the SAME object are tracked independently (only the releasing arm's
+    // pairs are restored, not the arm that is still holding the object).
     std::map<std::string, std::vector<pinocchio::CollisionPair>> removed_pairs_;
+
+    // Helper: build the compound key used by removed_pairs_.
+    static std::string objectArmKey(const std::string& object_id, const std::string& arm) {
+        return object_id + "@" + arm;
+    }
+
+    // Stores the end-effector<->end-effector collision pairs relaxed for a
+    // handover in progress, keyed by object_id (one handover per object at a
+    // time). Restored once the giver has retreated clear of the receiver.
+    std::map<std::string, std::vector<pinocchio::CollisionPair>> handover_contact_pairs_;
 
     // The full set of collision pairs after initial defineCollisionPairs().
     // Used as a baseline for restoring pairs after release.

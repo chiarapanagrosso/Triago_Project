@@ -73,17 +73,17 @@ qp_controller_node:
     # V = 0.5*||e||^2. With the default 0.05, V stays tiny (<= ~0.0038) and the atan
     # behaves almost linearly; raise this (e.g. 0.2-0.3) so the atan gamma can actually
     # saturate and become the dominant shaping mechanism.
-    eps_err: 0.05
+    eps_err: 0.05 #0.05
 
     # constant-mode gains (linear rate); these reproduce the original behaviour
-    clf_k_gamma_pos: 10.0
-    clf_k_gamma_rot: 8.0
+    clf_k_gamma_pos: 10.0 #10
+    clf_k_gamma_rot: 10.0 #8.0
 
     # atan-mode gains (used only when clf_gamma_type == "atan")
-    clf_k_gamma1_pos: 10.0   # outer gain (rate ceiling = k1 * pi/2)
-    clf_k_gamma2_pos: 1.0    # inner gain (near-origin slope = k1 * k2)
-    clf_k_gamma1_rot: 8.0
-    clf_k_gamma2_rot: 1.0
+    clf_k_gamma1_pos: 5.0   # outer gain (rate ceiling = k1 * pi/2)
+    clf_k_gamma2_pos: 12.0    # inner gain (near-origin slope = k1 * k2)
+    clf_k_gamma1_rot: 5.0
+    clf_k_gamma2_rot: 12.0
 
 
     # --- Hard CBF safety gate ---

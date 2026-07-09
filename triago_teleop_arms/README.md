@@ -191,6 +191,107 @@ turns displacement into robot velocity.
 can be used for `haption.buttons.arm_switch` as a double click, which is the
 default. Configure distinct indices if your device layout is more convenient.
 
+## Grasp module (`grasp_module_manager`)
+
+In the Gazebo grasp simulation, `GraspModuleManager` turns a single "close the
+gripper" request into a full autonomous grasp (and, between the two arms, a
+hand-to-hand handover). It is **owned by `TargetManager`**: it is the only
+component allowed to publish QP targets and gripper trajectories while a grasp
+is running. Input strategies (Haption, keyboard, ...) only ever call
+`request_gripper(arm, 'open'|'close')`; the manager decides what that means.
+
+### Continuous grasp tracking ("GRASP READY")
+
+While an arm is `IDLE`, `_update_continuous_tracking()` runs in the background:
+for every graspable object within `grasp_module.manifold_activation_radius_m`
+it computes the closest valid grasp pose (cylinder-lateral manifold, discrete
+box faces, or top-down) and the position/orientation error to it. When that
+error crosses the entry threshold it marks the arm **GRASP READY** (with
+hysteresis so the RViz marker doesn't flicker) — the cue that a button press
+will grasp.
+
+### Per-arm grasp state machine
+
+Each arm runs an independent state machine, advanced every control tick by
+`tick()`:
+
+| State | Meaning / exit condition |
+| --- | --- |
+| `IDLE` | Teleop. A `close` request that is GRASP READY starts a grasp. |
+| `PREGRASP` | Move to the standoff pose (only used when a grasp/handover is started from farther out). Exits when the pose is reached. |
+| `GRASP_ALIGN` | Center precisely on the object's approach axis (null the lateral miss-distance, square up orientation) at a small standoff, so the fingers straddle the object instead of sweeping into it. Exits when centered. |
+| `FINAL_APPROACH` | Straight-line insertion to the grasp pose. Exits on pose-reached **or** contact-stall (loss of forward progress = physical contact). |
+| `CLOSE` | Arm frozen at its achieved pose; fingers close. Exits after the close duration. |
+| `ATTACH` | `AttachLink` welds the object to the gripper (in-flight). |
+| `LIFT` | Raise the object clear of the surface. Exits at the lift pose. |
+| `HOLD` | Object held; the arm is returned to teleop (the operator can move it). |
+| `DETACH` | `DetachLink` releases the object (in-flight). |
+| `HANDOVER_DEPART` | The giver backs out along its approach axis after a handover, then restores its CBF pairs. |
+| `ABORT_RETREAT` | A phase timed out; back out to the pregrasp pose, then restore the CBF and return to `IDLE`. |
+
+**Simple grasp:** `IDLE` →(button, GRASP READY)→ `GRASP_ALIGN` →
+`FINAL_APPROACH` → `CLOSE` → `ATTACH` → `LIFT` → `HOLD`; releasing
+(`open`) runs `DETACH` and returns to `IDLE`.
+
+### Handover (object already held by the other arm)
+
+If the tracked object is already held by the other arm, a button press starts a
+handover instead of a normal pick. Because the CBF initially keeps the empty
+(receiver) arm away from the held object, the transfer is *armed* as soon as
+the receiver is within `grasp_module.handover_trigger_radius_m` — it does not
+have to reach the tight GRASP READY threshold first. The approach then runs the
+same `GRASP_ALIGN` → `FINAL_APPROACH` → `CLOSE` phases, after which the object
+is **detached from the giver first and then attached to the receiver** (the
+link-attacher forbids attaching an already-attached link). The receiver goes to
+`HOLD`; the giver runs `HANDOVER_DEPART` (retreat) and only then reports the
+object released. If the receiver attach ever fails mid-transfer, the object is
+re-attached to the giver so it is not dropped.
+
+### CBF coordination
+
+The manager publishes `triago_cbf_msgs/GraspStateUpdate` on
+`grasp_module.grasp_state_topic` so the CBF can relax/restore exactly the right
+collision pairs at each stage:
+
+- **`APPROACHING`** — relax the grasping gripper ↔ target object (so the QP may
+  drive into it). During a handover it also relaxes the two arms'
+  end-effector ↔ end-effector pairs (gripper + wrist) so the grippers can meet.
+- **`ATTACHED`** — the object becomes part of the holding arm (no self-collision
+  with it) while still avoiding the other arm and world obstacles. Its pose is
+  republished every tick so the CBF tracks it as the arm moves.
+- **`RELEASED`** — restore the object as a full obstacle (and, after a handover,
+  restore the gripper ↔ gripper pairs — done only after the giver has retreated
+  clear, to avoid a barrier spike).
+
+### Robustness details
+
+- **Fingers open before approaching**, so the object passes between them rather
+  than colliding with the gripper body in Gazebo.
+- **Contact by loss of progress** (`contact_stall_progress_m` /
+  `contact_stall_time_s`): the final approach stops as soon as the EE stalls on
+  the object, instead of the QP pushing into it (fighting physics, lagging, and
+  nudging the object) until a timeout.
+- **Freeze on close**: the arm is re-commanded to its achieved pose before the
+  fingers close, so the QP holds a reachable target and stays quiet.
+- **Abort-retreat** on any phase timeout, keeping the object-collision relaxed
+  until the arm is clear.
+
+### Key parameters
+
+| Parameter | Purpose |
+| --- | --- |
+| `grasp_module.enabled` | Master switch for the grasp module. |
+| `grasp_module.manifold_activation_radius_m` | Only track objects within this radius of the EE. |
+| `grasp_module.grasp_position_threshold_m` / `_stay_m` | GRASP READY enter/stay position thresholds. |
+| `grasp_module.grasp_orientation_threshold_rad` / `_stay_rad` | GRASP READY enter/stay orientation thresholds. |
+| `grasp_module.handover_trigger_radius_m` | How close the receiver must be to arm a handover (before GRASP READY). |
+| `grasp_module.align_centering_tol_m` / `align_orientation_tol_rad` / `align_standoff_m` | `GRASP_ALIGN` centering tolerances and standoff. |
+| `grasp_module.contact_stall_progress_m` / `contact_stall_time_s` | Final-approach contact detection. |
+| `grasp_module.pregrasp_distance_m`, `lift_distance_m` | Approach standoff and lift height. |
+| `grasp_module.*_duration_s`, `*_timeout_s`, `timeout_scale` | Phase trajectory durations and deadlines. |
+| `grasp_module.attach_service` / `detach_service` | Gazebo link-attacher service names. |
+| `grasp_module.grasp_state_topic` | Topic for `GraspStateUpdate` to the CBF. |
+
 ## Design boundary
 
 The package is reusable across namespaces, controller names, gripper models,

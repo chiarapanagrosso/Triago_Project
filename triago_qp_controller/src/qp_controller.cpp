@@ -367,8 +367,8 @@ void QPControllerNode::initCasadiSolver() {
     
     // Decoupled Slack Penalties - Lower weight for rotation allows the solver to 
     // sacrifice orientation near singularities to maintain position tracking.
-    double weight_slack_pos = 10000; //1000.0;
-    double weight_slack_rot = 5000; //1000.0;  // 10x softer penalty on orientation
+    double weight_slack_pos = 10000; //10000.0;
+    double weight_slack_rot = 5000; //5000.0;  // 5x softer penalty on orientation
     double weight_vis_slack = 100.0;
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), mtimes(W_vel, u))  

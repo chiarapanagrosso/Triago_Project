@@ -205,13 +205,31 @@ class TargetManager(Node):
             'grasp_module.detach_service': '/DETACHLINK',
             'grasp_module.left.ee_link': 'gripper_left_base_link',
             'grasp_module.right.ee_link': 'gripper_right_base_link',
-            'grasp_module.pregrasp_distance_m': 0.08,
+            # PRE-GRASP standoff distance. Now that GRASP READY is measured
+            # against the pre-grasp pose (mirroring the reference), this is the
+            # pose the operator commits from -- it must be a CLEAR hover point,
+            # i.e. far enough back that the ~0.14 m gripper collision capsule does
+            # not overlap the object (otherwise the still-active CBF fights the
+            # operator trying to reach it). The reference's 0.05 m standoff works
+            # only because its gripper is small; Triago's larger capsule needs a
+            # deeper standoff.
+            'grasp_module.pregrasp_distance_m': 0.18,
+            # Distance the gripper backs straight out along its approach axis on
+            # release/abort BEFORE the CBF gripper<->object collision pair is
+            # restored. Must exceed the gripper collision-capsule forward extent
+            # (plus the object radius + CBF safety margin), otherwise the pair is
+            # restored while the capsule still overlaps the object and the CBF
+            # barrier is born already-violated (QP infeasible / EMERGENCY STOP).
+            # The pregrasp/GRASP-READY pose is NOT far enough for this.
+            'grasp_module.release_retreat_distance_m': 0.22,
             # Small absolute offset above the object CENTER used only for
             # top-down grasp poses (cylinder top-down and box top-down faces).
             # Kept smaller than pregrasp_distance_m since the grasp pose for
             # top-down approaches is already shifted toward the top face.
-            'grasp_module.top_down_pregrasp_distance_m': 0.05,
-            'grasp_module.lift_distance_m': 0.12,
+            'grasp_module.top_down_pregrasp_distance_m': 0.18,
+            # Short "break contact with the table" raise -- kept small so the arm
+            # can actually reach it instead of stalling short and timing out.
+            'grasp_module.lift_distance_m': 0.05,
             'grasp_module.table_normal': [0.0, 0.0, 1.0],
             # Transform from the Gazebo model origin to the QP base frame.
             # TRIAGo currently spawns with base_footprint coincident with its
@@ -219,16 +237,20 @@ class TargetManager(Node):
             'grasp_module.model_to_base_translation': [0.0, 0.0, 0.0],
             'grasp_module.model_to_base_rpy': [0.0, 0.0, 0.0],
             'grasp_module.position_tolerance_m': 0.015,
-            'grasp_module.orientation_tolerance_rad': 0.12,
+            'grasp_module.orientation_tolerance_rad': 0.10,
             'grasp_module.approach_duration_s': 2.0,
-            'grasp_module.final_approach_duration_s': 2.0,
+            # Slow enough that the QP tracks the insertion reference (a too-fast
+            # reference's p_real lag was misread as a Gazebo contact).
+            'grasp_module.final_approach_duration_s': 2.5,
             'grasp_module.lift_duration_s': 1.5,
             'grasp_module.timeout_scale': 1.0,
             'grasp_module.min_timeout_margin_s': 1.0,
             'grasp_module.pregrasp_timeout_s': 15.0,
-            'grasp_module.final_approach_timeout_s': 15.0,
+            'grasp_module.final_approach_timeout_s': 30.0,
             'grasp_module.close_timeout_s': 5.0,
-            'grasp_module.lift_timeout_s': 10.0,
+            # On lift timeout with the object attached, the grasp is treated as
+            # successful (enter HOLD), so this deadline is just a short fallback.
+            'grasp_module.lift_timeout_s': 5.0,
             'grasp_module.reference_frame': 'base_footprint',
             'grasp_module.visualization_topic': '/grasp_module/markers',
             'grasp_module.grasp_state_topic': '/grasp_module/grasp_state',
@@ -239,12 +261,44 @@ class TargetManager(Node):
             # Hysteresis thresholds for GRASP READY:
             # ENTER = must cross these to become feasible (tighter)
             # STAY = once feasible, remains so until these are exceeded (looser)
-            'grasp_module.grasp_position_threshold_m': 0.10,
-            'grasp_module.grasp_orientation_threshold_rad': 0.6,
-            'grasp_module.grasp_position_threshold_stay_m': 0.15,
-            'grasp_module.grasp_orientation_threshold_stay_rad': 0.8,
+            # Values mirror the reference state machine (POS_ERR_ENTER/STAY,
+            # ANG_ERR_ENTER/STAY). Measured against the PRE-GRASP (standoff) pose.
+            'grasp_module.grasp_position_threshold_m': 0.06,
+            'grasp_module.grasp_orientation_threshold_rad': 0.20,
+            'grasp_module.grasp_position_threshold_stay_m': 0.09,
+            'grasp_module.grasp_orientation_threshold_stay_rad': 0.28,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
+            # Handover: max EE-to-grasp-point distance (m) at which pressing the
+            # gripper button ARMS a handover of an object held by the other arm,
+            # even before the tight GRASP READY threshold is met. This breaks the
+            # deadlock where the CBF blocks the receiver from ever reaching GRASP
+            # READY (its gripper cannot approach the held object / other gripper
+            # until the handover collision pairs are relaxed on APPROACHING).
+            'grasp_module.handover_trigger_radius_m': 0.30,
+            # Contact detection during the final approach. If the end-effector
+            # advances less than contact_stall_progress_m over contact_stall_time_s,
+            # the gripper is treated as having reached (been blocked by) the object:
+            # the arm freezes and the fingers close, instead of the QP pushing into
+            # the object until the phase times out (which fights Gazebo physics,
+            # lags the controller, and nudges the object over).
+            # Require a LONGER sustained stall so a transient QP lag during the
+            # insertion is not misread as a Gazebo contact (Triago-specific
+            # heuristic; the reference detects contact geometrically instead).
+            'grasp_module.contact_stall_progress_m': 0.004,
+            'grasp_module.contact_stall_time_s': 1.2,
+            # GRASP_ALIGN centering (before the straight-line insertion). The
+            # gripper is first driven onto the object's approach axis at a small
+            # standoff so the insertion is a pure straight push and the fingers
+            # straddle the object instead of sweeping into its side.
+            # Align tolerances mirror the reference (ALIGN_CENTERING_TOL,
+            # ALIGN_ANG_TOL, ALIGN_TIMEOUT_S -- relaxed ~10% so an achievable
+            # alignment does not time out and abort).
+            'grasp_module.align_centering_tol_m': 0.025,
+            'grasp_module.align_orientation_tol_rad': 0.143,
+            'grasp_module.align_standoff_m': 0.03,
+            'grasp_module.align_duration_s': 1.0,
+            'grasp_module.align_timeout_s': 12.0,
             'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',
