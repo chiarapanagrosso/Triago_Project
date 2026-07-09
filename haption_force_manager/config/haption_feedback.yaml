@@ -89,13 +89,13 @@
     # Intended run: mode:=shared + arbitrator guidance_mode:=haptic_and_blending
     # + feedback:=blended_guidance.
     feedback.blended_guidance.linear_stiffness_n_per_m: 40.0
-    feedback.blended_guidance.angular_stiffness_nm_per_rad: 0.3
+    feedback.blended_guidance.angular_stiffness_nm_per_rad: 3.0
     feedback.blended_guidance.linear_damping_ns_per_m: 3.0
-    feedback.blended_guidance.angular_damping_nms_per_rad: 0.3
-    feedback.blended_guidance.max_position_error_m: 0.05
+    feedback.blended_guidance.angular_damping_nms_per_rad: 0.0
+    feedback.blended_guidance.max_position_error_m: 0.2
     feedback.blended_guidance.max_orientation_error_rad: 0.2
     feedback.blended_guidance.force_sign: 1.0
-    feedback.blended_guidance.enable_torque: false
+    feedback.blended_guidance.enable_torque: true
     feedback.blended_guidance.error_source: teleop_target
 
     # Blended reference (integrated blended pose + blended twist) from the
