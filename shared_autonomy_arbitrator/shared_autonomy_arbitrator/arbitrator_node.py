@@ -596,6 +596,23 @@ class SharedAutonomyArbitrator(Node):
         # stiffness map (same form as the linear one, using the orientation
         # rotation-vector covariance).
         self.declare_parameter('stiffness_sigma_ref_rad', 0.2)
+        # Upper cap on the authority weight alpha, applied to BOTH channels.
+        # The paper's law can reach alpha=1 (fully autonomous), locking the
+        # operator out. Capping alpha < 1 guarantees the human ALWAYS retains
+        # at least (1 - alpha_max) of the blended command, so they can always
+        # contribute / override. 1.0 restores the uncapped paper behaviour.
+        self.declare_parameter('alpha_max', 0.8)
+        # How strongly the learned DMP forcing is attenuated by the human
+        # confidence C_H, in [0, 1]. The autonomous velocity is
+        #   v_dmp = [K*(g - x_user) + gate*f(s)] / (D*tau)   (quasi-steady),
+        # where gate = 1 - dmp_forcing_gate*(1 - C_H). Off the demonstrated
+        # distribution (low C_H) the forcing f(s) is an unreliable extrapolation
+        # that can point away from the goal; fading it lets the pure point-
+        # attractor K*(g - x_user) dominate and reliably pull the operator toward
+        # the goal. On the distribution (C_H ~ 1) the full learned shape is kept.
+        #   0.0 = never attenuate (forcing always full, previous behaviour)
+        #   1.0 = forcing fully scaled by C_H (recommended for goal-pulling)
+        self.declare_parameter('dmp_forcing_gate', 1.0)
 
         gp = self.get_parameter
         # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by
@@ -671,6 +688,10 @@ class SharedAutonomyArbitrator(Node):
         self.stiffness_sigma_ref_ang = gp('stiffness_sigma_ref_rad').get_parameter_value().double_value
         self.stiffness_scale_min = float(max(0.0, min(1.0,
             gp('stiffness_scale_min').get_parameter_value().double_value)))
+        self.alpha_max = float(max(0.0, min(1.0,
+            gp('alpha_max').get_parameter_value().double_value)))
+        self.dmp_forcing_gate = float(max(0.0, min(1.0,
+            gp('dmp_forcing_gate').get_parameter_value().double_value)))
 
     def _load_model(self, file_path: str):
         """Load the ProDMP .npz model file (position, plus orientation if present)."""
@@ -989,9 +1010,15 @@ class SharedAutonomyArbitrator(Node):
         return max(0.0, min(0.5, 0.5 * (1.0 - C_H)))
 
     def _compute_alpha(self, C_Rs: float, C_Hs: float) -> float:
-        """alpha(t) = 0.5 * 1/(1 + exp(-C_Rs)) + C_Hs"""
+        """alpha(t) = 0.5 * 1/(1 + exp(-C_Rs)) + C_Hs, capped at alpha_max.
+
+        The cap (alpha_max < 1) guarantees the operator ALWAYS retains at least
+        (1 - alpha_max) of the blended command: the system can never go fully
+        autonomous and lock the human out.
+        """
         sigmoid = 1.0 / (1.0 + np.exp(-C_Rs))
-        return 0.5 * sigmoid + C_Hs
+        alpha = 0.5 * sigmoid + C_Hs
+        return float(max(0.0, min(self.alpha_max, alpha)))
 
     @staticmethod
     def _integrate_quaternion(q: np.ndarray, omega: np.ndarray, dt: float) -> np.ndarray:
@@ -1500,6 +1527,13 @@ class SharedAutonomyArbitrator(Node):
         _gamma, _R = ProDMP.spatial_scaling(
             self.gen_start, self.current_goal, self.y0_nom, self.g_nom)
         _f_real_pos = _gamma * (_R @ _f_d_pos)  # (3,)
+        # Gate the learned forcing by the human confidence: off the demonstrated
+        # distribution (low C_H_lin) the forcing is an unreliable extrapolation
+        # that can point AWAY from the goal, so fade it out and let the pure
+        # point-attractor K*(g - x_user) dominate -- which reliably pulls the
+        # operator toward the goal (the "elastic term"). On the distribution
+        # (C_H ~ 1) the full learned SHAPE is kept. See dmp_forcing_gate.
+        _f_real_pos = _f_real_pos * (1.0 - self.dmp_forcing_gate * (1.0 - C_H_lin))
 
         # DMP gains (same convention as core.rollout).
         _K = self.alpha_z * self.core.cfg.beta_z
@@ -1518,6 +1552,10 @@ class SharedAutonomyArbitrator(Node):
         if self.has_orientation and self.mu_w_ori is not None and rv_eval is not None:
             # -- Orientation forcing (no spatial scaling for rotvec) --
             _f_d_ori = _psi @ self.mu_w_ori.T  # (3,)
+            # Same confidence gate as the linear channel: off the demonstrated
+            # orientation distribution, fade the forcing so the pure attractor
+            # toward g_ori dominates.
+            _f_d_ori = _f_d_ori * (1.0 - self.dmp_forcing_gate * (1.0 - C_H_ang))
 
             # Same closed-loop attractor in rotation-vector space: spring toward
             # the orientation goal from the USER's current orientation rv_eval,
