@@ -5,7 +5,7 @@ The executable name remains ``prodmp_reference_generator``.  This module reuses
 ``ProDMPReferenceGenerator`` for rollout, target publication and the existing RViz
 look, and only overrides the RViz marker construction so the displayed learned
 trajectory is the startup-generalized rollout while the current arbitrator phase
-is shown with a cube-based gripper marker at the arbitrator guidance pose.
+is shown with a cube-based gripper marker on that same generated reference.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import Point
 from std_msgs.msg import Float64
-from triago_qp_msgs.msg import QpTarget
 from visualization_msgs.msg import Marker, MarkerArray
 
 from prodmp_processing.prodmp_reference_generator import ProDMPReferenceGenerator
@@ -32,7 +31,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
 
     def __init__(self):
         self._arbitrator_j_star = None
-        self._arbitrator_guidance_target = None
         self._rviz_pos_plan = None
         self._rviz_quat_plan = None
 
@@ -41,13 +39,11 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         super().__init__()
 
         # Extra RViz-only parameters. They are intentionally local to the
-        # reference generator, because this is the node that already owns the
+        # reference generator, because this is the node that owns the actual
         # startup-generalized rollout shown in RViz.
         self.declare_parameter('rviz_show_orientation_arrows', False)
         self.declare_parameter('rviz_show_arbitrator_phase_gripper', True)
         self.declare_parameter('arbitrator_phase_topic', '/arbitrator/j_star')
-        self.declare_parameter('arbitrator_guidance_target_topic',
-                               f'/arbitrator/guidance_target/{self.arm}')
         self.declare_parameter('rviz_phase_gripper_color_rgba', [0.0, 0.75, 1.0, 0.85])
         self.declare_parameter('rviz_gripper_parts', self.DEFAULT_GRIPPER_PARTS)
 
@@ -57,8 +53,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             self.get_parameter('rviz_show_arbitrator_phase_gripper').value)
         self.arbitrator_phase_topic = str(
             self.get_parameter('arbitrator_phase_topic').value)
-        self.arbitrator_guidance_target_topic = str(
-            self.get_parameter('arbitrator_guidance_target_topic').value)
         self.rviz_phase_gripper_color_rgba = self._as_rgba(
             self.get_parameter('rviz_phase_gripper_color_rgba').value,
             [0.0, 0.75, 1.0, 0.85])
@@ -66,20 +60,16 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             self.get_parameter('rviz_gripper_parts').value)
 
         if self.rviz_show_arbitrator_phase_gripper:
-            self.sub_arbitrator_guidance = self.create_subscription(
-                QpTarget, self.arbitrator_guidance_target_topic,
-                self._arbitrator_guidance_callback, 10)
-            # Keep j_star as a fallback and for consistency with the arbitrator's
-            # phase diagnostics.  The marker pose itself prefers the guidance
-            # target, because that is the exact expected gripper pose published
-            # by arbitrator_node.py for the current phase.
+            # Only use the arbitrator's phase, not its guidance pose.  The
+            # guidance pose is built on the arbitrator's own nominal trajectory;
+            # indexing this node's generalized rollout with the same j_star keeps
+            # the marker on the actual reference generated from the startup pose.
             self.sub_arbitrator_j_star = self.create_subscription(
                 Float64, self.arbitrator_phase_topic,
                 self._arbitrator_phase_callback, 10)
             self.get_logger().info(
-                "RViz expected gripper enabled; listening to "
-                f"{self.arbitrator_guidance_target_topic} "
-                f"and {self.arbitrator_phase_topic}")
+                "RViz expected gripper enabled on generalized ProDMP rollout; "
+                f"listening to {self.arbitrator_phase_topic}")
 
     @staticmethod
     def _as_rgba(value, fallback):
@@ -104,17 +94,14 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
     def _arbitrator_phase_callback(self, msg: Float64):
         self._arbitrator_j_star = float(msg.data)
 
-    def _arbitrator_guidance_callback(self, msg: QpTarget):
-        self._arbitrator_guidance_target = msg
-
     def _build_static_markers(self):
         """Build the reference-generator RViz view from the generalized rollout.
 
         This mirrors ``prodmp_reference_generator.py`` but stores the generalized
-        plan so the arbitrator phase marker can fall back to that plan if the
-        guidance target has not arrived yet.  It does not use the nominal training
-        rollout. Orientation arrows are disabled by default per the RViz
-        requirement.
+        plan so the arbitrator phase marker can be placed on that actual plan. It
+        does not use the nominal training rollout, and it does not use the
+        arbitrator guidance pose as a position source. Orientation arrows are
+        disabled by default per the RViz requirement.
         """
         self._static_markers = []
         r, g, b = self._rgb
@@ -236,28 +223,13 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.rviz_pub.publish(arr)
 
     def _expected_gripper_markers(self, stamp):
-        """Draw the expected gripper pose as cube markers with distinct colour.
+        """Draw expected gripper pose on the generated reference rollout.
 
-        The preferred pose source is /arbitrator/guidance_target/<arm>, because
-        that message is the arbitrator node's own expected pose at the current
-        phase.  If the guidance target has not arrived yet, fall back to j_star on
-        the reference generator's startup-generalized plan.
+        The arbitrator supplies only the current phase index. The marker position
+        and orientation come from this reference generator's generalized rollout,
+        so the cube gripper is shown on the actual reference generated from the
+        arm's startup pose, not on the arbitrator's nominal learned trajectory.
         """
-        pose = self._arbitrator_guidance_target.pose if self._arbitrator_guidance_target else None
-        if pose is not None:
-            position = np.array([
-                pose.position.x,
-                pose.position.y,
-                pose.position.z,
-            ], dtype=float)
-            orientation = np.array([
-                pose.orientation.x,
-                pose.orientation.y,
-                pose.orientation.z,
-                pose.orientation.w,
-            ], dtype=float)
-            return self._make_gripper_markers(stamp, position, orientation)
-
         if self._arbitrator_j_star is None:
             return []
         if self._rviz_pos_plan is None or self._rviz_quat_plan is None:
