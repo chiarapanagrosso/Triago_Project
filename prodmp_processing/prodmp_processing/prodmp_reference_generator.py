@@ -41,7 +41,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 
 from geometry_msgs.msg import Point
-from std_msgs.msg import ColorRGBA
+from std_msgs.msg import ColorRGBA, Float64MultiArray
 from triago_qp_msgs.msg import QpState, QpTarget
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -120,6 +120,25 @@ class ProDMPReferenceGenerator(Node):
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.rviz_pub = self.create_publisher(
             MarkerArray, f"/rviz/prodmp_reference_{self.arm}", latched)
+
+        # Generalization broadcast: once the motion is anchored (ee_callback),
+        # publish the resolved start/goal/orientation-goal/tau that define the
+        # goal-GENERALIZED trajectory this node rolls out (and shows in RViz),
+        # on a LATCHED topic so a late-joining shared_autonomy_arbitrator still
+        # receives it. The arbitrator rebuilds its own trajectory distribution
+        # from these values instead of the raw offline nominal (y0_nom/g_nom),
+        # so arbitration + haptic feedback + plotters all track the SAME
+        # generalized trajectory the operator sees in RViz rather than the
+        # offline-learned one (which ends at the trained goal, not the current
+        # goal). Layout (11 floats):
+        #   [0..2] start_pos (EE-anchored generalization start, base frame)
+        #   [3..5] goal position (possibly perception/grasp-derived)
+        #   [6..8] goal orientation as a rotation vector RELATIVE to q0_nom
+        #          (0 when no orientation model / nominal orientation)
+        #   [9]    tau (temporal scaling actually used for the rollout)
+        #   [10]   has_orientation flag (1.0/0.0)
+        self.generalization_pub = self.create_publisher(
+            Float64MultiArray, f"/prodmp/generalization/{self.arm}", latched)
         self._static_markers = []      # planned path, tube, start, goal (built at init)
         self._travelled = []           # geometry_msgs/Point history of the live target
         self._marker_tick = 0
@@ -327,11 +346,33 @@ class ProDMPReferenceGenerator(Node):
         if self.publish_rviz:
             self._build_static_markers()
             self._travelled = []
+        # Broadcast the resolved generalization so the arbitrator can rebuild
+        # the SAME generalized trajectory (see publisher declaration).
+        self._publish_generalization()
         self.get_logger().info(
             f"EE captured for arm '{self.arm}'. gamma={self.gamma:.3f}, "
             f"goal_pos={np.round(self.current_goal, 3)}, "
             f"goal_ori_rv_norm={np.linalg.norm(self.current_g_ori)*180.0/np.pi:.1f} deg, "
             f"tau={self.tau:.2f}s, settle_time={self.settle_time:.2f}s. Starting ProDMP execution.")
+
+    def _publish_generalization(self):
+        """Publish the goal-generalization parameters on the latched topic.
+
+        These fully determine the generalized trajectory (together with the
+        y0_nom/g_nom the arbitrator loads from the SAME .npz), so the arbitrator
+        reconstructs an identical mu(s)/mu_dot(s)/Sigma(s) instead of the
+        nominal offline trajectory.
+        """
+        msg = Float64MultiArray()
+        g_ori = self.current_g_ori if self.has_orientation else np.zeros(3)
+        msg.data = [
+            float(self.start_pos[0]), float(self.start_pos[1]), float(self.start_pos[2]),
+            float(self.current_goal[0]), float(self.current_goal[1]), float(self.current_goal[2]),
+            float(g_ori[0]), float(g_ori[1]), float(g_ori[2]),
+            float(self.tau),
+            1.0 if self.has_orientation else 0.0,
+        ]
+        self.generalization_pub.publish(msg)
 
     def timer_callback(self):
         if not self.initialized:
