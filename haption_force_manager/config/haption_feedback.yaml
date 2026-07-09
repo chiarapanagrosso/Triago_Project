@@ -75,6 +75,49 @@
     feedback.topics.guidance_stiffness_scale_lin: /arbitrator/guidance_stiffness_scale_lin
     feedback.topics.guidance_stiffness_scale_ang: /arbitrator/guidance_stiffness_scale_ang
 
+    # Blended guidance (feedback:=blended_guidance): a SIMPLE proportional
+    # spring-damper pulling the handle toward the arbitrator's BLENDED reference
+    # (v_cmd = alpha*v_prodmp + (1-alpha)*v_human, integrated to a pose and
+    # published on /arbitrator/blended_reference/<arm>). Unlike
+    # trajectory_guidance (which springs toward the raw ProDMP mean mu(s) with
+    # covariance-scaled stiffness), this springs toward the SAME command the
+    # arbitrator forwards to the QP in guidance_mode:=haptic_and_blending, so
+    # the operator FEELS their hand carried toward the input the robot executes
+    # -- the haptic support for the input blending. Stiffness is CONSTANT (a
+    # plain spring): the authority-driven divergence between blend and handle
+    # already grows the force as the robot takes more authority (alpha -> 1).
+    # Intended run: mode:=shared + arbitrator guidance_mode:=haptic_and_blending
+    # + feedback:=blended_guidance.
+    feedback.blended_guidance.linear_stiffness_n_per_m: 40.0
+    # Lowered like trajectory_guidance: a uniformly-stiff orientation spring
+    # oscillated. Only used when enable_torque is true (torque off by default).
+    feedback.blended_guidance.angular_stiffness_nm_per_rad: 0.3
+    # Damping toward the blended velocity ("mimic" term): carries the handle
+    # along the blended motion instead of snapping to a static point.
+    feedback.blended_guidance.linear_damping_ns_per_m: 3.0
+    # Angular damping REQUIRED for a stable orientation spring (kills oscillation).
+    feedback.blended_guidance.angular_damping_nms_per_rad: 0.3
+    # Saturate the position-error norm [m] before applying stiffness so a large
+    # handle-to-blend offset cannot produce a violent yank (|F| <= K * this).
+    feedback.blended_guidance.max_position_error_m: 0.05
+    # Saturate the orientation-error angle [rad] (only relevant with torque on).
+    feedback.blended_guidance.max_orientation_error_rad: 0.2
+    # Force direction: +1 attractive (pull TOWARD the blend); -1 only if the
+    # hardware/frame convention inverts it.
+    feedback.blended_guidance.force_sign: 1.0
+    # Torque (orientation) feedback is DISABLED for now (matches
+    # trajectory_guidance): it caused instability. Re-enable once stabilised.
+    feedback.blended_guidance.enable_torque: false
+    # Spring anchor: 'teleop_target' (operator's commanded handle pose, so the
+    # pull resists the operator's deviation from the blend and is felt even when
+    # the robot tracks the blend) or 'robot_ee' (robot's achieved pose).
+    feedback.blended_guidance.error_source: teleop_target
+
+    # Blended reference (integrated blended pose + blended twist) from the
+    # arbitrator, sprung TOWARD by the blended_guidance strategy.
+    feedback.topics.blended_reference_left: /arbitrator/blended_reference/left
+    feedback.topics.blended_reference_right: /arbitrator/blended_reference/right
+
     feedback.workspace_boundaries.force_gain: 5.0
     feedback.workspace_boundaries.torque_gain: 1.0
     feedback.workspace_boundaries.lpf_alpha: 0.4

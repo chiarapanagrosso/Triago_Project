@@ -189,15 +189,33 @@ shared_autonomy_arbitrator:
     stiffness_sigma_ref_rad: 0.2
 
     # --- Guidance / arbitration mode ---
-    # 'haptic_only'        : QP follows the human's target unchanged; guidance
-    #                        is felt ONLY on the Haption handle (recommended).
-    # 'haptic_and_blending': ALSO apply the confidence velocity blend to the
-    #                        QP command (blending + haptic together, for tests).
+    # Controls only whether the confidence-blended command is FORWARDED TO THE
+    # QP. The blended reference is ALWAYS integrated and published on
+    # /arbitrator/blended_reference/<arm> regardless of this setting, so the
+    # haptic layer can render it either way.
+    # 'haptic_only'        : QP follows the human's target unchanged; the blend
+    #                        is only FELT on the handle (via the trajectory_guidance
+    #                        or blended_guidance haptic strategy), never sent to
+    #                        the robot. Use this to test guidance on pure teleop.
+    # 'haptic_and_blending': ALSO forward the blended command to the QP (the
+    #                        actual input blending). Pair with the haption
+    #                        feedback:=blended_guidance strategy so the operator
+    #                        feels the handle carried toward the blended input
+    #                        the robot is executing.
     guidance_mode: "haptic_only"
     # Phase-locked guidance target (mu(s)/mu_dot(s)) consumed by the
     # haption_force_manager trajectory_guidance strategy. Empty string ->
     # derived as /arbitrator/guidance_target/<arm>.
     guidance_target_topic: ""
+    # Blended reference (v_cmd integrated to a pose + blended twist), published
+    # EVERY tick regardless of guidance_mode. Consumed by the
+    # haption_force_manager 'blended_guidance' strategy, which springs the
+    # handle toward it (the haptic support for the input blending). This is the
+    # SAME command forwarded to the QP when guidance_mode:=haptic_and_blending;
+    # publishing it on its own topic lets you FEEL the blend even in
+    # haptic_only (where it is NOT sent to the robot). Empty string -> derived
+    # as /arbitrator/blended_reference/<arm>.
+    blended_reference_topic: ""
     # Reference position std-dev [m] for the covariance->stiffness map
     # k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis(s)) published per-axis on
     # /arbitrator/guidance_stiffness_scale_lin. At Var = sigma_ref^2 the scale
