@@ -126,7 +126,7 @@ from triago_qp_msgs.msg import QpState, QpTarget
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 from prodmp_processing.prodmp_extractor import (
     _quat_conjugate, _quat_multiply, _quat_to_rotvec,
-    angular_velocity_to_rotvec_rate, rotvec_rate_to_angular_velocity)
+    rotvec_rate_to_angular_velocity)
 
 
 class SharedAutonomyArbitrator(Node):
@@ -1465,9 +1465,16 @@ class SharedAutonomyArbitrator(Node):
         # evaluation fed with the USER's position/velocity (not the robot
         # EE). This makes the autonomous component reactive to the human's
         # actual state rather than blindly replaying a precomputed velocity.
-        #   tau * v_dot = K*(g - x_user) - D*v_user + f_real(s)
-        # The acceleration is integrated tick-by-tick (Euler) into a
-        # velocity state that becomes v_prodmp_linear.
+        #   tau^2 * v_dot = K*(g - x_user) - D*tau*v_dmp + f_real(s)
+        # mirroring core.rollout(): the elastic term is anchored at the USER's
+        # position x_user (so the DMP is driven by the operator's real state),
+        # but the damping acts on the DMP's OWN velocity state v_dmp, NOT on the
+        # user's velocity. This is what makes v_dmp a STABLE damped attractor:
+        # damping the user's velocity instead leaves v_dmp an UNDAMPED
+        # integrator that winds up (diverges) the instant the operator holds a
+        # displaced reference. Integrated tick-by-tick (Euler) into
+        # v_prodmp_linear; for a held reference it settles to the bounded
+        # quasi-steady velocity [K*(g - x_user) + f]/(D*tau).
         # --------------------------------------------------------------
         # Canonical phase at j_star
         _s = float(np.exp(-(self.alpha_s / self.gen_tau) * j_star * self.dt))
@@ -1481,15 +1488,17 @@ class SharedAutonomyArbitrator(Node):
             self.gen_start, self.current_goal, self.y0_nom, self.g_nom)
         _f_real_pos = _gamma * (_R @ _f_d_pos)  # (3,)
 
-        # DMP gains
+        # DMP gains (same convention as core.rollout).
         _K = self.alpha_z * self.core.cfg.beta_z
         _D = self.alpha_z
+        _tau = self.gen_tau
 
-        # Closed-loop DMP acceleration (position)
+        # Closed-loop DMP acceleration (position): spring anchored at the USER's
+        # position x_eval, damping on the DMP's OWN velocity state (stable).
         _v_dot_lin = (_K * (self.current_goal - x_eval)
-                      - _D * v_human_linear
-                      + _f_real_pos) / self.gen_tau
-        # Euler-integrate the velocity state
+                      - _D * _tau * self._v_prodmp_state
+                      + _f_real_pos) / (_tau ** 2)
+        # Euler-integrate the damped velocity state.
         self._v_prodmp_state += _v_dot_lin * self._dt_loop
         v_prodmp_linear = self._v_prodmp_state.copy()
 
@@ -1497,18 +1506,17 @@ class SharedAutonomyArbitrator(Node):
             # -- Orientation forcing (no spatial scaling for rotvec) --
             _f_d_ori = _psi @ self.mu_w_ori.T  # (3,)
 
-            # Convert user's spatial angular velocity to rotation-vector rate
-            _rv_dot_user = angular_velocity_to_rotvec_rate(
-                rv_eval, v_human_angular, self.q0_nom)
-
-            # Closed-loop DMP acceleration (orientation, in rotvec space)
+            # Same closed-loop attractor in rotation-vector space: spring toward
+            # the orientation goal from the USER's current orientation rv_eval,
+            # damped on the DMP's OWN rotvec-rate state (NOT the user's rate),
+            # so it is a stable attractor rather than an undamped integrator.
             _v_dot_ori = (_K * (self.current_g_ori - rv_eval)
-                          - _D * _rv_dot_user
-                          + _f_d_ori) / self.gen_tau
-            # Euler-integrate the orientation velocity state
+                          - _D * _tau * self._v_prodmp_ori_state
+                          + _f_d_ori) / (_tau ** 2)
+            # Euler-integrate the damped orientation velocity (rotvec-rate) state.
             self._v_prodmp_ori_state += _v_dot_ori * self._dt_loop
 
-            # Convert integrated rotvec-rate to spatial angular velocity
+            # Convert integrated rotvec-rate to spatial angular velocity.
             v_prodmp_angular = rotvec_rate_to_angular_velocity(
                 rv_eval, self._v_prodmp_ori_state, self.q0_nom)
         else:
