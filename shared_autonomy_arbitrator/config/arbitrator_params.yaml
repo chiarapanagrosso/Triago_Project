@@ -230,26 +230,3 @@ shared_autonomy_arbitrator:
     # of max stiffness. Raise it (and/or linear_stiffness on the haption side)
     # if the minimum still isn't feelable.
     stiffness_scale_min: 0.3
-
-
-    # --- Authority cap & forcing gate (added) ---
-    # Upper cap on the authority weight alpha, applied to BOTH channels. The
-    # paper's law can reach alpha=1 (fully autonomous), which locks the operator
-    # out. Capping it guarantees the human ALWAYS keeps at least (1 - alpha_max)
-    # of the blended command and can always contribute/override. 1.0 = uncapped
-    # (paper behaviour); 0.8 = human always keeps >=20%.
-    alpha_max: 0.8
-    # How strongly the learned DMP forcing is attenuated by the human confidence
-    # C_H, in [0, 1]. Autonomous velocity (quasi-steady):
-    #   v_dmp = [K*(g - x_user) + gate*f(s)] / (D*tau),
-    #   gate = 1 - dmp_forcing_gate*(1 - C_H).
-    # Off the demonstrated distribution (low C_H) the forcing f(s) is an
-    # unreliable extrapolation that can point away from the goal; fading it lets
-    # the pure point-attractor K*(g - x_user) dominate and reliably pull the
-    # operator toward the goal. On the distribution (C_H ~ 1) the full learned
-    # shape is kept. 0.0 = never attenuate (forcing always full); 1.0 = forcing
-    # fully scaled by C_H (recommended so the autonomous term pulls to the goal
-    # when the operator is off-path). NOTE: this couples with q_lin/q_ang -- if q
-    # is too large, C_H stays ~1 and the gate never engages; tune q to the
-    # observed M_Da range (see /arbitrator/confidence_debug_lin).
-    dmp_forcing_gate: 1.0
