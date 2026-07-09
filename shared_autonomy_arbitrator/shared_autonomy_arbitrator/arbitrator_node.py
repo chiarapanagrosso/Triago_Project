@@ -972,8 +972,21 @@ class SharedAutonomyArbitrator(Node):
         return normalized * 20.0 - 10.0  # Map [0,1] -> [-10, 10]
 
     def _scale_C_H(self, C_H: float) -> float:
-        """Scale C_H from [0, 1] to [0, 0.5]."""
-        return max(0.0, min(0.5, C_H * 0.5))
+        """Scale human confidence C_H in [0, 1] to C_Hs in [0, 0.5].
+
+        Per the paper (Eq. 12): C_Hs = 0 for the HIGHEST human confidence and
+        0.5 for the LOWEST. C_H = exp(-M_Da/q) is high (->1) when the operator
+        is ON the path and low (->0) when off it, so C_Hs must DECREASE with
+        C_H: C_Hs = 0.5 * (1 - C_H).
+
+        (The previous 0.5 * C_H was inverted: it made C_Hs -> 0.5 when the
+        operator was on-path, so alpha = 0.5*sigmoid(C_Rs) + C_Hs spiked to ~1
+        the instant the handle was touched -- handing the robot full authority
+        exactly when the operator was performing well, which then dragged the
+        blended reference off along the pure ProDMP forcing while the operator
+        had ~no authority to correct it.)
+        """
+        return max(0.0, min(0.5, 0.5 * (1.0 - C_H)))
 
     def _compute_alpha(self, C_Rs: float, C_Hs: float) -> float:
         """alpha(t) = 0.5 * 1/(1 + exp(-C_Rs)) + C_Hs"""
