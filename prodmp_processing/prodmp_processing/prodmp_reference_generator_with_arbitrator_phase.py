@@ -166,12 +166,44 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             # guidance pose is built on the arbitrator's own nominal trajectory;
             # indexing this node's generalized rollout with the same j_star keeps
             # the marker on the actual reference generated from the startup pose.
+            #
+            # HOWEVER, when guidance_mode == 'haptic_and_blending', the arm
+            # follows the BLENDED command (not the pure ProDMP reference), so
+            # showing the gripper on the ProDMP rollout is misleading — the user
+            # cannot tell where the arm is actually going. In that mode, we
+            # subscribe to the blended_reference topic and show the gripper at
+            # the BLENDED pose directly (which is where the QP controller is
+            # actually tracking).
+            self.declare_parameter(
+                'rviz_phase_gripper_source', defaults.get(
+                    'rviz_phase_gripper_source', 'prodmp_rollout'))
+            self.declare_parameter(
+                'blended_reference_topic', defaults.get(
+                    'blended_reference_topic', f'/arbitrator/blended_reference/{self.arm}'))
+            self.rviz_phase_gripper_source = str(
+                self.get_parameter('rviz_phase_gripper_source').value).strip().lower()
+            self.blended_reference_topic = str(
+                self.get_parameter('blended_reference_topic').value)
+            self._blended_ref_position = None
+            self._blended_ref_orientation = None
+
             self.sub_arbitrator_j_star = self.create_subscription(
                 Float64, self.arbitrator_phase_topic,
                 self._arbitrator_phase_callback, 10)
-            self.get_logger().info(
-                "RViz expected gripper enabled on generalized ProDMP rollout; "
-                f"listening to {self.arbitrator_phase_topic}")
+
+            if self.rviz_phase_gripper_source == 'blended_reference':
+                from triago_qp_msgs.msg import QpTarget
+                self.sub_blended_ref_for_rviz = self.create_subscription(
+                    QpTarget, self.blended_reference_topic,
+                    self._blended_ref_callback, 10)
+                self.get_logger().info(
+                    "RViz gripper shows BLENDED reference pose from "
+                    f"{self.blended_reference_topic} (rviz_phase_gripper_source="
+                    f"'blended_reference').")
+            else:
+                self.get_logger().info(
+                    "RViz expected gripper enabled on generalized ProDMP rollout; "
+                    f"listening to {self.arbitrator_phase_topic}")
 
     @staticmethod
     def _default_handover_world_path() -> str:
@@ -328,6 +360,14 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
     def _arbitrator_phase_callback(self, msg: Float64):
         self._arbitrator_j_star = float(msg.data)
 
+    def _blended_ref_callback(self, msg):
+        """Cache the blended reference pose for RViz gripper placement."""
+        self._blended_ref_position = np.array([
+            msg.pose.position.x, msg.pose.position.y, msg.pose.position.z])
+        self._blended_ref_orientation = np.array([
+            msg.pose.orientation.x, msg.pose.orientation.y,
+            msg.pose.orientation.z, msg.pose.orientation.w])
+
     def _build_static_markers(self):
         """Build the reference-generator RViz view from the generalized rollout.
 
@@ -457,15 +497,26 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.rviz_pub.publish(arr)
 
     def _expected_gripper_markers(self, stamp):
-        """Draw expected gripper pose on the generated reference rollout.
+        """Draw expected gripper pose on the generated reference rollout OR at
+        the blended reference pose (when rviz_phase_gripper_source ==
+        'blended_reference').
 
-        The arbitrator supplies only the current phase index. The marker position
-        and orientation come from this reference generator's generalized rollout,
-        so the cube gripper is shown on the actual reference generated from the
-        arm's startup pose, not on the arbitrator's nominal learned trajectory.
+        In 'blended_reference' mode the marker is placed at the ACTUAL pose
+        the QP controller is tracking (the confidence-blended command), so the
+        user sees where the arm is going. In the default 'prodmp_rollout' mode,
+        the marker sits on this reference generator's generalized rollout at
+        the arbitrator's phase index j*, showing the pure autonomous reference.
         """
         if self._arbitrator_j_star is None:
             return []
+
+        if (self.rviz_phase_gripper_source == 'blended_reference'
+                and self._blended_ref_position is not None
+                and self._blended_ref_orientation is not None):
+            return self._make_gripper_markers(
+                stamp, self._blended_ref_position, self._blended_ref_orientation)
+
+        # Fallback / default: index the generalized rollout with j_star.
         if self._rviz_pos_plan is None or self._rviz_quat_plan is None:
             return []
 
