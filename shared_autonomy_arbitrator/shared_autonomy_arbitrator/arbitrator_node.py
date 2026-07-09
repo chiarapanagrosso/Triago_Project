@@ -107,7 +107,7 @@ import rclpy
 from rclpy.node import Node
 
 from geometry_msgs.msg import Vector3
-from std_msgs.msg import Float64, String
+from std_msgs.msg import Float64, Float64MultiArray, String
 from triago_qp_msgs.msg import QpState, QpTarget
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
@@ -298,6 +298,29 @@ class SharedAutonomyArbitrator(Node):
         self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
         self.pub_C_H_ang = self.create_publisher(Float64, '/arbitrator/C_H_ang', 10)
         self.pub_j_star = self.create_publisher(Float64, '/arbitrator/j_star', 10)
+
+        # --- Human-confidence DECOMPOSITION diagnostics --------------------
+        # C_H = exp(-M_Da / q) collapses several very different situations into
+        # one opaque number, so a low C_H alone can't tell you WHY it is low:
+        # is the operator genuinely far off the path, or is the covariance tube
+        # so tight (e.g. at the terminal phase, where all demos converge to the
+        # goal) that even a few-mm offset explodes the Mahalanobis distance?
+        # These two Float64MultiArray topics publish the full decomposition per
+        # channel every tick so the confidence can be judged for reasonableness.
+        # LAYOUT (11 floats), same for lin and ang (ang in rotation-vector rad):
+        #   [0] euclidean_err   ||x_eval - mu||           (m / rad)
+        #   [1] M_D             raw Mahalanobis distance   (unitless)
+        #   [2] M_Da            T_f-smoothed Mahalanobis   (unitless)
+        #   [3] C_H             exp(-M_Da / q)             (0..1)
+        #   [4] sigma_rms       sqrt(trace(Sigma)/3)       (m / rad) tube "radius"
+        #   [5..7] err_{x,y,z}  signed per-axis deviation  (m / rad)
+        #   [8..10] std_{x,y,z} per-axis std sqrt(Sigma_ii)(m / rad)
+        # With these you can read off, e.g., "err=2 cm but std=2 mm -> M_D~10 ->
+        # C_H~0.5" and decide whether that tube width is realistic for a human.
+        self.pub_conf_debug_lin = self.create_publisher(
+            Float64MultiArray, '/arbitrator/confidence_debug_lin', 10)
+        self.pub_conf_debug_ang = self.create_publisher(
+            Float64MultiArray, '/arbitrator/confidence_debug_ang', 10)
         # Diagnostics for the 'canonical' phase_method (Eq. 13-14 adaptive
         # timing for recovery) — published every tick regardless of the
         # active phase_method (harmless/constant when a different method is
@@ -1226,6 +1249,7 @@ class SharedAutonomyArbitrator(Node):
         # --------------------------------------------------------------
         C_R_lin = self._compute_robot_confidence(self.sigma_t[j_star])
 
+        M_D_lin = 0.0
         if human_active:
             M_D_lin = self._compute_mahalanobis_distance(
                 x_eval, self.mu_t[j_star], self.sigma_t[j_star])
@@ -1242,10 +1266,18 @@ class SharedAutonomyArbitrator(Node):
             self.M_Da_lin = 0.0
             C_H_lin = 0.0
 
+        # Decomposed confidence diagnostics for the linear channel (published
+        # below). Uses x_eval — the exact signal fed into the Mahalanobis —
+        # against the mean/covariance at the current phase j*.
+        diag_lin = self._build_confidence_diag(
+            x_eval, self.mu_t[j_star], self.sigma_t[j_star],
+            M_D_lin, self.M_Da_lin, C_H_lin)
+
         # --------------------------------------------------------------
         # Angular (orientation) channel - mirrors the linear channel exactly,
         # using the orientation trajectory distribution at the SAME j_star.
         # --------------------------------------------------------------
+        M_D_ang = 0.0
         if self.has_orientation:
             C_R_ang = self._compute_robot_confidence(self.sigma_t_ori[j_star])
 
@@ -1261,12 +1293,16 @@ class SharedAutonomyArbitrator(Node):
                 self.alpha_ang = 0.0
                 self.M_Da_ang = 0.0
                 C_H_ang = 0.0
+            diag_ang = self._build_confidence_diag(
+                rv_eval, self.mu_t_ori[j_star], self.sigma_t_ori[j_star],
+                M_D_ang, self.M_Da_ang, C_H_ang)
         else:
             # No orientation model — no ProDMP orientation guidance available.
             # alpha_ang = 0 always → human angular command passed through unmodified.
             C_R_ang = 0.0
             C_H_ang = 0.0
             self.alpha_ang = 0.0
+            diag_ang = [0.0] * 11
 
         # --------------------------------------------------------------
         # Step 8: Blend velocities, then INTEGRATE to get the target pose.
@@ -1455,10 +1491,45 @@ class SharedAutonomyArbitrator(Node):
             self.pub_canonical_error_norm, float(np.linalg.norm(self._canonical_e)))
         self._publish_float(self.pub_canonical_phase_s, float(self._canonical_s))
 
+        # Human-confidence decomposition (see publisher declaration for the
+        # 11-float layout). Lets the confidence be diagnosed for reasonableness.
+        self._publish_float_array(self.pub_conf_debug_lin, diag_lin)
+        self._publish_float_array(self.pub_conf_debug_ang, diag_ang)
+
+    def _build_confidence_diag(self, x, mu, sigma, m_d, m_da, c_h):
+        """Decompose the human-confidence computation into a diagnostic vector.
+
+        Returns the 11-float layout documented at the pub_conf_debug_lin
+        publisher declaration: [euclidean_err, M_D, M_Da, C_H, sigma_rms,
+        err_x, err_y, err_z, std_x, std_y, std_z]. All spatial quantities are
+        in the channel's native units (meters for linear, radians for the
+        angular rotation-vector channel).
+
+        This makes explicit WHY C_H has its value: comparing the raw Euclidean
+        deviation (euclidean_err / err_*) against the tube width (sigma_rms /
+        std_*) shows whether a low C_H is due to the operator being genuinely
+        off-path or to an over-tight covariance amplifying a small offset.
+        """
+        err = np.asarray(x, dtype=float) - np.asarray(mu, dtype=float)
+        eucl = float(np.linalg.norm(err))
+        var_diag = np.clip(np.diag(sigma), 0.0, None)
+        std = np.sqrt(var_diag)
+        sigma_rms = float(np.sqrt(max(float(np.trace(sigma)), 0.0) / 3.0))
+        return [
+            eucl, float(m_d), float(m_da), float(c_h), sigma_rms,
+            float(err[0]), float(err[1]), float(err[2]),
+            float(std[0]), float(std[1]), float(std[2])]
+
     def _publish_phase_method(self):
         msg = String()
         msg.data = self.phase_method
         self.pub_phase_method.publish(msg)
+
+    @staticmethod
+    def _publish_float_array(publisher, values):
+        msg = Float64MultiArray()
+        msg.data = [float(v) for v in values]
+        publisher.publish(msg)
 
     @staticmethod
     def _publish_float(publisher, value: float):

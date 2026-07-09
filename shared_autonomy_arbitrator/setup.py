@@ -31,6 +31,7 @@ setup(
             'live_plotter_canonical_phase = shared_autonomy_arbitrator.live_plotter_canonical_phase:main',
             'live_plotter_torque_diagnostic = shared_autonomy_arbitrator.live_plotter_torque_diagnostic:main',
             'live_plotter_blending_validation = shared_autonomy_arbitrator.live_plotter_blending_validation:main',
+            'live_plotter_confidence_debug = shared_autonomy_arbitrator.live_plotter_confidence_debug:main',
         ],
     },
 )
