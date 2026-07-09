@@ -221,7 +221,16 @@ def generate_launch_description():
                 PathJoinSubstitution([
                     get_package_share_directory('prodmp_processing'),
                     'launch', 'prodmp_reference.launch.py'])]),
-            launch_arguments={'arm': LaunchConfiguration('arbitrator_arm')}.items(),
+            launch_arguments={
+                'arm': LaunchConfiguration('arbitrator_arm'),
+                # When the arbitrator blends the input to the QP, the RViz
+                # gripper should show the BLENDED pose (where the arm actually
+                # goes), not the pure ProDMP rollout.
+                'rviz_phase_gripper_source': PythonExpression([
+                    "'blended_reference' if '",
+                    LaunchConfiguration('guidance_mode'),
+                    "' == 'haptic_and_blending' else 'prodmp_rollout'"]),
+            }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
         ),
         IncludeLaunchDescription(

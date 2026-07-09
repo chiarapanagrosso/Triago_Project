@@ -44,6 +44,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
     arm = LaunchConfiguration("arm")
     both_arms = LaunchConfiguration("both_arms")
+    rviz_phase_gripper_source = LaunchConfiguration("rviz_phase_gripper_source")
 
     return LaunchDescription([
         DeclareLaunchArgument("arm", default_value="right",
@@ -56,6 +57,12 @@ def generate_launch_description():
                               description="Also start a second generator for the LEFT "
                                           "arm (only useful once left-arm demos/model "
                                           "exist; do not enable this otherwise)."),
+        DeclareLaunchArgument("rviz_phase_gripper_source", default_value="prodmp_rollout",
+                              description="What the RViz phase gripper marker shows: "
+                                          "'prodmp_rollout' (the generalized ProDMP "
+                                          "reference at j*) or 'blended_reference' "
+                                          "(the actual blended command the QP tracks "
+                                          "when guidance_mode:=haptic_and_blending)."),
 
         # NOTE: prodmp_params.yaml is NOT passed here as a --params-file source.
         # prodmp_reference_generator.py already reads it directly in Python
@@ -72,7 +79,8 @@ def generate_launch_description():
             executable="prodmp_reference_generator",
             name="prodmp_reference_generator",
             output="screen",
-            parameters=[{"arm": arm}],
+            parameters=[{"arm": arm,
+                         "rviz_phase_gripper_source": rviz_phase_gripper_source}],
         ),
 
         Node(
@@ -80,7 +88,8 @@ def generate_launch_description():
             executable="prodmp_reference_generator",
             name="prodmp_reference_generator_left",
             output="screen",
-            parameters=[{"arm": "left"}],
+            parameters=[{"arm": "left",
+                         "rviz_phase_gripper_source": rviz_phase_gripper_source}],
             condition=IfCondition(both_arms),
         ),
     ])
