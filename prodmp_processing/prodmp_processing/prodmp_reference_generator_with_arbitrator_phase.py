@@ -203,14 +203,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             m.header.stamp = now
             arr.markers.append(m)
 
-        # Same live target and travelled-path markers as the base generator.
-        r, g, b = self._rgb
-        live = self._marker(3, Marker.SPHERE, 0.05, (r, g, b, 1.0))
-        live.pose.position = Point(x=float(self.current_pos[0]),
-                                   y=float(self.current_pos[1]),
-                                   z=float(self.current_pos[2]))
-        arr.markers.append(live)
-
         if len(self._travelled) >= 2:
             trail = self._marker(4, Marker.LINE_STRIP, (0.012, 0.0, 0.0),
                                  (1.0, 0.1, 0.6, 1.0))
