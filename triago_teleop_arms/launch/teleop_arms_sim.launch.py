@@ -202,6 +202,13 @@ def generate_launch_description():
                               description="Arm driven by the ProDMP reference generator + "
                                           "arbitrator in mode:=shared (only right has a trained "
                                           "model by default)."),
+        DeclareLaunchArgument('guidance_mode', default_value='haptic_only',
+                              description="Arbitrator guidance mode (only used when mode:=shared): "
+                                          "'haptic_only' (QP follows human target, blend only "
+                                          "felt on the handle) or 'haptic_and_blending' (blend "
+                                          "forwarded to the QP + felt on handle). Pair "
+                                          "'haptic_and_blending' with feedback:=blended_guidance "
+                                          "for full blending support."),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
             parameters=[LaunchConfiguration('joy_config')],
@@ -222,6 +229,9 @@ def generate_launch_description():
                 PathJoinSubstitution([
                     get_package_share_directory('shared_autonomy_arbitrator'),
                     'launch', 'arbitrator.launch.py'])]),
+            launch_arguments={
+                'guidance_mode': LaunchConfiguration('guidance_mode'),
+            }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
         ),
         Node(
