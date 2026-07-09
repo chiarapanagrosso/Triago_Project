@@ -55,3 +55,27 @@ Haption device -> target_manager (teleop.mode='shared')
 - 2026-07-08: Implemented blended_reference publisher in arbitrator + new
   blended_guidance_strategy.hpp + config/launch wiring. Pushed directly to
   feature/shared-autonomy-arbitrator.
+
+
+### Feature: human-confidence (C_H) decomposition diagnostics
+
+Problem: C_H is a single opaque number; a low value can't be interpreted (real
+operator deviation vs over-tight covariance tube at the terminal phase).
+
+- Arbitrator publishes `/arbitrator/confidence_debug_{lin,ang}`
+  (Float64MultiArray, 11 floats): [euclidean_err, M_D, M_Da, C_H, sigma_rms,
+  err_xyz(3), std_xyz(3)]. Native units (m for lin, rad for ang).
+- New plotter `live_plotter_confidence_debug` (entry point + package module)
+  decodes it: M_D/M_Da + C_H over time; ||error|| vs tube sigma_rms; per-axis
+  |err_i|/std_i; and a text summary telling the story.
+- Also: `scripts/debug_replay_prodmp_as_human.py` replays the ProDMP mean as the
+  human input to validate C_H in isolation (expect M_D->0, C_H->1).
+
+Confirmed math (q=15, same 2cm offset): 2mm tube -> M_D=10, C_H=0.51; 2cm tube
+-> M_D=1, C_H=0.94. So a collapsing C_H at the terminal phase is the tight tube
+amplifying a small offset, NOT necessarily a bad operator. Likely fix (future):
+regularize Sigma with a floor eigenvalue before inversion, and/or verify phase
+alignment (j*) at the terminal phase.
+
+- 2026-07-08: Added C_H decomposition publishers + live_plotter_confidence_debug
+  + debug_replay_prodmp_as_human. Python py_compile clean.
