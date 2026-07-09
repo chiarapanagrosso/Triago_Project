@@ -118,7 +118,7 @@ shared_autonomy_arbitrator:
     #       arbitrator_node.py's _step_canonical_phase docstring for the
     #       full derivation and design rationale (idle hard-freeze vs.
     #       active soft-slowdown are deliberately two separate mechanisms).
-    phase_method: "arc_length"
+    phase_method: "canonical"
     # Signal the phase AND human-confidence Mahalanobis are evaluated on:
     #   'teleop_target' (default): the reference the operator imposes
     #       (/teleop/target_state/<arm>) — the SAME signal the guidance spring
@@ -155,7 +155,7 @@ shared_autonomy_arbitrator:
     # the phase rolls out slower than the demonstrations even with perfect
     # tracking - this is the "simplest possible" slow rollout the operator
     # asked for, independent of any error coupling.
-    canonical_tau_inflation: 1.5
+    canonical_tau_inflation: 1.0
     # Filter gain alpha_e [1/s] for the deviation state e in Eq. 13. Larger
     # -> e tracks the instantaneous deviation faster (less smoothing, more
     # responsive but jumpier tau); smaller -> smoother/slower reaction.
@@ -167,7 +167,7 @@ shared_autonomy_arbitrator:
     # orientation_weight [rad^2] (see arbitrator_node.py's
     # _step_canonical_phase for the exact combination) - needs task-specific
     # tuning together with orientation_weight.
-    canonical_k_c: 5.0
+    canonical_k_c: 2.0
     # Practical hard ceiling on tau for the canonical method, as a MULTIPLE
     # of the already-inflated nominal tau (tau_nominal * canonical_tau_
     # inflation). Eq. 14 is unbounded above in the paper - the authors rely
