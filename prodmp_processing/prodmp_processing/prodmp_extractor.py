@@ -789,6 +789,42 @@ def rotvec_rate_to_angular_velocity(rv: np.ndarray, rv_dot: np.ndarray,
     return R_current @ (J_r @ np.asarray(rv_dot, dtype=float))
 
 
+def angular_velocity_to_rotvec_rate(rv: np.ndarray, omega: np.ndarray,
+                                    q0: np.ndarray) -> np.ndarray:
+    """Inverse of rotvec_rate_to_angular_velocity: spatial angular velocity ->
+    rotation-vector-space RATE, for q(t) = q0 * exp(rv(t)).
+
+    omega = R(t) @ J_r(rv) @ rv_dot   =>   rv_dot = J_r(rv)^-1 @ R(t)^T @ omega.
+
+    Needed to feed a MEASURED spatial angular velocity (e.g. the operator's
+    commanded angular velocity) into the DMP's rotation-vector-space transformation
+    system (which evolves rv/rv_dot, not omega directly) -- the exact inverse
+    of the map already used to convert the DMP's OWN rv_dot output back into a
+    physical omega (see rotvec_rate_to_angular_velocity's docstring for why the
+    two are not interchangeable without this Jacobian).
+
+    Args:
+        rv: (3,) current rotation vector relative to q0.
+        omega: (3,) spatial angular velocity (same frame as q0), rad/s.
+        q0: (4,) reference quaternion (x, y, z, w) that rv is relative to.
+
+    Returns:
+        (3,) rotation-vector-space rate d(rv)/dt.
+    """
+    q_current = rotvec_to_quaternion(rv, q0)
+    R_current = _quat_to_rotation_matrix(q_current)
+    J_r = _right_jacobian_so3(rv)
+    # J_r is well-conditioned for rotation angles < pi (its eigenvalues stay
+    # bounded away from 0 there); regularise defensively in case a numerically
+    # extreme rv is ever encountered.
+    J_r_reg = J_r + 1e-9 * np.eye(3)
+    try:
+        J_r_inv = np.linalg.inv(J_r_reg)
+    except np.linalg.LinAlgError:
+        J_r_inv = np.linalg.pinv(J_r_reg)
+    return J_r_inv @ (R_current.T @ np.asarray(omega, dtype=float))
+
+
 def rotvec_to_quaternion(rv: np.ndarray, q0: np.ndarray) -> np.ndarray:
     """Convert a rotation vector back to a quaternion given the reference q0.
 
