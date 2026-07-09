@@ -222,6 +222,7 @@ class SharedAutonomyArbitrator(Node):
         self.phase_idx = 0.0
         self._y0_capture = None
         self._d0_goal = None
+        self._task_start_time = None  # set on first goal_distance evaluation
         self._arc_len = None
         self._arc_total = 1e-9
         self._arc_prev_idx = None
@@ -829,6 +830,7 @@ class SharedAutonomyArbitrator(Node):
         self.phase_idx = 0.0
         self._y0_capture = None
         self._d0_goal = None
+        self._task_start_time = None  # "start of task" for the Eq. (4) t_elapsed
         seg_len = np.linalg.norm(np.diff(self.mu_t, axis=0), axis=1)  # (N-1,)
         self._arc_len = np.concatenate([[0.0], np.cumsum(seg_len)])   # (N,)
         self._arc_total = float(self._arc_len[-1]) if self._arc_len[-1] > 1e-9 else 1e-9
@@ -1007,13 +1009,18 @@ class SharedAutonomyArbitrator(Node):
                              human_active: bool, rv_r: np.ndarray = None) -> int:
         """Return the trajectory index j_star for the current phase.
 
-        'goal_distance' (Cai & Liu 2023, Eq. 3): estimate the time-to-go from
-        the current distance to the goal relative to the initial distance,
-            t_togo = ||y_s - y_g|| / ||y_0 - y_g|| * T,
-        then progress = 1 - t_togo/T and index = progress * T / dt. This maps
-        the operator's spatial position directly onto the learned trajectory
-        and is robust to pauses. y_0 is captured on the first tick; y_g is the
-        learned goal g_nom; T is tau_avg.
+        'goal_distance' (canonical-phase ESTIMATION, real-time assistive-control
+        DMP paper): estimate the time-to-go from the current distance to the
+        goal relative to the initial distance,
+            t_togo = T * ||x - g|| / ||x0 - g||,                          (3)
+        then estimate the canonical phase as
+            phase_est = exp( -alpha_s * T * t_togo / (t_togo + t_elapsed) ),(4)
+        and use phase_est in (0, 1] directly as normalised progress onto the
+        trajectory table (index = phase_est * T / dt). The t_elapsed coupling
+        makes the phase robust to discontinuous control (pauses): a pause leaves
+        t_togo unchanged so the phase cannot advance on wall-time alone. x is the
+        operator's imposed pose (x_eval, honouring phase_source), g is the
+        CURRENT generalized goal, x0 is the captured start, and T is gen_tau.
 
         'tangent_projection': advance a monotone phase by the human's
         tangential velocity (the previous method).
@@ -1047,19 +1054,56 @@ class SharedAutonomyArbitrator(Node):
             diffs = self.mu_t[lo:hi + 1] - x_r[None, :]
             j = lo + int(np.argmin(np.sum(diffs ** 2, axis=1)))
         else:
-            # goal_distance
+            # goal_distance: canonical-phase ESTIMATION (per the real-time
+            # assistive-control DMP paper). Rather than integrating the
+            # canonical ODE on wall-time (which keeps advancing when the
+            # operator pauses and desynchronises the DMP from the human), the
+            # phase is estimated from the operator's spatial progress toward the
+            # goal, regularised by the elapsed task time, in two steps:
+            #
+            #   (3) time-to-go:   t_togo = T * ||x - g|| / ||x0 - g||
+            #   (4) phase estimate:
+            #        phase_est = exp( -alpha_s * T * t_togo / (t_togo + t_elapsed) )
+            #
+            # where T is the DMP's trained time constant (gen_tau, i.e. the
+            # generalized tau), x is the operator's imposed pose (x_eval, so it
+            # respects phase_source), g is the CURRENT (generalized) goal, x0 is
+            # the captured start pose, and t_elapsed is the wall time since this
+            # task/trajectory started. phase_est lies in (0, 1]: ~0 at the start
+            # of the reach and -> 1 as the operator reaches the goal, so it is
+            # used directly as normalised progress onto the trajectory table.
             if self._y0_capture is None:
                 self._y0_capture = x_r.copy()
                 self._d0_goal = float(np.linalg.norm(self._y0_capture - self.current_goal))
+                # "Start of the task" = first phase evaluation for this
+                # (generalized) trajectory; reset by _reset_phase_state on a new
+                # generalization broadcast.
+                self._task_start_time = self.get_clock().now()
             d0 = self._d0_goal if (self._d0_goal is not None and self._d0_goal > 1e-6) else 1e-6
             d_now = float(np.linalg.norm(x_r - self.current_goal))
-            ratio = max(0.0, min(1.0, d_now / d0))       # 1 at start, 0 at goal
-            progress = 1.0 - ratio                        # 0 at start, 1 at goal
-            # Map progress to the generalized-duration index (gen_tau / dt); the
-            # tail beyond that index is the goal-settle padding. current_goal and
-            # gen_tau come from the reference generator's generalization broadcast
-            # so this tracks the ACTUAL goal, not the offline nominal g_nom.
-            j = int(round(progress * (self.gen_tau / self.dt)))
+            dist_ratio = max(0.0, min(1.0, d_now / d0))      # 1 at start, 0 at goal
+            # Eq. (3): time-to-go, T (=gen_tau) at the start, 0 at the goal.
+            t_togo = self.gen_tau * dist_ratio
+            # Elapsed wall time since the task started.
+            if self._task_start_time is not None:
+                t_elapsed = (self.get_clock().now()
+                             - self._task_start_time).nanoseconds * 1e-9
+            else:
+                t_elapsed = 0.0
+            # Eq. (4): canonical phase estimate. The t_elapsed term in the
+            # denominator couples spatial progress with elapsed time so a brief
+            # pause (t_togo unchanged) cannot make the phase jump.
+            denom = t_togo + t_elapsed
+            if denom < 1e-9:
+                phase_est = 1.0   # degenerate: at the goal with no elapsed time
+            else:
+                phase_est = float(np.exp(
+                    -self.alpha_s * self.gen_tau * t_togo / denom))
+            # phase_est increases monotonically toward the goal, matching the
+            # trajectory table's start->goal ordering. Map it onto the
+            # generalized-duration index (0 = start ... gen_tau/dt = goal); the
+            # tail beyond that index is the goal-settle padding.
+            j = int(round(phase_est * (self.gen_tau / self.dt)))
 
         j = max(0, min(self._n_traj - 1, j))
         # Optional forward-only clamp: retreating HOLDS the phase at the
