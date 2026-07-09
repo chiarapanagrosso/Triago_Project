@@ -114,6 +114,23 @@ prodmp_reference_generator:
     rviz_gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
                          -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                          -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
+    # --- Startup grasp-derived ProDMP goal -----------------------------------
+    # Compute one top-down pre-grasp for the black box at startup and use that as
+    # the ProDMP final target. This reuses the grasp manager's box solver but
+    # deliberately bypasses its action-radius gate because this is goal selection,
+    # not GRASP READY tracking.
+    grasp_goal.enabled: true
+    grasp_goal.object_id: "black_box"
+    grasp_goal.world_sdf_path: ""
+    grasp_goal.model_states_topic: "/model_states"
+    grasp_goal.robot_model: "triago"
+    grasp_goal.model_to_base_translation: [0.0, 0.0, 0.0]
+    grasp_goal.model_to_base_rpy: [0.0, 0.0, 0.0]
+    grasp_goal.pregrasp_distance_m: 0.18
+    grasp_goal.top_down_pregrasp_distance_m: 0.18
+    grasp_goal.top_down_candidate_index: 0
+    grasp_goal.use_orientation: true
+    grasp_goal.fallback_world_equals_base: true
 
 prodmp_data_recorder:
   ros__parameters:
