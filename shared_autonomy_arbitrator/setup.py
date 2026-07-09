@@ -30,6 +30,7 @@ setup(
             'live_plotter_confidence_stiffness = shared_autonomy_arbitrator.live_plotter_confidence_stiffness:main',
             'live_plotter_canonical_phase = shared_autonomy_arbitrator.live_plotter_canonical_phase:main',
             'live_plotter_torque_diagnostic = shared_autonomy_arbitrator.live_plotter_torque_diagnostic:main',
+            'live_plotter_blending_validation = shared_autonomy_arbitrator.live_plotter_blending_validation:main',
         ],
     },
 )
