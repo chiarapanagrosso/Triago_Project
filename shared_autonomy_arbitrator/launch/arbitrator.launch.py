@@ -19,12 +19,23 @@ def generate_launch_description() -> LaunchDescription:
         description="Full path to the arbitrator parameter YAML file.",
     )
 
+    guidance_mode_arg = DeclareLaunchArgument(
+        "guidance_mode",
+        default_value="haptic_only",
+        description="Arbitrator guidance mode: 'haptic_only' (QP follows human, "
+                    "blend only felt on handle) or 'haptic_and_blending' (blend "
+                    "forwarded to QP + felt on handle).",
+    )
+
     arbitrator_node = Node(
         package="shared_autonomy_arbitrator",
         executable="arbitrator_node",
         name="shared_autonomy_arbitrator",
         output="screen",
-        parameters=[LaunchConfiguration("params_file")],
+        parameters=[
+            LaunchConfiguration("params_file"),
+            {"guidance_mode": LaunchConfiguration("guidance_mode")},
+        ],
     )
 
-    return LaunchDescription([params_file_arg, arbitrator_node])
+    return LaunchDescription([params_file_arg, guidance_mode_arg, arbitrator_node])
