@@ -18,6 +18,7 @@ import os
 
 import numpy as np
 import rclpy
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from gazebo_msgs.msg import ModelStates
 from geometry_msgs.msg import Point
@@ -54,31 +55,65 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         # captures EE state later, and publishes the standard ProDMP targets.
         super().__init__()
 
+        defaults = self._load_reference_default_params()
+        default_world_path = self._default_handover_world_path()
+
         # Extra RViz-only parameters. They are intentionally local to the
         # reference generator, because this is the node that owns the actual
         # startup-generalized rollout shown in RViz.
-        self.declare_parameter('rviz_show_orientation_arrows', False)
-        self.declare_parameter('rviz_show_arbitrator_phase_gripper', True)
-        self.declare_parameter('arbitrator_phase_topic', '/arbitrator/j_star')
-        self.declare_parameter('rviz_phase_gripper_color_rgba', [0.0, 0.75, 1.0, 0.85])
-        self.declare_parameter('rviz_gripper_parts', self.DEFAULT_GRIPPER_PARTS)
+        self.declare_parameter(
+            'rviz_show_orientation_arrows',
+            bool(defaults.get('rviz_show_orientation_arrows', False)))
+        self.declare_parameter(
+            'rviz_show_arbitrator_phase_gripper',
+            bool(defaults.get('rviz_show_arbitrator_phase_gripper', True)))
+        self.declare_parameter(
+            'arbitrator_phase_topic',
+            defaults.get('arbitrator_phase_topic', '/arbitrator/j_star'))
+        self.declare_parameter(
+            'rviz_phase_gripper_color_rgba',
+            defaults.get('rviz_phase_gripper_color_rgba', [0.0, 0.75, 1.0, 0.85]))
+        self.declare_parameter(
+            'rviz_gripper_parts',
+            defaults.get('rviz_gripper_parts', self.DEFAULT_GRIPPER_PARTS))
 
         # Optional grasp-derived goal.  This deliberately bypasses the grasp
         # module's action/activation-radius gate: at startup we compute a single
         # top-down pre-grasp target for the configured object and use it as the
         # ProDMP generalisation goal.
-        self.declare_parameter('grasp_goal.enabled', False)
-        self.declare_parameter('grasp_goal.object_id', 'black_box')
-        self.declare_parameter('grasp_goal.world_sdf_path', self._default_handover_world_path())
-        self.declare_parameter('grasp_goal.model_states_topic', '/model_states')
-        self.declare_parameter('grasp_goal.robot_model', 'triago')
-        self.declare_parameter('grasp_goal.model_to_base_translation', [0.0, 0.0, 0.0])
-        self.declare_parameter('grasp_goal.model_to_base_rpy', [0.0, 0.0, 0.0])
-        self.declare_parameter('grasp_goal.pregrasp_distance_m', 0.18)
-        self.declare_parameter('grasp_goal.top_down_pregrasp_distance_m', 0.18)
-        self.declare_parameter('grasp_goal.top_down_candidate_index', 0)
-        self.declare_parameter('grasp_goal.use_orientation', True)
-        self.declare_parameter('grasp_goal.fallback_world_equals_base', True)
+        self.declare_parameter(
+            'grasp_goal.enabled', bool(defaults.get('grasp_goal.enabled', False)))
+        self.declare_parameter(
+            'grasp_goal.object_id', defaults.get('grasp_goal.object_id', 'black_box'))
+        self.declare_parameter(
+            'grasp_goal.world_sdf_path',
+            defaults.get('grasp_goal.world_sdf_path', default_world_path))
+        self.declare_parameter(
+            'grasp_goal.model_states_topic',
+            defaults.get('grasp_goal.model_states_topic', '/model_states'))
+        self.declare_parameter(
+            'grasp_goal.robot_model', defaults.get('grasp_goal.robot_model', 'triago'))
+        self.declare_parameter(
+            'grasp_goal.model_to_base_translation',
+            defaults.get('grasp_goal.model_to_base_translation', [0.0, 0.0, 0.0]))
+        self.declare_parameter(
+            'grasp_goal.model_to_base_rpy',
+            defaults.get('grasp_goal.model_to_base_rpy', [0.0, 0.0, 0.0]))
+        self.declare_parameter(
+            'grasp_goal.pregrasp_distance_m',
+            float(defaults.get('grasp_goal.pregrasp_distance_m', 0.18)))
+        self.declare_parameter(
+            'grasp_goal.top_down_pregrasp_distance_m',
+            float(defaults.get('grasp_goal.top_down_pregrasp_distance_m', 0.18)))
+        self.declare_parameter(
+            'grasp_goal.top_down_candidate_index',
+            int(defaults.get('grasp_goal.top_down_candidate_index', 0)))
+        self.declare_parameter(
+            'grasp_goal.use_orientation',
+            bool(defaults.get('grasp_goal.use_orientation', True)))
+        self.declare_parameter(
+            'grasp_goal.fallback_world_equals_base',
+            bool(defaults.get('grasp_goal.fallback_world_equals_base', True)))
 
         self.rviz_show_orientation_arrows = bool(
             self.get_parameter('rviz_show_orientation_arrows').value)
@@ -94,8 +129,10 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
 
         self.grasp_goal_enabled = bool(self.get_parameter('grasp_goal.enabled').value)
         self.grasp_goal_object_id = str(self.get_parameter('grasp_goal.object_id').value)
-        self.grasp_goal_world_sdf_path = os.path.expanduser(
-            str(self.get_parameter('grasp_goal.world_sdf_path').value))
+        raw_world_path = str(self.get_parameter('grasp_goal.world_sdf_path').value)
+        if not raw_world_path.strip():
+            raw_world_path = default_world_path
+        self.grasp_goal_world_sdf_path = os.path.expanduser(raw_world_path)
         self.grasp_goal_model_states_topic = str(
             self.get_parameter('grasp_goal.model_states_topic').value)
         self.grasp_goal_robot_model = str(self.get_parameter('grasp_goal.robot_model').value)
@@ -144,6 +181,18 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
                 'worlds', 'handover.world')
         except Exception:
             return ''
+
+    def _load_reference_default_params(self) -> dict:
+        try:
+            package_share_dir = get_package_share_directory('prodmp_processing')
+            default_yaml_path = os.path.join(package_share_dir, 'config', 'prodmp_params.yaml')
+            with open(default_yaml_path, 'r') as file:
+                yaml_content = yaml.safe_load(file) or {}
+            return yaml_content.get('prodmp_reference_generator', {}).get('ros__parameters', {}) or {}
+        except Exception as exc:  # pragma: no cover
+            self.get_logger().warn(
+                f"Could not read ProDMP reference defaults for RViz/grasp options: {exc}")
+            return {}
 
     @staticmethod
     def _as_rgba(value, fallback):
