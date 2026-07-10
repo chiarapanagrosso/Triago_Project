@@ -180,6 +180,9 @@ class SharedAutonomyArbitrator(Node):
         # The QP reference this node owns and integrates (x_ref).
         self._x_ref = None            # (3,) or None before seeding
         self._q_ref = None            # (4,) xyzw or None before seeding
+        # Previous nearest-point index, anchoring the windowed search so j*
+        # cannot teleport to a far part of the path. None -> next search global.
+        self._j_prev = None
 
         # Running Mahalanobis averages and authority weights per channel.
         self.M_Da_lin = 0.0
@@ -219,6 +222,14 @@ class SharedAutonomyArbitrator(Node):
         self.pub_C_H_lin = self.create_publisher(Float64, '/arbitrator/C_H_lin', 10)
         self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
         self.pub_C_H_ang = self.create_publisher(Float64, '/arbitrator/C_H_ang', 10)
+        # SCALED confidences actually fed to alpha: C_Rs in [-10, 10], C_Hs in
+        # [0, 0.5]. Published so the plotter can show robot vs human confidence
+        # on their own consistent scales (the raw C_R / C_H above are on very
+        # different scales, which the plotter groups awkwardly).
+        self.pub_C_Rs_lin = self.create_publisher(Float64, '/arbitrator/C_Rs_lin', 10)
+        self.pub_C_Rs_ang = self.create_publisher(Float64, '/arbitrator/C_Rs_ang', 10)
+        self.pub_C_Hs_lin = self.create_publisher(Float64, '/arbitrator/C_Hs_lin', 10)
+        self.pub_C_Hs_ang = self.create_publisher(Float64, '/arbitrator/C_Hs_ang', 10)
         self.pub_j_star = self.create_publisher(Float64, '/arbitrator/j_star', 10)
         self.pub_conf_debug_lin = self.create_publisher(
             Float64MultiArray, '/arbitrator/confidence_debug_lin', 10)
@@ -315,6 +326,20 @@ class SharedAutonomyArbitrator(Node):
         # restores the pure nearest-point (cross-track-only) spring. Larger =
         # stronger/farther-ahead forward pull (more autonomy on progress).
         self.declare_parameter('lookahead_steps', 5)
+        # Half-width (in trajectory samples) of the windowed nearest-point
+        # search around the previous index. Restricting the search keeps j* from
+        # teleporting to a far part of the path (notably the start), which would
+        # otherwise let the look-ahead spring drag x_ref backward. Large enough
+        # to cover the operator's per-tick progress; the first search after a
+        # (re)seed is global regardless.
+        self.declare_parameter('nearest_search_window', 20)
+        # If true, clamp j* monotone non-decreasing (never rewinds). Hard
+        # guarantee that the assist target only ever moves forward along the
+        # path. Default false: j* may follow the operator locally backward
+        # within the window (the windowed search already prevents jump-backs to
+        # the start), which feels less like the assist fighting a deliberate
+        # retreat.
+        self.declare_parameter('phase_forward_only', False)
 
         # Maximum robot authority in [0, 1]. alpha is capped at this so the
         # operator always keeps (1 - alpha_max) authority. Prevents the
@@ -367,6 +392,9 @@ class SharedAutonomyArbitrator(Node):
         self.spring_gain_lin = float(gp('spring_gain_lin').get_parameter_value().double_value)
         self.spring_gain_ang = float(gp('spring_gain_ang').get_parameter_value().double_value)
         self.lookahead_steps = max(0, int(gp('lookahead_steps').get_parameter_value().integer_value))
+        self.nearest_search_window = max(1, int(
+            gp('nearest_search_window').get_parameter_value().integer_value))
+        self.phase_forward_only = gp('phase_forward_only').get_parameter_value().bool_value
         self.alpha_max = float(max(0.0, min(1.0,
             gp('alpha_max').get_parameter_value().double_value)))
 
@@ -527,6 +555,7 @@ class SharedAutonomyArbitrator(Node):
         self.alpha_ang = 0.0
         self._x_ref = None
         self._q_ref = None
+        self._j_prev = None
         self._tables_ready = True
 
         # Online (re)calibration of the C_R scaling bounds to this trajectory's
@@ -583,13 +612,34 @@ class SharedAutonomyArbitrator(Node):
                 or float(np.linalg.norm(v_ang)) > self.human_velocity_deadband)
 
     def _find_nearest_point(self, x_r: np.ndarray, rv_r: np.ndarray = None) -> int:
-        """Index of the closest point on the mean trajectory to x_r, combining
-        position (m^2) and orientation (rad^2, weighted by orientation_weight)."""
-        pos_dist_sq = np.sum((self.mu_t - x_r[None, :]) ** 2, axis=1)
+        """Windowed nearest-point projection of x_r onto the mean path.
+
+        The search is restricted to +/- nearest_search_window indices around the
+        PREVIOUS index, so j* tracks the operator LOCALLY and can never teleport
+        to a far part of the path (e.g. the trajectory start). A global argmin
+        can jump to the start whenever x_ref happens to be geometrically closest
+        to it, which then makes the look-ahead spring drag x_ref backward to the
+        start -- the reported jump-back. The first search after a (re)seed
+        (j_prev is None) is global, to acquire the operator's position on the
+        path. With phase_forward_only, j* is additionally clamped
+        non-decreasing. Combines position (m^2) and orientation (rad^2, weighted
+        by orientation_weight)."""
+        if self._j_prev is None:
+            lo, hi = 0, self._n_traj
+        else:
+            w = self.nearest_search_window
+            lo = max(0, self._j_prev - w)
+            hi = min(self._n_traj, self._j_prev + w + 1)
+        pos_dist_sq = np.sum((self.mu_t[lo:hi] - x_r[None, :]) ** 2, axis=1)
         if self.has_orientation and rv_r is not None and self.mu_t_ori is not None:
-            ori_dist_sq = np.sum((self.mu_t_ori - rv_r[None, :]) ** 2, axis=1)
-            return int(np.argmin(pos_dist_sq + self.orientation_weight * ori_dist_sq))
-        return int(np.argmin(pos_dist_sq))
+            ori_dist_sq = np.sum((self.mu_t_ori[lo:hi] - rv_r[None, :]) ** 2, axis=1)
+            j = lo + int(np.argmin(pos_dist_sq + self.orientation_weight * ori_dist_sq))
+        else:
+            j = lo + int(np.argmin(pos_dist_sq))
+        if self.phase_forward_only and self._j_prev is not None:
+            j = max(j, self._j_prev)
+        self._j_prev = j
+        return j
 
     @staticmethod
     def _compute_robot_confidence(sigma_j: np.ndarray) -> float:
@@ -660,18 +710,23 @@ class SharedAutonomyArbitrator(Node):
     def _run_channel(self, x_r, mu_j, sigma_j, C_R_min, C_R_max, q,
                      M_Da_prev, human_active, sigma_floor):
         """Run one arbitration channel: robot/human confidence -> alpha, plus a
-        diagnostic decomposition. Returns (alpha, M_Da, C_R, C_H, diag).
+        diagnostic decomposition. Returns
+        (alpha, M_Da, C_R, C_H, C_Rs, C_Hs, diag), where C_Rs (scaled to
+        [-10, 10]) and C_Hs (scaled to [0, 0.5]) are the values actually fed to
+        the sigmoid/blend -- published for the plotter so the two confidences
+        can be compared on their own consistent scales.
 
         sigma_floor is the minimum covariance std the Mahalanobis distance will
         trust (see _compute_mahalanobis_distance), so C_H does not collapse in
         the tight-covariance start/goal regions."""
         C_R = self._compute_robot_confidence(sigma_j)
+        C_Rs = self._scale_C_R(C_R, C_R_min, C_R_max)
         if human_active:
             M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j, sigma_floor)
             M_Da = (M_Da_prev * (self.T_f - 1) + M_D) / self.T_f
             C_H = float(np.exp(-M_Da / q))
-            alpha = self._compute_alpha(
-                self._scale_C_R(C_R, C_R_min, C_R_max), self._scale_C_H(C_H))
+            C_Hs = self._scale_C_H(C_H)
+            alpha = self._compute_alpha(C_Rs, C_Hs)
             # Cap the robot authority so the operator ALWAYS keeps at least
             # (1 - alpha_max) authority to move and override. Without this,
             # low-covariance regions (the start and the goal, where all demos
@@ -682,13 +737,15 @@ class SharedAutonomyArbitrator(Node):
             alpha = min(alpha, self.alpha_max)
         else:
             # Idle: assistance off. alpha=0 hands the (zero) command back to the
-            # operator; M_Da resets so re-engagement starts fresh.
+            # operator; M_Da resets so re-engagement starts fresh. C_Hs=0 (human
+            # not contributing); C_Rs still reflects the path point.
             M_D = 0.0
             M_Da = 0.0
             C_H = 0.0
+            C_Hs = 0.0
             alpha = 0.0
         diag = self._build_confidence_diag(x_r, mu_j, sigma_j, M_D, M_Da, C_H)
-        return alpha, M_Da, C_R, C_H, diag
+        return alpha, M_Da, C_R, C_H, C_Rs, C_Hs, diag
 
     @staticmethod
     def _build_confidence_diag(x, mu, sigma, m_d, m_da, c_h):
@@ -725,6 +782,7 @@ class SharedAutonomyArbitrator(Node):
                 self.pub_blended.publish(self.human_target)
             self._x_ref = None
             self._q_ref = None
+            self._j_prev = None
             return
 
         # Seed x_ref from the current EE on the first valid tick.
@@ -761,7 +819,8 @@ class SharedAutonomyArbitrator(Node):
         j_target = min(j_star + self.lookahead_steps, self._n_traj - 1)
 
         # ---- LINEAR channel -------------------------------------------------
-        alpha_lin, self.M_Da_lin, C_R_lin, C_H_lin, diag_lin = self._run_channel(
+        (alpha_lin, self.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,
+         diag_lin) = self._run_channel(
             self._x_ref, self.mu_t[j_star], self.sigma_t[j_star],
             self.C_R_lin_min, self.C_R_lin_max, self.q_lin,
             self.M_Da_lin, human_active, self.sigma_floor_m)
@@ -772,7 +831,8 @@ class SharedAutonomyArbitrator(Node):
 
         # ---- ANGULAR channel ------------------------------------------------
         if self.has_orientation:
-            alpha_ang, self.M_Da_ang, C_R_ang, C_H_ang, diag_ang = self._run_channel(
+            (alpha_ang, self.M_Da_ang, C_R_ang, C_H_ang, C_Rs_ang, C_Hs_ang,
+             diag_ang) = self._run_channel(
                 rv_ref, self.mu_t_ori[j_star], self.sigma_t_ori[j_star],
                 self.C_R_ang_min, self.C_R_ang_max, self.q_ang,
                 self.M_Da_ang, human_active, self.sigma_floor_rad)
@@ -787,6 +847,8 @@ class SharedAutonomyArbitrator(Node):
             self.alpha_ang = 0.0
             C_R_ang = 0.0
             C_H_ang = 0.0
+            C_Rs_ang = 0.0
+            C_Hs_ang = 0.0
             diag_ang = [0.0] * 11
             v_blend_ang = user_ang
 
@@ -812,6 +874,10 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float(self.pub_C_H_lin, C_H_lin)
         self._publish_float(self.pub_C_R_ang, C_R_ang)
         self._publish_float(self.pub_C_H_ang, C_H_ang)
+        self._publish_float(self.pub_C_Rs_lin, C_Rs_lin)
+        self._publish_float(self.pub_C_Rs_ang, C_Rs_ang)
+        self._publish_float(self.pub_C_Hs_lin, C_Hs_lin)
+        self._publish_float(self.pub_C_Hs_ang, C_Hs_ang)
         self._publish_float(self.pub_j_star, float(j_star))
         self._publish_float_array(self.pub_conf_debug_lin, diag_lin)
         self._publish_float_array(self.pub_conf_debug_ang, diag_ang)

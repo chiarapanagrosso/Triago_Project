@@ -26,8 +26,11 @@ Layout (GridSpec 4 rows):
          phase s, expressed as the rotation vector RELATIVE to the model
          reference q0_nom (radians), with mean, +/-2sigma envelope, and the
          same three markers (target / actual EE / mean-at-j*).
-  Row 3 (2 subplots): Confidence time series (C_R robot / C_H human) for the
-         linear and angular channels, with the current values in the titles.
+  Row 3 (2 subplots): SCALED confidence time series, grouped by type so each
+         panel shares one scale: left = robot C_Rs (position + orientation,
+         [-10, 10]); right = human C_Hs (position + orientation, [0, 0.5]).
+         These are the values actually fed to the authority blend. Sampled at
+         the plot rate (not the 200 Hz publish rate) to stay responsive.
   Row 4 (2 subplots): Authority allocation bars (alpha_lin, alpha_ang).
 
 Usage:
@@ -137,7 +140,10 @@ class SharedAutonomyDataCollector(Node):
         self._tables = None
         self._version = 0
 
-        # Latest scalar values (no history needed for bars / markers)
+        # Latest scalar values. Confidence is SAMPLED into history at the plot
+        # rate (see sample_confidence), NOT appended per message, so the series
+        # length is bounded by max_points regardless of the arbitrator's 200 Hz
+        # publish rate -- this is the main lag fix.
         self.latest_j_star = 0.0
         self.latest_alpha_lin = 0.0
         self.latest_alpha_ang = 0.0
@@ -146,13 +152,21 @@ class SharedAutonomyDataCollector(Node):
         self.latest_ee_rv = np.zeros(3)        # actual EE orientation, rotvec rel q0_nom
         self.latest_target_rv = np.zeros(3)    # commanded target orientation, rotvec rel q0_nom
 
-        # Confidence time-series deques
-        self.time_lin = deque(maxlen=max_points)
-        self.c_r_lin = deque(maxlen=max_points)
-        self.c_h_lin = deque(maxlen=max_points)
-        self.time_ang = deque(maxlen=max_points)
-        self.c_r_ang = deque(maxlen=max_points)
-        self.c_h_ang = deque(maxlen=max_points)
+        # Latest SCALED confidences fed to alpha: C_Rs in [-10, 10], C_Hs in
+        # [0, 0.5]. Plotted grouped by confidence TYPE (robot vs human), each on
+        # its own consistent scale, rather than mixing the very different raw
+        # C_R / C_H scales in one axis.
+        self.latest_c_rs_lin = 0.0
+        self.latest_c_rs_ang = 0.0
+        self.latest_c_hs_lin = 0.0
+        self.latest_c_hs_ang = 0.0
+
+        # Confidence history, appended by the animation loop (sample_confidence).
+        self.time_hist = deque(maxlen=max_points)
+        self.crs_lin_hist = deque(maxlen=max_points)
+        self.crs_ang_hist = deque(maxlen=max_points)
+        self.chs_lin_hist = deque(maxlen=max_points)
+        self.chs_ang_hist = deque(maxlen=max_points)
 
         self.start_time = self.get_clock().now().nanoseconds / 1e9
 
@@ -168,10 +182,10 @@ class SharedAutonomyDataCollector(Node):
         self.create_subscription(Float64, '/arbitrator/j_star', self._j_star_cb, 10)
         self.create_subscription(Float64, '/arbitrator/alpha_lin', self._alpha_lin_cb, 10)
         self.create_subscription(Float64, '/arbitrator/alpha_ang', self._alpha_ang_cb, 10)
-        self.create_subscription(Float64, '/arbitrator/C_R_lin', self._c_r_lin_cb, 10)
-        self.create_subscription(Float64, '/arbitrator/C_H_lin', self._c_h_lin_cb, 10)
-        self.create_subscription(Float64, '/arbitrator/C_R_ang', self._c_r_ang_cb, 10)
-        self.create_subscription(Float64, '/arbitrator/C_H_ang', self._c_h_ang_cb, 10)
+        self.create_subscription(Float64, '/arbitrator/C_Rs_lin', self._c_rs_lin_cb, 10)
+        self.create_subscription(Float64, '/arbitrator/C_Rs_ang', self._c_rs_ang_cb, 10)
+        self.create_subscription(Float64, '/arbitrator/C_Hs_lin', self._c_hs_lin_cb, 10)
+        self.create_subscription(Float64, '/arbitrator/C_Hs_ang', self._c_hs_ang_cb, 10)
         self.create_subscription(QpState, '/qp_debug/ee_real', self._ee_cb, 10)
         self.create_subscription(
             QpTarget, f'/qp/target_state/{self.arm}', self._target_cb, 10)
@@ -265,21 +279,29 @@ class SharedAutonomyDataCollector(Node):
     def _alpha_ang_cb(self, msg: Float64):
         self.latest_alpha_ang = msg.data
 
-    def _c_r_lin_cb(self, msg: Float64):
+    def _c_rs_lin_cb(self, msg: Float64):
+        self.latest_c_rs_lin = msg.data
+
+    def _c_rs_ang_cb(self, msg: Float64):
+        self.latest_c_rs_ang = msg.data
+
+    def _c_hs_lin_cb(self, msg: Float64):
+        self.latest_c_hs_lin = msg.data
+
+    def _c_hs_ang_cb(self, msg: Float64):
+        self.latest_c_hs_ang = msg.data
+
+    def sample_confidence(self):
+        """Append the current scaled confidences to the history, at the caller's
+        (plot) rate. Called once per animation frame so history length tracks
+        max_points regardless of the arbitrator's 200 Hz publish rate, and all
+        four series share one aligned time base."""
         t = (self.get_clock().now().nanoseconds / 1e9) - self.start_time
-        self.time_lin.append(t)
-        self.c_r_lin.append(msg.data)
-
-    def _c_h_lin_cb(self, msg: Float64):
-        self.c_h_lin.append(msg.data)
-
-    def _c_r_ang_cb(self, msg: Float64):
-        t = (self.get_clock().now().nanoseconds / 1e9) - self.start_time
-        self.time_ang.append(t)
-        self.c_r_ang.append(msg.data)
-
-    def _c_h_ang_cb(self, msg: Float64):
-        self.c_h_ang.append(msg.data)
+        self.time_hist.append(t)
+        self.crs_lin_hist.append(self.latest_c_rs_lin)
+        self.crs_ang_hist.append(self.latest_c_rs_ang)
+        self.chs_lin_hist.append(self.latest_c_hs_lin)
+        self.chs_ang_hist.append(self.latest_c_hs_ang)
 
     def _ee_cb(self, msg: QpState):
         pose = getattr(msg, f'ee_pose_{self.arm}')
@@ -372,14 +394,20 @@ def main():
     fig.canvas.manager.set_window_title(
         "Shared Autonomy - Goal-Generalized Trajectory Live Plotter")
 
-    gs = GridSpec(4, 3, figure=fig, height_ratios=[2, 2, 1.3, 0.8])
+    # 6 columns so the confidence/bar rows split into two EQUAL half-width
+    # panels while the trajectory rows keep three (X/Y/Z) panels.
+    gs = GridSpec(4, 6, figure=fig, height_ratios=[2, 2, 1.5, 0.8])
 
-    ax_pos = [fig.add_subplot(gs[0, c]) for c in range(3)]
-    ax_ori = [fig.add_subplot(gs[1, c]) for c in range(3)]
-    ax_conf_lin = fig.add_subplot(gs[2, 0:2])
-    ax_conf_ang = fig.add_subplot(gs[2, 2])
-    ax_bar_lin = fig.add_subplot(gs[3, 0:2])
-    ax_bar_ang = fig.add_subplot(gs[3, 2])
+    ax_pos = [fig.add_subplot(gs[0, 0:2]), fig.add_subplot(gs[0, 2:4]),
+              fig.add_subplot(gs[0, 4:6])]
+    ax_ori = [fig.add_subplot(gs[1, 0:2]), fig.add_subplot(gs[1, 2:4]),
+              fig.add_subplot(gs[1, 4:6])]
+    # Confidence grouped by TYPE: one panel for robot C_Rs (position +
+    # orientation), one for human C_Hs (position + orientation).
+    ax_cr = fig.add_subplot(gs[2, 0:3])
+    ax_ch = fig.add_subplot(gs[2, 3:6])
+    ax_bar_lin = fig.add_subplot(gs[3, 0:3])
+    ax_bar_ang = fig.add_subplot(gs[3, 3:6])
 
     pos_labels = ['X', 'Y', 'Z']
     ori_labels = ['RX', 'RY', 'RZ']
@@ -397,22 +425,27 @@ def main():
                        ha='center', va='center', transform=ax_ori[d].transAxes,
                        fontsize=9, color='gray')
 
-    # Confidence axes (static; only the line data updates)
-    ax_conf_lin.set_title('Position Confidence  (C_R robot / C_H human)', fontsize=10)
-    ax_conf_lin.set_xlabel('Time (s)')
-    ax_conf_lin.set_ylabel('Confidence')
-    ax_conf_lin.grid(True, linestyle='--', alpha=0.5)
-    line_cr_lin, = ax_conf_lin.plot([], [], 'r-', linewidth=1.5, label='C_R_lin (robot)')
-    line_ch_lin, = ax_conf_lin.plot([], [], 'b-', linewidth=1.5, label='C_H_lin (human)')
-    ax_conf_lin.legend(loc='upper right', fontsize=8)
+    # Robot-confidence panel: C_Rs (position + orientation), scaled to [-10, 10].
+    # Fixed y-limits (no per-frame autoscale -> less redraw work / less lag).
+    ax_cr.set_title('Robot confidence  C_Rs  (scaled -> [-10, 10])', fontsize=10)
+    ax_cr.set_xlabel('Time (s)')
+    ax_cr.set_ylabel('C_Rs')
+    ax_cr.set_ylim(-10.5, 10.5)
+    ax_cr.axhline(0.0, color='gray', linestyle=':', linewidth=0.8)
+    ax_cr.grid(True, linestyle='--', alpha=0.5)
+    line_crs_lin, = ax_cr.plot([], [], '-', color='crimson', linewidth=1.5, label='position')
+    line_crs_ang, = ax_cr.plot([], [], '-', color='darkorange', linewidth=1.5, label='orientation')
+    ax_cr.legend(loc='upper right', fontsize=8)
 
-    ax_conf_ang.set_title('Orientation Confidence  (C_R / C_H)', fontsize=10)
-    ax_conf_ang.set_xlabel('Time (s)')
-    ax_conf_ang.set_ylabel('Confidence')
-    ax_conf_ang.grid(True, linestyle='--', alpha=0.5)
-    line_cr_ang, = ax_conf_ang.plot([], [], 'r-', linewidth=1.5, label='C_R_ang (robot)')
-    line_ch_ang, = ax_conf_ang.plot([], [], 'b-', linewidth=1.5, label='C_H_ang (human)')
-    ax_conf_ang.legend(loc='upper right', fontsize=8)
+    # Human-confidence panel: C_Hs (position + orientation), scaled to [0, 0.5].
+    ax_ch.set_title('Human confidence  C_Hs  (scaled -> [0, 0.5])', fontsize=10)
+    ax_ch.set_xlabel('Time (s)')
+    ax_ch.set_ylabel('C_Hs')
+    ax_ch.set_ylim(-0.02, 0.52)
+    ax_ch.grid(True, linestyle='--', alpha=0.5)
+    line_chs_lin, = ax_ch.plot([], [], '-', color='navy', linewidth=1.5, label='position')
+    line_chs_ang, = ax_ch.plot([], [], '-', color='teal', linewidth=1.5, label='orientation')
+    ax_ch.legend(loc='upper right', fontsize=8)
 
     # Mutable drawing state: marker handles + the trajectory version drawn.
     state = {
@@ -510,43 +543,30 @@ def main():
                     state['ori_ee'][d].set_data([s_j], [ee_rv[d]])
                     state['ori_phase'][d].set_data([s_j], [mu_t_ori[j, d]])
 
-        # Confidence (linear)
-        t_lin = list(ros_node.time_lin)
-        if len(t_lin) >= 2:
-            cr_lin = list(ros_node.c_r_lin)
-            ch_lin = list(ros_node.c_h_lin)
-            line_cr_lin.set_data(t_lin, cr_lin)
-            n_ch = min(len(t_lin), len(ch_lin))
-            line_ch_lin.set_data(t_lin[:n_ch], ch_lin[:n_ch])
-            x_min, x_max = t_lin[0], t_lin[-1]
+        # Sample the scaled confidences into history at THIS (plot) rate, then
+        # redraw. One aligned time base for all four series; fixed y-limits, so
+        # only x is rescaled (rolling window).
+        ros_node.sample_confidence()
+        t_hist = list(ros_node.time_hist)
+        if len(t_hist) >= 2:
+            crs_lin = list(ros_node.crs_lin_hist)
+            crs_ang = list(ros_node.crs_ang_hist)
+            chs_lin = list(ros_node.chs_lin_hist)
+            chs_ang = list(ros_node.chs_ang_hist)
+            line_crs_lin.set_data(t_hist, crs_lin)
+            line_crs_ang.set_data(t_hist, crs_ang)
+            line_chs_lin.set_data(t_hist, chs_lin)
+            line_chs_ang.set_data(t_hist, chs_ang)
+            x_min, x_max = t_hist[0], t_hist[-1]
             pad = (x_max - x_min) * 0.05 if x_max > x_min else 1.0
-            ax_conf_lin.set_xlim(x_min, x_max + pad)
-            ax_conf_lin.relim()
-            ax_conf_lin.autoscale_view(scalex=False, scaley=True)
-            cr_now = cr_lin[-1] if cr_lin else 0.0
-            ch_now = ch_lin[n_ch - 1] if n_ch > 0 else 0.0
-            ax_conf_lin.set_title(
-                f'Position Confidence  -  robot C_R={cr_now:.2f}  |  human C_H={ch_now:.2f}',
-                fontsize=10)
-
-        # Confidence (angular)
-        t_ang = list(ros_node.time_ang)
-        if len(t_ang) >= 2:
-            cr_ang = list(ros_node.c_r_ang)
-            ch_ang = list(ros_node.c_h_ang)
-            line_cr_ang.set_data(t_ang, cr_ang)
-            n_ch_a = min(len(t_ang), len(ch_ang))
-            line_ch_ang.set_data(t_ang[:n_ch_a], ch_ang[:n_ch_a])
-            x_min_a, x_max_a = t_ang[0], t_ang[-1]
-            pad_a = (x_max_a - x_min_a) * 0.05 if x_max_a > x_min_a else 1.0
-            ax_conf_ang.set_xlim(x_min_a, x_max_a + pad_a)
-            ax_conf_ang.relim()
-            ax_conf_ang.autoscale_view(scalex=False, scaley=True)
-            cr_a_now = cr_ang[-1] if cr_ang else 0.0
-            ch_a_now = ch_ang[n_ch_a - 1] if n_ch_a > 0 else 0.0
-            ax_conf_ang.set_title(
-                f'Orientation Confidence  -  C_R={cr_a_now:.2f}  |  C_H={ch_a_now:.2f}',
-                fontsize=10)
+            ax_cr.set_xlim(x_min, x_max + pad)
+            ax_ch.set_xlim(x_min, x_max + pad)
+            ax_cr.set_title(
+                f'Robot confidence  C_Rs [-10,10]  -  pos={crs_lin[-1]:+.2f}  |  '
+                f'ori={crs_ang[-1]:+.2f}', fontsize=10)
+            ax_ch.set_title(
+                f'Human confidence  C_Hs [0,0.5]  -  pos={chs_lin[-1]:.2f}  |  '
+                f'ori={chs_ang[-1]:.2f}', fontsize=10)
 
         # Authority bars
         _draw_alpha_bar(ax_bar_lin, ros_node.latest_alpha_lin,

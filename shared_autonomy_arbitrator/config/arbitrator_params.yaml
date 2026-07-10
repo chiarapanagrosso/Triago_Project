@@ -101,6 +101,18 @@ shared_autonomy_arbitrator:
     # forward pull (more autonomy on progress). At dt=0.1 s, 5 steps ~ 0.5 s
     # ahead along the demonstrated motion.
     lookahead_steps: 5
+    # Half-width (trajectory samples) of the WINDOWED nearest-point search
+    # around the previous index. Restricting the search keeps j* from
+    # teleporting to a far part of the path (notably the start), which would
+    # otherwise let the look-ahead spring drag x_ref backward to the start.
+    # The first search after a (re)seed is global. Keep comfortably above the
+    # per-tick progress; 20 is generous at 200 Hz.
+    nearest_search_window: 20
+    # If true, clamp j* monotone non-decreasing (never rewinds) for a hard
+    # forward-only guarantee. Default false: j* may follow the operator locally
+    # backward within the window (the windowed search already blocks jump-backs
+    # to the start), which avoids the assist fighting a deliberate retreat.
+    phase_forward_only: false
 
     # Maximum robot authority in [0, 1]. alpha is capped here so the operator
     # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this
