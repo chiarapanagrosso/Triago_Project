@@ -52,6 +52,11 @@ private:
     void controlLoop();
     void initCasadiSolver();
 
+    // Steady-rate publisher for /qp_debug/ee_real, decoupled from the
+    // joint_states-driven control loop. Runs in its own callback group on a
+    // MultiThreadedExecutor so it holds a fixed wall-clock rate even during a solve.
+    void publishEeState();
+
     // ============================================================================
     // HELPER FUNCTIONS (Math utilities)
     // ============================================================================
@@ -106,6 +111,13 @@ private:
 
     rclcpp::TimerBase::SharedPtr timer_;
     std::mutex state_mutex_;
+
+    // --- Steady-rate ee_real publisher (haptic-friendly, decoupled from control rate) ---
+    rclcpp::TimerBase::SharedPtr ee_pub_timer_;
+    rclcpp::CallbackGroup::SharedPtr ee_pub_cbg_;
+    std::mutex ee_state_mutex_;
+    triago_qp_msgs::msg::QpState latest_ee_state_;
+    bool ee_state_valid_{false};
 
     // ============================================================================
     // ROBOT STATE & KINEMATICS (Pinocchio)

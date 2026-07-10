@@ -341,6 +341,17 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     // Gazebo: the command stream can no longer be over/under-run relative to the
     // controller's own update rate. On real hardware /joint_states arrives on
     // wall time, giving behaviour equivalent to the original ~100 Hz loop.
+
+    // Steady-rate ee_real publisher. The control loop only CACHES the latest EE
+    // state; this timer delivers it to consumers (especially the real-time Haption
+    // feedback loop) at a fixed 100 Hz. It uses a WALL timer -> 100 Hz in BOTH
+    // simulation and on real hardware, and lives in its own callback group so a
+    // MultiThreadedExecutor can fire it even while a QP solve is in progress.
+    ee_pub_cbg_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    ee_pub_timer_ = this->create_wall_timer(
+        std::chrono::milliseconds(10),
+        std::bind(&QPControllerNode::publishEeState, this),
+        ee_pub_cbg_);
 }
 
 void QPControllerNode::initCasadiSolver() {
@@ -1204,12 +1215,13 @@ void QPControllerNode::controlLoop() {
             }
         }  // end downsampled plot block (part 1)
 
-        // ee_real is published EVERY control tick, NOT downsampled: it is a
-        // FUNCTIONAL signal (the Haption pose_error strategy uses it as the measured
-        // EE pose "actual", and target_manager uses it for init/windup), not plot
-        // data. The old loop_count%10 throttle emitted it at ~1/10 the loop rate
-        // (~4 Hz here), which starved the 250 Hz real-time haptic loop and made the
-        // felt force lag and cut in/out. Its rate now tracks the control loop.
+        // Build the latest EE state EVERY control tick and CACHE it (do not publish
+        // here). It is a FUNCTIONAL signal (the Haption pose_error strategy uses it
+        // as the measured EE pose "actual", and target_manager uses it for init/
+        // windup), NOT plot data. A dedicated 100 Hz publisher (publishEeState, own
+        // thread/callback group) delivers the cached value at a steady wall-clock
+        // rate, so the 250 Hz real-time haptic loop gets a smooth, predictable
+        // stream regardless of this loop's (joint_states-driven, variable) rate.
         {
             Eigen::VectorXd twist_left_cart = J_left_full_ * v_local;
             Eigen::VectorXd twist_right_cart = J_right_full_ * v_local;
@@ -1248,9 +1260,13 @@ void QPControllerNode::controlLoop() {
             real_msg.ee_twist_left.angular.y = twist_left_cart(4);  
             real_msg.ee_twist_left.angular.z = twist_left_cart(5);  
             
-            real_state_pub_->publish(real_msg); 
+            {
+                std::lock_guard<std::mutex> lock(ee_state_mutex_);
+                latest_ee_state_ = real_msg;
+                ee_state_valid_ = true;
+            }
 
-        }  // end every-tick ee_real block
+        }  // end every-tick ee_real caching block
 
         if (publish_debug) {
             std::vector<double> lam_g = std::vector<double>(res_["lam_g"]);
@@ -1422,6 +1438,22 @@ void QPControllerNode::controlLoop() {
         RCLCPP_ERROR(this->get_logger(), "CasADi Error: %s", e.what());
     }
 } 
+
+// Steady 100 Hz publisher for /qp_debug/ee_real. Runs in its own callback group on
+// a MultiThreadedExecutor, so it delivers the latest cached EE state at a fixed
+// wall-clock rate even while the control loop is mid-solve. This gives the
+// real-time Haption feedback loop a smooth, predictable "actual" stream, decoupled
+// from the (joint_states-driven, variable-rate) control loop. Only the cache is
+// shared with the control loop, guarded by ee_state_mutex_.
+void QPControllerNode::publishEeState() {
+    triago_qp_msgs::msg::QpState msg;
+    {
+        std::lock_guard<std::mutex> lock(ee_state_mutex_);
+        if (!ee_state_valid_) return;   // nothing computed yet
+        msg = latest_ee_state_;
+    }
+    real_state_pub_->publish(msg);
+}
 
 void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
     // Write the latest robot state under state_mutex_, then RELEASE the mutex
