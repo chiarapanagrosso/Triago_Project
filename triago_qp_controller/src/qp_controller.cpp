@@ -1163,8 +1163,11 @@ void QPControllerNode::controlLoop() {
             current_error_norm, current_slack_norm, u_norm, v_current_norm, std::chrono::duration<double, std::milli>(elapsed_compute).count() );
 
 
+        // Downsample ONLY the heavy plot/debug topics (slack, multipliers, gamma,
+        // manipulability, haptic wrench). ee_real is published every tick below.
         static int loop_count = 0;
-        if (loop_count++ % 10 == 0) {
+        const bool publish_debug = (loop_count++ % 10 == 0);
+        if (publish_debug) {
 
             std_msgs::msg::Float64MultiArray slack_msg;
             //std_msgs::msg::Float64MultiArray slack_vis_msg;
@@ -1178,7 +1181,15 @@ void QPControllerNode::controlLoop() {
                 for(int i=0; i<current_delta_vis.size(); ++i) slack_vis_msg.data.push_back(current_delta_vis(i));
                 slack_vis_pub_->publish(slack_vis_msg);
             }
+        }  // end downsampled plot block (part 1)
 
+        // ee_real is published EVERY control tick, NOT downsampled: it is a
+        // FUNCTIONAL signal (the Haption pose_error strategy uses it as the measured
+        // EE pose "actual", and target_manager uses it for init/windup), not plot
+        // data. The old loop_count%10 throttle emitted it at ~1/10 the loop rate
+        // (~4 Hz here), which starved the 250 Hz real-time haptic loop and made the
+        // felt force lag and cut in/out. Its rate now tracks the control loop.
+        {
             Eigen::VectorXd twist_left_cart = J_left_full_ * v_local;
             Eigen::VectorXd twist_right_cart = J_right_full_ * v_local;
             Eigen::Quaterniond q_right_curr(R_right_curr_);
@@ -1218,6 +1229,9 @@ void QPControllerNode::controlLoop() {
             
             real_state_pub_->publish(real_msg); 
 
+        }  // end every-tick ee_real block
+
+        if (publish_debug) {
             std::vector<double> lam_g = std::vector<double>(res_["lam_g"]);
             std::vector<double> lam_x = std::vector<double>(res_["lam_x"]);
             std_msgs::msg::Float64MultiArray lagrange_cbf_msg, lagrange_joints_msg, lagrange_clf_msg;
