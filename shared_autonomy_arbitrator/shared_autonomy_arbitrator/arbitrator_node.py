@@ -102,8 +102,10 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 
-from std_msgs.msg import Float64, Float64MultiArray, String
+from geometry_msgs.msg import Point
+from std_msgs.msg import ColorRGBA, Float64, Float64MultiArray, String
 from triago_qp_msgs.msg import QpState, QpTarget
+from visualization_msgs.msg import Marker, MarkerArray
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 from prodmp_processing.prodmp_extractor import (
@@ -223,6 +225,15 @@ class SharedAutonomyArbitrator(Node):
         self.pub_conf_debug_ang = self.create_publisher(
             Float64MultiArray, '/arbitrator/confidence_debug_ang', 10)
 
+        # RViz debug markers: the reference the QP actually tracks (x_ref) and
+        # the nearest point on the learned path (x_near = mu_t[j*], the target
+        # the assistive spring pulls toward), plus an arrow x_ref -> x_near
+        # showing the assist direction/magnitude. Throttled to ~rviz_marker_hz.
+        self.pub_markers = self.create_publisher(
+            MarkerArray, f'/rviz/arbitrator_{self.arm}', 1)
+        self._marker_decim = max(1, int(round(self.rate_hz / max(self.rviz_marker_hz, 1e-3))))
+        self._marker_tick = 0
+
         self.timer = self.create_timer(self._dt_loop, self._timer_callback)
 
         self.get_logger().info(
@@ -285,6 +296,9 @@ class SharedAutonomyArbitrator(Node):
         # Guidance mode (see module docstring). Set from the launch file.
         self.declare_parameter('guidance_mode', 'blending_only')
 
+        # RViz debug-marker publish rate [Hz] for x_ref / x_near / assist arrow.
+        self.declare_parameter('rviz_marker_hz', 20.0)
+
         gp = self.get_parameter
         self.data_dir = os.path.expanduser(
             gp('data_dir').get_parameter_value().string_value)
@@ -320,6 +334,8 @@ class SharedAutonomyArbitrator(Node):
 
         self.spring_gain_lin = float(gp('spring_gain_lin').get_parameter_value().double_value)
         self.spring_gain_ang = float(gp('spring_gain_ang').get_parameter_value().double_value)
+
+        self.rviz_marker_hz = gp('rviz_marker_hz').get_parameter_value().double_value
 
         self.guidance_mode = str(
             gp('guidance_mode').get_parameter_value().string_value).strip().lower()
@@ -697,6 +713,69 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float(self.pub_j_star, float(j_star))
         self._publish_float_array(self.pub_conf_debug_lin, diag_lin)
         self._publish_float_array(self.pub_conf_debug_ang, diag_ang)
+
+        # RViz debug markers (throttled): x_ref (QP-tracked reference) and
+        # x_near (assist target), plus the assist arrow between them.
+        self._marker_tick += 1
+        if self._marker_tick % self._marker_decim == 0:
+            self._publish_debug_markers(self.mu_t[j_star])
+
+    def _publish_debug_markers(self, x_near):
+        """Publish the two poses the operator asked to see:
+          * x_ref   -- the reference the QP actually tracks (self._x_ref),
+                       drawn as an ORANGE sphere.
+          * x_near  -- the nearest point on the learned path (mu_t[j*]), the
+                       target the assistive spring pulls toward, drawn as a
+                       MAGENTA sphere.
+          * assist  -- a CYAN arrow from x_ref to x_near (the assist direction
+                       and, by its length, magnitude). Zero-length when x_ref
+                       is on the path (cross-track spring at rest).
+        Published as one MarkerArray on /rviz/arbitrator_<arm>."""
+        stamp = self.get_clock().now().to_msg()
+
+        def _sphere(mid, pos, rgba, diam):
+            m = Marker()
+            m.header.frame_id = "base_footprint"
+            m.header.stamp = stamp
+            m.ns = f"arbitrator_{self.arm}"
+            m.id = mid
+            m.type = Marker.SPHERE
+            m.action = Marker.ADD
+            m.pose.position.x = float(pos[0])
+            m.pose.position.y = float(pos[1])
+            m.pose.position.z = float(pos[2])
+            m.pose.orientation.w = 1.0
+            m.scale.x = m.scale.y = m.scale.z = float(diam)
+            m.color = ColorRGBA(r=rgba[0], g=rgba[1], b=rgba[2], a=rgba[3])
+            return m
+
+        # x_ref: orange, x_near: magenta.
+        markers = [
+            _sphere(0, self._x_ref, (1.0, 0.55, 0.0, 0.95), 0.05),
+            _sphere(1, x_near, (1.0, 0.0, 1.0, 0.95), 0.045),
+        ]
+
+        # Assist arrow x_ref -> x_near (cyan). An ARROW defined by two points.
+        arrow = Marker()
+        arrow.header.frame_id = "base_footprint"
+        arrow.header.stamp = stamp
+        arrow.ns = f"arbitrator_{self.arm}"
+        arrow.id = 2
+        arrow.type = Marker.ARROW
+        arrow.action = Marker.ADD
+        arrow.pose.orientation.w = 1.0
+        arrow.points = [
+            Point(x=float(self._x_ref[0]), y=float(self._x_ref[1]), z=float(self._x_ref[2])),
+            Point(x=float(x_near[0]), y=float(x_near[1]), z=float(x_near[2])),
+        ]
+        # shaft diameter, head diameter, head length
+        arrow.scale.x = 0.008
+        arrow.scale.y = 0.02
+        arrow.scale.z = 0.03
+        arrow.color = ColorRGBA(r=0.0, g=0.9, b=1.0, a=0.9)
+        markers.append(arrow)
+
+        self.pub_markers.publish(MarkerArray(markers=markers))
 
     def _publish_reference(self, v_lin, v_ang):
         msg = QpTarget()
