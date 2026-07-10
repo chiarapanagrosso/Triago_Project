@@ -61,6 +61,11 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<bool>("cbf_safety_gate", true);
     this->declare_parameter<double>("cbf_violation_tol", 1e-3);
 
+    // --- Vision CBF hysteresis band (anti-chattering) ---
+    this->declare_parameter<double>("vision_alpha", 0.5);
+    this->declare_parameter<double>("vision_margin", 0.2);
+    this->declare_parameter<double>("vision_hysteresis_band", 0.15);
+
 
 
     std::string left_gripper_base_link_name = this->get_parameter("left_gripper_base_link_name").as_string();
@@ -127,6 +132,22 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     cbf_violation_tol_ = this->get_parameter("cbf_violation_tol").as_double();
     RCLCPP_INFO(this->get_logger(), "CBF safety gate: %s (tol = %.4f)",
                 cbf_safety_gate_ ? "ENABLED" : "DISABLED", cbf_violation_tol_);
+
+    // --- Vision CBF hysteresis band ---
+    alpha_vis_               = this->get_parameter("vision_alpha").as_double();
+    vision_margin_           = this->get_parameter("vision_margin").as_double();
+    vision_hysteresis_band_  = this->get_parameter("vision_hysteresis_band").as_double();
+    if (vision_hysteresis_band_ < 0.0) {
+        RCLCPP_WARN(this->get_logger(),
+            "vision_hysteresis_band must be >= 0; got %.4f. Clamping to 0 (no hysteresis).",
+            vision_hysteresis_band_);
+        vision_hysteresis_band_ = 0.0;
+    }
+    RCLCPP_INFO(this->get_logger(),
+        "Vision CBF: alpha = %.3f, margin (push-to/deactivate) = %.3f, "
+        "hysteresis band = %.3f (reactivate at h < %.3f)",
+        alpha_vis_, vision_margin_, vision_hysteresis_band_,
+        vision_margin_ - vision_hysteresis_band_);
 
     if (clf_gamma_type_ != "constant" && clf_gamma_type_ != "atan") {
         RCLCPP_WARN(this->get_logger(),
@@ -1507,10 +1528,40 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
     }
 
     double disturbance = (dh_ds * L_s* Gamma * R_block_base_to_opt_ * J_arm_red * v_arm_red)(0,0);
-    
-    const double safety_margin_vision = 0.2; 
-    b_vis_out = -alpha_vis_ * (h_val - safety_margin_vision) - disturbance;
-    
+
+    // ------------------------------------------------------------------
+    // HYSTERESIS BAND (anti-chattering)
+    // Two thresholds break the rapid on/off cycling that happens when a hand sits
+    // right at the FOV boundary:
+    //   h_enter = margin - band  : the head starts correcting only when the hand
+    //                              has drifted this far out (out of the actual image).
+    //   h_exit  = margin         : while correcting, drive the hand back to this
+    //                              deep-inside level, then stop.
+    // Between the two thresholds the vision constraint is dormant (A_vis = 0), so the
+    // hand may roam near the edge without the head twitching. The latch state is kept
+    // per hand across control ticks. band = 0 -> original single-threshold behaviour.
+    // ------------------------------------------------------------------
+    const double h_exit  = vision_margin_;
+    const double h_enter = vision_margin_ - vision_hysteresis_band_;
+
+    bool& active = (arm_name == "Left") ? vision_active_left_ : vision_active_right_;
+    if (!active) {
+        if (h_val < h_enter) active = true;   // hand fell out -> start a corrective sweep
+    } else {
+        if (h_val > h_exit)  active = false;  // hand recovered deep inside -> stop
+    }
+
+    if (active) {
+        // Standard CBF rate toward the deep target h_exit (compensating the arm-motion
+        // disturbance). h_dot >= -alpha*(h - h_exit) pushes the hand back into frame.
+        b_vis_out = -alpha_vis_ * (h_val - h_exit) - disturbance;
+    } else {
+        // Dormant: do not drive the head from vision. Zero the head coupling and make
+        // the (soft) constraint trivially satisfiable so delta_vis stays at 0.
+        A_vis_out.setZero();
+        b_vis_out = -1e6;
+    }
+
     if (arm_name == "Left") {
         h_val_left_ = h_val;
     } else if (arm_name == "Right") {
