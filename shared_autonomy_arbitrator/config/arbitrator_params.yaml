@@ -16,235 +16,75 @@ shared_autonomy_arbitrator:
     dt: 0.1
 
     # --- Topics ---
-    # (see arbitrator_node.py module docstring "Topic wiring" for the full
+    # (see arbitrator_node.py module docstring "TOPIC WIRING" for the full
     # data-flow explanation)
     ee_state_topic: "/qp_debug/ee_real"
-    # Human's full desired target (pose + twist), written by target_manager
-    # in teleop.mode='shared'. Empty string -> derived as
-    # /teleop/target_state/<arm>, matching target_manager's
+    # Human's full desired target (pose + twist), written by target_manager in
+    # teleop.mode='shared'. Only the TWIST is consumed (as user_twist). Empty
+    # string -> derived as /teleop/target_state/<arm>, matching target_manager's
     # topics.teleop_target_{left,right} default.
     human_target_topic: ""
     active_arm_topic: "virtuose/active_arm"
-    # Raw ProDMP reference, written by prodmp_reference_generator.py. Empty
-    # string -> derived as /prodmp/target_state/<arm>, matching that node's
-    # target_topic default.
-    prodmp_target_topic: ""
-    # Final blended command consumed by the QP controller. Empty string ->
-    # derived as /qp/target_state/<arm> (the QP ALWAYS listens there).
+    # Final blended reference (x_ref + v_ref) consumed by the QP controller.
+    # Empty string -> derived as /qp/target_state/<arm> (the QP ALWAYS listens
+    # there; this node is the only publisher while teleop.mode='shared').
     blended_target_topic: ""
+    # Goal-generalization broadcast from prodmp_reference_generator (start,
+    # goal, orientation goal, tau of the actually-generalized trajectory). The
+    # arbitrator rebuilds its trajectory tables from this so arbitration tracks
+    # the SAME generalized path shown in RViz (not the offline nominal). The
+    # arbitration loop no-ops until this arrives. Empty string -> derived as
+    # /prodmp/generalization/<arm>.
+    generalization_topic: ""
 
     # --- Behaviour ---
     # Mid-frequency arbitration rate, decoupled from the high-frequency QP loop.
     rate_hz: 200.0
-    # Human input older than this is treated as "no human" -> pure ProDMP autonomy.
+    # Human input older than this is treated as idle (no assistance).
     human_input_timeout_s: 0.2
-    # Minimum speed [m/s or rad/s] for the human command to be considered
-    # "active". Below this threshold the operator is treated as idle (alpha=0,
-    # no ProDMP engagement). This prevents the arm from drifting when
-    # target_manager publishes zero-velocity QpTargets while the Haption is
-    # not being touched.
+    # Minimum device speed [m/s or rad/s] for the operator to count as "active".
+    # Below it the operator is idle: alpha=0 and user_twist=0, so v_blend=0 and
+    # x_ref freezes -- if the operator stops, the assistance stops. This also
+    # prevents drift from the zero-velocity QpTargets target_manager keeps
+    # publishing while the Haption is not being touched.
     human_velocity_deadband: 0.005
 
     # --- Agreement / confidence tuning (independently tunable per channel) ---
     # q: Mahalanobis-distance scale in C_H = exp(-M_Da / q). Larger q -> the
-    # human keeps confidence over a wider range of deviation from the
-    # learned trajectory before authority shifts to the robot.
+    # human keeps confidence over a wider range of deviation from the learned
+    # trajectory before authority shifts to the robot.
     q_lin: 15.0
     q_ang: 15.0
     # T_f: running-average window length (in arbitration ticks) for M_Da.
     T_f: 20
     # C_R_*_min/max: empirical bounds used to scale C_R = -log(trace(Sigma))
-    # into [-10, 10] before the sigmoid. Tune these to the actual range of
-    # C_R observed along the learned trajectory (see /arbitrator/C_R_lin and
-    # /arbitrator/C_R_ang, or the live plotters in scripts/).
+    # into [-10, 10] before the sigmoid. Tune to the actual range of C_R
+    # observed along the learned trajectory (logged once at startup as
+    # "[C_R range] ...", or watch /arbitrator/C_R_lin and /arbitrator/C_R_ang).
     C_R_lin_min: -5.0
     C_R_lin_max: 5.0
     C_R_ang_min: -5.0
     C_R_ang_max: 5.0
-    # Relative weight of the orientation term in the combined nearest-point
-    # search (position is meters^2, orientation rotation-vector is
-    # radians^2 - they are not naturally on the same scale).
-    # NOTE: only used by the legacy _find_nearest_point helper; the live loop
-    # now indexes the trajectory via the phase (progress) variable below.
+    # Relative weight of the orientation term (rotation-vector, radians^2) vs
+    # position (meters^2) in the single combined nearest-point search.
     orientation_weight: 1.0
 
-    # --- Phase coupling (progress variable) ---
-    # The target point on the learned trajectory is now indexed by a MONOTONE
-    # progress phase that advances as the operator moves ALONG the path
-    # tangent, instead of an instantaneous (jumpy) nearest-point search.
-    #   phase_gain: scales the phase-advance rate. With arclength normalisation
-    #     ON it is dimensionless (1.0 => phase advances by the exact fraction
-    #     of path length traversed); with it OFF it is index/meter.
-    #   phase_arclength_normalize: divide tangential advance by the local
-    #     spatial step so the phase tracks fraction-of-path regardless of the
-    #     trajectory's speed profile (recommended true).
-    # Start conservative: with normalisation ON, the phase can advance quickly
-    # in slow/densely-sampled regions of the trajectory (small ds_local), so a
-    # value < 1.0 is usually needed. Increase toward 1.0 for a 1:1 spatial
-    # progress mapping; set phase_arclength_normalize:false for a purely
-    # speed-proportional advance (then phase_gain is in index/meter, ~5-20).
-    phase_gain: 0.4
-    phase_arclength_normalize: true
-
-    # Phase estimation method:
-    #   'goal_distance' (default): estimate progress from the distance to the
-    #       goal relative to the initial distance (Cai & Liu 2023, Eq. 3):
-    #       t_togo = ||y_s - y_g|| / ||y_0 - y_g|| * T; index = (1 - t_togo/T) *
-    #       T/dt. Maps the operator's spatial position directly to the
-    #       trajectory point and is robust to pauses.
-    #   'tangent_projection': advance a monotone phase by the tangential
-    #       velocity (uses phase_gain / phase_arclength_normalize above).
-    #   'arc_length': project the EE onto the learned path and use the
-    #       cumulative arc length at that point as progress. Best for curved
-    #       reaches that arc away from the goal before returning (measures
-    #       distance ALONG the curve, not to the endpoint). Uses a local
-    #       windowed search (arc_search_window_idx).
-    #   'canonical': the simplest possible phase - roll out the DMP's own
-    #       canonical decay equation s(t) = exp(-(alpha_s/tau) * t) online,
-    #       tick-by-tick, INSTEAD of deriving an index from the operator's
-    #       current position each tick like the three methods above. tau
-    #       starts INFLATED relative to the nominal demonstrated duration
-    #       (see canonical_tau_inflation below), so the phase rolls out
-    #       slower than the demonstrations by construction. The phase only
-    #       integrates while the human is actively teleoperating (hard
-    #       freeze when idle, ds=0 exactly - same idle gate as every other
-    #       method); while active, tau is ADDITIONALLY modulated online by
-    #       the "Adaptive Timing for Recovery" law (Eq. 13-14): growing
-    #       tracking error between what the operator imposes and what the
-    #       DMP currently prescribes inflates tau further (more recovery
-    #       time), small error relaxes tau back toward the inflated nominal.
-    #       See canonical_tau_inflation/canonical_alpha_e/canonical_k_c/
-    #       canonical_tau_max_multiplier below for the tunables, and
-    #       arbitrator_node.py's _step_canonical_phase docstring for the
-    #       full derivation and design rationale (idle hard-freeze vs.
-    #       active soft-slowdown are deliberately two separate mechanisms).
-    phase_method: "canonical"
-    # Signal the phase AND human-confidence Mahalanobis are evaluated on:
-    #   'teleop_target' (default): the reference the operator imposes
-    #       (/teleop/target_state/<arm>) — the SAME signal the guidance spring
-    #       anchors to and the blend acts on, so phase / mu(s) / feedback stay
-    #       consistent and the QP tracking lag is kept OUT of the guidance loop
-    #       (EE-based phase closes the loop through the controller lag ->
-    #       unstable/confusing feedback).
-    #   'robot_ee': the real end-effector pose (/qp_debug/ee_real).
-    phase_source: "teleop_target"
-    # Half-width [indices] of the local nearest-point search window for the
-    # 'arc_length' method (first tick is global). Larger tolerates faster
-    # motion; smaller is more robust to path self-proximity.
-    arc_search_window_idx: 15
-    # If true, the phase is clamped MONOTONE: moving backward HOLDS the phase at
-    # the furthest progress (target stays ahead, pulls you forward) instead of
-    # rewinding to follow you. Applies to goal_distance and arc_length
-    # (tangent_projection is always monotone). Default false = follows you back.
-    phase_forward_only: false
-
-    # --- 'canonical' phase method: adaptive timing for recovery -------------
-    # Only used when phase_method: "canonical". Implements the paper's
-    # Sec. III-C "Adaptive Timing for Recovery":
-    #   e_dot = alpha_e * (x_actual - x_DMP - e)              (Eq. 13)
-    #   tau   = tau_nominal_inflated + k_c * ||e||^2          (Eq. 14)
-    # The raw instantaneous tracking error is intentionally NOT plugged into
-    # Eq. 14 directly - it is first smoothed through the first-order filter
-    # of Eq. 13, which is what keeps the resulting tau (and hence phase
-    # speed) change smooth and bounded rather than reacting abruptly to
-    # every small tracking blip.
-    #
-    # Multiplier on tau_avg (the nominal, demonstrated task duration loaded
-    # from the model) giving the INFLATED nominal tau the canonical phase
-    # starts from and relaxes back toward when tracking is good. >1.0 means
-    # the phase rolls out slower than the demonstrations even with perfect
-    # tracking - this is the "simplest possible" slow rollout the operator
-    # asked for, independent of any error coupling.
-    canonical_tau_inflation: 1.0
-    # Filter gain alpha_e [1/s] for the deviation state e in Eq. 13. Larger
-    # -> e tracks the instantaneous deviation faster (less smoothing, more
-    # responsive but jumpier tau); smaller -> smoother/slower reaction.
-    # Roughly a 1/alpha_e second time constant on the error filter.
-    canonical_alpha_e: 2.0
-    # Gain k_c relating squared filtered-error norm to extra tau in Eq. 14.
-    # Larger -> the same tracking deviation produces a bigger slowdown.
-    # ||e||^2 mixes position error [m^2] with orientation error weighted by
-    # orientation_weight [rad^2] (see arbitrator_node.py's
-    # _step_canonical_phase for the exact combination) - needs task-specific
-    # tuning together with orientation_weight.
-    canonical_k_c: 2.0
-    # Practical hard ceiling on tau for the canonical method, as a MULTIPLE
-    # of the already-inflated nominal tau (tau_nominal * canonical_tau_
-    # inflation). Eq. 14 is unbounded above in the paper - the authors rely
-    # on the closed-loop dynamics to self-limit asymptotically - but in
-    # practice an unbounded tau means a permanently-parked large deviation
-    # (operator drifts off and stays there) would leave the phase crawling
-    # at an imperceptibly slow but never-quite-zero rate forever. This cap
-    # turns that worst case into a bounded, predictable "very slow" instead
-    # of an open-ended one.
-    canonical_tau_max_multiplier: 5.0
-    # NOTE: the weight used to combine position error [m] and orientation
-    # (rotation-vector) error [rad] into the single ||e||^2 that drives the
-    # one shared canonical tau REUSES orientation_weight above (the same
-    # meters^2-vs-radians^2 scaling role it already plays in
-    # _find_nearest_point) rather than adding a second, redundant parameter.
-
-    # Reference orientation std-dev [rad] for the angular covariance->stiffness
-    # map (mirrors stiffness_sigma_ref_m for the orientation channel).
-    stiffness_sigma_ref_rad: 0.2
+    # --- Assistive spring ---
+    # assistive_twist = spring_gain * (x_near - x_ref), a spring that pulls the
+    # reference onto the nearest point of the demonstrated path. CONSTANT gain
+    # (alpha already modulates how much of it enters the blend). [1/s]
+    spring_gain_lin: 3.0
+    spring_gain_ang: 3.0
 
     # --- Guidance / arbitration mode ---
-    # Controls only whether the confidence-blended command is FORWARDED TO THE
-    # QP. The blended reference is ALWAYS integrated and published on
-    # /arbitrator/blended_reference/<arm> regardless of this setting, so the
-    # haptic layer can render it either way.
-    # 'haptic_only'        : QP follows the human's target unchanged; the blend
-    #                        is only FELT on the handle (via the trajectory_guidance
-    #                        or blended_guidance haptic strategy), never sent to
-    #                        the robot. Use this to test guidance on pure teleop.
-    # 'haptic_and_blending': ALSO forward the blended command to the QP (the
-    #                        actual input blending). Pair with the haption
-    #                        feedback:=blended_guidance strategy so the operator
-    #                        feels the handle carried toward the blended input
-    #                        the robot is executing.
-    guidance_mode: "haptic_only"
-    # Phase-locked guidance target (mu(s)/mu_dot(s)) consumed by the
-    # haption_force_manager trajectory_guidance strategy. Empty string ->
-    # derived as /arbitrator/guidance_target/<arm>.
-    guidance_target_topic: ""
-    # Blended reference (v_cmd integrated to a pose + blended twist), published
-    # EVERY tick regardless of guidance_mode. Consumed by the
-    # haption_force_manager 'blended_guidance' strategy, which springs the
-    # handle toward it (the haptic support for the input blending). This is the
-    # SAME command forwarded to the QP when guidance_mode:=haptic_and_blending;
-    # publishing it on its own topic lets you FEEL the blend even in
-    # haptic_only (where it is NOT sent to the robot). Empty string -> derived
-    # as /arbitrator/blended_reference/<arm>.
-    blended_reference_topic: ""
-    # Reference position std-dev [m] for the covariance->stiffness map
-    # k_axis = sigma_ref^2 / (sigma_ref^2 + Var_axis(s)) published per-axis on
-    # /arbitrator/guidance_stiffness_scale_lin. At Var = sigma_ref^2 the scale
-    # is 0.5; Var << sigma_ref^2 -> stiff (~1), Var >> sigma_ref^2 -> compliant
-    # (~0). Set near the trajectory's typical positional spread so the guidance
-    # tube tightens where the demonstrations agreed.
-    stiffness_sigma_ref_m: 0.02
-    # Minimum per-axis stiffness scale in [0,1]. The covariance map is remapped
-    # to [stiffness_scale_min, 1] so the LOWEST-confidence (highest-variance)
-    # regions still give a feelable minimum pull toward the optimal trajectory
-    # instead of vanishing. 0 = original (can decay to zero); 0.3 = always >=30%
-    # of max stiffness. Raise it (and/or linear_stiffness on the haption side)
-    # if the minimum still isn't feelable.
-    stiffness_scale_min: 0.3
-
-
-    # --- Autonomous term (added) ---
-    # 'path_following' (default): the autonomous velocity is a CROSS-TRACK spring
-    #   toward the nearest point on the demonstrated path; the operator drives
-    #   the motion ALONG the path. j* is the nearest-point projection (the
-    #   projection IS the phase), so guidance and confidence are consistent by
-    #   construction and phase_method is IGNORED for the autonomous term.
-    # 'dmp_attractor': the closed-loop DMP point-attractor + forcing on the
-    #   commanded reference (uses phase_method for j*).
-    autonomous_term: "path_following"
-    # Cross-track spring gain [1/s] (path_following): v_perp = gain * e_perp.
-    # CONSTANT on purpose -- alpha already modulates how much enters the blend,
-    # so this is NOT covariance-scaled. Larger = firmer pull back onto the path.
-    path_following_gain: 3.0
-    # Orientation alignment gain [1/s] (path_following): drives toward the path
-    # orientation mu_ori[j*] at the projected point.
-    path_following_gain_ang: 3.0
+    # How the architecture runs (set from the launch file). Only the two
+    # blending modes forward the blend to the QP:
+    #   'blending_only'       : the QP follows the BLENDED reference (x_ref
+    #                           integrates v_blend). No haptic feedback. This is
+    #                           the mode this refactor targets.
+    #   'haptic_only'         : x_ref integrates the operator's twist ONLY (pure
+    #                           teleop reference); the QP follows that. Reserved
+    #                           for the haptic-feedback layer (not wired yet).
+    #   'haptic_and_blending' : the QP follows the blended reference AND the
+    #                           operator feels the guidance (haptic layer TBD).
+    guidance_mode: "blending_only"

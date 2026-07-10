@@ -21,10 +21,17 @@ def generate_launch_description() -> LaunchDescription:
 
     guidance_mode_arg = DeclareLaunchArgument(
         "guidance_mode",
-        default_value="haptic_only",
-        description="Arbitrator guidance mode: 'haptic_only' (QP follows human, "
-                    "blend only felt on handle) or 'haptic_and_blending' (blend "
-                    "forwarded to QP + felt on handle).",
+        default_value="blending_only",
+        description=(
+            "How the architecture runs. One of: "
+            "'blending_only' (QP follows the blended reference, no haptic "
+            "feedback -- the mode this refactor targets); "
+            "'haptic_only' (x_ref integrates the operator's twist only, QP "
+            "follows pure teleop; reserved for the haptic layer, not wired "
+            "yet); "
+            "'haptic_and_blending' (QP follows the blend AND the operator feels "
+            "the guidance; haptic layer TBD)."
+        ),
     )
 
     arbitrator_node = Node(
