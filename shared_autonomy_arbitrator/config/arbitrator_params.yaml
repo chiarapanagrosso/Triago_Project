@@ -70,11 +70,20 @@ shared_autonomy_arbitrator:
     orientation_weight: 1.0
 
     # --- Assistive spring ---
-    # assistive_twist = spring_gain * (x_near - x_ref), a spring that pulls the
-    # reference onto the nearest point of the demonstrated path. CONSTANT gain
-    # (alpha already modulates how much of it enters the blend). [1/s]
+    # assistive_twist = spring_gain * (x_target - x_ref), a spring that pulls the
+    # reference toward the look-ahead point on the demonstrated path (see
+    # lookahead_steps). CONSTANT gain (alpha already modulates how much of it
+    # enters the blend). [1/s]
     spring_gain_lin: 3.0
     spring_gain_ang: 3.0
+    # Look-ahead, in trajectory samples (dt apart), added to the nearest index
+    # j* to get the spring TARGET mu_t[j* + lookahead_steps]. > 0 gives the
+    # assist a forward (along-path) component so it HELPS YOU MOVE FORWARD along
+    # the path toward the goal, not just correct cross-track error. 0 = pure
+    # nearest-point (cross-track-only) spring. Larger = stronger/farther-ahead
+    # forward pull (more autonomy on progress). At dt=0.1 s, 5 steps ~ 0.5 s
+    # ahead along the demonstrated motion.
+    lookahead_steps: 5
 
     # Maximum robot authority in [0, 1]. alpha is capped here so the operator
     # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this

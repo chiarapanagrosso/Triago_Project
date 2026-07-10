@@ -287,11 +287,18 @@ class SharedAutonomyArbitrator(Node):
         # (meters^2) in the single combined nearest-point search.
         self.declare_parameter('orientation_weight', 1.0)
 
-        # Assistive spring gains [1/s]: assistive_twist = gain * (x_near - x_ref).
+        # Assistive spring gains [1/s]: assistive_twist = gain * (x_target - x_ref).
         # Simplest choice: one constant gain per channel (alpha already
         # modulates how much of it enters the blend).
         self.declare_parameter('spring_gain_lin', 3.0)
         self.declare_parameter('spring_gain_ang', 3.0)
+        # Look-ahead, in trajectory samples (dt apart), added to the nearest
+        # index j* to get the spring TARGET mu_t[j* + lookahead_steps]. > 0 gives
+        # the assist a forward (along-path) component so it helps you progress
+        # toward the goal instead of only correcting cross-track error. 0
+        # restores the pure nearest-point (cross-track-only) spring. Larger =
+        # stronger/farther-ahead forward pull (more autonomy on progress).
+        self.declare_parameter('lookahead_steps', 5)
 
         # Maximum robot authority in [0, 1]. alpha is capped at this so the
         # operator always keeps (1 - alpha_max) authority. Prevents the
@@ -340,6 +347,7 @@ class SharedAutonomyArbitrator(Node):
 
         self.spring_gain_lin = float(gp('spring_gain_lin').get_parameter_value().double_value)
         self.spring_gain_ang = float(gp('spring_gain_ang').get_parameter_value().double_value)
+        self.lookahead_steps = max(0, int(gp('lookahead_steps').get_parameter_value().integer_value))
         self.alpha_max = float(max(0.0, min(1.0,
             gp('alpha_max').get_parameter_value().double_value)))
 
@@ -675,14 +683,24 @@ class SharedAutonomyArbitrator(Node):
         rv_ref = self._ref_rotvec() if self.has_orientation else None
         j_star = self._find_nearest_point(self._x_ref, rv_ref)
 
+        # ---- look-ahead target: nearest point PLUS a step further along the
+        # path (j* + lookahead_steps, clamped to the end). The spring pulls
+        # x_ref toward THIS point, not the nearest one, so the assist has a
+        # forward (along-path) component and actively helps progress toward the
+        # goal -- pulling toward the nearest point alone (lookahead_steps=0) is
+        # purely cross-track and gives no forward help. The confidence/alpha
+        # below still use the NEAREST point j*, since that is what measures how
+        # well the operator is tracking the learned distribution right now.
+        j_target = min(j_star + self.lookahead_steps, self._n_traj - 1)
+
         # ---- LINEAR channel -------------------------------------------------
         alpha_lin, self.M_Da_lin, C_R_lin, C_H_lin, diag_lin = self._run_channel(
             self._x_ref, self.mu_t[j_star], self.sigma_t[j_star],
             self.C_R_lin_min, self.C_R_lin_max, self.q_lin,
             self.M_Da_lin, human_active)
         self.alpha_lin = alpha_lin
-        # assistive_twist = K * (x_near - x_ref)
-        assist_lin = self.spring_gain_lin * (self.mu_t[j_star] - self._x_ref)
+        # assistive_twist = K * (x_lookahead - x_ref)
+        assist_lin = self.spring_gain_lin * (self.mu_t[j_target] - self._x_ref)
         v_blend_lin = (1.0 - alpha_lin) * user_lin + alpha_lin * assist_lin
 
         # ---- ANGULAR channel ------------------------------------------------
@@ -692,8 +710,9 @@ class SharedAutonomyArbitrator(Node):
                 self.C_R_ang_min, self.C_R_ang_max, self.q_ang,
                 self.M_Da_ang, human_active)
             self.alpha_ang = alpha_ang
-            # Spring in rotation-vector space -> spatial angular velocity.
-            rv_dot = self.spring_gain_ang * (self.mu_t_ori[j_star] - rv_ref)
+            # Spring in rotation-vector space -> spatial angular velocity, toward
+            # the look-ahead orientation on the path.
+            rv_dot = self.spring_gain_ang * (self.mu_t_ori[j_target] - rv_ref)
             assist_ang = rotvec_rate_to_angular_velocity(rv_ref, rv_dot, self.q0_nom)
             v_blend_ang = (1.0 - alpha_ang) * user_ang + alpha_ang * assist_ang
         else:
@@ -734,18 +753,19 @@ class SharedAutonomyArbitrator(Node):
         # x_near (assist target), plus the assist arrow between them.
         self._marker_tick += 1
         if self._marker_tick % self._marker_decim == 0:
-            self._publish_debug_markers(self.mu_t[j_star])
+            self._publish_debug_markers(self.mu_t[j_star], self.mu_t[j_target])
 
-    def _publish_debug_markers(self, x_near):
-        """Publish the two poses the operator asked to see:
-          * x_ref   -- the reference the QP actually tracks (self._x_ref),
-                       drawn as an ORANGE sphere.
-          * x_near  -- the nearest point on the learned path (mu_t[j*]), the
-                       target the assistive spring pulls toward, drawn as a
-                       MAGENTA sphere.
-          * assist  -- a CYAN arrow from x_ref to x_near (the assist direction
-                       and, by its length, magnitude). Zero-length when x_ref
-                       is on the path (cross-track spring at rest).
+    def _publish_debug_markers(self, x_near, x_target):
+        """Publish the poses the operator asked to see:
+          * x_ref    -- the reference the QP actually tracks (self._x_ref),
+                        drawn as an ORANGE sphere.
+          * x_near   -- the nearest point on the learned path (mu_t[j*]), used
+                        for the confidence, drawn as a MAGENTA sphere.
+          * x_target -- the look-ahead point (mu_t[j* + lookahead_steps]) the
+                        assistive spring actually pulls toward, drawn as a
+                        GREEN sphere.
+          * assist   -- a CYAN arrow from x_ref to x_target (the assist
+                        direction and, by its length, magnitude).
         Published as one MarkerArray on /rviz/arbitrator_<arm>."""
         stamp = self.get_clock().now().to_msg()
 
@@ -765,13 +785,14 @@ class SharedAutonomyArbitrator(Node):
             m.color = ColorRGBA(r=rgba[0], g=rgba[1], b=rgba[2], a=rgba[3])
             return m
 
-        # x_ref: orange, x_near: magenta.
+        # x_ref: orange, x_near (nearest): magenta, x_target (look-ahead): green.
         markers = [
             _sphere(0, self._x_ref, (1.0, 0.55, 0.0, 0.95), 0.05),
             _sphere(1, x_near, (1.0, 0.0, 1.0, 0.95), 0.045),
+            _sphere(3, x_target, (0.1, 0.9, 0.2, 0.95), 0.05),
         ]
 
-        # Assist arrow x_ref -> x_near (cyan). An ARROW defined by two points.
+        # Assist arrow x_ref -> x_target (cyan). An ARROW defined by two points.
         arrow = Marker()
         arrow.header.frame_id = "base_footprint"
         arrow.header.stamp = stamp
@@ -782,7 +803,7 @@ class SharedAutonomyArbitrator(Node):
         arrow.pose.orientation.w = 1.0
         arrow.points = [
             Point(x=float(self._x_ref[0]), y=float(self._x_ref[1]), z=float(self._x_ref[2])),
-            Point(x=float(x_near[0]), y=float(x_near[1]), z=float(x_near[2])),
+            Point(x=float(x_target[0]), y=float(x_target[1]), z=float(x_target[2])),
         ]
         # shaft diameter, head diameter, head length
         arrow.scale.x = 0.008
