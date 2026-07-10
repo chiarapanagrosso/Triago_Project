@@ -312,8 +312,14 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         vision_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/cbf_vision_constraint", 10);
     }
 
-    // Loop at 100Hz
-    timer_ = this->create_wall_timer(std::chrono::milliseconds(10), std::bind(&QPControllerNode::controlLoop, this));
+    // NOTE: No control-loop timer is created here on purpose.
+    // The control loop is driven directly by jointStateCallback(), so exactly one
+    // QP command is produced per /joint_states update. This locks the command
+    // cadence to the simulation step (sim time) instead of wall time, which is
+    // what eliminates the RTF-dependent (e.g. RTF=0.5) command jitter seen in
+    // Gazebo: the command stream can no longer be over/under-run relative to the
+    // controller's own update rate. On real hardware /joint_states arrives on
+    // wall time, giving behaviour equivalent to the original ~100 Hz loop.
 }
 
 void QPControllerNode::initCasadiSolver() {
@@ -661,9 +667,13 @@ void QPControllerNode::initCasadiSolver() {
 }
 
 void QPControllerNode::controlLoop() {
-    static auto last_loop_time = std::chrono::steady_clock::now();
-    auto current_loop_time = std::chrono::steady_clock::now();
-    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    // Measure loop timing on the ROS clock so dt_loop and the reported frequency
+    // reflect SIMULATION time (locked to /clock) rather than wall time. With
+    // use_sim_time=true, a wall-clock dt would report ~100 Hz even when the sim
+    // is only advancing at RTF (e.g. 0.5) -> masking the real command cadence.
+    static rclcpp::Time last_loop_time = this->now();
+    rclcpp::Time current_loop_time = this->now();
+    double dt_loop = (current_loop_time - last_loop_time).seconds();
     last_loop_time = current_loop_time;
 
     if (dt_loop > 0.0) {
@@ -1379,32 +1389,45 @@ void QPControllerNode::controlLoop() {
 } 
 
 void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    // Write the latest robot state under state_mutex_, then RELEASE the mutex
+    // before driving the control loop. controlLoop() re-acquires state_mutex_
+    // internally (to snapshot q_current_/v_current_ and to write the EE-pose
+    // fields), so calling it while this lock is still held would DEADLOCK.
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
 
-    for (size_t i = 0; i < msg->name.size(); i++) {
-        const std::string& name = msg->name[i];
-        double position = msg->position[i];
-        double velocity = msg->velocity[i];
+        for (size_t i = 0; i < msg->name.size(); i++) {
+            const std::string& name = msg->name[i];
+            double position = msg->position[i];
+            double velocity = msg->velocity[i];
 
-        if (model_.existJointName(name)) {
-            pinocchio::JointIndex joint_id = model_.getJointId(name);
-            int q_idx = model_.joints[joint_id].idx_q();
-            int v_idx = model_.joints[joint_id].idx_v();
-            int nq = model_.joints[joint_id].nq();
-            if(nq == 1) {
-                q_current_[q_idx] = position;
-                v_current_[v_idx] = velocity;
-            } else if (nq == 2) {
-                q_current_[q_idx] = cos(position);
-                q_current_[q_idx + 1] = sin(position);                
-             }
+            if (model_.existJointName(name)) {
+                pinocchio::JointIndex joint_id = model_.getJointId(name);
+                int q_idx = model_.joints[joint_id].idx_q();
+                int v_idx = model_.joints[joint_id].idx_v();
+                int nq = model_.joints[joint_id].nq();
+                if(nq == 1) {
+                    q_current_[q_idx] = position;
+                    v_current_[v_idx] = velocity;
+                } else if (nq == 2) {
+                    q_current_[q_idx] = cos(position);
+                    q_current_[q_idx + 1] = sin(position);
+                }
+            }
         }
-    }
 
-    if(!state_received_){
-       RCLCPP_INFO(this->get_logger(), "First /joint_states msg received.");
-       state_received_ = true;
-    }
+        if(!state_received_){
+           RCLCPP_INFO(this->get_logger(), "First /joint_states msg received.");
+           state_received_ = true;
+        }
+    }  // <-- state_mutex_ released here, before controlLoop()
+
+    // Drive the control loop exactly once per /joint_states update. This locks
+    // the command cadence to the simulation step (sim time), which is the fix
+    // for the RTF-dependent glitchy motion in Gazebo. It self-throttles: if a QP
+    // solve takes longer than the /joint_states period, the subscription (queue
+    // depth 10) simply drops the backlog rather than accumulating latency.
+    controlLoop();
 }
 
 Eigen::Vector3d QPControllerNode::vee(const Eigen::Matrix3d& S) {
