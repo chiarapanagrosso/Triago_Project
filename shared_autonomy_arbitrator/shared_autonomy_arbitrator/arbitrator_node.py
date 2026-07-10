@@ -286,6 +286,13 @@ class SharedAutonomyArbitrator(Node):
         # Relative weight of the orientation term (radians^2) vs position
         # (meters^2) in the single combined nearest-point search.
         self.declare_parameter('orientation_weight', 1.0)
+        # Covariance floor for the human-confidence Mahalanobis distance: the
+        # minimum tube std the metric will trust. Sigma_eff = Sigma + floor^2*I,
+        # so a razor-thin covariance at the start/goal cannot blow M_D up on a
+        # tiny deviation and collapse C_H (which would spuriously saturate
+        # alpha). sigma_floor_m in meters, sigma_floor_rad in radians.
+        self.declare_parameter('sigma_floor_m', 0.01)          # ~1 cm
+        self.declare_parameter('sigma_floor_rad', 0.1745)      # ~10 deg
 
         # Assistive spring gains [1/s]: assistive_twist = gain * (x_target - x_ref).
         # Simplest choice: one constant gain per channel (alpha already
@@ -344,6 +351,8 @@ class SharedAutonomyArbitrator(Node):
         self.C_R_ang_min = gp('C_R_ang_min').get_parameter_value().double_value
         self.C_R_ang_max = gp('C_R_ang_max').get_parameter_value().double_value
         self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
+        self.sigma_floor_m = float(max(0.0, gp('sigma_floor_m').get_parameter_value().double_value))
+        self.sigma_floor_rad = float(max(0.0, gp('sigma_floor_rad').get_parameter_value().double_value))
 
         self.spring_gain_lin = float(gp('spring_gain_lin').get_parameter_value().double_value)
         self.spring_gain_ang = float(gp('spring_gain_ang').get_parameter_value().double_value)
@@ -543,10 +552,19 @@ class SharedAutonomyArbitrator(Node):
         return -np.log(max(float(np.trace(sigma_j)), 1e-20))
 
     @staticmethod
-    def _compute_mahalanobis_distance(x, mu_j, sigma_j) -> float:
-        """M_D = sqrt((x - mu_j)^T Sigma_j^{-1} (x - mu_j))."""
+    def _compute_mahalanobis_distance(x, mu_j, sigma_j, sigma_floor=0.0) -> float:
+        """M_D = sqrt((x - mu_j)^T Sigma_eff^{-1} (x - mu_j)).
+
+        Sigma_eff = Sigma_j + sigma_floor^2 * I clamps the covariance to a
+        minimum tube width so a razor-thin distribution (the start and goal,
+        where all demos agree) does not make Sigma^{-1} explode and blow M_D up
+        on a tiny, physically-unavoidable deviation. sigma_floor is the minimum
+        std the metric will trust (meters for the linear channel, radians for
+        the angular one). Also serves as the numerical inversion guard.
+        """
         diff = x - mu_j
-        sigma_reg = sigma_j + 1e-10 * np.eye(3)
+        floor_var = max(sigma_floor ** 2, 1e-12)
+        sigma_reg = sigma_j + floor_var * np.eye(3)
         try:
             sigma_inv = np.linalg.inv(sigma_reg)
         except np.linalg.LinAlgError:
@@ -595,12 +613,16 @@ class SharedAutonomyArbitrator(Node):
         return _quat_to_rotvec(q_rel)
 
     def _run_channel(self, x_r, mu_j, sigma_j, C_R_min, C_R_max, q,
-                     M_Da_prev, human_active):
+                     M_Da_prev, human_active, sigma_floor):
         """Run one arbitration channel: robot/human confidence -> alpha, plus a
-        diagnostic decomposition. Returns (alpha, M_Da, C_R, C_H, diag)."""
+        diagnostic decomposition. Returns (alpha, M_Da, C_R, C_H, diag).
+
+        sigma_floor is the minimum covariance std the Mahalanobis distance will
+        trust (see _compute_mahalanobis_distance), so C_H does not collapse in
+        the tight-covariance start/goal regions."""
         C_R = self._compute_robot_confidence(sigma_j)
         if human_active:
-            M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j)
+            M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j, sigma_floor)
             M_Da = (M_Da_prev * (self.T_f - 1) + M_D) / self.T_f
             C_H = float(np.exp(-M_Da / q))
             alpha = self._compute_alpha(
@@ -697,7 +719,7 @@ class SharedAutonomyArbitrator(Node):
         alpha_lin, self.M_Da_lin, C_R_lin, C_H_lin, diag_lin = self._run_channel(
             self._x_ref, self.mu_t[j_star], self.sigma_t[j_star],
             self.C_R_lin_min, self.C_R_lin_max, self.q_lin,
-            self.M_Da_lin, human_active)
+            self.M_Da_lin, human_active, self.sigma_floor_m)
         self.alpha_lin = alpha_lin
         # assistive_twist = K * (x_lookahead - x_ref)
         assist_lin = self.spring_gain_lin * (self.mu_t[j_target] - self._x_ref)
@@ -708,7 +730,7 @@ class SharedAutonomyArbitrator(Node):
             alpha_ang, self.M_Da_ang, C_R_ang, C_H_ang, diag_ang = self._run_channel(
                 rv_ref, self.mu_t_ori[j_star], self.sigma_t_ori[j_star],
                 self.C_R_ang_min, self.C_R_ang_max, self.q_ang,
-                self.M_Da_ang, human_active)
+                self.M_Da_ang, human_active, self.sigma_floor_rad)
             self.alpha_ang = alpha_ang
             # Spring in rotation-vector space -> spatial angular velocity, toward
             # the look-ahead orientation on the path.

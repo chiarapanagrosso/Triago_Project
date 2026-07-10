@@ -68,6 +68,15 @@ shared_autonomy_arbitrator:
     # Relative weight of the orientation term (rotation-vector, radians^2) vs
     # position (meters^2) in the single combined nearest-point search.
     orientation_weight: 1.0
+    # Covariance floor for the human-confidence Mahalanobis distance: the
+    # minimum tube std the metric will trust. Sigma_eff = Sigma + floor^2 * I,
+    # so a razor-thin covariance at the start/goal (where all demos agree)
+    # cannot make Sigma^-1 explode and blow the Mahalanobis distance up on a
+    # tiny, physically-unavoidable deviation -- which would collapse C_H and
+    # spuriously saturate alpha. Set near the smallest tracking error a human
+    # can reasonably hold: ~1 cm for position, ~10 deg for orientation.
+    sigma_floor_m: 0.01
+    sigma_floor_rad: 0.1745
 
     # --- Assistive spring ---
     # assistive_twist = spring_gain * (x_target - x_ref), a spring that pulls the
