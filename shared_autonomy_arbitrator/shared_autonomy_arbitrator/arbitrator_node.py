@@ -446,18 +446,25 @@ class SharedAutonomyArbitrator(Node):
 
     @staticmethod
     def _cr_min_max(sigma_t, tau, dt):
-        """Return (lo, hi) of C_R = -log(trace Sigma) over the ACTIVE portion
-        of the trajectory (excludes the settle tail beyond tau). The settle tail
-        has near-zero covariance → extreme C_R → stretches the scale so the
-        useful portion is compressed to the bottom. Capping at the tau-boundary
-        keeps the range representative of the actual motion."""
-        # Number of samples up to tau (before the settle region).
+        """Return (lo, hi) of C_R = -log(trace Sigma) over the active portion
+        of the trajectory, using PERCENTILES to exclude the tight-covariance
+        extremes at the start and goal.
+
+        Both the start and the goal have near-zero covariance (all demos agree
+        there), giving extreme C_R values. Using raw min/max lets those boundary
+        outliers define the scale, compressing the entire useful mid-trajectory
+        range into a sliver of [-10, 10]. Using the 5th/95th percentile instead
+        lets the scale represent the BULK of the motion: the start/goal just
+        clamp to +10 (maximum robot confidence), which is correct, but they
+        don't stretch the scale for everything else.
+        """
         n_active = max(1, int(tau / dt))
         n_active = min(n_active, sigma_t.shape[0])
         sigma_active = sigma_t[:n_active]
         traces = np.clip(np.trace(sigma_active, axis1=1, axis2=2), 1e-20, None)
         cr = -np.log(traces)
-        lo, hi = float(np.min(cr)), float(np.max(cr))
+        lo = float(np.percentile(cr, 5))
+        hi = float(np.percentile(cr, 95))
         if hi - lo < 1e-6:
             hi = lo + 1e-6
         return lo, hi
