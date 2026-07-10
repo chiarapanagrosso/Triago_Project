@@ -137,7 +137,7 @@
     # Must clear the gripper collision capsule (~0.14 m) + object + safety margin.
     grasp_module.release_retreat_distance_m: 0.10
     # Top-down standoff (above the object). Also a clear hover point.
-    grasp_module.top_down_pregrasp_distance_m: 0.08
+    grasp_module.top_down_pregrasp_distance_m: 0.1
     grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
@@ -148,7 +148,7 @@
     # fingers close. Tightened for a more precise grasp; final_approach_timeout_s
     # is raised to give the slow insertion time to converge to them.
     grasp_module.position_tolerance_m: 0.02
-    grasp_module.orientation_tolerance_rad: 0.10
+    grasp_module.orientation_tolerance_rad: 0.05
     grasp_module.approach_duration_s: 1.0
     # Slow the straight-line insertion so the QP can actually track the
     # reference. A fast reference (0.5 s over the ~0.18 m insertion => ~0.36 m/s)
