@@ -253,6 +253,9 @@ class SharedAutonomyArbitrator(Node):
             f"spring_gain_lin={self.spring_gain_lin}, "
             f"spring_gain_ang={self.spring_gain_ang}, q_lin={self.q_lin}, "
             f"q_ang={self.q_ang}, T_f={self.T_f}, "
+            f"C_R_lin bounds=[{self.C_R_lin_min:.2f}, {self.C_R_lin_max:.2f}], "
+            f"C_R_ang bounds=[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}], "
+            f"auto_calibrate_cr_bounds={self.auto_calibrate_cr_bounds}, "
             f"has_orientation={self.has_orientation}. Waiting for the "
             f"generalization broadcast on {self.generalization_topic}.")
 
@@ -290,19 +293,28 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('q_lin', 15.0)
         self.declare_parameter('q_ang', 15.0)
         self.declare_parameter('T_f', 20)
-        self.declare_parameter('C_R_lin_min', -5.0)
-        self.declare_parameter('C_R_lin_max', 5.0)
-        self.declare_parameter('C_R_ang_min', -5.0)
-        self.declare_parameter('C_R_ang_max', 5.0)
-        # If true, IGNORE the C_R_*_min/max above and set them online, every
-        # time the trajectory tables are (re)built, to the actual per-trajectory
-        # min/max of C_R = -log(trace Sigma). This scales the robot confidence
-        # onto the full [-10, 10] sigmoid input across the real covariance range
-        # of the loaded model, so the operator gets low robot authority where
-        # the covariance is high and full guidance where it is tight -- without
-        # having to hand-tune bounds per model. Set false to use the manual
-        # C_R_*_min/max above.
-        self.declare_parameter('auto_calibrate_cr_bounds', True)
+        # Robot-confidence C_R = -log(trace Sigma) is scaled from
+        # [C_R_min, C_R_max] onto [-10, 10] before the sigmoid. Instead of
+        # hand-tuning those log-scale numbers (which also shift with the spatial
+        # generalization), define them by two PHYSICAL tube widths per channel:
+        # the covariance std at/below which the robot is MAXIMALLY confident
+        # (tight) and at/above which it is MINIMALLY confident (wide):
+        #   C_R_max = -log(3 * tight_sigma^2),  C_R_min = -log(3 * wide_sigma^2)
+        # Absolute and robust: a genuinely wide tube gives LOW robot authority
+        # (the operator roams) regardless of the rest of the trajectory, so it
+        # does not degenerate the way per-trajectory min/max calibration does
+        # when the covariance is nearly uniform (min ~= max -> the tiny range is
+        # stretched across the full [-10, 10] swing and authority pins high).
+        self.declare_parameter('cr_tight_sigma_m', 0.02)     # <=2 cm  -> max conf
+        self.declare_parameter('cr_wide_sigma_m', 0.12)      # >=12 cm -> min conf
+        self.declare_parameter('cr_tight_sigma_rad', 0.05)   # <=~3 deg -> max conf
+        self.declare_parameter('cr_wide_sigma_rad', 0.35)    # >=~20 deg -> min conf
+        # If true, OVERRIDE the physical bounds above and set C_R_*_min/max
+        # online from the per-trajectory min/max of the (floored) C_R. NOT
+        # recommended: it degenerates when the covariance is nearly uniform
+        # (min ~= max) or when a tight start/goal outlier dominates. Kept only
+        # for experiments.
+        self.declare_parameter('auto_calibrate_cr_bounds', False)
         # Relative weight of the orientation term (radians^2) vs position
         # (meters^2) in the single combined nearest-point search.
         self.declare_parameter('orientation_weight', 1.0)
@@ -380,10 +392,17 @@ class SharedAutonomyArbitrator(Node):
         self.q_lin = gp('q_lin').get_parameter_value().double_value
         self.q_ang = gp('q_ang').get_parameter_value().double_value
         self.T_f = gp('T_f').get_parameter_value().integer_value
-        self.C_R_lin_min = gp('C_R_lin_min').get_parameter_value().double_value
-        self.C_R_lin_max = gp('C_R_lin_max').get_parameter_value().double_value
-        self.C_R_ang_min = gp('C_R_ang_min').get_parameter_value().double_value
-        self.C_R_ang_max = gp('C_R_ang_max').get_parameter_value().double_value
+        # Derive the C_R scaling bounds from the physical tube widths.
+        def _cr_from_sigma(s):
+            return -float(np.log(max(3.0 * s * s, 1e-20)))
+        self.C_R_lin_max = _cr_from_sigma(
+            gp('cr_tight_sigma_m').get_parameter_value().double_value)
+        self.C_R_lin_min = _cr_from_sigma(
+            gp('cr_wide_sigma_m').get_parameter_value().double_value)
+        self.C_R_ang_max = _cr_from_sigma(
+            gp('cr_tight_sigma_rad').get_parameter_value().double_value)
+        self.C_R_ang_min = _cr_from_sigma(
+            gp('cr_wide_sigma_rad').get_parameter_value().double_value)
         self.auto_calibrate_cr_bounds = gp('auto_calibrate_cr_bounds').get_parameter_value().bool_value
         self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
         self.sigma_floor_m = float(max(0.0, gp('sigma_floor_m').get_parameter_value().double_value))

@@ -57,22 +57,29 @@ shared_autonomy_arbitrator:
     q_ang: 15.0
     # T_f: running-average window length (in arbitration ticks) for M_Da.
     T_f: 20
-    # C_R_*_min/max: bounds used to scale C_R = -log(trace(Sigma)) into
-    # [-10, 10] before the sigmoid. IGNORED when auto_calibrate_cr_bounds is
-    # true (the default), which sets them online from the trajectory's real
-    # range. Only used as manual bounds when auto-calibration is disabled.
-    C_R_lin_min: -5.0
-    C_R_lin_max: 5.0
-    C_R_ang_min: -5.0
-    C_R_ang_max: 5.0
-    # Auto-calibrate the C_R bounds online: every time the trajectory tables are
-    # (re)built, set C_R_*_min/max to the actual per-trajectory min/max of
-    # C_R = -log(trace Sigma), scaling the robot confidence onto the full
-    # [-10, 10] sigmoid range for the loaded model. This is what makes the
-    # operator roam freely where the covariance is high and receive full
-    # guidance where it is tight, without hand-tuning bounds per model. Set
-    # false to use the manual C_R_*_min/max above instead.
-    auto_calibrate_cr_bounds: true
+    # Robot-confidence C_R = -log(trace Sigma) is scaled from [C_R_min, C_R_max]
+    # onto [-10, 10] before the sigmoid. The bounds are defined by two PHYSICAL
+    # tube widths per channel (not hand-tuned log numbers):
+    #   C_R_max = -log(3 * tight_sigma^2)  (tube this tight or tighter -> robot
+    #                                        maximally confident, C_Rs = +10)
+    #   C_R_min = -log(3 * wide_sigma^2)   (tube this wide or wider -> robot
+    #                                        minimally confident, C_Rs = -10)
+    # Absolute and robust: a genuinely wide tube gives LOW robot authority (the
+    # operator roams) no matter what the rest of the trajectory looks like, so
+    # it cannot degenerate the way per-trajectory min/max calibration does when
+    # the covariance is nearly uniform. Raise wide_sigma to make a wide tube
+    # still count as "confident" (more assistance); lower tight_sigma to demand
+    # a tighter tube for full guidance.
+    cr_tight_sigma_m: 0.02       # <= 2 cm  position std -> max robot confidence
+    cr_wide_sigma_m: 0.12        # >= 12 cm position std -> min robot confidence
+    cr_tight_sigma_rad: 0.05     # <= ~3 deg orientation std -> max confidence
+    cr_wide_sigma_rad: 0.35      # >= ~20 deg orientation std -> min confidence
+    # Experimental: if true, override the physical bounds and auto-calibrate
+    # C_R_*_min/max online from the per-trajectory min/max of C_R. NOT
+    # recommended -- it degenerates when the covariance is nearly uniform
+    # (min ~= max pins authority high) or when a tight start/goal outlier
+    # dominates (pins authority low). Leave false to use the physical bounds.
+    auto_calibrate_cr_bounds: false
     # Relative weight of the orientation term (rotation-vector, radians^2) vs
     # position (meters^2) in the single combined nearest-point search.
     orientation_weight: 1.0
