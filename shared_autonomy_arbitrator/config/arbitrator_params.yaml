@@ -76,6 +76,14 @@ shared_autonomy_arbitrator:
     spring_gain_lin: 3.0
     spring_gain_ang: 3.0
 
+    # Maximum robot authority in [0, 1]. alpha is capped here so the operator
+    # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this
+    # cap the low-covariance start/goal regions (where all demos agree) drive
+    # alpha -> 1 (C_R high AND the tight covariance makes the Mahalanobis
+    # distance explode on any small deviation), locking the operator out and
+    # pinning x_ref in place. Set 1.0 to disable the cap.
+    alpha_max: 0.8
+
     # --- Guidance / arbitration mode ---
     # How the architecture runs (set from the launch file). Only the two
     # blending modes forward the blend to the QP:

@@ -293,6 +293,12 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('spring_gain_lin', 3.0)
         self.declare_parameter('spring_gain_ang', 3.0)
 
+        # Maximum robot authority in [0, 1]. alpha is capped at this so the
+        # operator always keeps (1 - alpha_max) authority. Prevents the
+        # low-covariance start/goal regions from saturating alpha to 1 and
+        # locking the operator out. Set 1.0 to disable the cap.
+        self.declare_parameter('alpha_max', 0.8)
+
         # Guidance mode (see module docstring). Set from the launch file.
         self.declare_parameter('guidance_mode', 'blending_only')
 
@@ -334,6 +340,8 @@ class SharedAutonomyArbitrator(Node):
 
         self.spring_gain_lin = float(gp('spring_gain_lin').get_parameter_value().double_value)
         self.spring_gain_ang = float(gp('spring_gain_ang').get_parameter_value().double_value)
+        self.alpha_max = float(max(0.0, min(1.0,
+            gp('alpha_max').get_parameter_value().double_value)))
 
         self.rviz_marker_hz = gp('rviz_marker_hz').get_parameter_value().double_value
 
@@ -589,6 +597,14 @@ class SharedAutonomyArbitrator(Node):
             C_H = float(np.exp(-M_Da / q))
             alpha = self._compute_alpha(
                 self._scale_C_R(C_R, C_R_min, C_R_max), self._scale_C_H(C_H))
+            # Cap the robot authority so the operator ALWAYS keeps at least
+            # (1 - alpha_max) authority to move and override. Without this,
+            # low-covariance regions (the start and the goal, where all demos
+            # agree) drive alpha -> 1: C_R is high AND the tight covariance
+            # makes the Mahalanobis distance explode on any small deviation, so
+            # both terms saturate, the operator is locked out and the spring
+            # pins x_ref in place.
+            alpha = min(alpha, self.alpha_max)
         else:
             # Idle: assistance off. alpha=0 hands the (zero) command back to the
             # operator; M_Da resets so re-engagement starts fresh.
