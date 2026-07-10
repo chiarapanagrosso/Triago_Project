@@ -93,6 +93,18 @@ def _create_target_manager_node(context, *args, **kwargs):
     strategy = context.perform_substitution(LaunchConfiguration('strategy'))
     workspace = context.perform_substitution(LaunchConfiguration('workspace'))
     close_mode = 'hold' if strategy in ('keyboard', 'joypad') else 'latched'
+    # use_sim_time MUST be true in simulation. target_manager integrates the
+    # teleop reference on its control-loop timer (self.create_timer -> node clock)
+    # and stamps QpTarget with the node clock. With use_sim_time=true the timer
+    # fires on /clock (simulation time), so the reference advances at the correct
+    # sim rate and the (sim-time) QP controller consumes target updates at a
+    # consistent sim cadence. Without it the node runs on WALL time; at RTF != 1
+    # (e.g. 0.5 in Gazebo) the reference stream desyncs from the QP's sim-time
+    # loop -> glitchy teleoperated arm motion (the head, which has no external
+    # reference, stays smooth). This is the teleop-side counterpart of the QP
+    # sim-time fix; every timer-driven node feeding the QP must share this policy.
+    use_sim_time = context.perform_substitution(
+        LaunchConfiguration('use_sim_time')).lower() == 'true'
 
     return [Node(
         package='triago_teleop_arms', executable='target_manager', name='target_manager',
@@ -102,6 +114,7 @@ def _create_target_manager_node(context, *args, **kwargs):
         parameters=[LaunchConfiguration('config'),
                     {'strategy': strategy, 'grippers.real.close_mode': close_mode,
                      'workspace.enabled': workspace == 'true',
+                     'use_sim_time': use_sim_time,
                      'grasp_module.world_sdf_path': runtime_world_sdf_path}],
     )]
 
@@ -133,6 +146,13 @@ def generate_launch_description():
     ])
 
     return LaunchDescription([
+        DeclareLaunchArgument('use_sim_time', default_value='true',
+                              description='Use the Gazebo /clock (simulation time) for the teleop '
+                                          'control nodes. MUST stay true in simulation so '
+                                          'target_manager\'s control loop and QpTarget stamps run '
+                                          'on sim time and stay in cadence with the sim-time QP '
+                                          'controller (prevents RTF-dependent arm glitching). Set '
+                                          'false only when driving from a real-time clock.'),
         DeclareLaunchArgument('strategy', default_value='rviz',
                               description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
         DeclareLaunchArgument('world_name', default_value=_default_world_name(),
