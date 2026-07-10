@@ -230,3 +230,21 @@ shared_autonomy_arbitrator:
     # of max stiffness. Raise it (and/or linear_stiffness on the haption side)
     # if the minimum still isn't feelable.
     stiffness_scale_min: 0.3
+
+
+    # --- Autonomous term (added) ---
+    # 'path_following' (default): the autonomous velocity is a CROSS-TRACK spring
+    #   toward the nearest point on the demonstrated path; the operator drives
+    #   the motion ALONG the path. j* is the nearest-point projection (the
+    #   projection IS the phase), so guidance and confidence are consistent by
+    #   construction and phase_method is IGNORED for the autonomous term.
+    # 'dmp_attractor': the closed-loop DMP point-attractor + forcing on the
+    #   commanded reference (uses phase_method for j*).
+    autonomous_term: "path_following"
+    # Cross-track spring gain [1/s] (path_following): v_perp = gain * e_perp.
+    # CONSTANT on purpose -- alpha already modulates how much enters the blend,
+    # so this is NOT covariance-scaled. Larger = firmer pull back onto the path.
+    path_following_gain: 3.0
+    # Orientation alignment gain [1/s] (path_following): drives toward the path
+    # orientation mu_ori[j*] at the projected point.
+    path_following_gain_ang: 3.0
