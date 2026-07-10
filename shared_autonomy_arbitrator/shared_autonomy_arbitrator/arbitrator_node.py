@@ -445,33 +445,44 @@ class SharedAutonomyArbitrator(Node):
             f"mu_w shape={self.mu_w.shape}, has_orientation={self.has_orientation}")
 
     @staticmethod
-    def _cr_min_max(sigma_t):
-        """Return (min, max) of C_R = -log(trace Sigma) over a trajectory."""
-        traces = np.clip(np.trace(sigma_t, axis1=1, axis2=2), 1e-20, None)
+    def _cr_min_max(sigma_t, tau, dt):
+        """Return (lo, hi) of C_R = -log(trace Sigma) over the ACTIVE portion
+        of the trajectory (excludes the settle tail beyond tau). The settle tail
+        has near-zero covariance → extreme C_R → stretches the scale so the
+        useful portion is compressed to the bottom. Capping at the tau-boundary
+        keeps the range representative of the actual motion."""
+        # Number of samples up to tau (before the settle region).
+        n_active = max(1, int(tau / dt))
+        n_active = min(n_active, sigma_t.shape[0])
+        sigma_active = sigma_t[:n_active]
+        traces = np.clip(np.trace(sigma_active, axis1=1, axis2=2), 1e-20, None)
         cr = -np.log(traces)
         lo, hi = float(np.min(cr)), float(np.max(cr))
-        if hi - lo < 1e-6:      # degenerate (constant covariance): keep a span
+        if hi - lo < 1e-6:
             hi = lo + 1e-6
         return lo, hi
 
     def _calibrate_cr_bounds(self):
         """Set the C_R scaling bounds to the ACTUAL robot-confidence range of
-        the current generalized trajectory, so C_R = -log(trace Sigma) is scaled
-        onto the full [-10, 10] sigmoid input across THIS path: the highest-
-        covariance (least confident) point maps to ~0 robot authority (the
-        operator roams freely there) and the tightest to the maximum. Runs every
-        time the tables are (re)built -- i.e. online, on each new generalization
-        -- so the authority always spans the covariance range of whatever model
-        / goal is loaded. Set auto_calibrate_cr_bounds:=false to keep the
-        manually configured C_R_*_min/max instead."""
-        self.C_R_lin_min, self.C_R_lin_max = self._cr_min_max(self.sigma_t)
+        the current generalized trajectory (active portion only, excluding the
+        settle tail), so C_R is scaled onto the full [-10, 10] sigmoid input
+        across THIS path: the highest-covariance (least confident) point maps
+        to ~0 robot authority (the operator roams freely there) and the tightest
+        to the maximum. Runs every time the tables are (re)built -- i.e. online,
+        on each new generalization -- so the authority always spans the
+        covariance range of whatever model / goal is loaded. Set
+        auto_calibrate_cr_bounds:=false to keep the manually configured
+        C_R_*_min/max instead."""
+        self.C_R_lin_min, self.C_R_lin_max = self._cr_min_max(
+            self.sigma_t, self.gen_tau, self.dt)
         if self.has_orientation and self.sigma_t_ori is not None:
-            self.C_R_ang_min, self.C_R_ang_max = self._cr_min_max(self.sigma_t_ori)
+            self.C_R_ang_min, self.C_R_ang_max = self._cr_min_max(
+                self.sigma_t_ori, self.gen_tau, self.dt)
         self.get_logger().info(
             f"[C_R auto-calibrate] linear bounds set to "
             f"[{self.C_R_lin_min:.2f}, {self.C_R_lin_max:.2f}], angular "
-            f"[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}] -> C_R scaled to "
-            f"[-10, 10] over the real per-trajectory range.")
+            f"[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}] (active portion "
+            f"only, settle tail excluded).")
 
     def _report_confidence_range(self):
         """Log the min/median/max of C_R over the trajectory and flag when the
@@ -776,13 +787,13 @@ class SharedAutonomyArbitrator(Node):
                 self._warned_no_tables = True
             return
         # Dual-arm: if this is not the active arm, pass the operator's target
-        # through and reseed x_ref so we resume cleanly when reactivated.
+        # through. Do NOT reset x_ref: a brief glitch on the active_arm topic
+        # should not reseed the reference from the EE (which causes the
+        # reported jump-back to the start). x_ref simply stops being updated
+        # until this arm becomes active again, then resumes from where it was.
         if self.active_arm is not None and self.active_arm != self.arm:
             if self.human_target is not None:
                 self.pub_blended.publish(self.human_target)
-            self._x_ref = None
-            self._q_ref = None
-            self._j_prev = None
             return
 
         # Seed x_ref from the current EE on the first valid tick.
