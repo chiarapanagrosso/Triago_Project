@@ -596,6 +596,25 @@ class SharedAutonomyArbitrator(Node):
         # stiffness map (same form as the linear one, using the orientation
         # rotation-vector covariance).
         self.declare_parameter('stiffness_sigma_ref_rad', 0.2)
+        # --- Autonomous term selection ---
+        # 'path_following' (default): the autonomous velocity is a CROSS-TRACK
+        #   spring toward the nearest point on the demonstrated path (a geometric
+        #   guidance virtual fixture). The operator drives the motion ALONG the
+        #   path; the autonomy only corrects the perpendicular deviation. j* is
+        #   the nearest-point PROJECTION (the projection IS the phase), so the
+        #   guidance and the confidence use one consistent index -- no phase /
+        #   forcing-consistency ambiguity.
+        # 'dmp_attractor': the previous closed-loop DMP point-attractor + forcing
+        #   evaluated on the commanded reference (Option A).
+        self.declare_parameter('autonomous_term', 'path_following')
+        # Cross-track spring gain [1/s] for path_following: v_perp = K * e_perp,
+        # where e_perp is the component of (mu[j*] - x) perpendicular to the path
+        # tangent. CONSTANT (NOT covariance-scaled): the authority weight alpha
+        # already modulates how much of this enters the blend.
+        self.declare_parameter('path_following_gain', 3.0)
+        # Orientation alignment gain [1/s] for path_following: drives toward the
+        # path orientation mu_ori[j*] at the projected point.
+        self.declare_parameter('path_following_gain_ang', 3.0)
 
         gp = self.get_parameter
         # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by
@@ -671,6 +690,17 @@ class SharedAutonomyArbitrator(Node):
         self.stiffness_sigma_ref_ang = gp('stiffness_sigma_ref_rad').get_parameter_value().double_value
         self.stiffness_scale_min = float(max(0.0, min(1.0,
             gp('stiffness_scale_min').get_parameter_value().double_value)))
+        self.autonomous_term = str(
+            gp('autonomous_term').get_parameter_value().string_value).strip().lower()
+        if self.autonomous_term not in ('path_following', 'dmp_attractor'):
+            self.get_logger().warn(
+                f"Unknown autonomous_term '{self.autonomous_term}'; expected "
+                f"'path_following' or 'dmp_attractor'. Falling back to 'path_following'.")
+            self.autonomous_term = 'path_following'
+        self.path_following_gain = float(
+            gp('path_following_gain').get_parameter_value().double_value)
+        self.path_following_gain_ang = float(
+            gp('path_following_gain_ang').get_parameter_value().double_value)
 
     def _load_model(self, file_path: str):
         """Load the ProDMP .npz model file (position, plus orientation if present)."""
@@ -1137,6 +1167,32 @@ class SharedAutonomyArbitrator(Node):
         self._arc_prev_idx = j
         return j
 
+    def _nearest_point_index(self, x_r: np.ndarray) -> int:
+        """Nearest-point projection of x_r onto the mean path -> table index.
+
+        Local windowed search (global on the first tick) reusing the same
+        arc_search_window / forward-only handling as the 'arc_length' phase
+        method, but callable directly. For path_following this projection IS the
+        phase: mu_t[j*] is the closest path point to x_r, so (mu_t[j*] - x_r) is
+        (up to discretisation) perpendicular to the path -- the cross-track
+        error. The SAME index also feeds the confidence, so guidance and
+        authority stay consistent by construction.
+        """
+        if self._arc_prev_idx is None:
+            lo, hi = 0, self._n_traj - 1
+        else:
+            w = max(1, self.arc_search_window)
+            lo = max(0, self._arc_prev_idx - w)
+            hi = min(self._n_traj - 1, self._arc_prev_idx + w)
+        diffs = self.mu_t[lo:hi + 1] - x_r[None, :]
+        j = lo + int(np.argmin(np.sum(diffs ** 2, axis=1)))
+        # Optional monotone (forward-only) clamp, shared with the phase methods.
+        if self.phase_forward_only:
+            j = max(j, self._phase_idx_max)
+        self._phase_idx_max = max(self._phase_idx_max, j)
+        self._arc_prev_idx = j
+        return j
+
     def _advance_phase(self, v_human_linear: np.ndarray, human_active: bool):
         """Advance the monotone progress phase by the human's tangential motion.
 
@@ -1407,10 +1463,21 @@ class SharedAutonomyArbitrator(Node):
             x_eval = self.ee_position
             rv_eval = self.ee_rotvec if self.has_orientation else None
 
-        # Step 1: Determine the shared trajectory point j_star via the selected
-        # phase method (goal_distance = spatial progress toward the goal, or
-        # tangent_projection = accumulated tangential velocity).
-        j_star = self._compute_phase_index(x_eval, v_human_linear, human_active, rv_eval)
+        # Step 1: Determine the shared trajectory point j_star.
+        #  * path_following: j_star is the NEAREST-POINT projection of the
+        #    evaluated pose onto the path. For path following the projection IS
+        #    the phase, so the cross-track guidance AND the confidence use one
+        #    consistent index -- there is no phase_method / forcing-consistency
+        #    ambiguity to resolve. (This is *why* a projection is used rather
+        #    than goal_distance: goal_distance returns a point by distance-to-
+        #    goal, which is NOT the nearest point, so mu[j*] - x would not be a
+        #    pure cross-track vector and the spring would fight forward motion.)
+        #  * dmp_attractor: j_star from the configured phase_method.
+        if self.autonomous_term == 'path_following':
+            j_star = self._nearest_point_index(x_eval)
+        else:
+            j_star = self._compute_phase_index(
+                x_eval, v_human_linear, human_active, rv_eval)
 
         # --------------------------------------------------------------
         # Linear (position) channel
@@ -1473,25 +1540,13 @@ class SharedAutonomyArbitrator(Node):
             diag_ang = [0.0] * 11
 
         # --------------------------------------------------------------
-        # Step 8: Blend velocities, then INTEGRATE to get the target pose.
-        # v_prodmp is the CLOSED-LOOP DMP transformation system evaluated on the
-        # COMMANDED BLENDED REFERENCE x_ref (the pose this node integrates and
-        # sends to the QP) -- NOT on the raw user target, and NOT on the laggy
-        # robot EE. This closes the DMP's position loop on the exact pose its
-        # own output drives, so it is a genuine dynamical system:
-        #   tau^2 * v_dot = K*(g - x_ref) - D*tau*v_dmp + f_real(s)
-        #   x_ref += v_cmd * dt,   v_cmd = alpha*v_dmp + (1-alpha)*v_human
-        # The elastic term K*(g - x_ref) provably pulls x_ref to the goal, the
-        # forcing f(s) adds the learned shape, and the human enters ONLY through
-        # (1-alpha)*v_human (policy blending). The damping acts on the DMP's OWN
-        # velocity state v_dmp, so it is a stable damped attractor. The
-        # confidence/phase stay USER-driven (x_eval), so operator intent still
-        # governs authority -- only the attractor's position argument is the
-        # commanded reference.
+        # Step 8: Compute the autonomous velocity v_prodmp, then blend and
+        # INTEGRATE to get the target pose. The autonomous term is selected by
+        # autonomous_term: 'path_following' (cross-track spring, default) or
+        # 'dmp_attractor' (closed-loop DMP on the commanded reference).
         # --------------------------------------------------------------
         # Seed the reference integrator from the current EE on the first valid
-        # tick so its pose can close the attractor loop from tick one (the same
-        # seed the blended-reference integrator uses below).
+        # tick (both terms integrate the blended command into it below).
         if self._integrated_pos is None:
             self._integrated_pos = self.ee_position.copy()
             self._integrated_quat = (self.ee_quaternion.copy()
@@ -1499,61 +1554,85 @@ class SharedAutonomyArbitrator(Node):
                                      else np.array([0.0, 0.0, 0.0, 1.0]))
             self.get_logger().info("Velocity integrator seeded from current EE state.")
 
-        # PREVIOUS tick's commanded reference = this tick's DMP position argument
-        # (the loop closes across ticks). Orientation as a rotation vector
-        # relative to q0_nom, matching the model/attractor convention.
-        x_ref = self._integrated_pos
-        if self.has_orientation:
-            rv_ref = _quat_to_rotvec(
-                _quat_multiply(_quat_conjugate(self.q0_nom), self._integrated_quat))
+        if self.autonomous_term == 'path_following':
+            # ----------------------------------------------------------
+            # PATH-FOLLOWING: a CROSS-TRACK spring toward the nearest point on
+            # the demonstrated path. The operator drives the motion ALONG the
+            # path (v_human); the autonomy only corrects the perpendicular
+            # (cross-track) deviation. No phase clock and no forcing replay --
+            # j_star is the nearest-point projection, so this is inherently
+            # consistent. The gain is CONSTANT (alpha already modulates how much
+            # of it enters the blend).
+            # ----------------------------------------------------------
+            _e_lin = self.mu_t[j_star] - x_eval  # toward the nearest path point
+            # Remove the along-path (tangent) component so the autonomy never
+            # pushes/pulls ALONG the path -- the operator owns forward progress.
+            if j_star < self._n_traj - 1:
+                _seg = self.mu_t[j_star + 1] - self.mu_t[j_star]
+            else:
+                _seg = self.mu_t[j_star] - self.mu_t[j_star - 1]
+            _seg_norm = float(np.linalg.norm(_seg))
+            if _seg_norm > 1e-9:
+                _t_hat = _seg / _seg_norm
+                _e_perp = _e_lin - float(np.dot(_e_lin, _t_hat)) * _t_hat
+            else:
+                _e_perp = _e_lin
+            v_prodmp_linear = self.path_following_gain * _e_perp
+
+            # Orientation: align toward the path orientation at the projected
+            # point (rotation has no along/cross split). Convert the rotvec-space
+            # correction rate to a spatial angular velocity at the operator's
+            # current orientation.
+            if self.has_orientation and self.mu_t_ori is not None and rv_eval is not None:
+                _e_ori = self.mu_t_ori[j_star] - rv_eval  # rotvec-space error
+                _rv_dot = self.path_following_gain_ang * _e_ori
+                v_prodmp_angular = rotvec_rate_to_angular_velocity(
+                    rv_eval, _rv_dot, self.q0_nom)
+            else:
+                v_prodmp_angular = np.zeros(3)
         else:
-            rv_ref = None
+            # ----------------------------------------------------------
+            # DMP ATTRACTOR (Option A): closed-loop DMP transformation system on
+            # the COMMANDED BLENDED REFERENCE x_ref (the pose this node drives):
+            #   tau^2 * v_dot = K*(g - x_ref) - D*tau*v_dmp + f_real(s)
+            # Elastic term pulls x_ref to the goal, forcing adds the learned
+            # shape, damping on the DMP's OWN velocity state keeps it stable.
+            # ----------------------------------------------------------
+            x_ref = self._integrated_pos
+            if self.has_orientation:
+                rv_ref = _quat_to_rotvec(
+                    _quat_multiply(_quat_conjugate(self.q0_nom), self._integrated_quat))
+            else:
+                rv_ref = None
 
-        # Canonical phase at j_star
-        _s = float(np.exp(-(self.alpha_s / self.gen_tau) * j_star * self.dt))
+            _s = float(np.exp(-(self.alpha_s / self.gen_tau) * j_star * self.dt))
+            _psi = self.core.basis(np.array([_s]))[0]  # (num_basis,)
 
-        # Basis activation at this phase
-        _psi = self.core.basis(np.array([_s]))[0]  # (num_basis,)
+            _f_d_pos = _psi @ self.mu_w.T  # (3,) raw forcing per dim
+            _gamma, _R = ProDMP.spatial_scaling(
+                self.gen_start, self.current_goal, self.y0_nom, self.g_nom)
+            _f_real_pos = _gamma * (_R @ _f_d_pos)  # (3,)
 
-        # -- Position forcing with spatial scaling --
-        _f_d_pos = _psi @ self.mu_w.T  # (3,) raw forcing per dim
-        _gamma, _R = ProDMP.spatial_scaling(
-            self.gen_start, self.current_goal, self.y0_nom, self.g_nom)
-        _f_real_pos = _gamma * (_R @ _f_d_pos)  # (3,)
+            _K = self.alpha_z * self.core.cfg.beta_z
+            _D = self.alpha_z
+            _tau = self.gen_tau
 
-        # DMP gains (same convention as core.rollout).
-        _K = self.alpha_z * self.core.cfg.beta_z
-        _D = self.alpha_z
-        _tau = self.gen_tau
+            _v_dot_lin = (_K * (self.current_goal - x_ref)
+                          - _D * _tau * self._v_prodmp_state
+                          + _f_real_pos) / (_tau ** 2)
+            self._v_prodmp_state += _v_dot_lin * self._dt_loop
+            v_prodmp_linear = self._v_prodmp_state.copy()
 
-        # Closed-loop DMP acceleration (position): spring anchored at the
-        # COMMANDED REFERENCE x_ref, damping on the DMP's OWN velocity state.
-        _v_dot_lin = (_K * (self.current_goal - x_ref)
-                      - _D * _tau * self._v_prodmp_state
-                      + _f_real_pos) / (_tau ** 2)
-        # Euler-integrate the damped velocity state.
-        self._v_prodmp_state += _v_dot_lin * self._dt_loop
-        v_prodmp_linear = self._v_prodmp_state.copy()
-
-        if self.has_orientation and self.mu_w_ori is not None and rv_ref is not None:
-            # -- Orientation forcing (no spatial scaling for rotvec) --
-            _f_d_ori = _psi @ self.mu_w_ori.T  # (3,)
-
-            # Same closed-loop attractor in rotation-vector space: spring toward
-            # the orientation goal from the COMMANDED REFERENCE orientation
-            # rv_ref, damped on the DMP's OWN rotvec-rate state (stable).
-            _v_dot_ori = (_K * (self.current_g_ori - rv_ref)
-                          - _D * _tau * self._v_prodmp_ori_state
-                          + _f_d_ori) / (_tau ** 2)
-            # Euler-integrate the damped orientation velocity (rotvec-rate) state.
-            self._v_prodmp_ori_state += _v_dot_ori * self._dt_loop
-
-            # Convert the integrated rotvec-rate to a spatial angular velocity
-            # at the reference orientation.
-            v_prodmp_angular = rotvec_rate_to_angular_velocity(
-                rv_ref, self._v_prodmp_ori_state, self.q0_nom)
-        else:
-            v_prodmp_angular = np.zeros(3)
+            if self.has_orientation and self.mu_w_ori is not None and rv_ref is not None:
+                _f_d_ori = _psi @ self.mu_w_ori.T  # (3,)
+                _v_dot_ori = (_K * (self.current_g_ori - rv_ref)
+                              - _D * _tau * self._v_prodmp_ori_state
+                              + _f_d_ori) / (_tau ** 2)
+                self._v_prodmp_ori_state += _v_dot_ori * self._dt_loop
+                v_prodmp_angular = rotvec_rate_to_angular_velocity(
+                    rv_ref, self._v_prodmp_ori_state, self.q0_nom)
+            else:
+                v_prodmp_angular = np.zeros(3)
 
         v_cmd_linear = self.alpha_lin * v_prodmp_linear + (1.0 - self.alpha_lin) * v_human_linear
         v_cmd_angular = self.alpha_ang * v_prodmp_angular + (1.0 - self.alpha_ang) * v_human_angular
