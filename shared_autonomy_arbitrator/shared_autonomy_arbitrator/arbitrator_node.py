@@ -283,6 +283,15 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('C_R_lin_max', 5.0)
         self.declare_parameter('C_R_ang_min', -5.0)
         self.declare_parameter('C_R_ang_max', 5.0)
+        # If true, IGNORE the C_R_*_min/max above and set them online, every
+        # time the trajectory tables are (re)built, to the actual per-trajectory
+        # min/max of C_R = -log(trace Sigma). This scales the robot confidence
+        # onto the full [-10, 10] sigmoid input across the real covariance range
+        # of the loaded model, so the operator gets low robot authority where
+        # the covariance is high and full guidance where it is tight -- without
+        # having to hand-tune bounds per model. Set false to use the manual
+        # C_R_*_min/max above.
+        self.declare_parameter('auto_calibrate_cr_bounds', True)
         # Relative weight of the orientation term (radians^2) vs position
         # (meters^2) in the single combined nearest-point search.
         self.declare_parameter('orientation_weight', 1.0)
@@ -350,6 +359,7 @@ class SharedAutonomyArbitrator(Node):
         self.C_R_lin_max = gp('C_R_lin_max').get_parameter_value().double_value
         self.C_R_ang_min = gp('C_R_ang_min').get_parameter_value().double_value
         self.C_R_ang_max = gp('C_R_ang_max').get_parameter_value().double_value
+        self.auto_calibrate_cr_bounds = gp('auto_calibrate_cr_bounds').get_parameter_value().bool_value
         self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
         self.sigma_floor_m = float(max(0.0, gp('sigma_floor_m').get_parameter_value().double_value))
         self.sigma_floor_rad = float(max(0.0, gp('sigma_floor_rad').get_parameter_value().double_value))
@@ -405,6 +415,35 @@ class SharedAutonomyArbitrator(Node):
         self.get_logger().info(
             f"Loaded ProDMP model from {file_path}: tau_avg={self.tau_avg:.2f}s, "
             f"mu_w shape={self.mu_w.shape}, has_orientation={self.has_orientation}")
+
+    @staticmethod
+    def _cr_min_max(sigma_t):
+        """Return (min, max) of C_R = -log(trace Sigma) over a trajectory."""
+        traces = np.clip(np.trace(sigma_t, axis1=1, axis2=2), 1e-20, None)
+        cr = -np.log(traces)
+        lo, hi = float(np.min(cr)), float(np.max(cr))
+        if hi - lo < 1e-6:      # degenerate (constant covariance): keep a span
+            hi = lo + 1e-6
+        return lo, hi
+
+    def _calibrate_cr_bounds(self):
+        """Set the C_R scaling bounds to the ACTUAL robot-confidence range of
+        the current generalized trajectory, so C_R = -log(trace Sigma) is scaled
+        onto the full [-10, 10] sigmoid input across THIS path: the highest-
+        covariance (least confident) point maps to ~0 robot authority (the
+        operator roams freely there) and the tightest to the maximum. Runs every
+        time the tables are (re)built -- i.e. online, on each new generalization
+        -- so the authority always spans the covariance range of whatever model
+        / goal is loaded. Set auto_calibrate_cr_bounds:=false to keep the
+        manually configured C_R_*_min/max instead."""
+        self.C_R_lin_min, self.C_R_lin_max = self._cr_min_max(self.sigma_t)
+        if self.has_orientation and self.sigma_t_ori is not None:
+            self.C_R_ang_min, self.C_R_ang_max = self._cr_min_max(self.sigma_t_ori)
+        self.get_logger().info(
+            f"[C_R auto-calibrate] linear bounds set to "
+            f"[{self.C_R_lin_min:.2f}, {self.C_R_lin_max:.2f}], angular "
+            f"[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}] -> C_R scaled to "
+            f"[-10, 10] over the real per-trajectory range.")
 
     def _report_confidence_range(self):
         """Log the min/median/max of C_R over the trajectory and flag when the
@@ -489,6 +528,12 @@ class SharedAutonomyArbitrator(Node):
         self._x_ref = None
         self._q_ref = None
         self._tables_ready = True
+
+        # Online (re)calibration of the C_R scaling bounds to this trajectory's
+        # real robot-confidence range, before reporting, so the report reflects
+        # the bounds actually in use.
+        if self.auto_calibrate_cr_bounds:
+            self._calibrate_cr_bounds()
 
         self.get_logger().info(
             f"Rebuilt GENERALIZED trajectory: {self._n_traj} points, tau={tau:.2f}s, "
