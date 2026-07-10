@@ -61,10 +61,10 @@ shared_autonomy_arbitrator:
     # [-10, 10] before the sigmoid. IGNORED when auto_calibrate_cr_bounds is
     # true (the default), which sets them online from the trajectory's real
     # range. Only used as manual bounds when auto-calibration is disabled.
-    C_R_lin_min: -5.0
-    C_R_lin_max: 5.0
-    C_R_ang_min: -5.0
-    C_R_ang_max: 5.0
+    C_R_lin_min: -10.0
+    C_R_lin_max: 10.0
+    C_R_ang_min: -10.0
+    C_R_ang_max: 10.0
     # Auto-calibrate the C_R bounds online: every time the trajectory tables are
     # (re)built, set C_R_*_min/max to the actual per-trajectory min/max of
     # C_R = -log(trace Sigma), scaling the robot confidence onto the full
@@ -83,8 +83,8 @@ shared_autonomy_arbitrator:
     # tiny, physically-unavoidable deviation -- which would collapse C_H and
     # spuriously saturate alpha. Set near the smallest tracking error a human
     # can reasonably hold: ~1 cm for position, ~10 deg for orientation.
-    sigma_floor_m: 0.01
-    sigma_floor_rad: 0.1745
+    sigma_floor_m: 0.1
+    sigma_floor_rad: 0.6
 
     # --- Assistive spring ---
     # assistive_twist = spring_gain * (x_target - x_ref), a spring that pulls the

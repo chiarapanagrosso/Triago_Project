@@ -345,7 +345,7 @@ class SharedAutonomyArbitrator(Node):
         # operator always keeps (1 - alpha_max) authority. Prevents the
         # low-covariance start/goal regions from saturating alpha to 1 and
         # locking the operator out. Set 1.0 to disable the cap.
-        self.declare_parameter('alpha_max', 0.8)
+        self.declare_parameter('alpha_max', 1.0)
 
         # Guidance mode (see module docstring). Set from the launch file.
         self.declare_parameter('guidance_mode', 'blending_only')
