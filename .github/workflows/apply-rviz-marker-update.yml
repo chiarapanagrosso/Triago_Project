@@ -1,0 +1,232 @@
+name: Apply RViz marker visualization update
+
+on:
+  push:
+    branches:
+      - feature/shared-autonomy-arbitrator
+    paths:
+      - .github/workflows/apply-rviz-marker-update.yml
+
+permissions:
+  contents: write
+
+jobs:
+  patch-rviz-markers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out target branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/shared-autonomy-arbitrator
+
+      - name: Patch RViz marker publishers
+        shell: bash
+        run: |
+          python <<'PY'
+          from pathlib import Path
+          import re
+
+          prodmp_path = Path('prodmp_processing/prodmp_processing/prodmp_reference_generator.py')
+          prodmp = prodmp_path.read_text()
+
+          old_timer = '''        if self.publish_rviz:
+              self._travelled.append(Point(x=float(self.current_pos[0]),
+                                           y=float(self.current_pos[1]),
+                                           z=float(self.current_pos[2])))
+              period = max(1, int(round((1.0 / max(self.rviz_rate_hz, 1e-3)) / self.dt_val)))
+              self._marker_tick += 1
+              if self._marker_tick % period == 0:
+                  self.publish_reference_markers()
+          '''
+          new_timer = '''        if self.publish_rviz:
+              period = max(1, int(round((1.0 / max(self.rviz_rate_hz, 1e-3)) / self.dt_val)))
+              self._marker_tick += 1
+              if self._marker_tick % period == 0:
+                  self.publish_reference_markers()
+          '''
+          if old_timer not in prodmp:
+              raise RuntimeError('ProDMP RViz timer block not found')
+          prodmp = prodmp.replace(old_timer, new_timer, 1)
+
+          prodmp = prodmp.replace(
+              '        self._static_markers = []      # planned path, tube, start, goal (built at init)\n'
+              '        self._travelled = []           # geometry_msgs/Point history of the live target\n',
+              '        self._static_markers = []      # expected path and variance tube (built at init)\n',
+              1)
+
+          prodmp, count = re.subn(
+              r'''\n        # Start \(hollow-ish\) and goal markers\..*?\n        # \+/-k sigma uncertainty tube:''',
+              '\n        # +/-k sigma uncertainty tube:',
+              prodmp,
+              count=1,
+              flags=re.DOTALL)
+          if count != 1:
+              raise RuntimeError('ProDMP extra static-marker block not found')
+
+          old_publish_match = re.search(
+              r'''    def publish_reference_markers\(self\):\n.*?(?=\n\n\ndef main\()''',
+              prodmp,
+              flags=re.DOTALL)
+          if old_publish_match is None:
+              raise RuntimeError('publish_reference_markers function not found')
+          new_publish = '''    def publish_reference_markers(self):
+              """Publish only the expected trajectory and its variance tube."""
+              arr = MarkerArray()
+              now = self.get_clock().now().to_msg()
+
+              # Clear markers from older versions of this publisher (start/goal,
+              # orientation arrows, live target and travelled path), then add only
+              # the expected mean path and covariance tube.
+              clear = Marker()
+              clear.header.frame_id = "base_footprint"
+              clear.header.stamp = now
+              clear.ns = f"prodmp_{self.arm}"
+              clear.action = Marker.DELETEALL
+              arr.markers.append(clear)
+
+              for marker in self._static_markers:
+                  marker.header.stamp = now
+                  arr.markers.append(marker)
+
+              self.rviz_pub.publish(arr)
+          '''
+          prodmp = prodmp[:old_publish_match.start()] + new_publish + prodmp[old_publish_match.end():]
+          prodmp_path.write_text(prodmp)
+
+          arbitrator_path = Path('shared_autonomy_arbitrator/shared_autonomy_arbitrator/arbitrator_node.py')
+          arbitrator = arbitrator_path.read_text()
+          old_call = '            self._publish_debug_markers(self.mu_t[j_star], self.mu_t[j_target])'
+          new_call = '            self._publish_debug_markers(self.mu_t[j_target])'
+          if old_call not in arbitrator:
+              raise RuntimeError('Arbitrator marker call not found')
+          arbitrator = arbitrator.replace(old_call, new_call, 1)
+
+          old_marker_match = re.search(
+              r'''    def _publish_debug_markers\(self, x_near, x_target\):\n.*?(?=\n    def _publish_reference\()''',
+              arbitrator,
+              flags=re.DOTALL)
+          if old_marker_match is None:
+              raise RuntimeError('_publish_debug_markers function not found')
+          new_marker = '''    def _publish_debug_markers(self, x_attractor):
+              """Show the gripper reference, x_ref, path attractor and alignment arrow.
+
+              The translucent gripper uses the same three-cuboid geometry as
+              target_manager. x_ref is a yellow point, the look-ahead attractor on
+              the expected path is red, and the existing cyan alignment arrow is
+              preserved from x_ref to the attractor.
+              """
+              stamp = self.get_clock().now().to_msg()
+              frame_id = "base_footprint"
+              namespace = f"arbitrator_{self.arm}"
+
+              clear = Marker()
+              clear.header.frame_id = frame_id
+              clear.header.stamp = stamp
+              clear.ns = namespace
+              clear.action = Marker.DELETEALL
+              markers = [clear]
+
+              def _sphere(marker_id, position, rgba, diameter):
+                  marker = Marker()
+                  marker.header.frame_id = frame_id
+                  marker.header.stamp = stamp
+                  marker.ns = namespace
+                  marker.id = marker_id
+                  marker.type = Marker.SPHERE
+                  marker.action = Marker.ADD
+                  marker.pose.position.x = float(position[0])
+                  marker.pose.position.y = float(position[1])
+                  marker.pose.position.z = float(position[2])
+                  marker.pose.orientation.w = 1.0
+                  marker.scale.x = marker.scale.y = marker.scale.z = float(diameter)
+                  marker.color = ColorRGBA(r=rgba[0], g=rgba[1], b=rgba[2], a=rgba[3])
+                  return marker
+
+              def _gripper_part(marker_id, offset, size):
+                  marker = Marker()
+                  marker.header.frame_id = frame_id
+                  marker.header.stamp = stamp
+                  marker.ns = namespace
+                  marker.id = marker_id
+                  marker.type = Marker.CUBE
+                  marker.action = Marker.ADD
+
+                  q = np.asarray(self._q_ref, dtype=float)
+                  q_vec, q_w = q[:3], q[3]
+                  offset = np.asarray(offset, dtype=float)
+                  rotated = (offset
+                             + 2.0 * q_w * np.cross(q_vec, offset)
+                             + 2.0 * np.cross(q_vec, np.cross(q_vec, offset)))
+                  position = self._x_ref + rotated
+                  marker.pose.position.x = float(position[0])
+                  marker.pose.position.y = float(position[1])
+                  marker.pose.position.z = float(position[2])
+                  marker.pose.orientation.x = float(q[0])
+                  marker.pose.orientation.y = float(q[1])
+                  marker.pose.orientation.z = float(q[2])
+                  marker.pose.orientation.w = float(q[3])
+                  marker.scale.x = float(size[0])
+                  marker.scale.y = float(size[1])
+                  marker.scale.z = float(size[2])
+                  marker.color = ColorRGBA(r=1.0, g=0.85, b=0.0, a=0.35)
+                  return marker
+
+              gripper_parts = (
+                  ((-0.05, 0.0, 0.0), (0.04, 0.09, 0.04)),
+                  ((-0.003, 0.04, 0.0), (0.06, 0.01, 0.02)),
+                  ((-0.003, -0.04, 0.0), (0.06, 0.01, 0.02)),
+              )
+              for marker_id, (offset, size) in enumerate(gripper_parts):
+                  markers.append(_gripper_part(marker_id, offset, size))
+
+              markers.append(_sphere(10, self._x_ref, (1.0, 1.0, 0.0, 1.0), 0.04))
+              markers.append(_sphere(11, x_attractor, (1.0, 0.0, 0.0, 0.95), 0.05))
+
+              # Keep the alignment arrow from x_ref to the path attractor.
+              arrow = Marker()
+              arrow.header.frame_id = frame_id
+              arrow.header.stamp = stamp
+              arrow.ns = namespace
+              arrow.id = 12
+              arrow.type = Marker.ARROW
+              arrow.action = Marker.ADD
+              arrow.pose.orientation.w = 1.0
+              arrow.points = [
+                  Point(x=float(self._x_ref[0]),
+                        y=float(self._x_ref[1]),
+                        z=float(self._x_ref[2])),
+                  Point(x=float(x_attractor[0]),
+                        y=float(x_attractor[1]),
+                        z=float(x_attractor[2])),
+              ]
+              arrow.scale.x = 0.008
+              arrow.scale.y = 0.02
+              arrow.scale.z = 0.03
+              arrow.color = ColorRGBA(r=0.0, g=0.9, b=1.0, a=0.9)
+              markers.append(arrow)
+
+              self.pub_markers.publish(MarkerArray(markers=markers))
+          '''
+          arbitrator = (arbitrator[:old_marker_match.start()]
+                        + new_marker
+                        + arbitrator[old_marker_match.end():])
+          arbitrator_path.write_text(arbitrator)
+          PY
+
+      - name: Validate Python syntax
+        run: |
+          python -m py_compile \
+            prodmp_processing/prodmp_processing/prodmp_reference_generator.py \
+            shared_autonomy_arbitrator/shared_autonomy_arbitrator/arbitrator_node.py
+
+      - name: Commit branch changes
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add \
+            prodmp_processing/prodmp_processing/prodmp_reference_generator.py \
+            shared_autonomy_arbitrator/shared_autonomy_arbitrator/arbitrator_node.py
+          git rm .github/workflows/apply-rviz-marker-update.yml
+          git commit -m "fix: simplify shared-autonomy RViz markers"
+          git push origin HEAD:feature/shared-autonomy-arbitrator
