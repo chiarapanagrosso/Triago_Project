@@ -62,6 +62,13 @@ def _setup_launch(context, *args, **kwargs):
     bag_output = os.path.expanduser(_launch_value(context, 'bag_output'))
     record_bag = _as_bool(_launch_value(context, 'record_bag'))
     target_start_delay = float(_launch_value(context, 'target_start_delay'))
+    # send_target drives its whole 5th-order trajectory from this->now(), so its
+    # clock MUST match the QP it feeds: true in Gazebo (QP on /clock), false on
+    # real hardware (QP on wall time). This launch file is shared between both,
+    # so the value is exposed as an argument. Default false keeps the (working)
+    # real-hardware behaviour; pass use_sim_time:=true in simulation, otherwise
+    # the reference runs ~1/RTF too fast and the arms lag / stop early.
+    use_sim_time = _as_bool(_launch_value(context, 'use_sim_time'))
 
     target_node = Node(
         package='triago_qp_controller',
@@ -69,6 +76,7 @@ def _setup_launch(context, *args, **kwargs):
         name='target_shooter_node',
         output='screen',
         parameters=[{
+            'use_sim_time': use_sim_time,
             'right_pos': _parse_vector(_param_value(context, defaults, 'right_pos'), 'right_pos'),
             'left_pos': _parse_vector(_param_value(context, defaults, 'left_pos'), 'left_pos'),
             'right_rpy': _parse_vector(_param_value(context, defaults, 'right_rpy'), 'right_rpy'),
@@ -90,6 +98,8 @@ def _setup_launch(context, *args, **kwargs):
             )
         )
         return [
+            LogInfo(msg=f'send_target use_sim_time={use_sim_time} '
+                        '(must be true in Gazebo, false on real hardware).'),
             LogInfo(msg='Bag recording disabled. Starting send_target trajectory publisher.'),
             target_node,
             shutdown_when_target_done,
@@ -109,6 +119,8 @@ def _setup_launch(context, *args, **kwargs):
     )
 
     return [
+        LogInfo(msg=f'send_target use_sim_time={use_sim_time} '
+                    '(must be true in Gazebo, false on real hardware).'),
         LogInfo(msg=f'Using send_target defaults from: {config_file}'),
         LogInfo(msg=f'Recording QP experiment bag to: {bag_output}'),
         bag_recorder,
@@ -132,6 +144,15 @@ def generate_launch_description():
             'send_target_config',
             default_value=default_config_file,
             description='YAML file containing default send_target parameters.',
+        ),
+        DeclareLaunchArgument(
+            'use_sim_time',
+            default_value='false',
+            description='Use the Gazebo /clock (simulation time). MUST be true in '
+                        'simulation so send_target\'s trajectory advances in sim '
+                        'time and stays in cadence with the sim-time QP (otherwise '
+                        'the arms lag and stop before reaching the target). Leave '
+                        'false on real hardware. This launch file is shared by both.',
         ),
         DeclareLaunchArgument(
             'right_pos',

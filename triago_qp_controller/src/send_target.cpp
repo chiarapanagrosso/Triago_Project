@@ -40,8 +40,17 @@ public:
 
         state_received_ = false;
 
-        // Run control loop at 100Hz
-        timer_ = this->create_wall_timer(10ms, std::bind(&TargetShooter::timer_callback, this));
+        // Run the trajectory loop at 100 Hz on the ROS clock (NOT the wall clock).
+        // With use_sim_time=true this fires on /clock, and -- crucially -- the whole
+        // trajectory is driven by this->now(), so 'elapsed' is measured in SIMULATION
+        // time. On a wall clock at RTF != 1 (e.g. 0.5) the reference would sweep in
+        // wall seconds -> ~2x too fast for the sim-time QP -> lag and premature stop.
+        // On real hardware (use_sim_time=false) the ROS clock == wall clock, so
+        // behaviour is unchanged.
+        timer_ = rclcpp::create_timer(
+            this, this->get_clock(),
+            rclcpp::Duration::from_seconds(0.01),
+            std::bind(&TargetShooter::timer_callback, this));
 
         RCLCPP_INFO(this->get_logger(), "Target Shooter initialized. Waiting for current state from QP Controller...");
     }
@@ -152,22 +161,35 @@ private:
 
         double elapsed = (this->now() - start_time_).seconds();
 
-        // Ensure we don't divide by zero if duration is extremely short
-        if (traj_duration_r_ <= 1e-4) {
+        // Both arms start together but may have different durations (their
+        // distances differ). The maneuver is only complete once the LONGER of
+        // the two has finished. Shutting down on the right arm's duration alone
+        // freezes a still-moving left arm at an intermediate pose (and, because
+        // the QP never expires targets, it holds that stale pose + non-zero
+        // feedforward twist) -> "one hand reaches the target, the other stops
+        // mid-trajectory".
+        const double traj_duration_max = std::max(traj_duration_r_, traj_duration_l_);
+
+        // Nothing to do if neither arm has to move (avoids divide-by-zero below).
+        if (traj_duration_max <= 1e-4) {
             rclcpp::shutdown();
             return;
         }
 
-        // AUTO-SHUTDOWN LOGIC (0.5s buffer)
-        if (elapsed > (traj_duration_r_ + 0.5)) {
+        // AUTO-SHUTDOWN LOGIC (0.5s buffer) -- gated on the LONGER trajectory so
+        // both arms are guaranteed to have reached s=1 (goal, zero feedforward)
+        // in their final published message before we stop publishing.
+        if (elapsed > (traj_duration_max + 0.5)) {
             RCLCPP_INFO(this->get_logger(), "Trajectory completed successfully. Shutting down Target Shooter.");
             rclcpp::shutdown();
             return;
         }
 
-        // Trajectory Interpolation (Normalized Time t in [0, 1])
-        double t_r = std::min(elapsed / traj_duration_r_, 1.0);
-        double t_l = std::min(elapsed / traj_duration_l_, 1.0);
+        // Trajectory Interpolation (Normalized Time t in [0, 1]). Each per-arm
+        // duration is floored to avoid divide-by-zero when one arm has zero
+        // displacement (it then stays pinned at s=1 = its start = its goal).
+        double t_r = std::min(elapsed / std::max(traj_duration_r_, 1e-6), 1.0);
+        double t_l = std::min(elapsed / std::max(traj_duration_l_, 1e-6), 1.0);
 
         // Compute 5th order polynomial scaling factor
         double s_r = 10 * std::pow(t_r, 3) - 15 * std::pow(t_r, 4) + 6 * std::pow(t_r, 5);
