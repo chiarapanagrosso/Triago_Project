@@ -253,9 +253,6 @@ class SharedAutonomyArbitrator(Node):
             f"spring_gain_lin={self.spring_gain_lin}, "
             f"spring_gain_ang={self.spring_gain_ang}, q_lin={self.q_lin}, "
             f"q_ang={self.q_ang}, T_f={self.T_f}, "
-            f"C_R_lin bounds=[{self.C_R_lin_min:.2f}, {self.C_R_lin_max:.2f}], "
-            f"C_R_ang bounds=[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}], "
-            f"auto_calibrate_cr_bounds={self.auto_calibrate_cr_bounds}, "
             f"has_orientation={self.has_orientation}. Waiting for the "
             f"generalization broadcast on {self.generalization_topic}.")
 
@@ -293,28 +290,19 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('q_lin', 15.0)
         self.declare_parameter('q_ang', 15.0)
         self.declare_parameter('T_f', 20)
-        # Robot-confidence C_R = -log(trace Sigma) is scaled from
-        # [C_R_min, C_R_max] onto [-10, 10] before the sigmoid. Instead of
-        # hand-tuning those log-scale numbers (which also shift with the spatial
-        # generalization), define them by two PHYSICAL tube widths per channel:
-        # the covariance std at/below which the robot is MAXIMALLY confident
-        # (tight) and at/above which it is MINIMALLY confident (wide):
-        #   C_R_max = -log(3 * tight_sigma^2),  C_R_min = -log(3 * wide_sigma^2)
-        # Absolute and robust: a genuinely wide tube gives LOW robot authority
-        # (the operator roams) regardless of the rest of the trajectory, so it
-        # does not degenerate the way per-trajectory min/max calibration does
-        # when the covariance is nearly uniform (min ~= max -> the tiny range is
-        # stretched across the full [-10, 10] swing and authority pins high).
-        self.declare_parameter('cr_tight_sigma_m', 0.02)     # <=2 cm  -> max conf
-        self.declare_parameter('cr_wide_sigma_m', 0.12)      # >=12 cm -> min conf
-        self.declare_parameter('cr_tight_sigma_rad', 0.05)   # <=~3 deg -> max conf
-        self.declare_parameter('cr_wide_sigma_rad', 0.35)    # >=~20 deg -> min conf
-        # If true, OVERRIDE the physical bounds above and set C_R_*_min/max
-        # online from the per-trajectory min/max of the (floored) C_R. NOT
-        # recommended: it degenerates when the covariance is nearly uniform
-        # (min ~= max) or when a tight start/goal outlier dominates. Kept only
-        # for experiments.
-        self.declare_parameter('auto_calibrate_cr_bounds', False)
+        self.declare_parameter('C_R_lin_min', -5.0)
+        self.declare_parameter('C_R_lin_max', 5.0)
+        self.declare_parameter('C_R_ang_min', -5.0)
+        self.declare_parameter('C_R_ang_max', 5.0)
+        # If true, IGNORE the C_R_*_min/max above and set them online, every
+        # time the trajectory tables are (re)built, to the actual per-trajectory
+        # min/max of C_R = -log(trace Sigma). This scales the robot confidence
+        # onto the full [-10, 10] sigmoid input across the real covariance range
+        # of the loaded model, so the operator gets low robot authority where
+        # the covariance is high and full guidance where it is tight -- without
+        # having to hand-tune bounds per model. Set false to use the manual
+        # C_R_*_min/max above.
+        self.declare_parameter('auto_calibrate_cr_bounds', True)
         # Relative weight of the orientation term (radians^2) vs position
         # (meters^2) in the single combined nearest-point search.
         self.declare_parameter('orientation_weight', 1.0)
@@ -392,17 +380,10 @@ class SharedAutonomyArbitrator(Node):
         self.q_lin = gp('q_lin').get_parameter_value().double_value
         self.q_ang = gp('q_ang').get_parameter_value().double_value
         self.T_f = gp('T_f').get_parameter_value().integer_value
-        # Derive the C_R scaling bounds from the physical tube widths.
-        def _cr_from_sigma(s):
-            return -float(np.log(max(3.0 * s * s, 1e-20)))
-        self.C_R_lin_max = _cr_from_sigma(
-            gp('cr_tight_sigma_m').get_parameter_value().double_value)
-        self.C_R_lin_min = _cr_from_sigma(
-            gp('cr_wide_sigma_m').get_parameter_value().double_value)
-        self.C_R_ang_max = _cr_from_sigma(
-            gp('cr_tight_sigma_rad').get_parameter_value().double_value)
-        self.C_R_ang_min = _cr_from_sigma(
-            gp('cr_wide_sigma_rad').get_parameter_value().double_value)
+        self.C_R_lin_min = gp('C_R_lin_min').get_parameter_value().double_value
+        self.C_R_lin_max = gp('C_R_lin_max').get_parameter_value().double_value
+        self.C_R_ang_min = gp('C_R_ang_min').get_parameter_value().double_value
+        self.C_R_ang_max = gp('C_R_ang_max').get_parameter_value().double_value
         self.auto_calibrate_cr_bounds = gp('auto_calibrate_cr_bounds').get_parameter_value().bool_value
         self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
         self.sigma_floor_m = float(max(0.0, gp('sigma_floor_m').get_parameter_value().double_value))
@@ -464,22 +445,18 @@ class SharedAutonomyArbitrator(Node):
             f"mu_w shape={self.mu_w.shape}, has_orientation={self.has_orientation}")
 
     @staticmethod
-    def _cr_min_max(sigma_t, sigma_floor):
-        """Return (lo, hi) of the FLOORED C_R = -log(trace Sigma + 3*sigma_floor^2)
-        over the whole trajectory.
-
-        The floor is the fix for C_Rs being pinned near -10 even mid-motion:
-        the start and goal have near-zero covariance (all demos agree there), so
-        the UN-floored C_R = -log(trace Sigma) spikes to an extreme (~46) there.
-        That extreme becomes C_R_max and compresses the entire mid-trajectory
-        into the bottom of the [-10, 10] scale. Flooring the covariance caps
-        C_R at -log(3*sigma_floor^2) at the boundaries, so C_R_max is that
-        moderate cap and the mid-trajectory now spans the full range. With the
-        floor, plain min/max is well-behaved (no outlier to exclude), and the
-        settle tail no longer needs special handling since it just sits at the
-        capped max."""
-        traces = np.trace(sigma_t, axis1=1, axis2=2) + 3.0 * sigma_floor ** 2
-        cr = -np.log(np.clip(traces, 1e-20, None))
+    def _cr_min_max(sigma_t, tau, dt):
+        """Return (lo, hi) of C_R = -log(trace Sigma) over the ACTIVE portion
+        of the trajectory (excludes the settle tail beyond tau). The settle tail
+        has near-zero covariance → extreme C_R → stretches the scale so the
+        useful portion is compressed to the bottom. Capping at the tau-boundary
+        keeps the range representative of the actual motion."""
+        # Number of samples up to tau (before the settle region).
+        n_active = max(1, int(tau / dt))
+        n_active = min(n_active, sigma_t.shape[0])
+        sigma_active = sigma_t[:n_active]
+        traces = np.clip(np.trace(sigma_active, axis1=1, axis2=2), 1e-20, None)
+        cr = -np.log(traces)
         lo, hi = float(np.min(cr)), float(np.max(cr))
         if hi - lo < 1e-6:
             hi = lo + 1e-6
@@ -495,29 +472,27 @@ class SharedAutonomyArbitrator(Node):
         on each new generalization -- so the authority always spans the
         covariance range of whatever model / goal is loaded. Set
         auto_calibrate_cr_bounds:=false to keep the manually configured
-        C_R_*_min/max instead. Uses the SAME per-channel covariance floor as the
-        runtime C_R so the calibrated range matches the values actually
-        produced (the floor caps the tight start/goal spikes)."""
+        C_R_*_min/max instead."""
         self.C_R_lin_min, self.C_R_lin_max = self._cr_min_max(
-            self.sigma_t, self.sigma_floor_m)
+            self.sigma_t, self.gen_tau, self.dt)
         if self.has_orientation and self.sigma_t_ori is not None:
             self.C_R_ang_min, self.C_R_ang_max = self._cr_min_max(
-                self.sigma_t_ori, self.sigma_floor_rad)
+                self.sigma_t_ori, self.gen_tau, self.dt)
         self.get_logger().info(
             f"[C_R auto-calibrate] linear bounds set to "
             f"[{self.C_R_lin_min:.2f}, {self.C_R_lin_max:.2f}], angular "
-            f"[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}] "
-            f"(covariance-floored C_R).")
+            f"[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}] (active portion "
+            f"only, settle tail excluded).")
 
     def _report_confidence_range(self):
         """Log the min/median/max of C_R over the trajectory and flag when the
         configured C_R_*_min/max bounds fail to bracket it (=> alpha saturated)."""
-        def _range(sigma_t, sigma_floor):
-            traces = np.trace(sigma_t, axis1=1, axis2=2) + 3.0 * sigma_floor ** 2
-            cr = -np.log(np.clip(traces, 1e-20, None))
+        def _range(sigma_t):
+            traces = np.clip(np.trace(sigma_t, axis1=1, axis2=2), 1e-20, None)
+            cr = -np.log(traces)
             return float(np.min(cr)), float(np.median(cr)), float(np.max(cr))
 
-        lo, med, hi = _range(self.sigma_t, self.sigma_floor_m)
+        lo, med, hi = _range(self.sigma_t)
         self.get_logger().info(
             f"[C_R range] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
             f"| configured bounds=[{self.C_R_lin_min}, {self.C_R_lin_max}]")
@@ -526,7 +501,7 @@ class SharedAutonomyArbitrator(Node):
                 "[C_R range] linear bounds do NOT overlap the real C_R range -> "
                 f"alpha is pinned. Set C_R_lin_min/max to about [{lo:.1f}, {hi:.1f}].")
         if self.has_orientation and self.sigma_t_ori is not None:
-            loa, meda, hia = _range(self.sigma_t_ori, self.sigma_floor_rad)
+            loa, meda, hia = _range(self.sigma_t_ori)
             self.get_logger().info(
                 f"[C_R range] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
                 f"| configured bounds=[{self.C_R_ang_min}, {self.C_R_ang_max}]")
@@ -678,18 +653,9 @@ class SharedAutonomyArbitrator(Node):
         return j
 
     @staticmethod
-    def _compute_robot_confidence(sigma_j: np.ndarray, sigma_floor: float = 0.0) -> float:
-        """C_R = -log(trace(Sigma_j) + 3*sigma_floor^2).
-
-        The covariance floor caps C_R at -log(3*sigma_floor^2), so the near-zero
-        covariance at the start and goal (where all demos agree) cannot spike
-        C_R to an extreme value. Without it that spike sets the auto-calibrated
-        C_R_max and compresses the whole mid-trajectory to the bottom of the
-        [-10, 10] scale, pinning C_Rs near -10 even mid-motion. Same physical
-        floor used for the Mahalanobis distance ('smallest tube width we
-        trust')."""
-        floored_trace = float(np.trace(sigma_j)) + 3.0 * sigma_floor ** 2
-        return -np.log(max(floored_trace, 1e-20))
+    def _compute_robot_confidence(sigma_j: np.ndarray) -> float:
+        """C_R = -log(trace(Sigma_j*))."""
+        return -np.log(max(float(np.trace(sigma_j)), 1e-20))
 
     @staticmethod
     def _compute_mahalanobis_distance(x, mu_j, sigma_j, sigma_floor=0.0) -> float:
@@ -764,7 +730,7 @@ class SharedAutonomyArbitrator(Node):
         sigma_floor is the minimum covariance std the Mahalanobis distance will
         trust (see _compute_mahalanobis_distance), so C_H does not collapse in
         the tight-covariance start/goal regions."""
-        C_R = self._compute_robot_confidence(sigma_j, sigma_floor)
+        C_R = self._compute_robot_confidence(sigma_j)
         C_Rs = self._scale_C_R(C_R, C_R_min, C_R_max)
         if human_active:
             M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j, sigma_floor)
