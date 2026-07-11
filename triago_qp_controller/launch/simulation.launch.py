@@ -203,13 +203,13 @@ def generate_launch_description():
         condition=IfCondition(randomize_handover_objects),
     )
 
-    # start_handover_object_randomizer = TimerAction(
-    #     period=5.0,
-    #     actions=[
-    #         LogInfo(msg='QP startup complete; randomizing handover objects...'),
-    #         handover_object_randomizer,
-    #     ],
-    # )
+    start_handover_object_randomizer = TimerAction(
+        period=5.0,
+        actions=[
+            LogInfo(msg='QP startup complete; randomizing handover objects...'),
+            handover_object_randomizer,
+        ],
+    )
 
     # 4. Define custom controller nodes
     cbf_node = Node(
@@ -286,7 +286,7 @@ def generate_launch_description():
                 cbf_node,
                 start_qp_action,
                 groundtruth_obstacles_action,
-                # start_handover_object_randomizer,
+                start_handover_object_randomizer,
             ]
         )
     )

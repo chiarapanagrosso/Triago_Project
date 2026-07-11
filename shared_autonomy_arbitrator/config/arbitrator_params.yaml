@@ -83,8 +83,8 @@ shared_autonomy_arbitrator:
     # tiny, physically-unavoidable deviation -- which would collapse C_H and
     # spuriously saturate alpha. Set near the smallest tracking error a human
     # can reasonably hold: ~1 cm for position, ~10 deg for orientation.
-    sigma_floor_m: 0.1
-    sigma_floor_rad: 0.6
+    sigma_floor_m: 0.01
+    sigma_floor_rad: 0.175
 
     # --- Assistive spring ---
     # assistive_twist = spring_gain * (x_target - x_ref), a spring that pulls the
