@@ -45,6 +45,7 @@ def generate_launch_description():
     arm = LaunchConfiguration("arm")
     both_arms = LaunchConfiguration("both_arms")
     rviz_phase_gripper_source = LaunchConfiguration("rviz_phase_gripper_source")
+    use_sim_time = LaunchConfiguration("use_sim_time")
 
     return LaunchDescription([
         DeclareLaunchArgument("arm", default_value="right",
@@ -63,6 +64,11 @@ def generate_launch_description():
                                           "reference at j*) or 'blended_reference' "
                                           "(the actual blended command the QP tracks "
                                           "when guidance_mode:=haptic_and_blending)."),
+        DeclareLaunchArgument("use_sim_time", default_value="true",
+                              description="Use simulation time (/clock). Must match the "
+                                          "QP controller and target_manager so the "
+                                          "generator's timer, header stamps, and the "
+                                          "generalization broadcast are on the same clock."),
 
         # NOTE: prodmp_params.yaml is NOT passed here as a --params-file source.
         # prodmp_reference_generator.py already reads it directly in Python
@@ -80,7 +86,8 @@ def generate_launch_description():
             name="prodmp_reference_generator",
             output="screen",
             parameters=[{"arm": arm,
-                         "rviz_phase_gripper_source": rviz_phase_gripper_source}],
+                         "rviz_phase_gripper_source": rviz_phase_gripper_source,
+                         "use_sim_time": use_sim_time}],
         ),
 
         Node(
@@ -89,7 +96,8 @@ def generate_launch_description():
             name="prodmp_reference_generator_left",
             output="screen",
             parameters=[{"arm": "left",
-                         "rviz_phase_gripper_source": rviz_phase_gripper_source}],
+                         "rviz_phase_gripper_source": rviz_phase_gripper_source,
+                         "use_sim_time": use_sim_time}],
             condition=IfCondition(both_arms),
         ),
     ])

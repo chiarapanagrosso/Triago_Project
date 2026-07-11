@@ -34,6 +34,16 @@ def generate_launch_description() -> LaunchDescription:
         ),
     )
 
+    use_sim_time_arg = DeclareLaunchArgument(
+        "use_sim_time",
+        default_value="true",
+        description=(
+            "Use simulation time (/clock). Must match the QP controller and "
+            "target_manager so the arbitrator's 200 Hz timer, header stamps, "
+            "and human-input timeout are on the same clock."
+        ),
+    )
+
     arbitrator_node = Node(
         package="shared_autonomy_arbitrator",
         executable="arbitrator_node",
@@ -41,8 +51,10 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
         parameters=[
             LaunchConfiguration("params_file"),
-            {"guidance_mode": LaunchConfiguration("guidance_mode")},
+            {"guidance_mode": LaunchConfiguration("guidance_mode"),
+             "use_sim_time": LaunchConfiguration("use_sim_time")},
         ],
     )
 
-    return LaunchDescription([params_file_arg, guidance_mode_arg, arbitrator_node])
+    return LaunchDescription([
+        params_file_arg, guidance_mode_arg, use_sim_time_arg, arbitrator_node])

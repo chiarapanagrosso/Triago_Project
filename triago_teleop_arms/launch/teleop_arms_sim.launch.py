@@ -240,6 +240,7 @@ def generate_launch_description():
                     'launch', 'prodmp_reference.launch.py'])]),
             launch_arguments={
                 'arm': LaunchConfiguration('arbitrator_arm'),
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
                 # When the arbitrator blends the input to the QP, the RViz
                 # gripper should show the BLENDED pose (where the arm actually
                 # goes), not the pure ProDMP rollout.
@@ -257,6 +258,7 @@ def generate_launch_description():
                     'launch', 'arbitrator.launch.py'])]),
             launch_arguments={
                 'guidance_mode': LaunchConfiguration('guidance_mode'),
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
             }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
         ),
