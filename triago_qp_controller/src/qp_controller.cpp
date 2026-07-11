@@ -327,11 +327,11 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     // (use_sim_time=false) the ROS clock == wall clock, so it behaves identically
     // to the old create_wall_timer. This is preferred over driving off /joint_states
     // because it guarantees a fixed, known rate (100 Hz) for downstream consumers
-    // and does not depend on the joint_state_broadcaster's publish rate.
-    timer_ = rclcpp::create_timer(
-        this, this->get_clock(),
-        rclcpp::Duration::from_seconds(0.01),
-        std::bind(&QPControllerNode::controlLoop, this));
+    // NOTE: No control-loop timer. The control loop is driven directly by
+    // jointStateCallback() — exactly one QP solve per fresh /joint_states update.
+    // This keeps the solve perfectly synchronized with the state (no stale-state
+    // re-solves, no state jumps), producing smoother commands than a decoupled
+    // timer. The command rate equals the /joint_states rate.
 
     // Steady-rate ee_real publisher. The control loop CACHES the latest EE
     // state; this timer delivers it to consumers (especially the real-time Haption
@@ -1460,32 +1460,41 @@ void QPControllerNode::publishEeState() {
 }
 
 void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    // Write state under state_mutex_, then RELEASE before calling controlLoop().
+    // controlLoop() re-acquires state_mutex_ internally, so calling it while
+    // this lock is held would deadlock.
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
 
-    for (size_t i = 0; i < msg->name.size(); i++) {
-        const std::string& name = msg->name[i];
-        double position = msg->position[i];
-        double velocity = msg->velocity[i];
+        for (size_t i = 0; i < msg->name.size(); i++) {
+            const std::string& name = msg->name[i];
+            double position = msg->position[i];
+            double velocity = msg->velocity[i];
 
-        if (model_.existJointName(name)) {
-            pinocchio::JointIndex joint_id = model_.getJointId(name);
-            int q_idx = model_.joints[joint_id].idx_q();
-            int v_idx = model_.joints[joint_id].idx_v();
-            int nq = model_.joints[joint_id].nq();
-            if(nq == 1) {
-                q_current_[q_idx] = position;
-                v_current_[v_idx] = velocity;
-            } else if (nq == 2) {
-                q_current_[q_idx] = cos(position);
-                q_current_[q_idx + 1] = sin(position);
+            if (model_.existJointName(name)) {
+                pinocchio::JointIndex joint_id = model_.getJointId(name);
+                int q_idx = model_.joints[joint_id].idx_q();
+                int v_idx = model_.joints[joint_id].idx_v();
+                int nq = model_.joints[joint_id].nq();
+                if(nq == 1) {
+                    q_current_[q_idx] = position;
+                    v_current_[v_idx] = velocity;
+                } else if (nq == 2) {
+                    q_current_[q_idx] = cos(position);
+                    q_current_[q_idx + 1] = sin(position);
+                }
             }
         }
-    }
 
-    if(!state_received_){
-       RCLCPP_INFO(this->get_logger(), "First /joint_states msg received.");
-       state_received_ = true;
-    }
+        if(!state_received_){
+           RCLCPP_INFO(this->get_logger(), "First /joint_states msg received.");
+           state_received_ = true;
+        }
+    }  // state_mutex_ released
+
+    // Drive the control loop exactly once per /joint_states update — one solve
+    // per fresh state guarantees the QP always sees consistent, new input.
+    controlLoop();
 }
 
 Eigen::Vector3d QPControllerNode::vee(const Eigen::Matrix3d& S) {
