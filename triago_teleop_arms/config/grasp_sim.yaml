@@ -1,9 +1,14 @@
 /**:
   ros__parameters:
-    # Complete TargetManager simulation profile, loaded automatically by
-    # teleop_arms_sim.launch.py (it can also be passed via the `config`
-    # argument); the launch-time `strategy` argument may still override the
-    # default below.
+    # ==========================================================================
+    # Simulation Grasp Configuration (all worlds)
+    # ==========================================================================
+    # Single TargetManager profile for all Gazebo simulation worlds (tutorial,
+    # handover, etc.). The world_sdf_path is injected at launch time by
+    # teleop_arms_sim.launch.py, so the same config works regardless of which
+    # world is active. Object discovery is automatic from the SDF.
+    # ==========================================================================
+
     strategy: haption_clutch
     use_sim_time: true
 
@@ -22,19 +27,15 @@
     grippers.right.joint_name: gripper_right_finger_joint
     grippers.left.open_position: 0.08
     grippers.right.open_position: 0.08
-    # Preserve the positions previously supplied by TargetManager defaults for
-    # the simulated gripper.
     grippers.left.closed_position: 0.045
     grippers.right.closed_position: 0.045
     grippers.command_duration_s: 1.0
 
-    # Simulation uses the Gazebo link-attacher grasp module below, not the
-    # real-hardware effort-limited controller.  Keep this disabled here.
     grippers.real.enabled: false
 
-    safety.target_policy: disabled  # disabled or hold
-    safety.max_position_error_m: 0.10
-    safety.max_orientation_error_rad: 0.15
+    safety.target_policy: disabled
+    safety.max_position_error_m: 0.5
+    safety.max_orientation_error_rad: 0.5
 
     visualization.enabled: true
     visualization.frame_id: base_footprint
@@ -43,51 +44,26 @@
                                   -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                                   -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
 
-    # --- Teleop workspace limiting (Requirement 2) ---------------------------
-    # Keeps the integrated teleop reference inside each arm's reachable region
-    # (shoulder-centred spherical shell INTERSECT axis-aligned box). Disabled by
-    # default so behaviour is unchanged until explicitly enabled.
-    #
-    # !! ESTIMATES for the TIAGo dual-arm !! These values are safe starting
-    # points derived from the nominal dual-arm geometry and MUST be calibrated
-    # before trusting them on hardware:
-    #   * shoulder_xyz: one-off TF lookup of arm_left_1_link / arm_right_1_link
-    #     relative to base_footprint (same arm_left_/arm_right_ link prefixes the
-    #     CBF constructor uses) gives the exact shell centres.
-    #   * box_min/box_max and reach_max_m: run
-    #     haption_interface/scripts/haption_workspace_mapper.py, which records the
-    #     reachable point cloud and prints the X/Y/Z limits (-> box_min/box_max)
-    #     and the traced outer sphere (-> reach_max_m).
+    # --- Teleop workspace limiting ---
     workspace.enabled: false
-    # MUST equal the QpTarget publication frame (visualization.frame_id);
-    # validated at startup.
     workspace.frame: base_footprint
-    # Shoulder (arm_*_1_link) centres -- ESTIMATED; calibrate via TF lookup.
     workspace.left.shoulder_xyz: [0.05, 0.20, 1.10]
     workspace.right.shoulder_xyz: [0.05, -0.20, 1.10]
-    # Reachable spherical shell per arm (m). reach_max kept below the ~0.87 m
-    # full extension to avoid the near-singular shell; reach_min keeps the
-    # end-effector off the torso.
     workspace.left.reach_min_m: 0.20
     workspace.left.reach_max_m: 0.80
     workspace.right.reach_min_m: 0.20
     workspace.right.reach_max_m: 0.80
-    # Generous trimming box per arm (front/side half-space, floor and overhead
-    # margins), expressed in workspace.frame.
     workspace.left.box_min: [-0.10, -0.10, 0.40]
     workspace.left.box_max: [0.85, 0.85, 1.70]
     workspace.right.box_min: [-0.10, -0.85, 0.40]
     workspace.right.box_max: [0.85, 0.10, 1.70]
-    # Rising-edge boundary-hit event emission.
     workspace.event.enabled: true
     workspace.event.topic: teleop/workspace_boundary_event
-    workspace.event.min_interval_s: 0.30               # debounce (s) per arm
-    workspace.event.enter_speed_threshold_mps: 0.005   # min outward speed for a hit
-    workspace.event.hysteresis_m: 0.01                 # exit margin (m) to re-arm
+    workspace.event.min_interval_s: 0.30
+    workspace.event.enter_speed_threshold_mps: 0.005
+    workspace.event.hysteresis_m: 0.01
 
-    # Haption strategy settings.  These are included here so the simulation
-    # profile does not need robot.yaml as a second TargetManager parameter
-    # file.  They also apply when `strategy:=joypad` is selected, harmlessly.
+    # --- Haption strategy settings ---
     haption.velocity_topic: virtuose/velocity
     haption.pose_topic: virtuose/pose
     haption.buttons_topic: virtuose/buttons
@@ -126,8 +102,7 @@
     haption.joystick.max_force_n: 15.0
     haption.joystick.max_torque_nm: 0.0
 
-    # Joypad settings consumed by TargetManager when strategy:=joypad.  The
-    # separate joypad.yaml remains only for the external joy_node process.
+    # --- Joypad settings ---
     joypad.topic: joy
     joypad.max_speed_mps: 0.2
     joypad.deadzone: 0.05
@@ -139,102 +114,90 @@
     joypad.buttons.open_gripper: 0
     joypad.buttons.close_gripper: 2
 
-    # Gazebo-only grasp transaction.  Do not use this profile on hardware.
+    # ==========================================================================
+    # GRASP MODULE
+    # ==========================================================================
     grasp_module.enabled: true
     grasp_module.robot_model: triago
     grasp_module.model_states_topic: /model_states
     grasp_module.attach_service: /ATTACHLINK
     grasp_module.detach_service: /DETACHLINK
 
-    # Physical Gazebo links used by the link-attacher.  The QP targets still
-    # use the virtual grasping frames configured in qp_controller_sim.yaml.
-    # gripper_*_grasping_link is TF-only and its fixed chain is lumped by
-    # Gazebo. arm_*_7_link is the exposed solid wrist link to which the
-    # gripper base is rigidly fused, so LinkAttacher can use it reliably.
+    # Physical Gazebo links used by the link-attacher.
     grasp_module.left.ee_link: arm_left_7_link
     grasp_module.right.ee_link: arm_right_7_link
 
-    # PRE-GRASP standoff: GRASP READY is measured against this pose, so it must
-    # be a CLEAR hover point (gripper capsule ~0.14 m must not overlap the
-    # object, or the active CBF fights the operator reaching it).
-    grasp_module.pregrasp_distance_m: 0.18
-    # How far the gripper backs straight out along its approach axis on
-    # release/abort before the CBF restores the gripper<->object collision pair.
-    # Must clear the gripper collision capsule (~0.14 m) + object + safety margin.
-    grasp_module.release_retreat_distance_m: 0.22
-    # Top-down standoff (above the object). Also a clear hover point.
-    grasp_module.top_down_pregrasp_distance_m: 0.18
-    # Short "break contact with the table" raise. Kept small so the arm can
-    # actually reach it (a longer lift stalls short of the target near the CBF
-    # barrier / joint limits and only times out).
+    grasp_module.pregrasp_distance_m: 0.08
+    grasp_module.release_retreat_distance_m: 0.10
+    grasp_module.top_down_pregrasp_distance_m: 0.1
     grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
-    # /model_states poses are in Gazebo world; QP targets are expressed in
-    # base_footprint.  This is the fixed transform from TRIAGo's Gazebo model
-    # origin to base_footprint.
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
-    grasp_module.position_tolerance_m: 0.015
-    grasp_module.orientation_tolerance_rad: 0.10
+
+    # Closure precision: how precisely the EE must sit on the grasp pose before
+    # the fingers close.
+    grasp_module.position_tolerance_m: 0.02
+    grasp_module.orientation_tolerance_rad: 0.05
+
+    # --- Approach trajectory (linear, constant velocity) ---
     grasp_module.approach_duration_s: 2.0
-    # Linear (constant velocity) trajectory for the straight-line insertion.
-    # The approach phases use a linear profile instead of min-jerk to give the
-    # QP a constant-velocity reference that is trivial to track without
-    # acceleration transients that cause lateral drift.
     grasp_module.final_approach_duration_s: 5.0
     grasp_module.align_duration_s: 2.5
     grasp_module.lift_duration_s: 0.6
-    # These are absolute phase deadlines, independent of the nominal
-    # minimum-jerk trajectory duration. They use ROS time, so slow Gazebo RTF
-    # does not consume them faster than the simulated robot can move.
+
+    # --- Phase timeouts ---
     grasp_module.timeout_scale: 1.0
     grasp_module.min_timeout_margin_s: 2.0
     grasp_module.pregrasp_timeout_s: 30.0
-    # Raised to give the slow insertion time to converge onto the grasp pose
-    # within the (tight) position/orientation tolerances before closure.
     grasp_module.final_approach_timeout_s: 30.0
     grasp_module.close_timeout_s: 5.0
-    # Short lift deadline: on timeout with the object attached the grasp is
-    # treated as successful (enter HOLD), so a long deadline just delays that.
     grasp_module.lift_timeout_s: 5.0
-    # Gazebo's world coordinates and the QP base_footprint frame are aligned
-    # in tutorial.world because TRIAGo is spawned at the origin.
+
     grasp_module.reference_frame: base_footprint
     grasp_module.visualization_topic: /grasp_module/markers
-
-    # --- Grasp-State notification topic (published to CBF) ---
     grasp_module.grasp_state_topic: /grasp_module/grasp_state
 
-    # --- Continuous grasp manifold parameters. --------------------------------
-    # Pre-filter: only compute grasp poses for objects within this radius.
+    # --- Continuous grasp manifold parameters ---
     grasp_module.manifold_activation_radius_m: 0.35
-    # Hysteresis thresholds for GRASP READY, measured against the PRE-GRASP
-    # (standoff) pose. Values mirror the reference state machine
-    # (POS/ANG_ERR_ENTER and POS/ANG_ERR_STAY).
-    # ENTER = tighter (must cross to become feasible)
+
+    # --- GRASP READY hysteresis thresholds (tight) ---
+    # ENTER = must cross to become feasible
     grasp_module.grasp_position_threshold_m: 0.04
     grasp_module.grasp_orientation_threshold_rad: 0.15
-    # STAY = looser (once feasible, remains until these are exceeded)
+    # STAY = once feasible, remains until these are exceeded
     grasp_module.grasp_position_threshold_stay_m: 0.06
     grasp_module.grasp_orientation_threshold_stay_rad: 0.22
-    # Decomposed alignment thresholds for GRASP READY.
-    # Axis alignment: EE Z ∥ object vertical (lateral), EE X ∥ object vertical (top-down).
+
+    # --- Decomposed alignment thresholds for GRASP READY ---
+    # Axis alignment: EE Z || object vertical (lateral), EE X || object vertical (top-down).
     grasp_module.axis_alignment_threshold_rad: 0.12
     grasp_module.axis_alignment_threshold_stay_rad: 0.20
     # Plane coincidence: EE XY plane matches candidate XY (lateral) or EE YZ
-    # matches candidate YZ (top-down) — both must be perpendicular to the
-    # object vertical.
+    # matches candidate YZ (top-down).
     grasp_module.plane_perpendicularity_threshold_rad: 0.12
     grasp_module.plane_perpendicularity_threshold_stay_rad: 0.20
     # Centering: lateral distance from EE to the object's vertical axis.
     # Applies to BOTH lateral and top-down candidates.
     grasp_module.centering_threshold_m: 0.015
     grasp_module.centering_threshold_stay_m: 0.025
-    # Decimation: recompute the manifold solve every N ticks (100 Hz / 10 = 10 Hz).
-    grasp_module.manifold_update_every_n_ticks: 10
-    # Height margin from the top/bottom of the cylinder (metres). The valid
-    # grasp height range is derived as [-half_height + margin, +half_height - margin].
+
+    # Manifold update rate: every tick for responsive tracking.
+    grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
+
+    # Handover arming radius.
+    grasp_module.handover_trigger_radius_m: 0.30
+
+    # Contact-stall detection during final approach.
+    grasp_module.contact_stall_progress_m: 0.004
+    grasp_module.contact_stall_time_s: 1.2
+
+    # GRASP_ALIGN: center on the object's approach axis before insertion.
+    grasp_module.align_centering_tol_m: 0.02
+    grasp_module.align_orientation_tol_rad: 0.15
+    grasp_module.align_standoff_m: 0.03
+    grasp_module.align_timeout_s: 8.0
 
     # --- World SDF path (set by launch file) ---
     grasp_module.world_sdf_path: ""
@@ -257,6 +220,5 @@
         box:
           color: [0.0, 0.7, 0.0, 0.65]
 
-    # Backward-compatible empty inline registries (used only when world_sdf_path is empty).
     grasp_module.registry_yaml: ""
     grasp_module.scene_yaml: ""

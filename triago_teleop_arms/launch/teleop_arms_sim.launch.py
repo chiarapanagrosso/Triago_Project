@@ -161,12 +161,9 @@ def generate_launch_description():
                                           'shared with simulation.launch.py so both launches agree '
                                           'on the same world without repeating the argument. '
                                           'Auto-selects the grasp config unless overridden by config arg.'),
-        DeclareLaunchArgument('config', default_value=PythonExpression([
-            "'", os.path.join(share, 'config', 'grasp_handover.yaml'), "' if '",
-            LaunchConfiguration('world_name'), "' == 'handover' else '",
-            os.path.join(share, 'config', 'grasp_tutorial.yaml'), "'"
-        ]), description='TargetManager ROS parameter YAML file. '
-                       'Auto-resolved from world_name if not set explicitly.'),
+        DeclareLaunchArgument('config', default_value=os.path.join(
+            share, 'config', 'grasp_sim.yaml'),
+            description='TargetManager ROS parameter YAML file.'),
         DeclareLaunchArgument('joy_config', default_value=joy_default,
                               description='joy_node ROS parameter YAML file.'),
         DeclareLaunchArgument(
