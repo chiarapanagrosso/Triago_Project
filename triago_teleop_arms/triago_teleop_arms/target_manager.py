@@ -200,7 +200,7 @@ class TargetManager(Node):
             'grasp_module.approach_duration_s': 2.0,
             # Slow enough that the QP tracks the insertion reference (a too-fast
             # reference's p_real lag was misread as a Gazebo contact).
-            'grasp_module.final_approach_duration_s': 2.5,
+            'grasp_module.final_approach_duration_s': 5.0,
             'grasp_module.lift_duration_s': 1.5,
             'grasp_module.timeout_scale': 1.0,
             'grasp_module.min_timeout_margin_s': 1.0,
@@ -222,10 +222,17 @@ class TargetManager(Node):
             # STAY = once feasible, remains so until these are exceeded (looser)
             # Values mirror the reference state machine (POS_ERR_ENTER/STAY,
             # ANG_ERR_ENTER/STAY). Measured against the PRE-GRASP (standoff) pose.
-            'grasp_module.grasp_position_threshold_m': 0.06,
-            'grasp_module.grasp_orientation_threshold_rad': 0.20,
-            'grasp_module.grasp_position_threshold_stay_m': 0.09,
-            'grasp_module.grasp_orientation_threshold_stay_rad': 0.28,
+            'grasp_module.grasp_position_threshold_m': 0.04,
+            'grasp_module.grasp_orientation_threshold_rad': 0.15,
+            'grasp_module.grasp_position_threshold_stay_m': 0.06,
+            'grasp_module.grasp_orientation_threshold_stay_rad': 0.22,
+            # Decomposed alignment thresholds for GRASP READY.
+            'grasp_module.axis_alignment_threshold_rad': 0.12,
+            'grasp_module.axis_alignment_threshold_stay_rad': 0.20,
+            'grasp_module.plane_perpendicularity_threshold_rad': 0.12,
+            'grasp_module.plane_perpendicularity_threshold_stay_rad': 0.20,
+            'grasp_module.centering_threshold_m': 0.015,
+            'grasp_module.centering_threshold_stay_m': 0.025,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
             # Handover: max EE-to-grasp-point distance (m) at which pressing the
@@ -256,7 +263,7 @@ class TargetManager(Node):
             'grasp_module.align_centering_tol_m': 0.025,
             'grasp_module.align_orientation_tol_rad': 0.143,
             'grasp_module.align_standoff_m': 0.03,
-            'grasp_module.align_duration_s': 1.0,
+            'grasp_module.align_duration_s': 2.5,
             'grasp_module.align_timeout_s': 12.0,
             'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
