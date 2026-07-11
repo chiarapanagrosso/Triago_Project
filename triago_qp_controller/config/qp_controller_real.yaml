@@ -84,19 +84,3 @@ qp_controller_node:
     # unsafe command. Keep enabled in any obstacle scenario.
     cbf_safety_gate: true
     cbf_violation_tol: 0.001
-
-    # ------------------------------------------------------------------
-    # Vision CBF (head-in-frame) hysteresis band
-    # The head is driven ONLY by the vision CBF, to keep each hand inside the FOV
-    # superellipse h(s) = 1 - |X-Xc|^p/a^p - |Y-Yc|^p/b^p (h > 0 = inside).
-    # A single threshold makes the constraint toggle on/off while a hand sits at
-    # the boundary -> the head oscillates. The hysteresis band adds a dead-zone:
-    #   * reactivate correction only when  h < (vision_margin - vision_hysteresis_band)
-    #   * while active, push the hand back to  h = vision_margin  (deep inside), then stop
-    # Larger band  -> fewer/slower head motions, hands roam more near the edge.
-    # Smaller band -> tighter framing, closer to the original chatter.
-    # Set vision_hysteresis_band = 0.0 to recover the original single-threshold behaviour.
-    # ------------------------------------------------------------------
-    vision_alpha: 0.5             # CBF convergence gain for the vision barrier
-    vision_margin: 0.2            # push-to / deactivation level (deep inside FOV)
-    vision_hysteresis_band: 0.15  # dead-zone width; reactivation at (margin - band)

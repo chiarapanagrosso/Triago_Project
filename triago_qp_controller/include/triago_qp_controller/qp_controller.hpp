@@ -148,22 +148,7 @@ private:
     double X_c_ = 0.0, Y_c_ = 0.0;              // Center of FOV ellipse
     int p_ = 4;                                  // Superellipse power
     double alpha_vis_ = 0.5;                    // Vision constraint gain
-
-    // --- Vision CBF hysteresis band (anti-chattering) ---------------------------
-    // The head is driven by the vision CBF only when a hand is judged "out of frame".
-    // Instead of a single margin threshold (which makes the constraint toggle on/off
-    // rapidly while the head hunts around the FOV boundary), two thresholds are used:
-    //   * reactivation:  the head starts correcting only once  h < (margin - band)
-    //   * push-to target: while active it drives the hand back to  h = margin  (deep inside)
-    //   * deactivation:  the head stops correcting once  h > margin
-    // The dead-zone [margin - band, margin] lets a hand roam near the edge without the
-    // head reacting, so the constraint can toggle at most once per band-width of drift.
-    // Set vision_hysteresis_band_ = 0 to recover the original single-threshold behaviour.
-    double vision_margin_ = 0.2;              // "push-to" / deactivation reference h (deep inside FOV)
-    double vision_hysteresis_band_ = 0.15;    // dead-zone width; reactivation at (margin - band)
-    bool vision_active_left_ = false;         // hysteresis latch state (left hand)
-    bool vision_active_right_ = false;        // hysteresis latch state (right hand)
-
+    
     Eigen::MatrixXd A_vis_left_joint, A_vis_right_joint;
     double b_vis_left_active = 0.0, b_vis_right_active = 0.0;
     double h_val_left_ = 0.0, h_val_right_ = 0.0;  // CBF values for debugging
