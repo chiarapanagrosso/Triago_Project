@@ -164,7 +164,7 @@ def generate_launch_description():
         DeclareLaunchArgument('config', default_value=PythonExpression([
             "'", os.path.join(share, 'config', 'grasp_handover.yaml'), "' if '",
             LaunchConfiguration('world_name'), "' == 'handover' else '",
-            os.path.join(share, 'config', 'grasp_sim.yaml'), "'"
+            os.path.join(share, 'config', 'grasp_tutorial.yaml'), "'"
         ]), description='TargetManager ROS parameter YAML file. '
                        'Auto-resolved from world_name if not set explicitly.'),
         DeclareLaunchArgument('joy_config', default_value=joy_default,

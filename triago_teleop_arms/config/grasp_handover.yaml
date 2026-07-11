@@ -149,12 +149,10 @@
     # is raised to give the slow insertion time to converge to them.
     grasp_module.position_tolerance_m: 0.02
     grasp_module.orientation_tolerance_rad: 0.05
-    grasp_module.approach_duration_s: 1.0
-    # Slow the straight-line insertion so the QP can actually track the
-    # reference. A fast reference (0.5 s over the ~0.18 m insertion => ~0.36 m/s)
-    # outruns the controller; the resulting p_real plateau was then misread by
-    # the contact-stall check as "hit the object in Gazebo". ~0.07 m/s tracks.
-    grasp_module.final_approach_duration_s: 2.5
+    grasp_module.approach_duration_s: 2.0
+    # Linear (constant velocity) trajectory for the approach phases.
+    grasp_module.final_approach_duration_s: 5.0
+    grasp_module.align_duration_s: 2.5
     grasp_module.lift_duration_s: 0.6
     grasp_module.timeout_scale: 1.0
     grasp_module.min_timeout_margin_s: 2.0
@@ -180,11 +178,24 @@
     # (standoff) pose. Values mirror the reference state machine
     # (POS/ANG_ERR_ENTER and POS/ANG_ERR_STAY).
     # ENTER = tighter (must cross to become feasible)
-    grasp_module.grasp_position_threshold_m: 0.06
-    grasp_module.grasp_orientation_threshold_rad: 0.20
+    grasp_module.grasp_position_threshold_m: 0.04
+    grasp_module.grasp_orientation_threshold_rad: 0.15
     # STAY = looser (once feasible, remains until these are exceeded)
-    grasp_module.grasp_position_threshold_stay_m: 0.09
-    grasp_module.grasp_orientation_threshold_stay_rad: 0.28
+    grasp_module.grasp_position_threshold_stay_m: 0.06
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.22
+    # Decomposed alignment thresholds for GRASP READY.
+    # Axis alignment: EE Z ∥ object vertical (lateral), EE X ∥ object vertical (top-down).
+    grasp_module.axis_alignment_threshold_rad: 0.12
+    grasp_module.axis_alignment_threshold_stay_rad: 0.20
+    # Plane coincidence: EE XY plane matches candidate XY (lateral) or EE YZ
+    # matches candidate YZ (top-down) — both must be perpendicular to the
+    # object vertical.
+    grasp_module.plane_perpendicularity_threshold_rad: 0.12
+    grasp_module.plane_perpendicularity_threshold_stay_rad: 0.20
+    # Centering: lateral distance from EE to the object's vertical axis.
+    # Applies to BOTH lateral and top-down candidates.
+    grasp_module.centering_threshold_m: 0.015
+    grasp_module.centering_threshold_stay_m: 0.025
     grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
     # Pressing the button within this EE-to-grasp distance of an object held by

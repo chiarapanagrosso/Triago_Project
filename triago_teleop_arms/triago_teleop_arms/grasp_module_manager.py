@@ -290,47 +290,48 @@ class ContinuousGraspManifold:
 
 
 class DiscreteBoxGraspSolver:
-    """Computes discrete grasp poses for a box object.
+    """Computes grasp poses for a box object with continuous height.
 
     A box can be grasped from 5 directions:
       - 4 lateral faces (approach along +-X_object, +-Y_object)
       - 1 top face (approach along -Z_object, i.e., from above)
 
-    For lateral faces, grasp candidates are generated at multiple heights
-    along the object's vertical (Z) axis, so the operator can approach at
-    any height — not only at the object center. Each height × face × Z-sign
-    produces one candidate.
+    For lateral faces, the grasp HEIGHT is treated as a continuous manifold:
+    given the EE position, the solver projects it onto the object's vertical
+    axis (clamped to a valid range) and produces the grasp at that height.
+    This is identical in spirit to ``ContinuousGraspManifold``'s height
+    handling for cylinders. The tracking loop still picks the best face/Z-sign
+    from the candidates, but the vertical position within each face is
+    continuous.
 
-    For each face:
-      - Grasp position: on the object's vertical axis at the candidate height
+    For each lateral face × Z-sign:
+      - Grasp position: on the object's vertical axis at the projected height
       - Pregrasp position: offset outward along the approach direction
-      - EE orientation: local X points toward the object center (approach direction),
-        local Z along the box vertical (up or down, both variants generated)
+      - EE orientation: local X toward object center (approach), local Z up/down
 
     The solver returns all candidate poses. The tracking loop picks the one
     with the lowest EE pose error.
     """
 
     def __init__(self, pregrasp_distance: float, top_down_pregrasp_distance: float | None = None,
-                 lateral_height_steps: int = 5) -> None:
+                 height_margin_fraction: float = 0.2) -> None:
         self.pregrasp_distance = pregrasp_distance
-        # Small offset used only for the 4 top-down poses. Defaults to
-        # pregrasp_distance for backward compatibility if not provided.
+        # Small offset used only for the top-down poses.
         self.top_down_pregrasp_distance = (
             top_down_pregrasp_distance if top_down_pregrasp_distance is not None
             else pregrasp_distance)
-        # Number of discrete height samples along the object's Z axis for
-        # lateral grasps. 1 = center only (old behaviour), >=3 spans a range
-        # from bottom to top with a margin.
-        self.lateral_height_steps = max(1, lateral_height_steps)
+        # Margin from the object edges for the continuous height: the valid
+        # height range is [-half_height*(1-margin), +half_height*(1-margin)].
+        self.height_margin_fraction = float(height_margin_fraction)
 
     def solve(
         self,
         object_position: np.ndarray,
         object_orientation: np.ndarray,
         box_dimensions: dict,
+        ee_position: np.ndarray | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Compute all 5 discrete grasp poses for a box.
+        """Compute grasp poses for a box with continuous lateral height.
 
         Parameters
         ----------
@@ -340,11 +341,15 @@ class DiscreteBoxGraspSolver:
             Object orientation in base frame.
         box_dimensions : dict with keys 'x', 'y', 'z'
             Full side lengths of the box.
+        ee_position : np.ndarray (3,) or None
+            Current EE position; used to project onto the object's vertical
+            axis for continuous lateral height. If None, defaults to the
+            object center (height_offset = 0).
 
         Returns
         -------
         list of (pregrasp_position, grasp_orientation_quat, grasp_position)
-            5 candidate grasp poses in the base frame.
+            Candidate grasp poses in the base frame (8 lateral + 4 top).
         """
         R_obj = Rotation.from_quat(object_orientation).as_matrix()
 
@@ -358,23 +363,20 @@ class DiscreteBoxGraspSolver:
 
         results = []
 
-        # --- Lateral faces at multiple heights along the object vertical. ---
-        # Each approach direction is one of +-X_obj, +-Y_obj.
-        # EE local X = approach direction (toward object center from outside)
-        # EE local Z = along the box vertical (Z_obj), up or down.
-        # Generate Z-up and Z-down variants at each height step.
+        # --- Lateral faces with continuous height. ---
+        # Project the EE position onto the object's vertical axis to find the
+        # optimal grasp height (clamped to a safe range within the box).
         half_height_z = box_dimensions.get('z', 0.08) / 2.0
-        # Height margin: stay 20% away from the very top/bottom edges.
-        height_margin = half_height_z * 0.2
-        if self.lateral_height_steps <= 1:
-            height_offsets = [0.0]
+        margin = half_height_z * self.height_margin_fraction
+        h_min = -half_height_z + margin
+        h_max = half_height_z - margin
+
+        if ee_position is not None:
+            delta = ee_position - object_position
+            ee_height = float(np.dot(delta, z_obj))
+            h_clamped = float(np.clip(ee_height, h_min, h_max))
         else:
-            h_min = -half_height_z + height_margin
-            h_max = half_height_z - height_margin
-            height_offsets = [
-                h_min + (h_max - h_min) * i / (self.lateral_height_steps - 1)
-                for i in range(self.lateral_height_steps)
-            ]
+            h_clamped = 0.0
 
         lateral_approaches = [
             (+x_obj, 'face_+x'),
@@ -400,12 +402,11 @@ class DiscreteBoxGraspSolver:
                 rot_mat = np.column_stack([ee_x, ee_y, ee_z])
                 grasp_ori = Rotation.from_matrix(rot_mat).as_quat()
 
-                for h_offset in height_offsets:
-                    # Grasp position at this height (on the object's vertical axis)
-                    grasp_pos_h = object_position + z_obj * h_offset
-                    # Pregrasp: offset along approach_dir (away from object)
-                    pregrasp_pos = grasp_pos_h + approach_dir * self.pregrasp_distance
-                    results.append((pregrasp_pos, grasp_ori, grasp_pos_h))
+                # Grasp position at the continuous height on the object's vertical axis
+                grasp_pos_h = object_position + z_obj * h_clamped
+                # Pregrasp: offset along approach_dir (away from object)
+                pregrasp_pos = grasp_pos_h + approach_dir * self.pregrasp_distance
+                results.append((pregrasp_pos, grasp_ori, grasp_pos_h))
 
         # --- Top face (4 equivalent orientations) ---
         # Approach from above: EE X points down (-Z_obj).
@@ -1619,9 +1620,10 @@ class GraspModuleManager:
                     continue
 
                 # Compute all discrete grasp poses for this box
-                candidates = solver.solve(object_position, object_orientation, box_dims)
-                # Lateral candidates: 4 faces × 2 Z-signs × height_steps, then top-down.
-                n_lateral = 4 * 2 * solver.lateral_height_steps
+                candidates = solver.solve(object_position, object_orientation,
+                                          box_dims, ee_position=ee_position)
+                # Lateral candidates: 4 faces × 2 Z-signs = 8, then top-down.
+                n_lateral = 8
 
                 for idx, (pregrasp_pos, grasp_ori, grasp_pos) in enumerate(candidates):
                     # Measure GRASP READY against the PRE-GRASP (standoff) pose.
