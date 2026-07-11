@@ -52,6 +52,11 @@ private:
     void controlLoop();
     void initCasadiSolver();
 
+    // Steady-rate publisher for /qp_debug/ee_real, decoupled from the
+    // joint_states-driven control loop. Runs in its own callback group on a
+    // MultiThreadedExecutor so it holds a fixed wall-clock rate even during a solve.
+    void publishEeState();
+
     // ============================================================================
     // HELPER FUNCTIONS (Math utilities)
     // ============================================================================
@@ -107,6 +112,13 @@ private:
     rclcpp::TimerBase::SharedPtr timer_;
     std::mutex state_mutex_;
 
+    // --- Steady-rate ee_real publisher (haptic-friendly, decoupled from control rate) ---
+    rclcpp::TimerBase::SharedPtr ee_pub_timer_;
+    rclcpp::CallbackGroup::SharedPtr ee_pub_cbg_;
+    std::mutex ee_state_mutex_;
+    triago_qp_msgs::msg::QpState latest_ee_state_;
+    bool ee_state_valid_{false};
+
     // ============================================================================
     // ROBOT STATE & KINEMATICS (Pinocchio)
     // ============================================================================
@@ -128,15 +140,19 @@ private:
     static constexpr int MAX_CBF_CONSTRAINTS = 80;
 
     // ============================================================================
-    // VISION-BASED CBF CONSTRAINTS
+    // VISION-BASED CBF CONSTRAINTS (bearing-angle formulation)
     // ============================================================================
     bool use_vision_;
     bool camera_info_received_ = false;
-    double a_semiax_ = 0.0, b_semiax_ = 0.0;  // Semi-axes of FOV ellipse
-    double X_c_ = 0.0, Y_c_ = 0.0;              // Center of FOV ellipse
+    double a_semiax_ = 0.0, b_semiax_ = 0.0;  // Semi-axes of FOV superellipse (radians)
+    double X_c_ = 0.0, Y_c_ = 0.0;              // Center of FOV superellipse (radians)
     int p_ = 4;                                  // Superellipse power
     double alpha_vis_ = 0.5;                    // Vision constraint gain
+    double vision_max_rate_ = 0.3;              // Hard cap on demanded barrier rate (rad/s)
     
+    // Camera intrinsics (cached for bearing→pixel conversion in debug topics)
+    double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
+
     Eigen::MatrixXd A_vis_left_joint, A_vis_right_joint;
     double b_vis_left_active = 0.0, b_vis_right_active = 0.0;
     double h_val_left_ = 0.0, h_val_right_ = 0.0;  // CBF values for debugging
@@ -157,6 +173,14 @@ private:
     // ============================================================================
     Eigen::Vector3d pos_left_curr_, pos_right_curr_;
     Eigen::Matrix3d R_left_curr_, R_right_curr_;
+
+    // Previous-tick quaternions for hemisphere-consistency enforcement on ee_real.
+    // Eigen::Quaterniond(R) does not guarantee a consistent sign; without this,
+    // the published quaternion can flip sign (q -> -q) when w crosses 0, causing
+    // a visual discontinuity and a haptic force spike in pose_error feedback.
+    Eigen::Quaterniond q_left_prev_{Eigen::Quaterniond::Identity()};
+    Eigen::Quaterniond q_right_prev_{Eigen::Quaterniond::Identity()};
+    bool q_prev_initialized_{false};
 
     // ============================================================================
     // CACHED CONTROL ERRORS (computed once per control loop)

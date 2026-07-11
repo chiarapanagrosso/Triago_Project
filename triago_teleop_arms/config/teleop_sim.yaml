@@ -1,13 +1,12 @@
 /**:
   ros__parameters:
     # ==========================================================================
-    # HANDOVER WORLD Configuration
+    # Simulation Grasp Configuration (all worlds)
     # ==========================================================================
-    # TargetManager profile for the handover world scenario.
-    # Multiple graspable objects on a picking table, placement platform to the
-    # right side. Objects are obstacles for the CBF until they are being grasped.
-    #
-    # Load with:  world_name:=handover  grasp_config:=grasp_handover.yaml
+    # Single TargetManager profile for all Gazebo simulation worlds (tutorial,
+    # handover, etc.). The world_sdf_path is injected at launch time by
+    # teleop_arms_sim.launch.py, so the same config works regardless of which
+    # world is active. Object discovery is automatic from the SDF.
     # ==========================================================================
 
     strategy: haption_clutch
@@ -123,7 +122,7 @@
     joypad.buttons.close_gripper: 2
 
     # ==========================================================================
-    # GRASP MODULE - Handover World
+    # GRASP MODULE
     # ==========================================================================
     grasp_module.enabled: true
     grasp_module.robot_model: triago
@@ -135,85 +134,76 @@
     grasp_module.left.ee_link: arm_left_7_link
     grasp_module.right.ee_link: arm_right_7_link
 
-    # PRE-GRASP standoff: GRASP READY is measured against this pose, so it must
-    # be a CLEAR hover point (gripper capsule ~0.14 m must not overlap the
-    # object, or the active CBF fights the operator reaching it).
     grasp_module.pregrasp_distance_m: 0.08
-    # How far the gripper backs straight out along its approach axis on
-    # release/abort before the CBF restores the gripper<->object collision pair.
-    # Must clear the gripper collision capsule (~0.14 m) + object + safety margin.
     grasp_module.release_retreat_distance_m: 0.10
-    # Top-down standoff (above the object). Also a clear hover point.
-    grasp_module.top_down_pregrasp_distance_m: 0.08
+    grasp_module.top_down_pregrasp_distance_m: 0.1
     grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
-    # Closure fires only on precision positioning over the grasp pose, so these
-    # gate how precisely the EE must sit on the grasp pose (position) and how
-    # well the EE axis must align with the object axis (orientation) before the
-    # fingers close. Tightened for a more precise grasp; final_approach_timeout_s
-    # is raised to give the slow insertion time to converge to them.
+
+    # Closure precision: how precisely the EE must sit on the grasp pose before
+    # the fingers close.
     grasp_module.position_tolerance_m: 0.02
-    grasp_module.orientation_tolerance_rad: 0.10
-    grasp_module.approach_duration_s: 1.0
-    # Slow the straight-line insertion so the QP can actually track the
-    # reference. A fast reference (0.5 s over the ~0.18 m insertion => ~0.36 m/s)
-    # outruns the controller; the resulting p_real plateau was then misread by
-    # the contact-stall check as "hit the object in Gazebo". ~0.07 m/s tracks.
-    grasp_module.final_approach_duration_s: 2.5
+    grasp_module.orientation_tolerance_rad: 0.05
+
+    # --- Approach trajectory (linear, constant velocity) ---
+    grasp_module.approach_duration_s: 2.0
+    grasp_module.final_approach_duration_s: 5.0
+    grasp_module.align_duration_s: 2.5
     grasp_module.lift_duration_s: 0.6
+
+    # --- Phase timeouts ---
     grasp_module.timeout_scale: 1.0
     grasp_module.min_timeout_margin_s: 2.0
     grasp_module.pregrasp_timeout_s: 30.0
-    # Raised to accommodate the tighter position/orientation tolerances: with the
-    # slow (~0.07 m/s) insertion the QP needs time to converge onto the grasp
-    # pose within tolerance before closure triggers.
     grasp_module.final_approach_timeout_s: 30.0
     grasp_module.close_timeout_s: 5.0
-    # Short lift deadline: on timeout with the object attached the grasp is
-    # treated as successful (enter HOLD), so a long deadline just delays that.
     grasp_module.lift_timeout_s: 5.0
+
     grasp_module.reference_frame: base_footprint
     grasp_module.visualization_topic: /grasp_module/markers
-
-    # --- Grasp-State notification topic (published to CBF) ---
     grasp_module.grasp_state_topic: /grasp_module/grasp_state
 
     # --- Continuous grasp manifold parameters ---
-    # Pre-filter: only compute grasp poses for objects within this radius.
     grasp_module.manifold_activation_radius_m: 0.35
-    # Hysteresis thresholds for GRASP READY, measured against the PRE-GRASP
-    # (standoff) pose. Values mirror the reference state machine
-    # (POS/ANG_ERR_ENTER and POS/ANG_ERR_STAY).
-    # ENTER = tighter (must cross to become feasible)
-    grasp_module.grasp_position_threshold_m: 0.06
-    grasp_module.grasp_orientation_threshold_rad: 0.20
-    # STAY = looser (once feasible, remains until these are exceeded)
-    grasp_module.grasp_position_threshold_stay_m: 0.09
-    grasp_module.grasp_orientation_threshold_stay_rad: 0.28
+
+    # --- GRASP READY hysteresis thresholds (tight) ---
+    # ENTER = must cross to become feasible
+    grasp_module.grasp_position_threshold_m: 0.04
+    grasp_module.grasp_orientation_threshold_rad: 0.15
+    # STAY = once feasible, remains until these are exceeded
+    grasp_module.grasp_position_threshold_stay_m: 0.06
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.22
+
+    # --- Decomposed alignment thresholds for GRASP READY ---
+    # Axis alignment: EE Z || object vertical (lateral), EE X || object vertical (top-down).
+    grasp_module.axis_alignment_threshold_rad: 0.12
+    grasp_module.axis_alignment_threshold_stay_rad: 0.20
+    # Plane coincidence: EE XY plane matches candidate XY (lateral) or EE YZ
+    # matches candidate YZ (top-down).
+    grasp_module.plane_perpendicularity_threshold_rad: 0.12
+    grasp_module.plane_perpendicularity_threshold_stay_rad: 0.20
+    # Centering: lateral distance from EE to the object's vertical axis.
+    # Applies to BOTH lateral and top-down candidates.
+    grasp_module.centering_threshold_m: 0.015
+    grasp_module.centering_threshold_stay_m: 0.025
+
+    # Manifold update rate: every tick for responsive tracking.
     grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
-    # Pressing the button within this EE-to-grasp distance of an object held by
-    # the other arm arms a handover even before GRASP READY (breaks the CBF
-    # approach deadlock). Should be >= grasp_position_threshold_m.
+
+    # Handover arming radius.
     grasp_module.handover_trigger_radius_m: 0.30
-    # Final-approach contact detection: if the EE advances less than
-    # contact_stall_progress_m over contact_stall_time_s, treat it as contact
-    # (freeze + close) instead of pushing into the object until timeout.
-    # NOTE: this is a Triago-specific progress heuristic (the reference detects
-    # contact geometrically, not by stall). Require a LONGER sustained stall so a
-    # transient QP lag during the insertion is not misread as contact.
+
+    # Contact-stall detection during final approach.
     grasp_module.contact_stall_progress_m: 0.004
     grasp_module.contact_stall_time_s: 1.2
-    # GRASP_ALIGN: center on the object's approach axis (within
-    # align_centering_tol_m of the axis, align_orientation_tol_rad of the grasp
-    # orientation) at align_standoff_m behind the grasp point, before the
-    # straight-line insertion. Prevents the fingers sweeping into the object.
+
+    # GRASP_ALIGN: center on the object's approach axis before insertion.
     grasp_module.align_centering_tol_m: 0.02
     grasp_module.align_orientation_tol_rad: 0.15
     grasp_module.align_standoff_m: 0.03
-    grasp_module.align_duration_s: 1.0
     grasp_module.align_timeout_s: 8.0
 
     # --- World SDF path (set by launch file) ---
@@ -237,6 +227,5 @@
         box:
           color: [0.0, 0.7, 0.0, 0.65]
 
-    # Backward-compatible empty inline registries (used only when world_sdf_path is empty).
     grasp_module.registry_yaml: ""
     grasp_module.scene_yaml: ""

@@ -92,3 +92,13 @@ qp_controller_node:
     # unsafe command. Keep enabled in any obstacle scenario.
     cbf_safety_gate: true
     cbf_violation_tol: 0.001
+
+    # ------------------------------------------------------------------
+    # Vision CBF (bearing-angle barrier keeping hands inside the FOV)
+    # ------------------------------------------------------------------
+    use_vision: true
+    # alpha: class-K gain for the barrier (h_dot >= -alpha*(h - margin))
+    vision_alpha: 0.5
+    # Hard cap on the demanded barrier convergence rate (rad/s).
+    # Prevents the head from straining at joint limits when h is deeply negative.
+    vision_max_rate: 0.3

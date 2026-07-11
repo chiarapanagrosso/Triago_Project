@@ -40,8 +40,17 @@ public:
 
         state_received_ = false;
 
-        // Run control loop at 100Hz
-        timer_ = this->create_wall_timer(10ms, std::bind(&TargetShooter::timer_callback, this));
+        // Run the trajectory loop at 100 Hz on the ROS clock (NOT the wall clock).
+        // With use_sim_time=true this fires on /clock, and -- crucially -- the whole
+        // trajectory is driven by this->now(), so 'elapsed' is measured in SIMULATION
+        // time. On a wall clock at RTF != 1 (e.g. 0.5) the reference would sweep in
+        // wall seconds -> ~2x too fast for the sim-time QP -> lag and premature stop.
+        // On real hardware (use_sim_time=false) the ROS clock == wall clock, so
+        // behaviour is unchanged.
+        timer_ = rclcpp::create_timer(
+            this, this->get_clock(),
+            rclcpp::Duration::from_seconds(0.01),
+            std::bind(&TargetShooter::timer_callback, this));
 
         RCLCPP_INFO(this->get_logger(), "Target Shooter initialized. Waiting for current state from QP Controller...");
     }
@@ -113,6 +122,16 @@ private:
         Eigen::AngleAxisd angle_axis_base_l(R_goal_left_ * R_start_left_.transpose());
         theta_base_l_ = angle_axis_base_l.axis() * angle_axis_base_l.angle();
 
+        // Pre-compute quaternions for SLERP (done once, not every tick).
+        // Enforce same-hemisphere so slerp always takes the short path.
+        q_start_r_ = Eigen::Quaterniond(R_start_right_);
+        q_goal_r_ = Eigen::Quaterniond(R_goal_right_);
+        if (q_goal_r_.dot(q_start_r_) < 0.0) q_goal_r_.coeffs() *= -1.0;
+
+        q_start_l_ = Eigen::Quaterniond(R_start_left_);
+        q_goal_l_ = Eigen::Quaterniond(R_goal_left_);
+        if (q_goal_l_.dot(q_start_l_) < 0.0) q_goal_l_.coeffs() *= -1.0;
+
         // =====================================================================
         // KINEMATIC TIME-SCALING LOGIC
         // =====================================================================
@@ -152,22 +171,35 @@ private:
 
         double elapsed = (this->now() - start_time_).seconds();
 
-        // Ensure we don't divide by zero if duration is extremely short
-        if (traj_duration_r_ <= 1e-4) {
+        // Both arms start together but may have different durations (their
+        // distances differ). The maneuver is only complete once the LONGER of
+        // the two has finished. Shutting down on the right arm's duration alone
+        // freezes a still-moving left arm at an intermediate pose (and, because
+        // the QP never expires targets, it holds that stale pose + non-zero
+        // feedforward twist) -> "one hand reaches the target, the other stops
+        // mid-trajectory".
+        const double traj_duration_max = std::max(traj_duration_r_, traj_duration_l_);
+
+        // Nothing to do if neither arm has to move (avoids divide-by-zero below).
+        if (traj_duration_max <= 1e-4) {
             rclcpp::shutdown();
             return;
         }
 
-        // AUTO-SHUTDOWN LOGIC (0.5s buffer)
-        if (elapsed > (traj_duration_r_ + 0.5)) {
+        // AUTO-SHUTDOWN LOGIC (0.5s buffer) -- gated on the LONGER trajectory so
+        // both arms are guaranteed to have reached s=1 (goal, zero feedforward)
+        // in their final published message before we stop publishing.
+        if (elapsed > (traj_duration_max + 0.5)) {
             RCLCPP_INFO(this->get_logger(), "Trajectory completed successfully. Shutting down Target Shooter.");
             rclcpp::shutdown();
             return;
         }
 
-        // Trajectory Interpolation (Normalized Time t in [0, 1])
-        double t_r = std::min(elapsed / traj_duration_r_, 1.0);
-        double t_l = std::min(elapsed / traj_duration_l_, 1.0);
+        // Trajectory Interpolation (Normalized Time t in [0, 1]). Each per-arm
+        // duration is floored to avoid divide-by-zero when one arm has zero
+        // displacement (it then stays pinned at s=1 = its start = its goal).
+        double t_r = std::min(elapsed / std::max(traj_duration_r_, 1e-6), 1.0);
+        double t_l = std::min(elapsed / std::max(traj_duration_l_, 1e-6), 1.0);
 
         // Compute 5th order polynomial scaling factor
         double s_r = 10 * std::pow(t_r, 3) - 15 * std::pow(t_r, 4) + 6 * std::pow(t_r, 5);
@@ -183,14 +215,9 @@ private:
         Eigen::Vector3d v_des_r = ds_r * (p_goal_right_ - p_curr_r_);
         Eigen::Vector3d v_des_l = ds_l * (p_goal_left_ - p_curr_l_);
 
-        // Orientation interpolation using SLERP
-        Eigen::Quaterniond q_start_r(R_start_right_);
-        Eigen::Quaterniond q_goal_r(R_goal_right_);
-        Eigen::Quaterniond q_des_r = q_start_r.slerp(s_r, q_goal_r);
-
-        Eigen::Quaterniond q_start_l(R_start_left_);
-        Eigen::Quaterniond q_goal_l(R_goal_left_);
-        Eigen::Quaterniond q_des_l = q_start_l.slerp(s_l, q_goal_l);
+        // Orientation interpolation using SLERP (pre-computed, hemisphere-safe)
+        Eigen::Quaterniond q_des_r = q_start_r_.slerp(s_r, q_goal_r_);
+        Eigen::Quaterniond q_des_l = q_start_l_.slerp(s_l, q_goal_l_);
 
         Eigen::Vector3d w_des_r = ds_r * theta_base_r_;
         Eigen::Vector3d w_des_l = ds_l * theta_base_l_;
@@ -236,6 +263,7 @@ private:
     Eigen::Matrix3d R_start_right_, R_start_left_; 
     Eigen::Matrix3d R_goal_right_, R_goal_left_;
     Eigen::Vector3d theta_base_r_, theta_base_l_;
+    Eigen::Quaterniond q_start_r_, q_goal_r_, q_start_l_, q_goal_l_;
     Eigen::Vector3d p_curr_r_, v_curr_r_, p_curr_l_, v_curr_l_;
     Eigen::Vector3d w_curr_r_, w_curr_l_;
     Eigen::Quaterniond q_curr_r_, q_curr_l_;

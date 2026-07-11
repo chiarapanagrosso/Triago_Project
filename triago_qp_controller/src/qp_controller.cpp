@@ -44,6 +44,8 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<std::vector<std::string>>("left_names", default_left_names);
     this->declare_parameter<std::vector<std::string>>("right_names", default_right_names);
     this->declare_parameter<bool>("use_vision", false);
+    this->declare_parameter<double>("vision_alpha", 0.5);
+    this->declare_parameter<double>("vision_max_rate", 0.3);
 
     // --- CLF gamma function configuration ---
     // type: "constant" -> gamma(V) = k_gamma * V  (original behaviour)
@@ -108,6 +110,13 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     const std::vector<std::string> left_names = this->get_parameter("left_names").as_string_array();
     const std::vector<std::string> right_names = this->get_parameter("right_names").as_string_array();
     use_vision_ = this->get_parameter("use_vision").as_bool();
+    alpha_vis_ = this->get_parameter("vision_alpha").as_double();
+    vision_max_rate_ = this->get_parameter("vision_max_rate").as_double();
+    if (vision_max_rate_ <= 0.0) {
+        RCLCPP_WARN(this->get_logger(), "vision_max_rate must be > 0; got %.4f. Using 0.3.", vision_max_rate_);
+        vision_max_rate_ = 0.3;
+    }
+    RCLCPP_INFO(this->get_logger(), "Vision CBF: alpha=%.3f, max_rate=%.3f rad/s", alpha_vis_, vision_max_rate_);
 
     // --- Read CLF gamma function configuration ---
     clf_gamma_type_  = this->get_parameter("clf_gamma_type").as_string();
@@ -312,8 +321,28 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         vision_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/cbf_vision_constraint", 10);
     }
 
-    // Loop at 100Hz
-    timer_ = this->create_wall_timer(std::chrono::milliseconds(10), std::bind(&QPControllerNode::controlLoop, this));
+    // Control loop at 100 Hz on the ROS clock. With use_sim_time=true this fires
+    // on /clock (simulation time), so the command cadence stays locked to the
+    // Gazebo physics rate regardless of the real-time factor. On real hardware
+    // (use_sim_time=false) the ROS clock == wall clock, so it behaves identically
+    // to the old create_wall_timer. This is preferred over driving off /joint_states
+    // because it guarantees a fixed, known rate (100 Hz) for downstream consumers
+    // NOTE: No control-loop timer. The control loop is driven directly by
+    // jointStateCallback() — exactly one QP solve per fresh /joint_states update.
+    // This keeps the solve perfectly synchronized with the state (no stale-state
+    // re-solves, no state jumps), producing smoother commands than a decoupled
+    // timer. The command rate equals the /joint_states rate.
+
+    // Steady-rate ee_real publisher. The control loop CACHES the latest EE
+    // state; this timer delivers it to consumers (especially the real-time Haption
+    // feedback loop) at a fixed 100 Hz. It uses a WALL timer -> 100 Hz in BOTH
+    // simulation and on real hardware, and lives in its own callback group so a
+    // MultiThreadedExecutor can fire it even while a QP solve is in progress.
+    ee_pub_cbg_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    ee_pub_timer_ = this->create_wall_timer(
+        std::chrono::milliseconds(10),
+        std::bind(&QPControllerNode::publishEeState, this),
+        ee_pub_cbg_);
 }
 
 void QPControllerNode::initCasadiSolver() {
@@ -661,9 +690,13 @@ void QPControllerNode::initCasadiSolver() {
 }
 
 void QPControllerNode::controlLoop() {
-    static auto last_loop_time = std::chrono::steady_clock::now();
-    auto current_loop_time = std::chrono::steady_clock::now();
-    double dt_loop = std::chrono::duration<double>(current_loop_time - last_loop_time).count();
+    // Measure loop timing on the ROS clock so dt_loop and the reported frequency
+    // reflect SIMULATION time (locked to /clock) rather than wall time. With
+    // use_sim_time=true, a wall-clock dt would report ~100 Hz even when the sim
+    // is only advancing at RTF (e.g. 0.5) -> masking the real command cadence.
+    static rclcpp::Time last_loop_time = this->now();
+    rclcpp::Time current_loop_time = this->now();
+    double dt_loop = (current_loop_time - last_loop_time).seconds();
     last_loop_time = current_loop_time;
 
     if (dt_loop > 0.0) {
@@ -1153,8 +1186,11 @@ void QPControllerNode::controlLoop() {
             current_error_norm, current_slack_norm, u_norm, v_current_norm, std::chrono::duration<double, std::milli>(elapsed_compute).count() );
 
 
+        // Downsample ONLY the heavy plot/debug topics (slack, multipliers, gamma,
+        // manipulability, haptic wrench). ee_real is published every tick below.
         static int loop_count = 0;
-        if (loop_count++ % 10 == 0) {
+        const bool publish_debug = (loop_count++ % 10 == 0);
+        if (publish_debug) {
 
             std_msgs::msg::Float64MultiArray slack_msg;
             //std_msgs::msg::Float64MultiArray slack_vis_msg;
@@ -1168,11 +1204,33 @@ void QPControllerNode::controlLoop() {
                 for(int i=0; i<current_delta_vis.size(); ++i) slack_vis_msg.data.push_back(current_delta_vis(i));
                 slack_vis_pub_->publish(slack_vis_msg);
             }
+        }  // end downsampled plot block (part 1)
 
+        // Build the latest EE state EVERY control tick and CACHE it (do not publish
+        // here). It is a FUNCTIONAL signal (the Haption pose_error strategy uses it
+        // as the measured EE pose "actual", and target_manager uses it for init/
+        // windup), NOT plot data. A dedicated 100 Hz publisher (publishEeState, own
+        // thread/callback group) delivers the cached value at a steady wall-clock
+        // rate, so the 250 Hz real-time haptic loop gets a smooth, predictable
+        // stream regardless of this loop's (joint_states-driven, variable) rate.
+        {
             Eigen::VectorXd twist_left_cart = J_left_full_ * v_local;
             Eigen::VectorXd twist_right_cart = J_right_full_ * v_local;
             Eigen::Quaterniond q_right_curr(R_right_curr_);
             Eigen::Quaterniond q_left_curr(R_left_curr_);
+
+            // Enforce quaternion hemisphere consistency: Eigen::Quaterniond(R) can
+            // return either q or -q (both represent the same rotation). Without this
+            // fix, the published quaternion flips sign whenever w crosses 0 — a visual
+            // discontinuity that also causes a torque spike in the haptic pose_error
+            // strategy. Flip to stay in the same hemisphere as the previous tick.
+            if (q_prev_initialized_) {
+                if (q_left_curr.dot(q_left_prev_) < 0.0) q_left_curr.coeffs() *= -1.0;
+                if (q_right_curr.dot(q_right_prev_) < 0.0) q_right_curr.coeffs() *= -1.0;
+            }
+            q_left_prev_ = q_left_curr;
+            q_right_prev_ = q_right_curr;
+            q_prev_initialized_ = true;
 
             triago_qp_msgs::msg::QpState real_msg;
             real_msg.header.stamp = this->now();
@@ -1206,8 +1264,15 @@ void QPControllerNode::controlLoop() {
             real_msg.ee_twist_left.angular.y = twist_left_cart(4);  
             real_msg.ee_twist_left.angular.z = twist_left_cart(5);  
             
-            real_state_pub_->publish(real_msg); 
+            {
+                std::lock_guard<std::mutex> lock(ee_state_mutex_);
+                latest_ee_state_ = real_msg;
+                ee_state_valid_ = true;
+            }
 
+        }  // end every-tick ee_real caching block
+
+        if (publish_debug) {
             std::vector<double> lam_g = std::vector<double>(res_["lam_g"]);
             std::vector<double> lam_x = std::vector<double>(res_["lam_x"]);
             std_msgs::msg::Float64MultiArray lagrange_cbf_msg, lagrange_joints_msg, lagrange_clf_msg;
@@ -1378,33 +1443,58 @@ void QPControllerNode::controlLoop() {
     }
 } 
 
+// Steady 100 Hz publisher for /qp_debug/ee_real. Runs in its own callback group on
+// a MultiThreadedExecutor, so it delivers the latest cached EE state at a fixed
+// wall-clock rate even while the control loop is mid-solve. This gives the
+// real-time Haption feedback loop a smooth, predictable "actual" stream, decoupled
+// from the (joint_states-driven, variable-rate) control loop. Only the cache is
+// shared with the control loop, guarded by ee_state_mutex_.
+void QPControllerNode::publishEeState() {
+    triago_qp_msgs::msg::QpState msg;
+    {
+        std::lock_guard<std::mutex> lock(ee_state_mutex_);
+        if (!ee_state_valid_) return;   // nothing computed yet
+        msg = latest_ee_state_;
+    }
+    real_state_pub_->publish(msg);
+}
+
 void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    // Write state under state_mutex_, then RELEASE before calling controlLoop().
+    // controlLoop() re-acquires state_mutex_ internally, so calling it while
+    // this lock is held would deadlock.
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
 
-    for (size_t i = 0; i < msg->name.size(); i++) {
-        const std::string& name = msg->name[i];
-        double position = msg->position[i];
-        double velocity = msg->velocity[i];
+        for (size_t i = 0; i < msg->name.size(); i++) {
+            const std::string& name = msg->name[i];
+            double position = msg->position[i];
+            double velocity = msg->velocity[i];
 
-        if (model_.existJointName(name)) {
-            pinocchio::JointIndex joint_id = model_.getJointId(name);
-            int q_idx = model_.joints[joint_id].idx_q();
-            int v_idx = model_.joints[joint_id].idx_v();
-            int nq = model_.joints[joint_id].nq();
-            if(nq == 1) {
-                q_current_[q_idx] = position;
-                v_current_[v_idx] = velocity;
-            } else if (nq == 2) {
-                q_current_[q_idx] = cos(position);
-                q_current_[q_idx + 1] = sin(position);                
-             }
+            if (model_.existJointName(name)) {
+                pinocchio::JointIndex joint_id = model_.getJointId(name);
+                int q_idx = model_.joints[joint_id].idx_q();
+                int v_idx = model_.joints[joint_id].idx_v();
+                int nq = model_.joints[joint_id].nq();
+                if(nq == 1) {
+                    q_current_[q_idx] = position;
+                    v_current_[v_idx] = velocity;
+                } else if (nq == 2) {
+                    q_current_[q_idx] = cos(position);
+                    q_current_[q_idx + 1] = sin(position);
+                }
+            }
         }
-    }
 
-    if(!state_received_){
-       RCLCPP_INFO(this->get_logger(), "First /joint_states msg received.");
-       state_received_ = true;
-    }
+        if(!state_received_){
+           RCLCPP_INFO(this->get_logger(), "First /joint_states msg received.");
+           state_received_ = true;
+        }
+    }  // state_mutex_ released
+
+    // Drive the control loop exactly once per /joint_states update — one solve
+    // per fresh state guarantees the QP always sees consistent, new input.
+    controlLoop();
 }
 
 Eigen::Vector3d QPControllerNode::vee(const Eigen::Matrix3d& S) {
@@ -1440,39 +1530,127 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
 {
     pinocchio::SE3 T_opt_to_hand = data_.oMf[ee_opt_id_].actInv(data_.oMf[arm_ee_id]);
     Eigen::Vector3d P_cam = T_opt_to_hand.translation();
-    double Z = P_cam.z();
+    double x = P_cam.x();
+    double y = P_cam.y();
+    double z = P_cam.z();
 
-    if (Z <= 0.05) {
+    // =========================================================================
+    // BEARING-ANGLE FORMULATION
+    // theta_x = atan2(x, z),  theta_y = atan2(y, z)
+    // Always finite (no division by Z), continuous through the image boundary,
+    // and meaningful even when the hand is "behind" the camera (|theta| > pi/2).
+    // This eliminates the discontinuity that caused the IN/OUT oscillation.
+    // =========================================================================
+    double rho_xz = x*x + z*z;   // squared distance in xz-plane (>= 0)
+    double rho_yz = y*y + z*z;   // squared distance in yz-plane (>= 0)
+
+    // Degenerate case: hand is essentially ON the camera (distance ~0).
+    // Physically impossible in normal operation; just make the constraint dormant.
+    if (rho_xz < 1e-10 && rho_yz < 1e-10) {
         A_vis_out.setZero();
         b_vis_out = 0.0;
         return;
     }
 
-    double X = P_cam.x() / Z;
-    double Y = P_cam.y() / Z;
-    double h_val = 1.0 - std::pow(std::abs(X - X_c_)/a_semiax_, p_) - std::pow(std::abs(Y - Y_c_)/b_semiax_, p_);
+    double theta_x = std::atan2(x, z);
+    double theta_y = std::atan2(y, z);
 
-    Eigen::Matrix<double, 1, 2> dh_ds;
-    dh_ds << -(p_ / a_semiax_) * std::pow(std::abs(X - X_c_), p_ - 1) * ((X - X_c_) > 0 ? 1.0 : -1.0),
-             -(p_ / b_semiax_) * std::pow(std::abs(Y - Y_c_), p_ - 1) * ((Y - Y_c_) > 0 ? 1.0 : -1.0);
+    // Barrier function on bearing angles (superellipse in angle space)
+    double h_val = 1.0 - std::pow(std::abs(theta_x - X_c_)/a_semiax_, p_)
+                       - std::pow(std::abs(theta_y - Y_c_)/b_semiax_, p_);
 
-    Eigen::Matrix<double, 2, 6> L_s;
-    L_s << -1.0/Z, 0.0,    X/Z,  X*Y,        -(1.0+X*X),  Y,
-            0.0,  -1.0/Z,  Y/Z,  1.0+Y*Y,    -X*Y,       -X;
+    // Gradient of h w.r.t. [theta_x, theta_y] (1x2)
+    Eigen::Matrix<double, 1, 2> dh_dtheta;
+    dh_dtheta(0, 0) = -(p_ / a_semiax_) * std::pow(std::abs(theta_x - X_c_), p_ - 1)
+                       * ((theta_x - X_c_) > 0.0 ? 1.0 : -1.0);
+    dh_dtheta(0, 1) = -(p_ / b_semiax_) * std::pow(std::abs(theta_y - Y_c_), p_ - 1)
+                       * ((theta_y - Y_c_) > 0.0 ? 1.0 : -1.0);
 
+    // -------------------------------------------------------------------------
+    // Bearing interaction matrix: relates the time-derivative of [theta_x, theta_y]
+    // to the spatial velocity of the point P_cam expressed in the optical frame.
+    //
+    //   d(theta_x)/dt = d/dt atan2(x, z) = (z*vx - x*vz) / (x^2 + z^2)
+    //   d(theta_y)/dt = d/dt atan2(y, z) = (z*vy - y*vz) / (y^2 + z^2)
+    //
+    // The point velocity in optical frame due to camera twist V_cam = [v; omega]:
+    //   P_dot = -v - omega x P = -v + P x omega
+    //         = [-vx + y*wz - z*wy,
+    //            -vy + z*wx - x*wz,
+    //            -vz + x*wy - y*wx]
+    //
+    // So the bearing interaction matrix L_theta (2x6) maps V_cam -> theta_dot:
+    //   row 0: d(theta_x)/dt = (z*Pdot_x - x*Pdot_z) / rho_xz
+    //   row 1: d(theta_y)/dt = (z*Pdot_y - y*Pdot_z) / rho_yz
+    // -------------------------------------------------------------------------
+    Eigen::Matrix<double, 2, 6> L_theta;
+    L_theta.setZero();
+
+    // Row 0: d(theta_x)/dt as function of optical-frame camera twist [vx vy vz wx wy wz]
+    //   Pdot_x = -vx + y*wz - z*wy
+    //   Pdot_z = -vz + x*wy - y*wx
+    //   d(theta_x)/dt = (z*Pdot_x - x*Pdot_z) / rho_xz
+    double inv_rho_xz = (rho_xz > 1e-10) ? 1.0 / rho_xz : 0.0;
+    // vx coefficient:  z*(-1) / rho_xz
+    L_theta(0, 0) = -z * inv_rho_xz;
+    // vy coefficient:  0
+    L_theta(0, 1) = 0.0;
+    // vz coefficient:  -x*(-1) / rho_xz = x / rho_xz
+    L_theta(0, 2) = x * inv_rho_xz;
+    // wx coefficient:  (z*(0) - x*(-y)) / rho_xz = x*y / rho_xz
+    L_theta(0, 3) = x * y * inv_rho_xz;
+    // wy coefficient:  (z*(-z) - x*(x)) / rho_xz = -(x^2+z^2) / rho_xz = -1
+    L_theta(0, 4) = -1.0;
+    // wz coefficient:  (z*(y) - x*(0)) / rho_xz = y*z / rho_xz
+    L_theta(0, 5) = y * z * inv_rho_xz;
+
+    // Row 1: d(theta_y)/dt as function of optical-frame camera twist [vx vy vz wx wy wz]
+    //   Pdot_y = -vy + z*wx - x*wz
+    //   Pdot_z = -vz + x*wy - y*wx
+    //   d(theta_y)/dt = (z*Pdot_y - y*Pdot_z) / rho_yz
+    double inv_rho_yz = (rho_yz > 1e-10) ? 1.0 / rho_yz : 0.0;
+    // vx coefficient:  0
+    L_theta(1, 0) = 0.0;
+    // vy coefficient:  z*(-1) / rho_yz
+    L_theta(1, 1) = -z * inv_rho_yz;
+    // vz coefficient:  -y*(-1) / rho_yz = y / rho_yz
+    L_theta(1, 2) = y * inv_rho_yz;
+    // wx coefficient:  (z*(z) - y*(-y)) / rho_yz = (z^2+y^2) / rho_yz = 1
+    L_theta(1, 3) = 1.0;
+    // wy coefficient:  (z*(0) - y*(x)) / rho_yz = -x*y / rho_yz
+    L_theta(1, 4) = -x * y * inv_rho_yz;
+    // wz coefficient:  (z*(-x) - y*(0)) / rho_yz = -x*z / rho_yz
+    L_theta(1, 5) = -x * z * inv_rho_yz;
+
+    // -------------------------------------------------------------------------
+    // Disturbance from the arm moving the hand (seen as a change in P_cam from
+    // the hand's own body-frame velocity). Gamma maps hand-twist in base frame
+    // to point-velocity in the optical frame (same structure as before).
+    // -------------------------------------------------------------------------
     Eigen::MatrixXd Gamma = Eigen::MatrixXd::Zero(6, 6);
     Gamma.block<3,3>(0,0) = -Eigen::Matrix3d::Identity();
     Gamma.block<3,3>(3,3) = -Eigen::Matrix3d::Identity();
     Gamma.block<3,3>(0,3) = -skew(P_cam);
 
+    // Head contribution: A_vis_out (1 x n_dof), only head columns nonzero.
+    // h_dot_head = dh_dtheta * L_theta * J_head_optical_local_red_ (col i)
     for (size_t i = 0; i < head_arm_indices_v_.size(); ++i) {
-        A_vis_out(0, i) = (dh_ds * L_s * J_head_optical_local_red_.col(i))(0,0);
+        A_vis_out(0, i) = (dh_dtheta * L_theta * J_head_optical_local_red_.col(i))(0,0);
     }
 
-    double disturbance = (dh_ds * L_s* Gamma * R_block_base_to_opt_ * J_arm_red * v_arm_red)(0,0);
+    // Arm disturbance: dh/dt from the arm motion (feed-forward compensation)
+    double disturbance = (dh_dtheta * L_theta * Gamma * R_block_base_to_opt_ * J_arm_red * v_arm_red)(0,0);
     
-    const double safety_margin_vision = 0.2; 
-    b_vis_out = -alpha_vis_ * (h_val - safety_margin_vision) - disturbance;
+    const double safety_margin_vision = 0.2;
+    // -------------------------------------------------------------------------
+    // CBF rate saturation: hard cap on the demanded convergence rate.
+    // When h is deeply negative (hand far outside), the raw demand grows
+    // unboundedly. Cap at vision_max_rate_ so the head never demands more
+    // than it can physically deliver → settles instead of oscillating.
+    // -------------------------------------------------------------------------
+    double rate_raw = -alpha_vis_ * (h_val - safety_margin_vision);  // positive when h < margin
+    double rate_saturated = std::min(rate_raw, vision_max_rate_);     // hard cap
+    b_vis_out = rate_saturated - disturbance;
     
     if (arm_name == "Left") {
         h_val_left_ = h_val;
@@ -1528,7 +1706,6 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
 void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     double camera_width, camera_height, camera_fx, camera_fy, camera_cx, camera_cy;
-    double X_min, X_max, Y_min, Y_max;
     if (msg->k[0] == 0.0 || msg->k[4] == 0.0) {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
             "Received invalid CameraInfo (fx or fy is 0.0). Waiting for valid calibration...");
@@ -1542,20 +1719,36 @@ void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::Sh
         camera_cx = msg->k[2];
         camera_fy = msg->k[4];
         camera_cy = msg->k[5];
+
+        // Cache intrinsics for debug/publisher use
+        cam_fx_ = camera_fx;
+        cam_fy_ = camera_fy;
+        cam_cx_ = camera_cx;
+        cam_cy_ = camera_cy;
        
+        // Compute the FOV boundary in BEARING ANGLE space.
+        // For a pixel u, the normalized pinhole coord is nx = (u - cx)/fx.
+        // The bearing angle is theta_x = atan(nx) = atan((u - cx)/fx).
+        // This is finite even at extreme pixels and monotonic.
         int marginal = 30;
-        X_min = (marginal - camera_cx) / camera_fx;
-        X_max = (camera_width - marginal - camera_cx) / camera_fx;
-        Y_min = (marginal - camera_cy) / camera_fy;
-        Y_max = (camera_height - marginal - camera_cy) / camera_fy;    
-        
-        X_c_ = (X_min + X_max) / 2.0;
-        Y_c_ = (Y_min + Y_max) / 2.0;
-        a_semiax_ = (X_max - X_min) / 2.0;
-        b_semiax_ = (Y_max - Y_min) / 2.0;
+        double theta_x_min = std::atan2(static_cast<double>(marginal) - camera_cx, camera_fx);
+        double theta_x_max = std::atan2(camera_width - static_cast<double>(marginal) - camera_cx, camera_fx);
+        double theta_y_min = std::atan2(static_cast<double>(marginal) - camera_cy, camera_fy);
+        double theta_y_max = std::atan2(camera_height - static_cast<double>(marginal) - camera_cy, camera_fy);
+
+        X_c_ = (theta_x_min + theta_x_max) / 2.0;
+        Y_c_ = (theta_y_min + theta_y_max) / 2.0;
+        a_semiax_ = (theta_x_max - theta_x_min) / 2.0;
+        b_semiax_ = (theta_y_max - theta_y_min) / 2.0;
         
         camera_info_received_ = true;
-        RCLCPP_INFO(this->get_logger(), "Camera Info received. Intrinsic: fx=%.2f, fy=%.2f, cx=%.2f, cy=%.2f", camera_fx, camera_fy, camera_cx, camera_cy);
+        RCLCPP_INFO(this->get_logger(),
+            "Camera Info received (bearing-angle CBF). fx=%.2f, fy=%.2f, cx=%.2f, cy=%.2f | "
+            "FOV angles: X=[%.3f, %.3f] rad, Y=[%.3f, %.3f] rad | "
+            "Superellipse center=(%.3f, %.3f), semi-axes=(%.3f, %.3f)",
+            camera_fx, camera_fy, camera_cx, camera_cy,
+            theta_x_min, theta_x_max, theta_y_min, theta_y_max,
+            X_c_, Y_c_, a_semiax_, b_semiax_);
     }
     return;
 }
