@@ -122,6 +122,16 @@ private:
         Eigen::AngleAxisd angle_axis_base_l(R_goal_left_ * R_start_left_.transpose());
         theta_base_l_ = angle_axis_base_l.axis() * angle_axis_base_l.angle();
 
+        // Pre-compute quaternions for SLERP (done once, not every tick).
+        // Enforce same-hemisphere so slerp always takes the short path.
+        q_start_r_ = Eigen::Quaterniond(R_start_right_);
+        q_goal_r_ = Eigen::Quaterniond(R_goal_right_);
+        if (q_goal_r_.dot(q_start_r_) < 0.0) q_goal_r_.coeffs() *= -1.0;
+
+        q_start_l_ = Eigen::Quaterniond(R_start_left_);
+        q_goal_l_ = Eigen::Quaterniond(R_goal_left_);
+        if (q_goal_l_.dot(q_start_l_) < 0.0) q_goal_l_.coeffs() *= -1.0;
+
         // =====================================================================
         // KINEMATIC TIME-SCALING LOGIC
         // =====================================================================
@@ -205,14 +215,9 @@ private:
         Eigen::Vector3d v_des_r = ds_r * (p_goal_right_ - p_curr_r_);
         Eigen::Vector3d v_des_l = ds_l * (p_goal_left_ - p_curr_l_);
 
-        // Orientation interpolation using SLERP
-        Eigen::Quaterniond q_start_r(R_start_right_);
-        Eigen::Quaterniond q_goal_r(R_goal_right_);
-        Eigen::Quaterniond q_des_r = q_start_r.slerp(s_r, q_goal_r);
-
-        Eigen::Quaterniond q_start_l(R_start_left_);
-        Eigen::Quaterniond q_goal_l(R_goal_left_);
-        Eigen::Quaterniond q_des_l = q_start_l.slerp(s_l, q_goal_l);
+        // Orientation interpolation using SLERP (pre-computed, hemisphere-safe)
+        Eigen::Quaterniond q_des_r = q_start_r_.slerp(s_r, q_goal_r_);
+        Eigen::Quaterniond q_des_l = q_start_l_.slerp(s_l, q_goal_l_);
 
         Eigen::Vector3d w_des_r = ds_r * theta_base_r_;
         Eigen::Vector3d w_des_l = ds_l * theta_base_l_;
@@ -258,6 +263,7 @@ private:
     Eigen::Matrix3d R_start_right_, R_start_left_; 
     Eigen::Matrix3d R_goal_right_, R_goal_left_;
     Eigen::Vector3d theta_base_r_, theta_base_l_;
+    Eigen::Quaterniond q_start_r_, q_goal_r_, q_start_l_, q_goal_l_;
     Eigen::Vector3d p_curr_r_, v_curr_r_, p_curr_l_, v_curr_l_;
     Eigen::Vector3d w_curr_r_, w_curr_l_;
     Eigen::Quaterniond q_curr_r_, q_curr_l_;
