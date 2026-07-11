@@ -99,10 +99,9 @@ qp_controller_node:
     use_vision: true
     # alpha: class-K gain for the barrier (h_dot >= -alpha*(h - margin))
     vision_alpha: 0.5
-    # max_rate: saturation cap on the demanded barrier convergence rate.
-    # When h is deeply negative (hand far outside FOV), the unsaturated demand
-    # is alpha*|h - margin| which can be huge (>1 rad/s). The head cannot deliver
-    # that (joints at limits) and the QP oscillates trying. Capping at max_rate
-    # keeps the demand physically achievable → head settles instead of jittering.
-    # Increase for more aggressive re-centering; decrease if the head still oscillates.
-    vision_max_rate: 0.3
+    # Smooth atan saturation: b_sat = max_rate * atan(sat_slope * alpha * |h - margin|)
+    # - Near zero (small violations): b ≈ max_rate * sat_slope * rate  (linear, gain = max_rate*sat_slope)
+    # - Large violations:  b → max_rate * π/2  (smooth ceiling ≈ 0.314 for max_rate=0.2)
+    # Increase max_rate for more aggressive re-centering; decrease if head still oscillates.
+    vision_max_rate: 0.2
+    vision_sat_slope: 20.0

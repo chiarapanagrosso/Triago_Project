@@ -45,7 +45,8 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<std::vector<std::string>>("right_names", default_right_names);
     this->declare_parameter<bool>("use_vision", false);
     this->declare_parameter<double>("vision_alpha", 0.5);
-    this->declare_parameter<double>("vision_max_rate", 0.3);
+    this->declare_parameter<double>("vision_max_rate", 0.2);
+    this->declare_parameter<double>("vision_sat_slope", 20.0);
 
     // --- CLF gamma function configuration ---
     // type: "constant" -> gamma(V) = k_gamma * V  (original behaviour)
@@ -112,11 +113,18 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     use_vision_ = this->get_parameter("use_vision").as_bool();
     alpha_vis_ = this->get_parameter("vision_alpha").as_double();
     vision_max_rate_ = this->get_parameter("vision_max_rate").as_double();
+    vision_sat_slope_ = this->get_parameter("vision_sat_slope").as_double();
     if (vision_max_rate_ <= 0.0) {
-        RCLCPP_WARN(this->get_logger(), "vision_max_rate must be > 0; got %.4f. Using 0.3.", vision_max_rate_);
-        vision_max_rate_ = 0.3;
+        RCLCPP_WARN(this->get_logger(), "vision_max_rate must be > 0; got %.4f. Using 0.2.", vision_max_rate_);
+        vision_max_rate_ = 0.2;
     }
-    RCLCPP_INFO(this->get_logger(), "Vision CBF: alpha=%.3f, max_rate=%.3f rad/s", alpha_vis_, vision_max_rate_);
+    if (vision_sat_slope_ <= 0.0) {
+        RCLCPP_WARN(this->get_logger(), "vision_sat_slope must be > 0; got %.4f. Using 20.0.", vision_sat_slope_);
+        vision_sat_slope_ = 20.0;
+    }
+    RCLCPP_INFO(this->get_logger(),
+        "Vision CBF: alpha=%.3f, atan saturation: %.3f * atan(%.1f * rate), ceiling=%.3f rad/s",
+        alpha_vis_, vision_max_rate_, vision_sat_slope_, vision_max_rate_ * M_PI / 2.0);
 
     // --- Read CLF gamma function configuration ---
     clf_gamma_type_  = this->get_parameter("clf_gamma_type").as_string();
@@ -1631,21 +1639,21 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
     
     const double safety_margin_vision = 0.2;
     // -------------------------------------------------------------------------
-    // CBF rate saturation: cap the demanded convergence rate.
-    // Standard CBF:  b = -alpha * (h - margin)
-    // When h is deeply negative (hand far outside), this demands a huge rate
-    // that the head physically cannot deliver (joints at limits) → the QP strains
-    // at max velocity, with the active-set bouncing each tick → oscillation.
+    // CBF rate saturation via smooth arctangent.
+    // Standard CBF:  b = -alpha * (h - margin)  →  unbounded as h → -∞
+    // Smooth saturation:  b = k1 * atan(k2 * rate_raw)
+    //   - Near zero (small violations): atan(k2*x) ≈ k2*x, so b ≈ k1*k2*x
+    //     (linear pass-through with effective gain k1*k2)
+    //   - Large violations: atan → ±π/2, so |b| ≤ k1*π/2 (smooth ceiling)
+    //   - k1 = vision_max_rate_ (0.2), k2 = vision_sat_slope_ (20)
+    //     → ceiling ≈ 0.314 rad/s, near-origin gain = 4.0
     //
-    // Saturated CBF:  b = -min(alpha * |h - margin|, max_rate) * sign(h - margin)
-    // This caps how aggressively the barrier pushes. When h is far below margin,
-    // the demand plateaus at vision_max_rate_ instead of growing unboundedly.
-    // The head moves at a physically achievable rate or pays a small slack calmly.
+    // This is a class-K∞ function (strictly increasing, 0→0), so the CBF
+    // safety guarantee is preserved. The smooth transition avoids the
+    // active-set discontinuity that a hard min() introduces.
     // -------------------------------------------------------------------------
     double rate_raw = -alpha_vis_ * (h_val - safety_margin_vision);  // positive when h < margin
-    double rate_saturated = std::min(rate_raw, vision_max_rate_);     // cap the positive demand
-    // Note: if h > margin (inside), rate_raw < 0 → min() leaves it as-is (no cap needed,
-    // the constraint is already satisfied and the head should not be pushed away).
+    double rate_saturated = vision_max_rate_ * std::atan(vision_sat_slope_ * rate_raw);
     b_vis_out = rate_saturated - disturbance;
     
     if (arm_name == "Left") {

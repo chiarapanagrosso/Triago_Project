@@ -90,4 +90,5 @@ qp_controller_node:
     # ------------------------------------------------------------------
     use_vision: true
     vision_alpha: 0.5
-    vision_max_rate: 0.3
+    vision_max_rate: 0.2
+    vision_sat_slope: 20.0
