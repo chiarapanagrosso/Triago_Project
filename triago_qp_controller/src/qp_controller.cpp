@@ -44,6 +44,8 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<std::vector<std::string>>("left_names", default_left_names);
     this->declare_parameter<std::vector<std::string>>("right_names", default_right_names);
     this->declare_parameter<bool>("use_vision", false);
+    this->declare_parameter<double>("vision_alpha", 0.5);
+    this->declare_parameter<double>("vision_max_rate", 0.3);
 
     // --- CLF gamma function configuration ---
     // type: "constant" -> gamma(V) = k_gamma * V  (original behaviour)
@@ -108,6 +110,13 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     const std::vector<std::string> left_names = this->get_parameter("left_names").as_string_array();
     const std::vector<std::string> right_names = this->get_parameter("right_names").as_string_array();
     use_vision_ = this->get_parameter("use_vision").as_bool();
+    alpha_vis_ = this->get_parameter("vision_alpha").as_double();
+    vision_max_rate_ = this->get_parameter("vision_max_rate").as_double();
+    if (vision_max_rate_ <= 0.0) {
+        RCLCPP_WARN(this->get_logger(), "vision_max_rate must be > 0; got %.4f. Using 0.3.", vision_max_rate_);
+        vision_max_rate_ = 0.3;
+    }
+    RCLCPP_INFO(this->get_logger(), "Vision CBF: alpha=%.3f, max_rate=%.3f rad/s", alpha_vis_, vision_max_rate_);
 
     // --- Read CLF gamma function configuration ---
     clf_gamma_type_  = this->get_parameter("clf_gamma_type").as_string();
@@ -1620,8 +1629,24 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
     // Arm disturbance: dh/dt from the arm motion (feed-forward compensation)
     double disturbance = (dh_dtheta * L_theta * Gamma * R_block_base_to_opt_ * J_arm_red * v_arm_red)(0,0);
     
-    const double safety_margin_vision = 0.2; 
-    b_vis_out = -alpha_vis_ * (h_val - safety_margin_vision) - disturbance;
+    const double safety_margin_vision = 0.2;
+    // -------------------------------------------------------------------------
+    // CBF rate saturation: cap the demanded convergence rate.
+    // Standard CBF:  b = -alpha * (h - margin)
+    // When h is deeply negative (hand far outside), this demands a huge rate
+    // that the head physically cannot deliver (joints at limits) → the QP strains
+    // at max velocity, with the active-set bouncing each tick → oscillation.
+    //
+    // Saturated CBF:  b = -min(alpha * |h - margin|, max_rate) * sign(h - margin)
+    // This caps how aggressively the barrier pushes. When h is far below margin,
+    // the demand plateaus at vision_max_rate_ instead of growing unboundedly.
+    // The head moves at a physically achievable rate or pays a small slack calmly.
+    // -------------------------------------------------------------------------
+    double rate_raw = -alpha_vis_ * (h_val - safety_margin_vision);  // positive when h < margin
+    double rate_saturated = std::min(rate_raw, vision_max_rate_);     // cap the positive demand
+    // Note: if h > margin (inside), rate_raw < 0 → min() leaves it as-is (no cap needed,
+    // the constraint is already satisfied and the head should not be pushed away).
+    b_vis_out = rate_saturated - disturbance;
     
     if (arm_name == "Left") {
         h_val_left_ = h_val;

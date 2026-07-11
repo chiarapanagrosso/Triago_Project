@@ -148,6 +148,7 @@ private:
     double X_c_ = 0.0, Y_c_ = 0.0;              // Center of FOV superellipse (radians)
     int p_ = 4;                                  // Superellipse power
     double alpha_vis_ = 0.5;                    // Vision constraint gain
+    double vision_max_rate_ = 0.3;              // Max demanded barrier rate (saturates CBF when h is deeply negative)
     
     // Camera intrinsics (cached for bearing→pixel conversion in debug topics)
     double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
