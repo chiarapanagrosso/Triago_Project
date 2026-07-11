@@ -478,7 +478,7 @@ class TargetManager(Node):
         return True
 
     def set_goal_pose(self, arm, x, y, z, qx=None, qy=None, qz=None, qw=None,
-                      duration_s=None, source='teleop'):
+                      duration_s=None, source='teleop', profile='min_jerk'):
         if arm not in ('left', 'right') or not self.is_initialized:
             return False
         if self.motion_owner[arm] != source:
@@ -489,7 +489,8 @@ class TargetManager(Node):
         if norm < 1e-6:
             self.get_logger().warn('Ignoring goal with a zero quaternion.')
             return False
-        setattr(self, f'mode_{arm}', 'MIN_JERK')
+        mode = 'LINEAR' if profile == 'linear' else 'MIN_JERK'
+        setattr(self, f'mode_{arm}', mode)
         setattr(self, f'p_start_{arm}', getattr(self, f'p_curr_{arm}').copy())
         setattr(self, f'p_goal_{arm}', np.array([x, y, z], dtype=float))
         setattr(self, f'q_start_{arm}', q_curr.copy())
@@ -527,6 +528,23 @@ class TargetManager(Node):
             return pf, np.zeros(3)
         tau = t / duration
         return p0 + (pf - p0) * (10*tau**3 - 15*tau**4 + 6*tau**5), (pf - p0) / duration * (30*tau**2 - 60*tau**3 + 30*tau**4)
+
+    @staticmethod
+    def compute_linear(p0, pf, t, duration):
+        """Constant-velocity (linear) interpolation from p0 to pf over duration.
+
+        Returns (position, velocity).  Velocity is constant and nonzero during
+        [0, duration], zero outside.  This produces a straight-line motion at
+        uniform speed — easier for the QP to track than min-jerk because there
+        are no acceleration/deceleration phases that can cause overshoot.
+        """
+        if t <= 0.0:
+            return p0.copy(), np.zeros(3)
+        if t >= duration:
+            return pf.copy(), np.zeros(3)
+        ratio = t / duration
+        velocity = (pf - p0) / duration
+        return p0 + (pf - p0) * ratio, velocity
 
     @staticmethod
     def slerp(q0, q1, ratio):
@@ -579,7 +597,11 @@ class TargetManager(Node):
         else:
             t = now - getattr(self, f'traj_start_time_{arm}')
             duration = getattr(self, f'traj_duration_{arm}')
-            p, v = self.compute_min_jerk(getattr(self, f'p_start_{arm}'), getattr(self, f'p_goal_{arm}'), t, duration)
+            mode = getattr(self, f'mode_{arm}')
+            if mode == 'LINEAR':
+                p, v = self.compute_linear(getattr(self, f'p_start_{arm}'), getattr(self, f'p_goal_{arm}'), t, duration)
+            else:
+                p, v = self.compute_min_jerk(getattr(self, f'p_start_{arm}'), getattr(self, f'p_goal_{arm}'), t, duration)
             setattr(self, f'p_curr_{arm}', p)
             setattr(self, f'v_curr_{arm}', v)
             ratio = float(np.clip(t / duration, 0.0, 1.0))

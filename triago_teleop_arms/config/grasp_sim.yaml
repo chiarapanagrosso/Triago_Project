@@ -176,10 +176,11 @@
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
     grasp_module.position_tolerance_m: 0.015
     grasp_module.orientation_tolerance_rad: 0.10
-    grasp_module.approach_duration_s: 1.0
-    # Slow the straight-line insertion so the QP can track it (~0.07 m/s). A fast
-    # reference outran the controller and the p_real plateau was misread by the
-    # contact-stall check as a Gazebo contact.
+    grasp_module.approach_duration_s: 2.0
+    # Linear (constant velocity) trajectory for the straight-line insertion.
+    # The approach phases use a linear profile instead of min-jerk to give the
+    # QP a constant-velocity reference that is trivial to track without
+    # acceleration transients that cause lateral drift.
     grasp_module.final_approach_duration_s: 5.0
     grasp_module.align_duration_s: 2.5
     grasp_module.lift_duration_s: 0.6
@@ -217,10 +218,16 @@
     grasp_module.grasp_position_threshold_stay_m: 0.06
     grasp_module.grasp_orientation_threshold_stay_rad: 0.22
     # Decomposed alignment thresholds for GRASP READY.
+    # Axis alignment: EE Z ∥ object vertical (lateral), EE X ∥ object vertical (top-down).
     grasp_module.axis_alignment_threshold_rad: 0.12
     grasp_module.axis_alignment_threshold_stay_rad: 0.20
+    # Plane coincidence: EE XY plane matches candidate XY (lateral) or EE YZ
+    # matches candidate YZ (top-down) — both must be perpendicular to the
+    # object vertical.
     grasp_module.plane_perpendicularity_threshold_rad: 0.12
     grasp_module.plane_perpendicularity_threshold_stay_rad: 0.20
+    # Centering: lateral distance from EE to the object's vertical axis.
+    # Applies to BOTH lateral and top-down candidates.
     grasp_module.centering_threshold_m: 0.015
     grasp_module.centering_threshold_stay_m: 0.025
     # Decimation: recompute the manifold solve every N ticks (100 Hz / 10 = 10 Hz).

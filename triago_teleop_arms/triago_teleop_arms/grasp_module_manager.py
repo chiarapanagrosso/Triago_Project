@@ -290,29 +290,39 @@ class ContinuousGraspManifold:
 
 
 class DiscreteBoxGraspSolver:
-    """Computes 5 discrete grasp poses for a box object.
+    """Computes discrete grasp poses for a box object.
 
     A box can be grasped from 5 directions:
       - 4 lateral faces (approach along +-X_object, +-Y_object)
       - 1 top face (approach along -Z_object, i.e., from above)
 
+    For lateral faces, grasp candidates are generated at multiple heights
+    along the object's vertical (Z) axis, so the operator can approach at
+    any height — not only at the object center. Each height × face × Z-sign
+    produces one candidate.
+
     For each face:
-      - Grasp position: object center (gripper closes symmetrically)
+      - Grasp position: on the object's vertical axis at the candidate height
       - Pregrasp position: offset outward along the approach direction
       - EE orientation: local X points toward the object center (approach direction),
-        local Z perpendicular to the face (for lateral) or pointing along Y_object (for top)
+        local Z along the box vertical (up or down, both variants generated)
 
-    The solver returns all 5 poses. The tracking loop picks the one with
-    the lowest EE pose error.
+    The solver returns all candidate poses. The tracking loop picks the one
+    with the lowest EE pose error.
     """
 
-    def __init__(self, pregrasp_distance: float, top_down_pregrasp_distance: float | None = None) -> None:
+    def __init__(self, pregrasp_distance: float, top_down_pregrasp_distance: float | None = None,
+                 lateral_height_steps: int = 5) -> None:
         self.pregrasp_distance = pregrasp_distance
         # Small offset used only for the 4 top-down poses. Defaults to
         # pregrasp_distance for backward compatibility if not provided.
         self.top_down_pregrasp_distance = (
             top_down_pregrasp_distance if top_down_pregrasp_distance is not None
             else pregrasp_distance)
+        # Number of discrete height samples along the object's Z axis for
+        # lateral grasps. 1 = center only (old behaviour), >=3 spans a range
+        # from bottom to top with a margin.
+        self.lateral_height_steps = max(1, lateral_height_steps)
 
     def solve(
         self,
@@ -348,11 +358,24 @@ class DiscreteBoxGraspSolver:
 
         results = []
 
-        # --- 4 lateral faces ---
+        # --- Lateral faces at multiple heights along the object vertical. ---
         # Each approach direction is one of +-X_obj, +-Y_obj.
         # EE local X = approach direction (toward object center from outside)
-        # EE local Z = along the box vertical (Z_obj) for lateral grasps
-        # Generate BOTH Z-up and Z-down variants for each lateral face (8 total).
+        # EE local Z = along the box vertical (Z_obj), up or down.
+        # Generate Z-up and Z-down variants at each height step.
+        half_height_z = box_dimensions.get('z', 0.08) / 2.0
+        # Height margin: stay 20% away from the very top/bottom edges.
+        height_margin = half_height_z * 0.2
+        if self.lateral_height_steps <= 1:
+            height_offsets = [0.0]
+        else:
+            h_min = -half_height_z + height_margin
+            h_max = half_height_z - height_margin
+            height_offsets = [
+                h_min + (h_max - h_min) * i / (self.lateral_height_steps - 1)
+                for i in range(self.lateral_height_steps)
+            ]
+
         lateral_approaches = [
             (+x_obj, 'face_+x'),
             (-x_obj, 'face_-x'),
@@ -377,10 +400,12 @@ class DiscreteBoxGraspSolver:
                 rot_mat = np.column_stack([ee_x, ee_y, ee_z])
                 grasp_ori = Rotation.from_matrix(rot_mat).as_quat()
 
-                # Pregrasp: offset along approach_dir (away from object)
-                pregrasp_pos = grasp_pos + approach_dir * self.pregrasp_distance
-
-                results.append((pregrasp_pos, grasp_ori, grasp_pos))
+                for h_offset in height_offsets:
+                    # Grasp position at this height (on the object's vertical axis)
+                    grasp_pos_h = object_position + z_obj * h_offset
+                    # Pregrasp: offset along approach_dir (away from object)
+                    pregrasp_pos = grasp_pos_h + approach_dir * self.pregrasp_distance
+                    results.append((pregrasp_pos, grasp_ori, grasp_pos_h))
 
         # --- Top face (4 equivalent orientations) ---
         # Approach from above: EE X points down (-Z_obj).
@@ -393,7 +418,6 @@ class DiscreteBoxGraspSolver:
         # center of a tall object requires the gripper to descend deep into
         # the CBF safety zone, which the table/other-obstacle barrier often
         # prevents. Instead, grasp near the TOP FACE (offset up from center),
-        half_height_z = box_dimensions.get('z', 0.08) / 2.0
         grasp_pos_top = object_position + z_obj * (half_height_z * 0.5)
 
         ee_x_top = -z_obj  # EE X points down toward the object
@@ -1183,8 +1207,14 @@ class GraspModuleManager:
 
     def _send_pose_goal(self, arm, position, orientation, duration, timeout, state) -> None:
         duration = float(duration)
+        # Use a linear (constant velocity) profile for approach phases so the
+        # QP can track the straight-line motion without the
+        # acceleration/deceleration transients of min-jerk.
+        approach_states = (self.PREGRASP, self.GRASP_ALIGN, self.FINAL_APPROACH, self.LIFT)
+        profile = 'linear' if state in approach_states else 'min_jerk'
         if not self.manager.set_goal_pose(
-                arm, *position, *orientation, duration_s=duration, source='grasp_module'):
+                arm, *position, *orientation, duration_s=duration,
+                source='grasp_module', profile=profile):
             self._fail(arm, f'Unable to set the {state} target.')
             return
         self.state[arm] = state
@@ -1469,13 +1499,17 @@ class GraspModuleManager:
                 if stay_ok and locked_ori is not None:
                     grasp_type = locked.get('grasp_type', 'lateral')
                     if grasp_type == 'top_down':
-                        axis_err, perp_err = (
+                        axis_err, perp_err, cent_err = (
                             self._check_topdown_grasp_alignment(
-                                ee_orientation, locked_ori))
+                                ee_position, ee_orientation, locked_ori,
+                                locked.get(
+                                    'object_position', ee_position)))
                         stay_ok = (
                             axis_err <= self.axis_alignment_threshold_stay
                             and perp_err
                             <= self.plane_perpendicularity_threshold_stay
+                            and cent_err
+                            <= self.centering_threshold_stay
                         )
                     else:
                         axis_err, perp_err, cent_err = (
@@ -1586,6 +1620,8 @@ class GraspModuleManager:
 
                 # Compute all discrete grasp poses for this box
                 candidates = solver.solve(object_position, object_orientation, box_dims)
+                # Lateral candidates: 4 faces × 2 Z-signs × height_steps, then top-down.
+                n_lateral = 4 * 2 * solver.lateral_height_steps
 
                 for idx, (pregrasp_pos, grasp_ori, grasp_pos) in enumerate(candidates):
                     # Measure GRASP READY against the PRE-GRASP (standoff) pose.
@@ -1598,8 +1634,7 @@ class GraspModuleManager:
                     if combined_error < best_grasp_error:
                         best_grasp_error = combined_error
                         best_object_orientation = object_orientation
-                        # 8 lateral (indices 0-7) + 4 top (indices 8-11)
-                        cand_type = 'top_down' if idx >= 8 else 'lateral'
+                        cand_type = 'top_down' if idx >= n_lateral else 'lateral'
                         best_grasp_type = cand_type
                         best_result = {
                             'object_id': object_id,
@@ -1685,12 +1720,16 @@ class GraspModuleManager:
                     g_type = best_result.get('grasp_type', 'lateral')
                     if self.continuous_feasible[arm]:
                         if g_type == 'top_down':
-                            ax_e, pp_e = self._check_topdown_grasp_alignment(
-                                ee_orientation, best_object_orientation)
+                            ax_e, pp_e, cn_e = (
+                                self._check_topdown_grasp_alignment(
+                                    ee_position, ee_orientation,
+                                    best_object_orientation,
+                                    best_result['object_position']))
                             feasible = (
                                 ax_e <= self.axis_alignment_threshold_stay
                                 and pp_e
                                 <= self.plane_perpendicularity_threshold_stay
+                                and cn_e <= self.centering_threshold_stay
                             )
                         else:
                             ax_e, pp_e, cn_e = (
@@ -1706,12 +1745,16 @@ class GraspModuleManager:
                             )
                     else:
                         if g_type == 'top_down':
-                            ax_e, pp_e = self._check_topdown_grasp_alignment(
-                                ee_orientation, best_object_orientation)
+                            ax_e, pp_e, cn_e = (
+                                self._check_topdown_grasp_alignment(
+                                    ee_position, ee_orientation,
+                                    best_object_orientation,
+                                    best_result['object_position']))
                             feasible = (
                                 ax_e <= self.axis_alignment_threshold_enter
                                 and pp_e
                                 <= self.plane_perpendicularity_threshold_enter
+                                and cn_e <= self.centering_threshold_enter
                             )
                         else:
                             ax_e, pp_e, cn_e = (
@@ -1762,13 +1805,17 @@ class GraspModuleManager:
     ) -> tuple[float, float, float]:
         """Compute decomposed alignment errors for a lateral grasp.
 
-        Returns (axis_alignment_error, plane_perpendicularity_error,
+        Returns (axis_alignment_error, plane_coincidence_error,
         centering_error):
           - axis_alignment_error: angle between EE Z axis and the object
             vertical (allowing 0 or pi alignment, i.e. up or down).
-          - plane_perpendicularity_error: angle between EE X axis (approach)
-            and the plane perpendicular to the object vertical (EE X must lie
-            in the horizontal plane).
+          - plane_coincidence_error: angle between the EE's XY plane and the
+            candidate's XY plane — measured as the angular distance between the
+            EE's Z axis and the object vertical (same as axis_alignment for a
+            perfect lateral grasp, since the candidate's Z IS the object
+            vertical). Equivalently, it checks that the EE's XY plane is
+            perpendicular to the object vertical axis and thus coincides with
+            the candidate's XY plane.
           - centering_error: lateral distance from the EE to the object's
             vertical axis (projection onto the plane perpendicular to the
             object vertical).
@@ -1780,16 +1827,22 @@ class GraspModuleManager:
         ee_z = R_ee[:, 2]  # EE Z axis in world frame
         ee_x = R_ee[:, 0]  # EE X axis (approach) in world frame
 
-        # Axis alignment: EE Z should be parallel to object vertical.
+        # Axis alignment: EE Z should be parallel to object vertical (0 or pi).
         dot_z = float(np.dot(ee_z, z_obj))
-        dot_z_clamped = float(np.clip(abs(dot_z), -1.0, 1.0))
-        axis_err = float(np.arccos(dot_z_clamped))
+        dot_z_abs = float(np.clip(abs(dot_z), 0.0, 1.0))
+        axis_err = float(np.arccos(dot_z_abs))
 
-        # Plane perpendicularity: EE X should lie in the plane perpendicular
-        # to the object vertical (dot with vertical ~ 0).
+        # Plane coincidence: For a lateral grasp candidate, the candidate's XY
+        # plane is the plane perpendicular to the object vertical (since
+        # candidate Z = object vertical). The EE's XY plane is perpendicular to
+        # the EE's Z axis. The two planes coincide when EE Z ∥ object vertical.
+        # Additionally verify EE X lies in the horizontal plane (approach axis
+        # should be perpendicular to the object vertical).
         dot_x_vertical = float(np.dot(ee_x, z_obj))
-        perp_err = abs(float(np.arcsin(
-            np.clip(dot_x_vertical, -1.0, 1.0))))
+        x_perp_err = abs(float(np.arcsin(np.clip(dot_x_vertical, -1.0, 1.0))))
+        # The plane coincidence error is the maximum of the Z-axis misalignment
+        # and the X-axis out-of-plane component.
+        plane_err = max(axis_err, x_perp_err)
 
         # Centering: lateral distance from EE to the object's vertical axis.
         delta = ee_position - object_position
@@ -1797,21 +1850,28 @@ class GraspModuleManager:
         radial_component = delta - along_axis
         cent_err = float(np.linalg.norm(radial_component))
 
-        return axis_err, perp_err, cent_err
+        return axis_err, plane_err, cent_err
 
     def _check_topdown_grasp_alignment(
         self,
+        ee_position: np.ndarray,
         ee_orientation: np.ndarray,
         object_orientation: np.ndarray,
-    ) -> tuple[float, float]:
+        object_position: np.ndarray,
+    ) -> tuple[float, float, float]:
         """Compute decomposed alignment errors for a top-down grasp.
 
-        Returns (axis_alignment_error, plane_perpendicularity_error):
+        Returns (axis_alignment_error, plane_coincidence_error,
+        centering_error):
           - axis_alignment_error: angle between EE X axis (approach) and the
             object vertical (EE X should point down along the object vertical).
-          - plane_perpendicularity_error: max angle of EE Y or Z relative to
-            the plane perpendicular to the object vertical (both should lie in
-            the horizontal plane).
+          - plane_coincidence_error: For a top-down candidate, the candidate's
+            YZ plane is perpendicular to the object vertical (since candidate X
+            = object vertical). The EE's YZ plane coincides with it when EE X
+            is parallel to the object vertical. Additionally verify that EE Y
+            and Z lie in the horizontal plane.
+          - centering_error: lateral distance from the EE to the object's
+            vertical axis (projection onto the horizontal plane).
         """
         R_obj = Rotation.from_quat(object_orientation).as_matrix()
         z_obj = R_obj[:, 2]  # object vertical axis in world frame
@@ -1821,20 +1881,27 @@ class GraspModuleManager:
         ee_y = R_ee[:, 1]
         ee_z = R_ee[:, 2]
 
-        # Axis alignment: EE X should be parallel to object vertical.
+        # Axis alignment: EE X should be parallel to object vertical (0 or pi).
         dot_x_z = float(np.dot(ee_x, z_obj))
-        dot_x_z_clamped = float(np.clip(abs(dot_x_z), -1.0, 1.0))
-        axis_err = float(np.arccos(dot_x_z_clamped))
+        dot_x_z_abs = float(np.clip(abs(dot_x_z), 0.0, 1.0))
+        axis_err = float(np.arccos(dot_x_z_abs))
 
-        # Plane perpendicularity: EE Y and Z should lie in the plane
-        # perpendicular to the object vertical.
+        # Plane coincidence: For a top-down candidate, candidate YZ plane is
+        # perpendicular to object vertical. EE's YZ plane coincides when EE X
+        # is parallel to the object vertical AND EE Y,Z lie in the horizontal.
         dot_y_vert = abs(float(np.dot(ee_y, z_obj)))
         dot_z_vert = abs(float(np.dot(ee_z, z_obj)))
         perp_err_y = float(np.arcsin(np.clip(dot_y_vert, 0.0, 1.0)))
         perp_err_z = float(np.arcsin(np.clip(dot_z_vert, 0.0, 1.0)))
-        perp_err = max(perp_err_y, perp_err_z)
+        plane_err = max(axis_err, perp_err_y, perp_err_z)
 
-        return axis_err, perp_err
+        # Centering: lateral distance from EE to the object's vertical axis.
+        delta = ee_position - object_position
+        along_axis = np.dot(delta, z_obj) * z_obj
+        radial_component = delta - along_axis
+        cent_err = float(np.linalg.norm(radial_component))
+
+        return axis_err, plane_err, cent_err
 
     def _publish_continuous_tracking_visualization(self) -> None:
         """Publish gripper-like markers and a GRASP READY text at the PRE-GRASP pose.
