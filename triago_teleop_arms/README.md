@@ -14,8 +14,8 @@ matches where you are running:
 
 | Launch file | Use it for |
 | --- | --- |
-| `teleop_arms_robot.launch.py` | the **real hardware** (loads `robot.yaml`) |
-| `teleop_arms_sim.launch.py` | the **Gazebo grasp simulation** (loads `grasp_sim.yaml`) |
+| `teleop_arms_robot.launch.py` | the **real hardware** (loads `teleop_robot.yaml`) |
+| `teleop_arms_sim.launch.py` | the **Gazebo grasp simulation** (loads `teleop_sim.yaml`) |
 
 Build and source the workspace, then start teleoperation on the real robot:
 
@@ -30,8 +30,8 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py
 ```
 
 Each entry point selects its TargetManager configuration automatically
-(`teleop_arms_robot.launch.py` → `robot.yaml`, `teleop_arms_sim.launch.py` →
-`grasp_sim.yaml`) and exposes the same launch arguments (`strategy`, `config`,
+(`teleop_arms_robot.launch.py` → `teleop_robot.yaml`, `teleop_arms_sim.launch.py` →
+`teleop_sim.yaml`) and exposes the same launch arguments (`strategy`, `config`,
 `feedback`, `start_haption_server`, ...), including an optional `config:=...`
 override. The gripper `close_mode` is derived from `strategy` so it always
 matches the device (keyboard/joypad → hold, Haption/RViz → latched).
@@ -70,20 +70,20 @@ The shipped files are deliberately small and editable:
 
 | File | Purpose |
 | --- | --- |
-| `config/robot.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers (incremental contact-stopped closure), safety, and joystick tuning. |
-| `config/grasp_sim.yaml` | Standalone simulation TargetManager profile: grasp module, object registry, and all teleoperation settings for any Gazebo world. |
+| `config/teleop_robot.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers (incremental contact-stopped closure), safety, and joystick tuning. |
+| `config/teleop_sim.yaml` | Standalone simulation TargetManager profile: grasp module, object registry, and all teleoperation settings for any Gazebo world. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
 
 Each launcher already selects the right TargetManager profile, so you normally
-don't pass `config:=...` at all: `teleop_arms_robot.launch.py` loads `robot.yaml`
-and `teleop_arms_sim.launch.py` loads `grasp_sim.yaml`. `joypad.yaml`
+don't pass `config:=...` at all: `teleop_arms_robot.launch.py` loads `teleop_robot.yaml`
+and `teleop_arms_sim.launch.py` loads `teleop_sim.yaml`. `joypad.yaml`
 is separate only because it configures the `joy_node`, not TargetManager.
 You can still override the profile explicitly if needed, for example:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
   strategy:=haption_clutch \
-  config:=$PWD/src/triago_teleop_arms/config/grasp_sim.yaml
+  config:=$PWD/src/triago_teleop_arms/config/teleop_sim.yaml
 ```
 
 The `/**` YAML root intentionally applies the file even if the node is launched

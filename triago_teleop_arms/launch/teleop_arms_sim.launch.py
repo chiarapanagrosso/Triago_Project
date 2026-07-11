@@ -162,7 +162,7 @@ def generate_launch_description():
                                           'on the same world without repeating the argument. '
                                           'Auto-selects the grasp config unless overridden by config arg.'),
         DeclareLaunchArgument('config', default_value=os.path.join(
-            share, 'config', 'grasp_sim.yaml'),
+            share, 'config', 'teleop_sim.yaml'),
             description='TargetManager ROS parameter YAML file.'),
         DeclareLaunchArgument('joy_config', default_value=joy_default,
                               description='joy_node ROS parameter YAML file.'),
