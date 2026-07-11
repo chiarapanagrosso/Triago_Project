@@ -140,15 +140,18 @@ private:
     static constexpr int MAX_CBF_CONSTRAINTS = 80;
 
     // ============================================================================
-    // VISION-BASED CBF CONSTRAINTS
+    // VISION-BASED CBF CONSTRAINTS (bearing-angle formulation)
     // ============================================================================
     bool use_vision_;
     bool camera_info_received_ = false;
-    double a_semiax_ = 0.0, b_semiax_ = 0.0;  // Semi-axes of FOV ellipse
-    double X_c_ = 0.0, Y_c_ = 0.0;              // Center of FOV ellipse
+    double a_semiax_ = 0.0, b_semiax_ = 0.0;  // Semi-axes of FOV superellipse (radians)
+    double X_c_ = 0.0, Y_c_ = 0.0;              // Center of FOV superellipse (radians)
     int p_ = 4;                                  // Superellipse power
     double alpha_vis_ = 0.5;                    // Vision constraint gain
     
+    // Camera intrinsics (cached for bearing→pixel conversion in debug topics)
+    double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
+
     Eigen::MatrixXd A_vis_left_joint, A_vis_right_joint;
     double b_vis_left_active = 0.0, b_vis_right_active = 0.0;
     double h_val_left_ = 0.0, h_val_right_ = 0.0;  // CBF values for debugging

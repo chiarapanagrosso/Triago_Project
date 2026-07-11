@@ -106,18 +106,36 @@ class VisionVisualizerNode(Node):
         if not self.camera_initialized:
             self.fx, self.cx = msg.k[0], msg.k[2]
             self.fy, self.cy = msg.k[4], msg.k[5]
+            self.img_width = msg.width
+            self.img_height = msg.height
 
-            u_min, u_max = self.margin, float(msg.width) - self.margin
-            v_min, v_max = self.margin, float(msg.height) - self.margin
-            
-            self.u_c, self.v_c = (u_max + u_min) / 2.0, (v_max + v_min) / 2.0
-            self.a, self.b = (u_max - u_min) / 2.0, (v_max - v_min) / 2.0
+            # Compute superellipse in BEARING ANGLE space (must match C++ QP controller).
+            # theta = atan2((u - cx), fx) for horizontal, atan2((v - cy), fy) for vertical.
+            u_min_px, u_max_px = self.margin, float(msg.width) - self.margin
+            v_min_px, v_max_px = self.margin, float(msg.height) - self.margin
+
+            theta_x_min = np.arctan2(u_min_px - self.cx, self.fx)
+            theta_x_max = np.arctan2(u_max_px - self.cx, self.fx)
+            theta_y_min = np.arctan2(v_min_px - self.cy, self.fy)
+            theta_y_max = np.arctan2(v_max_px - self.cy, self.fy)
+
+            self.theta_x_c = (theta_x_min + theta_x_max) / 2.0
+            self.theta_y_c = (theta_y_min + theta_y_max) / 2.0
+            self.a_theta = (theta_x_max - theta_x_min) / 2.0
+            self.b_theta = (theta_y_max - theta_y_min) / 2.0
+
+            # Keep pixel-space center/semiaxes for drawing the superellipse on the image
+            self.u_c, self.v_c = (u_max_px + u_min_px) / 2.0, (v_max_px + v_min_px) / 2.0
+            self.a, self.b = (u_max_px - u_min_px) / 2.0, (v_max_px - v_min_px) / 2.0
             self.camera_initialized = True
 
     def get_projected_pixel(self, target_ee_frame):
-        """ Asks TF for the direct position of the EE relative to the camera, then projects it. """
+        """
+        Asks TF for the direct position of the EE relative to the camera, then projects it.
+        Uses bearing angles internally (matches the C++ QP controller), but always returns
+        a valid pixel coordinate — even when the hand is outside or behind the image plane.
+        """
         try:
-            # We want the position OF the end-effector IN the camera frame
             t = self.tf_buffer.lookup_transform(
                 self.camera_link, 
                 target_ee_frame, 
@@ -135,15 +153,29 @@ class VisionVisualizerNode(Node):
 
         X_opt, Y_opt, Z_opt = self.optical_rotation.T @ (p_camera - self.optical_translation)
 
-        # 3. Z-Singularity check
-        if Z_opt <= 0.05:
-            return None, (X_opt, Y_opt, Z_opt)
+        # Compute bearing angles (always finite, no Z guard needed)
+        theta_x = np.arctan2(X_opt, Z_opt)
+        theta_y = np.arctan2(Y_opt, Z_opt)
 
-        # 4. Pinhole Projection
-        u = int((X_opt * self.fx / Z_opt) + self.cx)
-        v = int((Y_opt * self.fy / Z_opt) + self.cy)
+        # Compute h in bearing-angle space (for debug overlay)
+        h_val = 1.0 - (abs(theta_x - self.theta_x_c) / self.a_theta) ** self.p \
+                     - (abs(theta_y - self.theta_y_c) / self.b_theta) ** self.p
+
+        # Project to pixel for visualization.
+        # For hands in front (Z > 0), standard pinhole. For hands behind (Z <= 0),
+        # clamp to image edge so the dot is still visible as a debug indicator.
+        if Z_opt > 0.01:
+            u = int((X_opt * self.fx / Z_opt) + self.cx)
+            v = int((Y_opt * self.fy / Z_opt) + self.cy)
+        else:
+            # Hand is at or behind the camera plane — project using the bearing angle
+            # mapped back to pixel (finite, at the image edge or beyond).
+            u = int(np.tan(theta_x) * self.fx + self.cx) if abs(theta_x) < np.pi/2 else \
+                int(self.img_width if theta_x > 0 else 0)
+            v = int(np.tan(theta_y) * self.fy + self.cy) if abs(theta_y) < np.pi/2 else \
+                int(self.img_height if theta_y > 0 else 0)
         
-        return (u, v), (X_opt, Y_opt, Z_opt)
+        return (u, v), (X_opt, Y_opt, Z_opt, h_val)
 
     def image_callback(self, rgb_msg):
         if not self.camera_initialized:
@@ -155,25 +187,31 @@ class VisionVisualizerNode(Node):
         pixel_right, coords_right = self.get_projected_pixel(self.right_ee_link)
         if pixel_right:
             u, v = pixel_right
-            X, Y, Z = coords_right
-            cv2.circle(cv_image, (u, v), 5, (0, 0, 255), -1) 
-            cv2.putText(cv_image, f"Z:{Z:.2f}", (u + 10, v), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+            X, Y, Z, h = coords_right
+            color = (0, 255, 0) if h >= 0 else (0, 0, 255)  # Green=inside, Red=outside superellipse
+            cv2.circle(cv_image, (u, v), 5, color, -1)
+            cv2.putText(cv_image, f"h:{h:.2f} Z:{Z:.2f}", (u + 10, v), cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 2)
 
         # Process Left Hand
         pixel_left, coords_left = self.get_projected_pixel(self.left_ee_link)
         if pixel_left:
             u, v = pixel_left
-            X, Y, Z = coords_left
-            cv2.circle(cv_image, (u, v), 5, (255, 0, 0), -1) 
-            cv2.putText(cv_image, f"Z:{Z:.2f}", (u + 10, v), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+            X, Y, Z, h = coords_left
+            color = (0, 255, 0) if h >= 0 else (255, 0, 0)  # Green=inside, Blue=outside
+            cv2.circle(cv_image, (u, v), 5, color, -1)
+            cv2.putText(cv_image, f"h:{h:.2f} Z:{Z:.2f}", (u + 10, v), cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 2)
 
-        # Draw Safe Superellipse Boundary
+        # Draw Safe Superellipse Boundary (in pixel space, using bearing→pixel conversion)
         points = []
         for angle in np.linspace(0, 2 * np.pi, 100):
             cos_t, sin_t = np.cos(angle), np.sin(angle)
-            x = self.u_c + self.a * (abs(cos_t)**(2.0 / self.p)) * np.sign(cos_t)
-            y = self.v_c + self.b * (abs(sin_t)**(2.0 / self.p)) * np.sign(sin_t)
-            points.append([int(x), int(y)])
+            # Parametric bearing angles on the superellipse boundary
+            theta_x = self.theta_x_c + self.a_theta * (abs(cos_t)**(2.0 / self.p)) * np.sign(cos_t)
+            theta_y = self.theta_y_c + self.b_theta * (abs(sin_t)**(2.0 / self.p)) * np.sign(sin_t)
+            # Convert bearing angles back to pixels: u = fx*tan(theta_x) + cx
+            px = int(self.fx * np.tan(theta_x) + self.cx)
+            py = int(self.fy * np.tan(theta_y) + self.cy)
+            points.append([px, py])
             
         pts = np.array(points, np.int32).reshape((-1, 1, 2))
         cv2.polylines(cv_image, [pts], isClosed=True, color=(0, 255, 0), thickness=2)

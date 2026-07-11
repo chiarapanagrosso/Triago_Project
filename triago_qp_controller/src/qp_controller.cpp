@@ -1509,36 +1509,116 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
 {
     pinocchio::SE3 T_opt_to_hand = data_.oMf[ee_opt_id_].actInv(data_.oMf[arm_ee_id]);
     Eigen::Vector3d P_cam = T_opt_to_hand.translation();
-    double Z = P_cam.z();
+    double x = P_cam.x();
+    double y = P_cam.y();
+    double z = P_cam.z();
 
-    if (Z <= 0.05) {
+    // =========================================================================
+    // BEARING-ANGLE FORMULATION
+    // theta_x = atan2(x, z),  theta_y = atan2(y, z)
+    // Always finite (no division by Z), continuous through the image boundary,
+    // and meaningful even when the hand is "behind" the camera (|theta| > pi/2).
+    // This eliminates the discontinuity that caused the IN/OUT oscillation.
+    // =========================================================================
+    double rho_xz = x*x + z*z;   // squared distance in xz-plane (>= 0)
+    double rho_yz = y*y + z*z;   // squared distance in yz-plane (>= 0)
+
+    // Degenerate case: hand is essentially ON the camera (distance ~0).
+    // Physically impossible in normal operation; just make the constraint dormant.
+    if (rho_xz < 1e-10 && rho_yz < 1e-10) {
         A_vis_out.setZero();
         b_vis_out = 0.0;
         return;
     }
 
-    double X = P_cam.x() / Z;
-    double Y = P_cam.y() / Z;
-    double h_val = 1.0 - std::pow(std::abs(X - X_c_)/a_semiax_, p_) - std::pow(std::abs(Y - Y_c_)/b_semiax_, p_);
+    double theta_x = std::atan2(x, z);
+    double theta_y = std::atan2(y, z);
 
-    Eigen::Matrix<double, 1, 2> dh_ds;
-    dh_ds << -(p_ / a_semiax_) * std::pow(std::abs(X - X_c_), p_ - 1) * ((X - X_c_) > 0 ? 1.0 : -1.0),
-             -(p_ / b_semiax_) * std::pow(std::abs(Y - Y_c_), p_ - 1) * ((Y - Y_c_) > 0 ? 1.0 : -1.0);
+    // Barrier function on bearing angles (superellipse in angle space)
+    double h_val = 1.0 - std::pow(std::abs(theta_x - X_c_)/a_semiax_, p_)
+                       - std::pow(std::abs(theta_y - Y_c_)/b_semiax_, p_);
 
-    Eigen::Matrix<double, 2, 6> L_s;
-    L_s << -1.0/Z, 0.0,    X/Z,  X*Y,        -(1.0+X*X),  Y,
-            0.0,  -1.0/Z,  Y/Z,  1.0+Y*Y,    -X*Y,       -X;
+    // Gradient of h w.r.t. [theta_x, theta_y] (1x2)
+    Eigen::Matrix<double, 1, 2> dh_dtheta;
+    dh_dtheta(0, 0) = -(p_ / a_semiax_) * std::pow(std::abs(theta_x - X_c_), p_ - 1)
+                       * ((theta_x - X_c_) > 0.0 ? 1.0 : -1.0);
+    dh_dtheta(0, 1) = -(p_ / b_semiax_) * std::pow(std::abs(theta_y - Y_c_), p_ - 1)
+                       * ((theta_y - Y_c_) > 0.0 ? 1.0 : -1.0);
 
+    // -------------------------------------------------------------------------
+    // Bearing interaction matrix: relates the time-derivative of [theta_x, theta_y]
+    // to the spatial velocity of the point P_cam expressed in the optical frame.
+    //
+    //   d(theta_x)/dt = d/dt atan2(x, z) = (z*vx - x*vz) / (x^2 + z^2)
+    //   d(theta_y)/dt = d/dt atan2(y, z) = (z*vy - y*vz) / (y^2 + z^2)
+    //
+    // The point velocity in optical frame due to camera twist V_cam = [v; omega]:
+    //   P_dot = -v - omega x P = -v + P x omega
+    //         = [-vx + y*wz - z*wy,
+    //            -vy + z*wx - x*wz,
+    //            -vz + x*wy - y*wx]
+    //
+    // So the bearing interaction matrix L_theta (2x6) maps V_cam -> theta_dot:
+    //   row 0: d(theta_x)/dt = (z*Pdot_x - x*Pdot_z) / rho_xz
+    //   row 1: d(theta_y)/dt = (z*Pdot_y - y*Pdot_z) / rho_yz
+    // -------------------------------------------------------------------------
+    Eigen::Matrix<double, 2, 6> L_theta;
+    L_theta.setZero();
+
+    // Row 0: d(theta_x)/dt as function of optical-frame camera twist [vx vy vz wx wy wz]
+    //   Pdot_x = -vx + y*wz - z*wy
+    //   Pdot_z = -vz + x*wy - y*wx
+    //   d(theta_x)/dt = (z*Pdot_x - x*Pdot_z) / rho_xz
+    double inv_rho_xz = (rho_xz > 1e-10) ? 1.0 / rho_xz : 0.0;
+    // vx coefficient:  z*(-1) / rho_xz
+    L_theta(0, 0) = -z * inv_rho_xz;
+    // vy coefficient:  0
+    L_theta(0, 1) = 0.0;
+    // vz coefficient:  -x*(-1) / rho_xz = x / rho_xz
+    L_theta(0, 2) = x * inv_rho_xz;
+    // wx coefficient:  (z*(0) - x*(-y)) / rho_xz = x*y / rho_xz
+    L_theta(0, 3) = x * y * inv_rho_xz;
+    // wy coefficient:  (z*(-z) - x*(x)) / rho_xz = -(x^2+z^2) / rho_xz = -1
+    L_theta(0, 4) = -1.0;
+    // wz coefficient:  (z*(y) - x*(0)) / rho_xz = y*z / rho_xz
+    L_theta(0, 5) = y * z * inv_rho_xz;
+
+    // Row 1: d(theta_y)/dt as function of optical-frame camera twist [vx vy vz wx wy wz]
+    //   Pdot_y = -vy + z*wx - x*wz
+    //   Pdot_z = -vz + x*wy - y*wx
+    //   d(theta_y)/dt = (z*Pdot_y - y*Pdot_z) / rho_yz
+    double inv_rho_yz = (rho_yz > 1e-10) ? 1.0 / rho_yz : 0.0;
+    // vx coefficient:  0
+    L_theta(1, 0) = 0.0;
+    // vy coefficient:  z*(-1) / rho_yz
+    L_theta(1, 1) = -z * inv_rho_yz;
+    // vz coefficient:  -y*(-1) / rho_yz = y / rho_yz
+    L_theta(1, 2) = y * inv_rho_yz;
+    // wx coefficient:  (z*(z) - y*(-y)) / rho_yz = (z^2+y^2) / rho_yz = 1
+    L_theta(1, 3) = 1.0;
+    // wy coefficient:  (z*(0) - y*(x)) / rho_yz = -x*y / rho_yz
+    L_theta(1, 4) = -x * y * inv_rho_yz;
+    // wz coefficient:  (z*(-x) - y*(0)) / rho_yz = -x*z / rho_yz
+    L_theta(1, 5) = -x * z * inv_rho_yz;
+
+    // -------------------------------------------------------------------------
+    // Disturbance from the arm moving the hand (seen as a change in P_cam from
+    // the hand's own body-frame velocity). Gamma maps hand-twist in base frame
+    // to point-velocity in the optical frame (same structure as before).
+    // -------------------------------------------------------------------------
     Eigen::MatrixXd Gamma = Eigen::MatrixXd::Zero(6, 6);
     Gamma.block<3,3>(0,0) = -Eigen::Matrix3d::Identity();
     Gamma.block<3,3>(3,3) = -Eigen::Matrix3d::Identity();
     Gamma.block<3,3>(0,3) = -skew(P_cam);
 
+    // Head contribution: A_vis_out (1 x n_dof), only head columns nonzero.
+    // h_dot_head = dh_dtheta * L_theta * J_head_optical_local_red_ (col i)
     for (size_t i = 0; i < head_arm_indices_v_.size(); ++i) {
-        A_vis_out(0, i) = (dh_ds * L_s * J_head_optical_local_red_.col(i))(0,0);
+        A_vis_out(0, i) = (dh_dtheta * L_theta * J_head_optical_local_red_.col(i))(0,0);
     }
 
-    double disturbance = (dh_ds * L_s* Gamma * R_block_base_to_opt_ * J_arm_red * v_arm_red)(0,0);
+    // Arm disturbance: dh/dt from the arm motion (feed-forward compensation)
+    double disturbance = (dh_dtheta * L_theta * Gamma * R_block_base_to_opt_ * J_arm_red * v_arm_red)(0,0);
     
     const double safety_margin_vision = 0.2; 
     b_vis_out = -alpha_vis_ * (h_val - safety_margin_vision) - disturbance;
@@ -1597,7 +1677,6 @@ void QPControllerNode::cbfCallback(const triago_cbf_msgs::msg::CBFParams::Shared
 void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     double camera_width, camera_height, camera_fx, camera_fy, camera_cx, camera_cy;
-    double X_min, X_max, Y_min, Y_max;
     if (msg->k[0] == 0.0 || msg->k[4] == 0.0) {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
             "Received invalid CameraInfo (fx or fy is 0.0). Waiting for valid calibration...");
@@ -1611,20 +1690,36 @@ void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::Sh
         camera_cx = msg->k[2];
         camera_fy = msg->k[4];
         camera_cy = msg->k[5];
+
+        // Cache intrinsics for debug/publisher use
+        cam_fx_ = camera_fx;
+        cam_fy_ = camera_fy;
+        cam_cx_ = camera_cx;
+        cam_cy_ = camera_cy;
        
+        // Compute the FOV boundary in BEARING ANGLE space.
+        // For a pixel u, the normalized pinhole coord is nx = (u - cx)/fx.
+        // The bearing angle is theta_x = atan(nx) = atan((u - cx)/fx).
+        // This is finite even at extreme pixels and monotonic.
         int marginal = 30;
-        X_min = (marginal - camera_cx) / camera_fx;
-        X_max = (camera_width - marginal - camera_cx) / camera_fx;
-        Y_min = (marginal - camera_cy) / camera_fy;
-        Y_max = (camera_height - marginal - camera_cy) / camera_fy;    
-        
-        X_c_ = (X_min + X_max) / 2.0;
-        Y_c_ = (Y_min + Y_max) / 2.0;
-        a_semiax_ = (X_max - X_min) / 2.0;
-        b_semiax_ = (Y_max - Y_min) / 2.0;
+        double theta_x_min = std::atan2(static_cast<double>(marginal) - camera_cx, camera_fx);
+        double theta_x_max = std::atan2(camera_width - static_cast<double>(marginal) - camera_cx, camera_fx);
+        double theta_y_min = std::atan2(static_cast<double>(marginal) - camera_cy, camera_fy);
+        double theta_y_max = std::atan2(camera_height - static_cast<double>(marginal) - camera_cy, camera_fy);
+
+        X_c_ = (theta_x_min + theta_x_max) / 2.0;
+        Y_c_ = (theta_y_min + theta_y_max) / 2.0;
+        a_semiax_ = (theta_x_max - theta_x_min) / 2.0;
+        b_semiax_ = (theta_y_max - theta_y_min) / 2.0;
         
         camera_info_received_ = true;
-        RCLCPP_INFO(this->get_logger(), "Camera Info received. Intrinsic: fx=%.2f, fy=%.2f, cx=%.2f, cy=%.2f", camera_fx, camera_fy, camera_cx, camera_cy);
+        RCLCPP_INFO(this->get_logger(),
+            "Camera Info received (bearing-angle CBF). fx=%.2f, fy=%.2f, cx=%.2f, cy=%.2f | "
+            "FOV angles: X=[%.3f, %.3f] rad, Y=[%.3f, %.3f] rad | "
+            "Superellipse center=(%.3f, %.3f), semi-axes=(%.3f, %.3f)",
+            camera_fx, camera_fy, camera_cx, camera_cy,
+            theta_x_min, theta_x_max, theta_y_min, theta_y_max,
+            X_c_, Y_c_, a_semiax_, b_semiax_);
     }
     return;
 }
