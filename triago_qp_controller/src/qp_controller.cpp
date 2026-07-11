@@ -1219,6 +1219,19 @@ void QPControllerNode::controlLoop() {
             Eigen::Quaterniond q_right_curr(R_right_curr_);
             Eigen::Quaterniond q_left_curr(R_left_curr_);
 
+            // Enforce quaternion hemisphere consistency: Eigen::Quaterniond(R) can
+            // return either q or -q (both represent the same rotation). Without this
+            // fix, the published quaternion flips sign whenever w crosses 0 — a visual
+            // discontinuity that also causes a torque spike in the haptic pose_error
+            // strategy. Flip to stay in the same hemisphere as the previous tick.
+            if (q_prev_initialized_) {
+                if (q_left_curr.dot(q_left_prev_) < 0.0) q_left_curr.coeffs() *= -1.0;
+                if (q_right_curr.dot(q_right_prev_) < 0.0) q_right_curr.coeffs() *= -1.0;
+            }
+            q_left_prev_ = q_left_curr;
+            q_right_prev_ = q_right_curr;
+            q_prev_initialized_ = true;
+
             triago_qp_msgs::msg::QpState real_msg;
             real_msg.header.stamp = this->now();
             real_msg.header.frame_id = "base_footprint";

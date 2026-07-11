@@ -174,6 +174,14 @@ private:
     Eigen::Vector3d pos_left_curr_, pos_right_curr_;
     Eigen::Matrix3d R_left_curr_, R_right_curr_;
 
+    // Previous-tick quaternions for hemisphere-consistency enforcement on ee_real.
+    // Eigen::Quaterniond(R) does not guarantee a consistent sign; without this,
+    // the published quaternion can flip sign (q -> -q) when w crosses 0, causing
+    // a visual discontinuity and a haptic force spike in pose_error feedback.
+    Eigen::Quaterniond q_left_prev_{Eigen::Quaterniond::Identity()};
+    Eigen::Quaterniond q_right_prev_{Eigen::Quaterniond::Identity()};
+    bool q_prev_initialized_{false};
+
     // ============================================================================
     // CACHED CONTROL ERRORS (computed once per control loop)
     // ============================================================================
