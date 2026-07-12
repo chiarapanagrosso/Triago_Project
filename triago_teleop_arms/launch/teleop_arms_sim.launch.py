@@ -241,6 +241,7 @@ def generate_launch_description():
             launch_arguments={
                 'arm': LaunchConfiguration('arbitrator_arm'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
+                'top_down_pregrasp_distance_m': '0.10',
                 # When the arbitrator blends the input to the QP, the RViz
                 # gripper should show the BLENDED pose (where the arm actually
                 # goes), not the pure ProDMP rollout.

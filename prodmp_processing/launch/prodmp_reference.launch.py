@@ -69,6 +69,10 @@ def generate_launch_description():
                                           "QP controller and target_manager so the "
                                           "generator's timer, header stamps, and the "
                                           "generalization broadcast are on the same clock."),
+        DeclareLaunchArgument("top_down_pregrasp_distance_m", default_value="0.10",
+                              description="Top-down pregrasp standoff distance [m]. "
+                                          "Should match grasp_module.top_down_pregrasp_distance_m "
+                                          "in the teleop config (single source of truth)."),
 
         # NOTE: prodmp_params.yaml is NOT passed here as a --params-file source.
         # prodmp_reference_generator.py already reads it directly in Python
@@ -87,7 +91,9 @@ def generate_launch_description():
             output="screen",
             parameters=[{"arm": arm,
                          "rviz_phase_gripper_source": rviz_phase_gripper_source,
-                         "use_sim_time": use_sim_time}],
+                         "use_sim_time": use_sim_time,
+                         "grasp_goal.top_down_pregrasp_distance_m":
+                             LaunchConfiguration("top_down_pregrasp_distance_m")}],
         ),
 
         Node(
@@ -97,7 +103,9 @@ def generate_launch_description():
             output="screen",
             parameters=[{"arm": "left",
                          "rviz_phase_gripper_source": rviz_phase_gripper_source,
-                         "use_sim_time": use_sim_time}],
+                         "use_sim_time": use_sim_time,
+                         "grasp_goal.top_down_pregrasp_distance_m":
+                             LaunchConfiguration("top_down_pregrasp_distance_m")}],
             condition=IfCondition(both_arms),
         ),
     ])

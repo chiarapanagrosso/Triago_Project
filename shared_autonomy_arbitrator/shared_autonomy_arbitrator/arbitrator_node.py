@@ -568,6 +568,9 @@ class SharedAutonomyArbitrator(Node):
         self._q_ref = None
         self._j_prev = None
         self._tables_ready = True
+        self.get_logger().warn(
+            f"[j* DEBUG] _rebuild_tables called -> _j_prev reset to None. "
+            f"This triggers a global search on the next tick.")
 
         # Online (re)calibration of the C_R scaling bounds to this trajectory's
         # real robot-confidence range, before reporting, so the report reflects
@@ -637,6 +640,9 @@ class SharedAutonomyArbitrator(Node):
         by orientation_weight)."""
         if self._j_prev is None:
             lo, hi = 0, self._n_traj
+            self.get_logger().warn(
+                f"[j* DEBUG] Global search triggered (_j_prev is None). "
+                f"x_ref={np.round(x_r, 4)}")
         else:
             w = self.nearest_search_window
             lo = max(0, self._j_prev - w)
@@ -649,6 +655,12 @@ class SharedAutonomyArbitrator(Node):
             j = lo + int(np.argmin(pos_dist_sq))
         if self.phase_forward_only and self._j_prev is not None:
             j = max(j, self._j_prev)
+        # Debug: log large jumps (> half the window) that shouldn't happen.
+        if self._j_prev is not None and abs(j - self._j_prev) > self.nearest_search_window:
+            self.get_logger().warn(
+                f"[j* DEBUG] Large jump: j_prev={self._j_prev} -> j={j} "
+                f"(delta={j - self._j_prev}, window={self.nearest_search_window}). "
+                f"x_ref={np.round(x_r, 4)}, lo={lo}, hi={hi}")
         self._j_prev = j
         return j
 
