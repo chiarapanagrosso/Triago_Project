@@ -1017,7 +1017,8 @@ class SharedAutonomyArbitrator(Node):
         q_ref /= max(float(np.linalg.norm(q_ref)), 1e-12)
         markers += self._gripper_markers(
             self._x_ref, q_ref, id_offset=0,
-            rgba=(1.0, 0.85, 0.0, 0.35),
+            # rgba=(1.0, 0.85, 0.0, 0.35),
+            rgba=(0.0, 1.0, 0.0, 0.45),
             frame_id=frame_id, namespace=namespace, stamp=stamp)
 
         # --- x_target gripper (blue, IDs 10-12) ------------------------------

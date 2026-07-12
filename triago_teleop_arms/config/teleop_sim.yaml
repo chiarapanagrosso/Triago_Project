@@ -134,7 +134,7 @@
     grasp_module.left.ee_link: arm_left_7_link
     grasp_module.right.ee_link: arm_right_7_link
 
-    grasp_module.pregrasp_distance_m: 0.08
+    grasp_module.pregrasp_distance_m: 0.1
     grasp_module.release_retreat_distance_m: 0.10
     grasp_module.top_down_pregrasp_distance_m: 0.1
     grasp_module.lift_distance_m: 0.05
