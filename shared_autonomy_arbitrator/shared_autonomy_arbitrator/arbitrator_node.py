@@ -105,6 +105,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 from geometry_msgs.msg import Point
 from std_msgs.msg import ColorRGBA, Float64, Float64MultiArray, String
 from triago_qp_msgs.msg import QpState, QpTarget
+from triago_cbf_msgs.msg import GraspStateUpdate
 from visualization_msgs.msg import Marker, MarkerArray
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
@@ -177,6 +178,12 @@ class SharedAutonomyArbitrator(Node):
         self.human_stamp = None       # time of last human input
         self.active_arm = None        # currently active arm from virtuose
 
+        # Grasp state: when the grasp module is active (APPROACHING or ATTACHED)
+        # on this arm, the arbitrator PASSES THROUGH the teleop target unchanged
+        # (no blending). The grasp state machine runs in full autonomy; the
+        # blending must not interfere with its trajectory.
+        self._grasp_active = False
+
         # The QP reference this node owns and integrates (x_ref).
         self._x_ref = None            # (3,) or None before seeding
         self._q_ref = None            # (4,) xyzw or None before seeding
@@ -201,6 +208,10 @@ class SharedAutonomyArbitrator(Node):
             QpTarget, self.human_target_topic, self._human_callback, 10)
         self.sub_active_arm = self.create_subscription(
             String, self.active_arm_topic, self._active_arm_callback, 10)
+        # Grasp state: pass through when the grasp module is active on this arm.
+        self.sub_grasp_state = self.create_subscription(
+            GraspStateUpdate, '/grasp_module/grasp_state',
+            self._grasp_state_callback, 10)
         # Latched (transient_local) so we still receive the last broadcast even
         # if we subscribe after the reference generator published it.
         gen_qos = QoSProfile(
@@ -604,6 +615,30 @@ class SharedAutonomyArbitrator(Node):
     def _active_arm_callback(self, msg: String):
         self.active_arm = msg.data
 
+    def _grasp_state_callback(self, msg: GraspStateUpdate):
+        """Track the grasp module state for this arm. When APPROACHING or
+        ATTACHED the arbitrator passes through the teleop target without
+        blending, since the grasp runs in full autonomy."""
+        if msg.arm != self.arm:
+            return
+        was_active = self._grasp_active
+        self._grasp_active = msg.grasp_phase in (
+            GraspStateUpdate.APPROACHING, GraspStateUpdate.ATTACHED)
+        if self._grasp_active and not was_active:
+            self.get_logger().info(
+                f"Grasp active on '{self.arm}' (phase={msg.grasp_phase}): "
+                f"arbitration PAUSED, passing through to QP.")
+        elif not self._grasp_active and was_active:
+            # Grasp finished/released: reseed x_ref from where the arm ended up
+            # so we resume blending from the current position, not from where we
+            # left off before the grasp.
+            self._x_ref = None
+            self._q_ref = None
+            self._j_prev = None
+            self.get_logger().info(
+                f"Grasp released on '{self.arm}' (phase={msg.grasp_phase}): "
+                f"arbitration RESUMED, x_ref will reseed from EE.")
+
     # ------------------------------------------------------------------
     # Arbitration helpers
     # ------------------------------------------------------------------
@@ -806,6 +841,14 @@ class SharedAutonomyArbitrator(Node):
         # reported jump-back to the start). x_ref simply stops being updated
         # until this arm becomes active again, then resumes from where it was.
         if self.active_arm is not None and self.active_arm != self.arm:
+            if self.human_target is not None:
+                self.pub_blended.publish(self.human_target)
+            return
+
+        # Grasp module active: pass through the teleop target directly to the QP
+        # without any blending. The grasp state machine runs in full autonomy;
+        # interfering with its trajectory (approach/insert/lift) would break it.
+        if self._grasp_active:
             if self.human_target is not None:
                 self.pub_blended.publish(self.human_target)
             return

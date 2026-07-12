@@ -20,6 +20,7 @@
   <depend>std_msgs</depend>
   <depend>visualization_msgs</depend>
   <depend>triago_qp_msgs</depend>
+  <depend>triago_cbf_msgs</depend>
   <depend>prodmp_processing</depend>
   <depend>ament_index_python</depend>
 
