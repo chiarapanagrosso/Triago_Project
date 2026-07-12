@@ -322,9 +322,21 @@ class SharedAutonomyArbitrator(Node):
         # having to hand-tune bounds per model. Set false to use the manual
         # C_R_*_min/max above.
         self.declare_parameter('auto_calibrate_cr_bounds', True)
-        # Relative weight of the orientation term (radians^2) vs position
-        # (meters^2) in the single combined nearest-point search.
-        self.declare_parameter('orientation_weight', 1.0)
+        # Weight of the orientation term (radians^2) added to the position term
+        # (meters^2) in the nearest-point search: dist = pos_dist_sq +
+        # orientation_weight * ori_dist_sq.
+        # DEFAULT 0.0 (position-only). "Nearest point on the path" is a
+        # geometric position projection; the orientation at that index is then
+        # used for the orientation spring. A non-zero weight is DANGEROUS
+        # because position (m^2, ~1e-3) and orientation (rad^2, up to several)
+        # are on wildly different scales: with weight=1.0 the orientation term
+        # dominates by ~1000x, so the search minimises orientation distance and
+        # ignores position -- when the operator moves position toward the goal
+        # but keeps the wrist near the start orientation, the best orientation
+        # match is at a LOW index and j* races to the start (the reported jump).
+        # Only set >0 (small, e.g. 1e-3) if the position path self-intersects
+        # and you need orientation to disambiguate.
+        self.declare_parameter('orientation_weight', 0.0)
         # Covariance floor for the human-confidence Mahalanobis distance: the
         # minimum tube std the metric will trust. Sigma_eff = Sigma + floor^2*I,
         # so a razor-thin covariance at the start/goal cannot blow M_D up on a
