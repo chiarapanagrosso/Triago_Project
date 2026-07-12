@@ -533,7 +533,15 @@ class SharedAutonomyArbitrator(Node):
             return
         if self._last_generalization is not None and np.allclose(
                 np.array(data[:10]), np.array(self._last_generalization[:10]), atol=1e-9):
+            self.get_logger().debug(
+                "[j* DEBUG] Generalization re-delivery IGNORED (dedup passed).")
             return
+
+        self.get_logger().error(
+            f"[j* DEBUG] Generalization callback ACCEPTED (new data). "
+            f"data[:10]={np.round(data[:10], 4)}. "
+            f"Previous={'None' if self._last_generalization is None else np.round(self._last_generalization[:10], 4)}. "
+            f"This will reset x_ref and _j_prev!")
 
         start_pos = np.array(data[0:3], dtype=float)
         goal_pos = np.array(data[3:6], dtype=float)
