@@ -323,9 +323,9 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             top_down_pregrasp_distance=self.grasp_goal_top_down_pregrasp_distance)
         candidates = solver.solve(
             object_position, object_orientation, self._grasp_goal_box_dims)
-        # DiscreteBoxGraspSolver preserves the grasp manager logic: four lateral
-        # candidates first, then the four equivalent top-down candidates.
-        top_down_candidates = candidates[4:]
+        # DiscreteBoxGraspSolver: 8 lateral candidates (4 faces × 2 z-signs)
+        # followed by 4 top-down candidates. Slice at [8:] to get top-down only.
+        top_down_candidates = candidates[8:]
         if not top_down_candidates:
             self.get_logger().error(
                 f"No top-down box grasp candidates computed for {self.grasp_goal_object_id}.")
