@@ -388,6 +388,27 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self._rviz_pos_plan = pos_plan
         self._rviz_quat_plan = self._rollout_orientation_plan(len(pos_plan))
 
+        # --- Convergence diagnostic: log the final rollout state vs the goal.
+        pos_final = pos_plan[-1]
+        pos_err = np.linalg.norm(pos_final - self.current_goal)
+        ori_final_rv = None
+        ori_err_deg = None
+        if self.has_orientation and self._rviz_quat_plan is not None:
+            # Convert final quaternion back to rotvec relative to q0_nom.
+            from prodmp_processing.prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
+            q_final = self._rviz_quat_plan[-1]
+            q_rel = _quat_multiply(_quat_conjugate(self.q0_nom), q_final)
+            ori_final_rv = _quat_to_rotvec(q_rel)
+            ori_err_deg = float(np.linalg.norm(ori_final_rv - self.current_g_ori) * 180.0 / np.pi)
+        self.get_logger().info(
+            f"[Rollout convergence] pos_final={np.round(pos_final, 4)}, "
+            f"goal={np.round(self.current_goal, 4)}, pos_err={pos_err:.4f} m"
+            + (f", ori_final_rv={np.round(ori_final_rv, 4)}, "
+               f"g_ori={np.round(self.current_g_ori, 4)}, ori_err={ori_err_deg:.1f} deg"
+               if ori_final_rv is not None else "")
+            + f" | y0_nom={np.round(self.y0_nom, 4)}, g_nom={np.round(self.g_nom, 4)}, "
+            f"gamma={self.gamma:.4f}, tau={self.tau:.2f}s, n_steps={n_steps}")
+
         # 1. Mean trajectory line.
         line = self._marker(0, Marker.LINE_STRIP, (0.006, 0.0, 0.0), (r, g, b, 0.9))
         step = max(1, len(pos_plan) // 200)
