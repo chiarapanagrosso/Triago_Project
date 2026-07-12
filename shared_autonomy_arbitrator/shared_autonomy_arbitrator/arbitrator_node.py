@@ -568,9 +568,11 @@ class SharedAutonomyArbitrator(Node):
         self._q_ref = None
         self._j_prev = None
         self._tables_ready = True
+        import traceback
         self.get_logger().warn(
             f"[j* DEBUG] _rebuild_tables called -> _j_prev reset to None. "
-            f"This triggers a global search on the next tick.")
+            f"This triggers a global search on the next tick. "
+            f"Caller stack: {traceback.format_stack()[-3].strip()}")
 
         # Online (re)calibration of the C_R scaling bounds to this trajectory's
         # real robot-confidence range, before reporting, so the report reflects
@@ -830,6 +832,15 @@ class SharedAutonomyArbitrator(Node):
         # ---- nearest point x_near on the desired path, from x_ref -----------
         rv_ref = self._ref_rotvec() if self.has_orientation else None
         j_star = self._find_nearest_point(self._x_ref, rv_ref)
+
+        # Periodic j* log (every ~1 s at 200 Hz = every 200 ticks).
+        if not hasattr(self, '_j_log_counter'):
+            self._j_log_counter = 0
+        self._j_log_counter += 1
+        if self._j_log_counter % 200 == 0:
+            self.get_logger().info(
+                f"[j* TRACK] j*={j_star}/{self._n_traj-1}, "
+                f"x_ref={np.round(self._x_ref, 3)}")
 
         # ---- look-ahead target: nearest point PLUS a step further along the
         # path (j* + lookahead_steps, clamped to the end). The spring pulls
