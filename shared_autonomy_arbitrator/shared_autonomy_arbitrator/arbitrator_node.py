@@ -350,7 +350,7 @@ class SharedAutonomyArbitrator(Node):
         # within the window (the windowed search already prevents jump-backs to
         # the start), which feels less like the assist fighting a deliberate
         # retreat.
-        self.declare_parameter('phase_forward_only', False)
+        self.declare_parameter('phase_forward_only', True)
 
         # Maximum robot authority in [0, 1]. alpha is capped at this so the
         # operator always keeps (1 - alpha_max) authority. Prevents the

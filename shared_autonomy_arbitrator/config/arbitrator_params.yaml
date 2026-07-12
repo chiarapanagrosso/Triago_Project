@@ -109,10 +109,12 @@ shared_autonomy_arbitrator:
     # per-tick progress; 20 is generous at 200 Hz.
     nearest_search_window: 20
     # If true, clamp j* monotone non-decreasing (never rewinds) for a hard
-    # forward-only guarantee. Default false: j* may follow the operator locally
-    # backward within the window (the windowed search already blocks jump-backs
-    # to the start), which avoids the assist fighting a deliberate retreat.
-    phase_forward_only: false
+    # forward-only guarantee. Default true: the assist target only ever moves
+    # forward along the path. With phase_forward_only=false, the operator can
+    # drift j* backward within the search window over many ticks, eventually
+    # reaching j*=0 where the spring pulls toward the start. Set false only if
+    # you deliberately want the assist to follow you backward.
+    phase_forward_only: true
 
     # Maximum robot authority in [0, 1]. alpha is capped here so the operator
     # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this
