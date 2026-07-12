@@ -258,6 +258,13 @@ class SharedAutonomyArbitrator(Node):
 
         self.timer = self.create_timer(self._dt_loop, self._timer_callback)
 
+        self.get_logger().warn(
+            f"[j* CONFIG] phase_forward_only={self.phase_forward_only}, "
+            f"nearest_search_window={self.nearest_search_window}, "
+            f"lookahead_steps={self.lookahead_steps}. If phase_forward_only is "
+            f"False here, the running config is overriding the default -- that "
+            f"is what allows j* to slide back toward the start.")
+
         self.get_logger().info(
             f"Shared autonomy arbitrator ready for arm '{self.arm}' at "
             f"{self.rate_hz:.0f} Hz. mode='{self.guidance_mode}', "
@@ -700,12 +707,16 @@ class SharedAutonomyArbitrator(Node):
             j = lo + int(np.argmin(pos_dist_sq))
         if self.phase_forward_only and self._j_prev is not None:
             j = max(j, self._j_prev)
-        # Debug: log large jumps (> half the window) that shouldn't happen.
-        if self._j_prev is not None and abs(j - self._j_prev) > self.nearest_search_window:
+        # Debug: log EVERY single-tick j* change of >= 5 immediately (not
+        # throttled), so the exact shape of the transition is captured. A single
+        # big-delta line = a true one-tick teleport; many small-delta lines in a
+        # burst = a fast-but-gradual slide. Also reports lo/hi so we can see the
+        # search window that produced it.
+        if self._j_prev is not None and abs(j - self._j_prev) >= 5:
             self.get_logger().warn(
-                f"[j* DEBUG] Large jump: j_prev={self._j_prev} -> j={j} "
-                f"(delta={j - self._j_prev}, window={self.nearest_search_window}). "
-                f"x_ref={np.round(x_r, 4)}, lo={lo}, hi={hi}")
+                f"[j* DELTA] {self._j_prev} -> {j} (delta={j - self._j_prev}), "
+                f"window=[{lo},{hi}), fwd_only={self.phase_forward_only}, "
+                f"x_ref={np.round(x_r, 4)}")
         self._j_prev = j
         return j
 
