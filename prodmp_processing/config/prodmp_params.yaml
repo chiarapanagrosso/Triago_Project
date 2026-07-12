@@ -89,7 +89,7 @@ prodmp_reference_generator:
     # Orientation: the learned orientation shape is preserved; only the attractor
     #   target changes (g_ori_new = log(q0_nom_inv * goal_orientation)), so the
     #   system converges to the new orientation with the same intermediate profile.
-    use_nominal_goal: true
+    use_nominal_goal: false
     goal_position: [0.0, 0.0, 0.0]
     goal_orientation: [0.0, 0.0, 0.0, 0.0]  # [qx, qy, qz, qw]; all-zero = use nominal
     temporal_scaling_with_gamma: false

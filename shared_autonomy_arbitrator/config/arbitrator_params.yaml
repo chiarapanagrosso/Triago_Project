@@ -100,7 +100,7 @@ shared_autonomy_arbitrator:
     # nearest-point (cross-track-only) spring. Larger = stronger/farther-ahead
     # forward pull (more autonomy on progress). At dt=0.1 s, 5 steps ~ 0.5 s
     # ahead along the demonstrated motion.
-    lookahead_steps: 5
+    lookahead_steps: 10
     # Half-width (trajectory samples) of the WINDOWED nearest-point search
     # around the previous index. Restricting the search keeps j* from
     # teleporting to a far part of the path (notably the start), which would
