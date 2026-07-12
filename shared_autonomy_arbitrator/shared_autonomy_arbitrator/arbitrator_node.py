@@ -158,6 +158,7 @@ class SharedAutonomyArbitrator(Node):
         self.mu_t_ori = None
         self.sigma_t_ori = None
         self._n_traj = 0
+        self._n_active = 0    # effective length excluding the settle tail
         self._tables_ready = False
         self._last_generalization = None  # dedupe latched re-deliveries
 
@@ -351,13 +352,19 @@ class SharedAutonomyArbitrator(Node):
         # to cover the operator's per-tick progress; the first search after a
         # (re)seed is global regardless.
         self.declare_parameter('nearest_search_window', 20)
+        # Per-sample motion below this [m] marks the trajectory as SETTLED. The
+        # active trajectory ends at the last sample moving more than this; the
+        # converged settle tail beyond it is excluded from the nearest-point
+        # search (it is a large cluster of near-identical goal points that makes
+        # the search degenerate and causes j* to run away to an extreme).
+        self.declare_parameter('settle_motion_tol_m', 1e-4)
         # If true, clamp j* monotone non-decreasing (never rewinds). Hard
         # guarantee that the assist target only ever moves forward along the
         # path. Default false: j* may follow the operator locally backward
         # within the window (the windowed search already prevents jump-backs to
         # the start), which feels less like the assist fighting a deliberate
         # retreat.
-        self.declare_parameter('phase_forward_only', True)
+        self.declare_parameter('phase_forward_only', False)
 
         # Maximum robot authority in [0, 1]. alpha is capped at this so the
         # operator always keeps (1 - alpha_max) authority. Prevents the
@@ -412,6 +419,8 @@ class SharedAutonomyArbitrator(Node):
         self.lookahead_steps = max(0, int(gp('lookahead_steps').get_parameter_value().integer_value))
         self.nearest_search_window = max(1, int(
             gp('nearest_search_window').get_parameter_value().integer_value))
+        self.settle_motion_tol_m = float(
+            gp('settle_motion_tol_m').get_parameter_value().double_value)
         self.phase_forward_only = gp('phase_forward_only').get_parameter_value().bool_value
         self.alpha_max = float(max(0.0, min(1.0,
             gp('alpha_max').get_parameter_value().double_value)))
@@ -585,6 +594,22 @@ class SharedAutonomyArbitrator(Node):
         self.gen_tau = tau
         self._n_traj = self.mu_t.shape[0]
 
+        # Effective (active) trajectory length: EXCLUDE the settle tail. The
+        # table spans tau + settle, and the settle region (typically hundreds of
+        # points) all sit on the goal. Those near-identical points make the
+        # nearest-point search DEGENERATE whenever x_ref is near the goal: many
+        # points are ~equidistant, so argmin ties and j* slides to an extreme
+        # (0 with phase_forward_only=false, or the last index otherwise) at the
+        # full window rate -- the reported "jump". We find the last index where
+        # the path is still meaningfully moving and search/target only within
+        # [0, n_active); beyond it the trajectory has converged to the goal.
+        seg = np.linalg.norm(np.diff(self.mu_t, axis=0), axis=1)  # (N-1,)
+        moving = np.where(seg > self.settle_motion_tol_m)[0]
+        # +2: include the first settled point (the goal itself) as the last
+        # index, and guard the diff off-by-one.
+        self._n_active = int(moving[-1]) + 2 if moving.size else self._n_traj
+        self._n_active = max(2, min(self._n_traj, self._n_active))
+
         # A new path to track -> reset arbitration state and reseed x_ref.
         self.M_Da_lin = 0.0
         self.M_Da_ang = 0.0
@@ -607,7 +632,9 @@ class SharedAutonomyArbitrator(Node):
             self._calibrate_cr_bounds()
 
         self.get_logger().info(
-            f"Rebuilt GENERALIZED trajectory: {self._n_traj} points, tau={tau:.2f}s, "
+            f"Rebuilt GENERALIZED trajectory: {self._n_traj} points "
+            f"(active={self._n_active}, settle tail={self._n_traj - self._n_active} "
+            f"excluded from search), tau={tau:.2f}s, "
             f"start={np.round(start_pos, 3)}, goal={np.round(goal_pos, 3)}. "
             f"Arbitration now tracks the goal-generalized path.")
         self._report_confidence_range()
@@ -691,14 +718,14 @@ class SharedAutonomyArbitrator(Node):
         non-decreasing. Combines position (m^2) and orientation (rad^2, weighted
         by orientation_weight)."""
         if self._j_prev is None:
-            lo, hi = 0, self._n_traj
+            lo, hi = 0, self._n_active
             self.get_logger().warn(
                 f"[j* DEBUG] Global search triggered (_j_prev is None). "
                 f"x_ref={np.round(x_r, 4)}")
         else:
             w = self.nearest_search_window
             lo = max(0, self._j_prev - w)
-            hi = min(self._n_traj, self._j_prev + w + 1)
+            hi = min(self._n_active, self._j_prev + w + 1)
         pos_dist_sq = np.sum((self.mu_t[lo:hi] - x_r[None, :]) ** 2, axis=1)
         if self.has_orientation and rv_r is not None and self.mu_t_ori is not None:
             ori_dist_sq = np.sum((self.mu_t_ori[lo:hi] - rv_r[None, :]) ** 2, axis=1)
@@ -901,7 +928,7 @@ class SharedAutonomyArbitrator(Node):
         self._j_log_counter += 1
         if self._j_log_counter % 200 == 0:
             self.get_logger().info(
-                f"[j* TRACK] j*={j_star}/{self._n_traj-1}, "
+                f"[j* TRACK] j*={j_star}/{self._n_active-1} (active), "
                 f"x_ref={np.round(self._x_ref, 3)}")
 
         # ---- look-ahead target: nearest point PLUS a step further along the
@@ -912,7 +939,7 @@ class SharedAutonomyArbitrator(Node):
         # purely cross-track and gives no forward help. The confidence/alpha
         # below still use the NEAREST point j*, since that is what measures how
         # well the operator is tracking the learned distribution right now.
-        j_target = min(j_star + self.lookahead_steps, self._n_traj - 1)
+        j_target = min(j_star + self.lookahead_steps, self._n_active - 1)
 
         # ---- LINEAR channel -------------------------------------------------
         (alpha_lin, self.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,

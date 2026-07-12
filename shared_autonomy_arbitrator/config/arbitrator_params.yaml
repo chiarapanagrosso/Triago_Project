@@ -108,13 +108,20 @@ shared_autonomy_arbitrator:
     # The first search after a (re)seed is global. Keep comfortably above the
     # per-tick progress; 20 is generous at 200 Hz.
     nearest_search_window: 20
-    # If true, clamp j* monotone non-decreasing (never rewinds) for a hard
-    # forward-only guarantee. Default true: the assist target only ever moves
-    # forward along the path. With phase_forward_only=false, the operator can
-    # drift j* backward within the search window over many ticks, eventually
-    # reaching j*=0 where the spring pulls toward the start. Set false only if
-    # you deliberately want the assist to follow you backward.
-    phase_forward_only: true
+    # Per-sample motion below this [m] marks the trajectory as SETTLED. The
+    # nearest-point search only considers the ACTIVE portion (up to the last
+    # sample moving more than this); the converged settle tail (hundreds of
+    # near-identical goal points) is excluded. Including it made the search
+    # degenerate near the goal (many ~equidistant points) and let j* run away
+    # to an extreme -- the reported jump. Bidirectional tracking
+    # (phase_forward_only=false) is safe once the tail is excluded.
+    settle_motion_tol_m: 0.0001
+    # If true, clamp j* monotone non-decreasing (never rewinds). false allows
+    # the assist target to follow the operator backward along the path
+    # (bidirectional). This is now safe because the settle tail is excluded
+    # from the search (settle_motion_tol_m), so j* no longer runs away to 0
+    # near the goal. Set true if you want a hard forward-only guarantee.
+    phase_forward_only: false
 
     # Maximum robot authority in [0, 1]. alpha is capped here so the operator
     # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this
