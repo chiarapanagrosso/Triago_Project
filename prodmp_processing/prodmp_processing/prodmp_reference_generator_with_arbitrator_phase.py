@@ -423,7 +423,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             arrow_idxs = np.linspace(0, len(pos_plan) - 1, n_arrows).astype(int)
             for j, idx in enumerate(arrow_idxs):
                 q = self._rviz_quat_plan[idx]
-                arrow = self._marker(100 + j, Marker.ARROW, (0.006, 0.014, 0.0),
+                arrow = self._marker(100 + j, Marker.ARROW, (0.006, 0.014, 0.02),
                                      (0.9, 0.15, 0.15, 0.9))
                 arrow.pose.position = Point(
                     x=float(pos_plan[idx][0]),
