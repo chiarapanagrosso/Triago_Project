@@ -897,7 +897,13 @@ class SharedAutonomyArbitrator(Node):
         # x_near (assist target), plus the assist arrow between them.
         self._marker_tick += 1
         if self._marker_tick % self._marker_decim == 0:
-            self._publish_debug_markers(self.mu_t[j_star], self.mu_t[j_target])
+            # Orientation at the look-ahead target for the blue gripper marker.
+            if self.has_orientation and self.mu_t_ori is not None:
+                from prodmp_processing.prodmp_extractor import rotvec_to_quaternion
+                q_target = rotvec_to_quaternion(self.mu_t_ori[j_target], self.q0_nom)
+            else:
+                q_target = self._q_ref
+            self._publish_debug_markers(self.mu_t[j_star], self.mu_t[j_target], q_target)
 
     # Gripper cuboid offsets/sizes matching target_manager's visualization.
     _GRIPPER_PARTS = (
@@ -906,74 +912,43 @@ class SharedAutonomyArbitrator(Node):
         ((-0.003, -0.04, 0.0), (0.06, 0.01, 0.02)),
     )
 
-    def _publish_debug_markers(self, x_near, x_target):
+    def _publish_debug_markers(self, x_near, x_target, q_target):
         """Publish RViz markers for the arbitration state:
-          * Translucent yellow gripper at x_ref (the reference the QP tracks),
-            matching target_manager's three-cuboid layout.
-          * Solid yellow sphere at x_ref (center point).
-          * Red sphere at x_target (look-ahead attractor, what the spring pulls
-            toward).
-          * Cyan arrow x_ref -> x_target (assist direction and magnitude).
-        Published as one MarkerArray on /rviz/arbitrator_<arm>."""
+          * Yellow translucent gripper at x_ref (the reference the QP tracks).
+          * Blue translucent gripper at x_target (the look-ahead attractor on the
+            learned trajectory that the assistive spring pulls toward).
+          * Cyan arrow from x_ref to x_target (assist direction + magnitude).
+        No DELETEALL: markers use fixed IDs and are overwritten each frame, which
+        avoids the 'Multiple Markers with same ns/id' RViz warning that occurs
+        when DELETEALL coexists with ADD markers in the same MarkerArray.
+        Published on /rviz/arbitrator_<arm>."""
         stamp = self.get_clock().now().to_msg()
         frame_id = "base_footprint"
         namespace = f"arbitrator_{self.arm}"
+        markers = []
 
-        # Clear previous markers to avoid stale leftovers on marker-count change.
-        clear = Marker()
-        clear.header.frame_id = frame_id
-        clear.header.stamp = stamp
-        clear.ns = namespace
-        clear.action = Marker.DELETEALL
-        markers = [clear]
+        # --- x_ref gripper (yellow, IDs 0-2) ---------------------------------
+        q_ref = np.asarray(self._q_ref, dtype=float)
+        q_ref /= max(float(np.linalg.norm(q_ref)), 1e-12)
+        markers += self._gripper_markers(
+            self._x_ref, q_ref, id_offset=0,
+            rgba=(1.0, 0.85, 0.0, 0.35),
+            frame_id=frame_id, namespace=namespace, stamp=stamp)
 
-        # Gripper cuboids at x_ref, rotated by q_ref.
-        q = np.asarray(self._q_ref, dtype=float)
-        q /= max(float(np.linalg.norm(q)), 1e-12)
-        q_vec, q_w = q[:3], q[3]
+        # --- x_target gripper (blue, IDs 10-12) ------------------------------
+        q_tgt = np.asarray(q_target, dtype=float)
+        q_tgt /= max(float(np.linalg.norm(q_tgt)), 1e-12)
+        markers += self._gripper_markers(
+            x_target, q_tgt, id_offset=10,
+            rgba=(0.2, 0.4, 1.0, 0.45),
+            frame_id=frame_id, namespace=namespace, stamp=stamp)
 
-        for marker_id, (offset_values, size) in enumerate(self._GRIPPER_PARTS):
-            offset = np.asarray(offset_values, dtype=float)
-            rotated = (
-                offset
-                + 2.0 * q_w * np.cross(q_vec, offset)
-                + 2.0 * np.cross(q_vec, np.cross(q_vec, offset))
-            )
-            position = self._x_ref + rotated
-
-            marker = Marker()
-            marker.header.frame_id = frame_id
-            marker.header.stamp = stamp
-            marker.ns = namespace
-            marker.id = marker_id
-            marker.type = Marker.CUBE
-            marker.action = Marker.ADD
-            marker.pose.position.x = float(position[0])
-            marker.pose.position.y = float(position[1])
-            marker.pose.position.z = float(position[2])
-            marker.pose.orientation.x = float(q[0])
-            marker.pose.orientation.y = float(q[1])
-            marker.pose.orientation.z = float(q[2])
-            marker.pose.orientation.w = float(q[3])
-            marker.scale.x = float(size[0])
-            marker.scale.y = float(size[1])
-            marker.scale.z = float(size[2])
-            marker.color = ColorRGBA(r=1.0, g=0.85, b=0.0, a=0.35)
-            markers.append(marker)
-
-        # Yellow sphere at x_ref center.
-        markers.append(self._sphere_marker(
-            10, self._x_ref, (1.0, 1.0, 0.0, 1.0), 0.04, frame_id, namespace, stamp))
-        # Red sphere at the look-ahead attractor.
-        markers.append(self._sphere_marker(
-            11, x_target, (1.0, 0.0, 0.0, 0.95), 0.05, frame_id, namespace, stamp))
-
-        # Cyan arrow x_ref -> x_target.
+        # --- Cyan arrow x_ref -> x_target (ID 20) ----------------------------
         arrow = Marker()
         arrow.header.frame_id = frame_id
         arrow.header.stamp = stamp
         arrow.ns = namespace
-        arrow.id = 12
+        arrow.id = 20
         arrow.type = Marker.ARROW
         arrow.action = Marker.ADD
         arrow.pose.orientation.w = 1.0
@@ -989,23 +964,41 @@ class SharedAutonomyArbitrator(Node):
 
         self.pub_markers.publish(MarkerArray(markers=markers))
 
-    @staticmethod
-    def _sphere_marker(marker_id, position, rgba, diameter, frame_id, namespace, stamp):
-        m = Marker()
-        m.header.frame_id = frame_id
-        m.header.stamp = stamp
-        m.ns = namespace
-        m.id = marker_id
-        m.type = Marker.SPHERE
-        m.action = Marker.ADD
-        m.pose.position.x = float(position[0])
-        m.pose.position.y = float(position[1])
-        m.pose.position.z = float(position[2])
-        m.pose.orientation.w = 1.0
-        m.scale.x = m.scale.y = m.scale.z = float(diameter)
-        m.color = ColorRGBA(r=float(rgba[0]), g=float(rgba[1]),
-                            b=float(rgba[2]), a=float(rgba[3]))
-        return m
+    def _gripper_markers(self, position, quaternion_xyzw, id_offset, rgba,
+                         frame_id, namespace, stamp):
+        """Build three CUBE markers forming a gripper shape at the given pose."""
+        q = quaternion_xyzw
+        q_vec, q_w = q[:3], q[3]
+        markers = []
+        for i, (offset_values, size) in enumerate(self._GRIPPER_PARTS):
+            offset = np.asarray(offset_values, dtype=float)
+            rotated = (
+                offset
+                + 2.0 * q_w * np.cross(q_vec, offset)
+                + 2.0 * np.cross(q_vec, np.cross(q_vec, offset))
+            )
+            pos = np.asarray(position, dtype=float) + rotated
+            m = Marker()
+            m.header.frame_id = frame_id
+            m.header.stamp = stamp
+            m.ns = namespace
+            m.id = id_offset + i
+            m.type = Marker.CUBE
+            m.action = Marker.ADD
+            m.pose.position.x = float(pos[0])
+            m.pose.position.y = float(pos[1])
+            m.pose.position.z = float(pos[2])
+            m.pose.orientation.x = float(q[0])
+            m.pose.orientation.y = float(q[1])
+            m.pose.orientation.z = float(q[2])
+            m.pose.orientation.w = float(q[3])
+            m.scale.x = float(size[0])
+            m.scale.y = float(size[1])
+            m.scale.z = float(size[2])
+            m.color = ColorRGBA(r=float(rgba[0]), g=float(rgba[1]),
+                                b=float(rgba[2]), a=float(rgba[3]))
+            markers.append(m)
+        return markers
 
     def _publish_reference(self, v_lin, v_ang):
         msg = QpTarget()

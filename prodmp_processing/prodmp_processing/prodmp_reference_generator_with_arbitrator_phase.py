@@ -374,8 +374,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         This mirrors ``prodmp_reference_generator.py`` but stores the generalized
         plan so the arbitrator phase marker can be placed on that actual plan. It
         does not use the nominal training rollout, and it does not use the
-        arbitrator guidance pose as a position source. Orientation arrows are
-        disabled by default per the RViz requirement.
+        arbitrator guidance pose as a position source.
         """
         self._static_markers = []
         r, g, b = self._rgb
@@ -389,44 +388,14 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self._rviz_pos_plan = pos_plan
         self._rviz_quat_plan = self._rollout_orientation_plan(len(pos_plan))
 
-        # Same look as the reference_generator path.
+        # 1. Mean trajectory line.
         line = self._marker(0, Marker.LINE_STRIP, (0.006, 0.0, 0.0), (r, g, b, 0.9))
         step = max(1, len(pos_plan) // 200)
         line.points = [Point(x=float(p[0]), y=float(p[1]), z=float(p[2]))
                        for p in pos_plan[::step]]
         self._static_markers.append(line)
 
-        start = self._marker(1, Marker.SPHERE, 0.04, (1.0, 1.0, 1.0, 0.9))
-        start.pose.position = Point(
-            x=float(self.start_pos[0]),
-            y=float(self.start_pos[1]),
-            z=float(self.start_pos[2]))
-        goal = self._marker(2, Marker.SPHERE, 0.06, (0.1, 0.9, 0.2, 0.95))
-        goal.pose.position = Point(
-            x=float(self.current_goal[0]),
-            y=float(self.current_goal[1]),
-            z=float(self.current_goal[2]))
-        self._static_markers += [start, goal]
-
-        if self.rviz_show_orientation_arrows and self.has_orientation:
-            n_arrows = min(15, max(5, len(pos_plan) // 20))
-            arrow_idxs = np.linspace(0, len(pos_plan) - 1, n_arrows).astype(int)
-            for j, idx in enumerate(arrow_idxs):
-                q = self._rviz_quat_plan[idx]
-                arrow = self._marker(100 + j, Marker.ARROW, (0.008, 0.016, 0.0),
-                                     (0.9, 0.2, 0.2, 0.9))
-                arrow.pose.position = Point(
-                    x=float(pos_plan[idx][0]),
-                    y=float(pos_plan[idx][1]),
-                    z=float(pos_plan[idx][2]))
-                arrow.pose.orientation.x = float(q[0])
-                arrow.pose.orientation.y = float(q[1])
-                arrow.pose.orientation.z = float(q[2])
-                arrow.pose.orientation.w = float(q[3])
-                arrow.scale.x = 0.08
-                self._static_markers.append(arrow)
-
-        # Same uncertainty tube look as reference_generator.
+        # 2. Covariance (uncertainty) tube as translucent spheres.
         if self.sigma_w is not None:
             try:
                 _, _, sigma_t = self.core.trajectory_distribution(
@@ -446,6 +415,27 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
                     self._static_markers.append(sph)
             except Exception as exc:  # pragma: no cover
                 self.get_logger().warn(f"Could not build uncertainty tube: {exc}")
+
+        # 3. Small red X-axis direction arrows along the desired trajectory,
+        #    showing the expected gripper approach direction at each point.
+        if self.has_orientation and self._rviz_quat_plan is not None:
+            n_arrows = min(20, max(5, len(pos_plan) // 15))
+            arrow_idxs = np.linspace(0, len(pos_plan) - 1, n_arrows).astype(int)
+            for j, idx in enumerate(arrow_idxs):
+                q = self._rviz_quat_plan[idx]
+                arrow = self._marker(100 + j, Marker.ARROW, (0.006, 0.014, 0.0),
+                                     (0.9, 0.15, 0.15, 0.9))
+                arrow.pose.position = Point(
+                    x=float(pos_plan[idx][0]),
+                    y=float(pos_plan[idx][1]),
+                    z=float(pos_plan[idx][2]))
+                arrow.pose.orientation.x = float(q[0])
+                arrow.pose.orientation.y = float(q[1])
+                arrow.pose.orientation.z = float(q[2])
+                arrow.pose.orientation.w = float(q[3])
+                # Arrow length along the local X-axis.
+                arrow.scale.x = 0.06
+                self._static_markers.append(arrow)
 
     def _rollout_orientation_plan(self, n_steps: int) -> np.ndarray:
         if not self.has_orientation:
@@ -470,30 +460,15 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         return quats
 
     def publish_reference_markers(self):
-        """Publish static plan, live target, trail, and expected gripper pose."""
+        """Publish the static reference view: trajectory + covariance tube +
+        orientation arrows. No live target sphere, no trail, no gripper."""
         arr = MarkerArray()
         now = self.get_clock().now().to_msg()
         for m in self._static_markers:
             m.header.stamp = now
             arr.markers.append(m)
-
-        # Same live target and travelled-path markers as the base generator.
-        r, g, b = self._rgb
-        live = self._marker(3, Marker.SPHERE, 0.05, (r, g, b, 1.0))
-        live.pose.position = Point(x=float(self.current_pos[0]),
-                                   y=float(self.current_pos[1]),
-                                   z=float(self.current_pos[2]))
-        arr.markers.append(live)
-
-        if len(self._travelled) >= 2:
-            trail = self._marker(4, Marker.LINE_STRIP, (0.012, 0.0, 0.0),
-                                 (1.0, 0.1, 0.6, 1.0))
-            trail.points = list(self._travelled)
-            arr.markers.append(trail)
-
-        if self.rviz_show_arbitrator_phase_gripper:
-            arr.markers.extend(self._expected_gripper_markers(now))
-
+        # Discard the travelled history since we don't display it.
+        self._travelled.clear()
         self.rviz_pub.publish(arr)
 
     def _expected_gripper_markers(self, stamp):
