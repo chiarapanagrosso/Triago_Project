@@ -1,0 +1,30 @@
+# ROS 2 parameters for tabletop_perception_node (triago_perception).
+#
+# Phase-1 correctness pass: these values match the previous hard-coded
+# behaviour of the node exactly. Nothing here changes perception output;
+# it only makes the previously-fixed constants tunable without a rebuild.
+tabletop_perception_node:
+  ros__parameters:
+    target_frame: base_footprint
+    cloud_topic: /filtered_cloud
+
+    plane:
+      max_iterations: 100
+      distance_threshold_m: 0.02
+
+    clustering:
+      tolerance_m: 0.03
+      min_points: 50
+      max_points: 25000
+
+    tracking:
+      matching_distance_m: 0.15
+      max_unseen_frames: 10
+
+    # Cloud watchdog: publishes perception/scene_stale=true when no input
+    # cloud has been received within max_cloud_timeout_s. Independent of the
+    # cloud callback (wall-clock based), so a dead camera stream is detected
+    # even though no callback fires to notice it.
+    watchdog:
+      max_cloud_timeout_s: 1.0
+      check_rate_hz: 2.0

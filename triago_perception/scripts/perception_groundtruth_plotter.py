@@ -9,9 +9,18 @@ from the Gazebo SDF and used HERE ONLY for visual quality assessment.
 
 It maps the head_plotter structure onto the topics this node actually publishes:
     /perception/bounding_boxes   visualization_msgs/MarkerArray  (CUBE markers)
-        ns="table_bbox"    -> table AABB (green)
-        ns="target_obb"    -> targets   (red, oriented box)
-        ns="obstacle_obb"  -> obstacles (orange, oriented box)
+        ns="table_bbox"       -> table AABB (green)
+        ns="target_<id>"      -> targets   (red, oriented box), one namespace
+                                 PER TRACKED OBJECT (unique persistent id)
+        ns="obstacle_<id>"    -> obstacles (orange, oriented box), likewise
+                                 one namespace per tracked object
+
+    NOTE: prior to the Phase-1 identity fix every target/obstacle shared a
+    single fixed namespace ("target_obb"/"obstacle_obb"); the CBF keys
+    obstacles solely by marker.ns, which collapsed all targets into one CBF
+    object and all obstacles into another. Namespaces are now unique per
+    track (prefix-matched below), matching the identity contract the CBF
+    depends on.
     /perception/target_pose      geometry_msgs/PoseStamped   (ProDMP attractor)
     /perception/table_cloud      sensor_msgs/PointCloud2
     /perception/objects_cloud    sensor_msgs/PointCloud2
@@ -65,10 +74,11 @@ GT_TABLE_TOP_Z = 0.70
 # Table footprint rectangle for the XY plot: (x0, y0, width_x, width_y).
 GT_TABLE_FOOTPRINT = (0.55, -0.40, 0.60, 0.80)
 
-# Namespaces produced by the C++ node.
+# Namespaces produced by the C++ node. Target/obstacle namespaces now carry a
+# unique per-track suffix ("target_17", "obstacle_3", ...), so match by prefix.
 NS_TABLE = "table_bbox"
-NS_TARGET = "target_obb"
-NS_OBSTACLE = "obstacle_obb"
+NS_TARGET_PREFIX = "target_"
+NS_OBSTACLE_PREFIX = "obstacle_"
 
 
 def quat_to_yaw_deg(qx, qy, qz, qw) -> float:
@@ -134,13 +144,13 @@ class PerceptionGroundTruthNode(Node):
                 continue
             c = m.pose.position
             o = m.pose.orientation
-            if m.ns == NS_TARGET:
+            if m.ns == NS_TABLE:
+                plane_z = c.z + m.scale.z / 2.0  # top face of the table AABB
+            elif m.ns.startswith(NS_TARGET_PREFIX):
                 target_boxes.append((c.x, c.y, c.z, m.scale.x, m.scale.y,
                                      m.scale.z, o.x, o.y, o.z, o.w))
-            elif m.ns == NS_OBSTACLE:
+            elif m.ns.startswith(NS_OBSTACLE_PREFIX):
                 obstacle_centers.append((c.x, c.y))
-            elif m.ns == NS_TABLE:
-                plane_z = c.z + m.scale.z / 2.0  # top face of the table AABB
 
         with self.lock:
             self.n_targets.append((t, len(target_boxes)))

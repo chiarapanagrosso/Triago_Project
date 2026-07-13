@@ -52,9 +52,12 @@ TOPIC_TABLE_CLOUD = "/perception/table_cloud"
 TOPIC_OBJECTS_CLOUD = "/perception/objects_cloud"
 TOPIC_BBOXES = "/perception/bounding_boxes"
 
-# Namespaces published by the C++ node.
-NS_TARGET = "target_obb"
-NS_OBSTACLE = "obstacle_obb"
+# Namespaces published by the C++ node. Target/obstacle namespaces now carry a
+# unique per-track suffix ("target_17", "obstacle_3", ...) as of the Phase-1
+# identity fix (see tabletop_perception_node.cpp::trackNamespace), so match by
+# prefix rather than exact string.
+NS_TARGET_PREFIX = "target_"
+NS_OBSTACLE_PREFIX = "obstacle_"
 
 WINDOW_SECONDS = 20.0      # visible sliding window
 RATE_WINDOW_SECONDS = 2.0  # window used to estimate Hz
@@ -152,9 +155,9 @@ class PerceptionDiagnostics(Node):
             if m.action == Marker.DELETE or m.action == Marker.DELETEALL:
                 n_del += 1
                 continue
-            if m.ns == NS_TARGET:
+            if m.ns.startswith(NS_TARGET_PREFIX):
                 n_tgt += 1
-            elif m.ns == NS_OBSTACLE:
+            elif m.ns.startswith(NS_OBSTACLE_PREFIX):
                 n_obs += 1
         with self._lock:
             self.n_targets.append((t, n_tgt))

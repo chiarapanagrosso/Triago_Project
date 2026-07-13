@@ -52,6 +52,16 @@ def _default_world_name():
 #
 # Object discovery is now automatic via SDF parsing (world_sdf_path parameter).
 # A single shared config file provides non-world-specific settings.
+#
+# Single-source convention (engineering brief, Section 1.4): exactly one node
+# may publish /perception/bounding_boxes at a time. `start_groundtruth_obstacles`
+# below is this launch file's half of that contract; the other half is the
+# `perception_source` argument on triago_perception/launch/perception.launch.py
+# ('rgbd' vs 'gazebo_groundtruth' vs 'none'). If both this launch file (with
+# start_groundtruth_obstacles:=true) and perception.launch.py (with
+# perception_source:=rgbd) are run at the same time, tabletop_perception_node's
+# own runtime guard will detect the duplicate publisher and log an error, but
+# the operational contract is still: pick exactly one source per run.
 GROUNDTRUTH_OBSTACLES_CONFIG = 'groundtruth_obstacles.yaml'
 
 
