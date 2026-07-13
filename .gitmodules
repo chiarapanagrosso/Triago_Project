@@ -1,0 +1,4 @@
+[submodule "IFRA_LinkAttacher"]
+	path = IFRA_LinkAttacher
+	url = https://github.com/chiarapanagrosso/IFRA_LinkAttacher.git
+	branch = triago-customizations
