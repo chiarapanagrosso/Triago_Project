@@ -38,6 +38,18 @@
     grippers.right.closed_position: 0.045
     grippers.command_duration_s: 1.0
 
+    # --- Dimension-based closure ---
+    # Close the fingers to the measured object width instead of the flat
+    # closed_position. Physical fingertip gap is mapped to a finger joint value
+    # by a two-point calibration (open/closed). CALIBRATE jaw_gap_* per gripper
+    # (values below are placeholders for the TIAGo parallel gripper).
+    grippers.width_close.enabled: true
+    grippers.left.jaw_gap_open_m: 0.09
+    grippers.right.jaw_gap_open_m: 0.09
+    grippers.left.jaw_gap_closed_m: 0.0
+    grippers.right.jaw_gap_closed_m: 0.0
+    grippers.grasp_squeeze_m: 0.005
+
     grippers.real.enabled: false
 
     safety.target_policy: disabled

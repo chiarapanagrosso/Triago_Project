@@ -175,6 +175,23 @@ class TargetManager(Node):
             'grippers.left.closed_position': 0.045,
             'grippers.right.closed_position': 0.045,
             'grippers.command_duration_s': 1.0,
+            # --- Dimension-based closure (simulation grasp module). ----------
+            # When enabled, the grasp module closes the fingers to the MEASURED
+            # object width instead of the single flat closed_position, so the
+            # grip matches the real object size. The physical fingertip gap is
+            # mapped to a finger joint value by a two-point linear calibration:
+            #   joint = open_position   <-> fingertip gap = jaw_gap_open_m
+            #   joint = closed_position <-> fingertip gap = jaw_gap_closed_m
+            # CALIBRATE these gaps per gripper from the URDF/geometry; the
+            # defaults below are placeholders for the TIAGo parallel gripper.
+            'grippers.width_close.enabled': True,
+            'grippers.left.jaw_gap_open_m': 0.09,
+            'grippers.right.jaw_gap_open_m': 0.09,
+            'grippers.left.jaw_gap_closed_m': 0.0,
+            'grippers.right.jaw_gap_closed_m': 0.0,
+            # Close this far past the object width (total) so the fingers press
+            # firmly on the surface rather than resting exactly at it.
+            'grippers.grasp_squeeze_m': 0.005,
             # --- Real-hardware grasping (incremental, contact-stopped). ------
             # Disabled by default; enable only on the physical robot.  When on,
             # open/close requests are handled by RealGripperController instead
@@ -808,6 +825,51 @@ class TargetManager(Node):
         self._command_gripper_position(
             side, self.param(f'grippers.{side}.{position_name}'),
             self.param('grippers.command_duration_s'))
+
+    def _command_gripper_close_to_width(self, side, width_m):
+        """Close the fingers onto an object of physical width ``width_m``.
+
+        Maps the desired fingertip gap (object width minus the squeeze margin)
+        to a finger joint value via the two-point calibration (open/closed) and
+        publishes it. Falls back to the flat ``closed_position`` when the
+        feature is disabled or the width is missing/invalid, so callers can
+        always route closure through here.
+        """
+        if side not in ('left', 'right'):
+            self.get_logger().error(f"Invalid gripper side: {side}.")
+            return
+        open_joint = float(self.param(f'grippers.{side}.open_position'))
+        closed_joint = float(self.param(f'grippers.{side}.closed_position'))
+        duration = self.param('grippers.command_duration_s')
+
+        if (not bool(self.param('grippers.width_close.enabled'))
+                or width_m is None
+                or not np.isfinite(width_m)
+                or width_m <= 0.0):
+            # Dimension-based closure unavailable: fall back to the flat close.
+            self._command_gripper_position(side, closed_joint, duration)
+            return
+
+        gap_open = float(self.param(f'grippers.{side}.jaw_gap_open_m'))
+        gap_closed = float(self.param(f'grippers.{side}.jaw_gap_closed_m'))
+        squeeze = float(self.param('grippers.grasp_squeeze_m'))
+
+        # Target fingertip gap: close slightly past the object surface.
+        target_gap = float(width_m) - squeeze
+
+        denom = gap_open - gap_closed
+        if abs(denom) < 1e-9:
+            joint = closed_joint
+        else:
+            joint = closed_joint + (open_joint - closed_joint) * (
+                (target_gap - gap_closed) / denom)
+
+        # Clamp to the valid joint range (handle either joint ordering).
+        low, high = (closed_joint, open_joint) if closed_joint <= open_joint else (
+            open_joint, closed_joint)
+        joint = max(low, min(high, joint))
+
+        self._command_gripper_position(side, joint, duration)
 
 
 def main(args=None):

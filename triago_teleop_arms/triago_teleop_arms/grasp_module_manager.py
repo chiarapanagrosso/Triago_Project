@@ -1434,14 +1434,69 @@ class GraspModuleManager:
         if p_real is not None and q_real is not None:
             self.manager.set_goal_pose(
                 arm, *p_real, *q_real, duration_s=0.2, source='grasp_module')
-        self.manager._command_gripper_fingers(arm, 'close')
+        # Close the fingers to the measured object width (dimension-based),
+        # instead of a single flat closed position for every object. The
+        # manager maps the physical width to a finger joint value and falls
+        # back to the flat close if the feature is disabled or width unknown.
+        width = self._object_grip_width(candidate)
+        self.manager._command_gripper_close_to_width(arm, width)
         self.state[arm] = self.CLOSE
         now = self.manager.now_seconds()
         self.close_ready_time[arm] = now + float(self.manager.param('grippers.command_duration_s'))
         self.deadline[arm] = now + self._phase_timeout(
             self.close_timeout, self.manager.param('grippers.command_duration_s'))
+        width_txt = f'{width:.3f}m' if width is not None else 'unknown'
         self.manager.get_logger().info(
-            f'{arm} contact for {candidate.object_id} ({reason}); freezing arm and closing fingers.')
+            f'{arm} contact for {candidate.object_id} ({reason}); freezing arm and '
+            f'closing fingers to width={width_txt}.')
+
+    def _object_base_orientation(self, candidate):
+        """Return the object's current orientation (xyzw) in the base frame.
+
+        Looks the object model up in the latest /model_states and converts its
+        world pose into the QP base frame. Returns None if unavailable.
+        """
+        state = self.model_states.get(candidate.model)
+        if state is None:
+            return None
+        pose = self._world_to_base_pose(*state)
+        if pose is None:
+            return None
+        _, orientation = pose
+        return orientation
+
+    def _object_grip_width(self, candidate):
+        """Estimate the object width along the gripper closing axis (local Y).
+
+        The gripper fingers open/close along the grasp frame's local Y axis
+        (see visualization.gripper_parts, offset at +/-Y). This returns the
+        object's extent along that axis:
+          - cylinder: the fingers always close across the circular cross-section,
+            so the width is the diameter (2 * radius) for both lateral and
+            top-down grasps;
+          - box: project the box half-extents onto the gripper Y axis and double
+            it, giving the box side the fingers actually span for this candidate;
+          - sphere/unknown: diameter fallback.
+        Returns None when the geometry cannot be determined.
+        """
+        shape_type, dims = self._get_collision_shape(candidate.object_id)
+        if shape_type == 0:  # cylinder: dims = [radius, half_length, 0]
+            return 2.0 * float(dims[0])
+        if shape_type == 1:  # box: dims = [half_x, half_y, half_z]
+            grasp_rotation = Rotation.from_quat(candidate.grasp_orientation).as_matrix()
+            ee_y = grasp_rotation[:, 1]
+            object_orientation = self._object_base_orientation(candidate)
+            if object_orientation is None:
+                # Fallback: assume the narrower horizontal side is being grasped.
+                return 2.0 * min(float(dims[0]), float(dims[1]))
+            object_rotation = Rotation.from_quat(object_orientation).as_matrix()
+            # Extent of the box along ee_y = sum of half-extents projected onto it.
+            return 2.0 * float(sum(
+                float(dims[i]) * abs(float(np.dot(object_rotation[:, i], ee_y)))
+                for i in range(3)))
+        if shape_type == 2:  # sphere: dims = [radius, 0, 0]
+            return 2.0 * float(dims[0])
+        return None
 
     def _update_continuous_tracking(self) -> None:
         """Recompute the continuous manifold tracking for each arm.
