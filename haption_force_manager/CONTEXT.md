@@ -161,7 +161,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `include/haption_force_manager/components/guidance_feedback_component.hpp` | done | canonical `W_guide`. Mirror-tested in `test/test_guidance_feedback_component_pbt.cpp` |
 | `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_ros_wrench`/`from_qp_target`/`from_qp_pose_twist`/`from_qp_pose` — thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review against the pre-existing per-strategy helpers it replaces) |
 | `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | pending | new composite strategy |
-| `include/haption_force_manager/strategies/pose_error_strategy.hpp` | pending refactor | → thin wrapper over `SyncFeedbackComponent` |
+| `include/haption_force_manager/strategies/pose_error_strategy.hpp` | done | refactored to a thin wrapper over `SyncFeedbackComponent`; topics/params/behavior unchanged, regression-anchored by `test/test_sync_feedback_component_pbt.cpp` |
 | `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | pending refactor | → thin wrapper over `GuidanceFeedbackComponent` |
 | `include/haption_force_manager/strategies/blended_guidance_strategy.hpp` | pending annotation | mark legacy, keep as-is otherwise |
 | `include/haption_force_manager/haption_strategy_base.hpp` | unchanged | publication/safety boundary — do not move logic out of here |
