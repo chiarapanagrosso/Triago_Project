@@ -156,7 +156,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 | File | Status | Notes |
 |---|---|---|
 | `include/haption_force_manager/model/haptic_types.hpp` | done | `CartesianState`, `Wrench6d`, `GuidanceInput` — Eigen only, no ROS. Mirror-tested in `test/test_haptic_types_mirror.cpp` |
-| `include/haption_force_manager/components/first_order_filter.hpp` | pending | `FirstOrderVectorFilter` |
+| `include/haption_force_manager/components/first_order_filter.hpp` | done | `FirstOrderVectorFilter`. Mirror-tested in `test/test_first_order_filter_pbt.cpp` |
 | `include/haption_force_manager/components/sync_feedback_component.hpp` | pending | canonical `W_sync` |
 | `include/haption_force_manager/components/guidance_feedback_component.hpp` | pending | canonical `W_guide` |
 | `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | pending | new composite strategy |
