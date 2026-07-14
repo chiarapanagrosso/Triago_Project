@@ -162,7 +162,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_ros_wrench`/`from_qp_target`/`from_qp_pose_twist`/`from_qp_pose` — thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review against the pre-existing per-strategy helpers it replaces) |
 | `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | pending | new composite strategy |
 | `include/haption_force_manager/strategies/pose_error_strategy.hpp` | done | refactored to a thin wrapper over `SyncFeedbackComponent`; topics/params/behavior unchanged, regression-anchored by `test/test_sync_feedback_component_pbt.cpp` |
-| `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | pending refactor | → thin wrapper over `GuidanceFeedbackComponent` |
+| `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | done | refactored to a thin wrapper over `GuidanceFeedbackComponent`; topics/params/behavior unchanged INCLUDING the pre-existing dead `gain_lin_`/`gain_ang_` subscriptions and the linear-vs-angular covariance-scale default asymmetry (1.0 vs 0.0). Regression-tested in `test/test_trajectory_guidance_regression_pbt.cpp` |
 | `include/haption_force_manager/strategies/blended_guidance_strategy.hpp` | pending annotation | mark legacy, keep as-is otherwise |
 | `include/haption_force_manager/haption_strategy_base.hpp` | unchanged | publication/safety boundary — do not move logic out of here |
 | `src/feedback_node.cpp` | pending | register `clutch_shared_autonomy` |
@@ -176,7 +176,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 
 1. Bootstrap docs (this commit). **Done.**
 2. Haptic types + LPF + `W_sync` + `W_guide` components, pure unit tests. Low risk. **Done.**
-3. Refactor `pose_error` / `trajectory_guidance` to use the components. Medium risk (regression-sensitive) — verified against legacy formulas.
+3. Refactor `pose_error` / `trajectory_guidance` to use the components. Medium risk (regression-sensitive) — verified against legacy formulas. **Done.**
 4. Add `ClutchSharedAutonomyStrategy` with guidance disabled by default. Low/medium risk.
 5. Debug topics, freshness watchdogs, config/launch wiring. Low risk.
 6. (Out of scope for this session — requires `shared_autonomy_arbitrator` to actually publish the guidance topics, which it does not yet) Wire arbitrator guidance publishers and validate CF/CFB end-to-end on real hardware/ROS.
