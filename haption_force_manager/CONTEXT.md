@@ -170,7 +170,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `config/haption_feedback.yaml` | done | added `feedback.clutch_shared_autonomy.*` namespace with handoff Point 20 defaults; all legacy params untouched |
 | `launch/haption_feedback.launch.py` | done | strategy argument description now lists `clutch_shared_autonomy` (and `blended_guidance`, which was missing from the description even before this refactor) |
 | `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_trajectory_guidance_regression_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp` added this refactor, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
-| `README.md` | pending rewrite | composable-component architecture, C/CF/CB/CFB table |
+| `README.md` | done | rewritten with composable-component architecture, C/CF/CB/CFB table + condition-to-parameter mapping, debug topics, strategy catalog, legacy annotation, testing instructions |
 
 ## Commit sequence being followed (mirrors handoff Section 9)
 
@@ -178,8 +178,11 @@ either — `dnf` cannot reach package mirrors here). This means:
 2. Haptic types + LPF + `W_sync` + `W_guide` components, pure unit tests. Low risk. **Done.**
 3. Refactor `pose_error` / `trajectory_guidance` to use the components. Medium risk (regression-sensitive) — verified against legacy formulas. **Done.**
 4. Add `ClutchSharedAutonomyStrategy` with guidance disabled by default. Low/medium risk. **Done** (debug topics/config/launch/registration wiring, i.e. commit sequence item 5, still pending).
-5. Debug topics, freshness watchdogs, config/launch wiring. Low risk.
+5. Debug topics, freshness watchdogs, config/launch wiring. Low risk. **Done.**
 6. (Out of scope for this session — requires `shared_autonomy_arbitrator` to actually publish the guidance topics, which it does not yet) Wire arbitrator guidance publishers and validate CF/CFB end-to-end on real hardware/ROS.
+
+This refactor session's work (commit sequence items 1-5 above) is complete.
+Item 6 is explicitly deferred -- see "Known gaps" below.
 
 Each commit in this sequence is kept small and independently checkable, per
 the user's request. Do not squash steps together.
