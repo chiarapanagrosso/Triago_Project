@@ -39,6 +39,26 @@ namespace haption_force_manager {
 // the position error (and hence the force) naturally as the robot takes more
 // authority (alpha -> 1), so a constant stiffness already produces "more
 // support when the robot is more sure", without an explicit gain.
+//
+// LEGACY EXPERIMENTAL STRATEGY (see CONTEXT.md).
+// Springs the handle directly toward the arbitrator's BLENDED reference.
+// This is NOT part of the canonical C/CF/CB/CFB factorial shared-autonomy
+// design introduced alongside ClutchSharedAutonomyStrategy, where:
+//   * B (blending) changes the EXECUTED QP reference
+//     (/qp/target_state/<arm>), which is what W_sync (SyncFeedbackComponent)
+//     reads -- B never gets its own separate haptic force equation.
+//   * F (explicit guidance) always uses the SAME canonical W_guide
+//     (GuidanceFeedbackComponent), springing from the RAW operator target
+//     toward the ProDMP guidance target -- never toward the blended
+//     reference.
+// Using BlendedGuidanceStrategy for CFB (instead of the canonical
+// clutch_shared_autonomy strategy) would silently change BOTH the B and F
+// force laws relative to CF/CB/C in the same comparison, confounding the
+// experiment (this is exactly the anti-pattern the refactor exists to
+// remove -- see CONTEXT.md, "Anti-patterns... Using TrajectoryGuidanceStrategy
+// for CF and BlendedGuidanceStrategy for CFB"). It is kept available,
+// unmodified, as a legacy/alternative experiment outside that factorial
+// design -- do not select it for CFB in the canonical comparison.
 class BlendedGuidanceStrategy final : public HapticStrategyBase {
 public:
     explicit BlendedGuidanceStrategy(const rclcpp::NodeOptions & options)
