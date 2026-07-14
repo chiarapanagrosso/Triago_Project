@@ -41,8 +41,29 @@
 // HapticStrategyBase) ONLY. It never publishes directly to
 // virtuose/force_cmd -- that remains the sole responsibility of
 // force_router_node.cpp.
+//
+// GUIDANCE RENDERER SELECTOR (completion handoff Objective C): W_guide can
+// be physically rendered by either of two interchangeable components,
+// selected by feedback.clutch_shared_autonomy.guidance.renderer:
+//   "impedance"    (default) -- GuidanceFeedbackComponent: an attractive
+//                   spring-damper from the raw operator anchor toward the
+//                   ProDMP guidance target's POSE.
+//   "vector_field"           -- PolicyFieldGuidanceComponent: a bounded
+//                   tanh-shaped feed-forward rendering of the ProDMP
+//                   guidance target's TWIST (assist_lin/assist_ang), the
+//                   closest analogue of the original repository's
+//                   belief-weighted policy velocity pi_blend.
+// `renderer` selects the RENDERING LAW only, when guidance_enabled (F) is
+// on -- it is completely orthogonal to guidance_enabled and to B. Both
+// renderers consume the SAME upstream guidance_target/stiffness-scale
+// subscriptions below; there is still exactly one compute_feedback_force()
+// modality branch on guidance_ready, plus a second (config-time-only, not
+// per-tick-modality) branch on which renderer component to call -- neither
+// branch depends on B, and no blending_enabled concept exists in either
+// renderer (see CONTEXT.md and handoff Section 7.5, "Renderer invariant").
 
 #include "haption_force_manager/components/guidance_feedback_component.hpp"
+#include "haption_force_manager/components/policy_field_guidance_component.hpp"
 #include "haption_force_manager/components/sync_feedback_component.hpp"
 #include "haption_force_manager/haption_strategy_base.hpp"
 #include "haption_force_manager/ros_conversions.hpp"
@@ -52,6 +73,8 @@
 #include <geometry_msgs/msg/vector3.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <stdexcept>
+#include <string>
 
 namespace haption_force_manager {
 
@@ -73,33 +96,64 @@ public:
             "feedback.clutch_shared_autonomy.sync.enable_torque", false);
         sync_component_ = SyncFeedbackComponent(sync_config);
 
-        // --- W_guide configuration (handoff Point 20 defaults) ---
-        GuidanceFeedbackConfig guidance_config;
-        guidance_config.linear_stiffness = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.linear_stiffness_n_per_m", 30.0);
-        guidance_config.linear_damping = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.linear_damping_ns_per_m", 3.0);
-        guidance_config.angular_stiffness = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.angular_stiffness_nm_per_rad", 0.3);
-        guidance_config.angular_damping = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.angular_damping_nms_per_rad", 0.1);
-        guidance_config.max_position_error = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.max_position_error_m", 0.05);
-        guidance_config.max_orientation_error = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.max_orientation_error_rad", 0.20);
-        guidance_config.max_force = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.max_force_n", 4.0);
-        guidance_config.max_torque = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.max_torque_nm", 0.15);
-        guidance_config.lpf_alpha = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.lpf_alpha", 0.15);
-        guidance_config.enable_torque = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.guidance.enable_torque", false);
-        guidance_config.use_covariance_scaling = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.guidance.use_covariance_scaling", true);
-        guidance_config.use_authority_scaling = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.guidance.use_authority_scaling", false);
-        guidance_component_ = GuidanceFeedbackComponent(guidance_config);
+        // --- W_guide renderer selector (handoff Section 7.3) ---
+        guidance_renderer_ = declare_parameter<std::string>(
+            "feedback.clutch_shared_autonomy.guidance.renderer", "impedance");
+        if (guidance_renderer_ != "impedance" && guidance_renderer_ != "vector_field") {
+            throw std::invalid_argument(
+                "feedback.clutch_shared_autonomy.guidance.renderer must be "
+                "'impedance' or 'vector_field', got '" + guidance_renderer_ + "'");
+        }
+
+        // --- W_guide "impedance" renderer configuration (nested namespace;
+        // handoff Section 11 final configuration block) ---
+        GuidanceFeedbackConfig impedance_config;
+        impedance_config.linear_stiffness = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m", 30.0);
+        impedance_config.linear_damping = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.linear_damping_ns_per_m", 3.0);
+        impedance_config.angular_stiffness = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad", 0.3);
+        impedance_config.angular_damping = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.angular_damping_nms_per_rad", 0.1);
+        impedance_config.max_position_error = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.max_position_error_m", 0.05);
+        impedance_config.max_orientation_error = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.max_orientation_error_rad", 0.20);
+        impedance_config.max_force = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.max_force_n", 4.0);
+        impedance_config.max_torque = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm", 0.15);
+        impedance_config.lpf_alpha = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha", 0.15);
+        impedance_config.enable_torque = declare_parameter<bool>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.enable_torque", false);
+        impedance_config.use_covariance_scaling = declare_parameter<bool>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling", true);
+        impedance_config.use_authority_scaling = declare_parameter<bool>(
+            "feedback.clutch_shared_autonomy.guidance.impedance.use_authority_scaling", false);
+        guidance_component_ = GuidanceFeedbackComponent(impedance_config);
+
+        // --- W_guide "vector_field" renderer configuration (nested
+        // namespace; handoff Section 11) ---
+        PolicyFieldGuidanceConfig field_config;
+        field_config.linear_field_gain = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain", 33.6);
+        field_config.angular_field_gain = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain", 0.54);
+        field_config.max_force = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n", 4.2);
+        field_config.max_torque = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm", 0.10);
+        field_config.lpf_alpha = declare_parameter<double>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha", 0.09);
+        field_config.enable_torque = declare_parameter<bool>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque", false);
+        field_config.use_covariance_scaling = declare_parameter<bool>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.use_covariance_scaling", false);
+        field_config.use_authority_scaling = declare_parameter<bool>(
+            "feedback.clutch_shared_autonomy.guidance.vector_field.use_authority_scaling", false);
+        policy_field_guidance_component_ = PolicyFieldGuidanceComponent(field_config);
 
         guidance_enabled_ = declare_parameter<bool>(
             "feedback.clutch_shared_autonomy.guidance_enabled", false);
@@ -217,6 +271,7 @@ protected:
         std::lock_guard<std::mutex> lock(data_mutex_);
         if (current_active_arm_ == ActiveArm::NONE) {
             guidance_component_.reset();
+            policy_field_guidance_component_.reset();
             return geometry_msgs::msg::Wrench{};
         }
         ArmData & arm = current_active_arm_ == ActiveArm::LEFT ? left_ : right_;
@@ -224,26 +279,47 @@ protected:
         if (!fresh(arm.actual_stamp, input_timeout_s_) ||
             !fresh(arm.executed_reference_stamp, input_timeout_s_)) {
             guidance_component_.reset();
+            policy_field_guidance_component_.reset();
             return geometry_msgs::msg::Wrench{};
         }
 
         const Wrench6d sync = sync_component_.compute(arm.executed_reference, arm.actual);
 
+        // THE ONLY PER-TICK MODALITY BRANCH: whether explicit guidance is
+        // enabled AND fresh. Which RENDERER computes it (impedance vs.
+        // vector_field) is a config-time selection, not a per-tick branch on
+        // B -- see the header comment "GUIDANCE RENDERER SELECTOR" above and
+        // handoff Section 7.5's "Renderer invariant". Still no
+        // blending_enabled branch anywhere.
         Wrench6d guidance;
         const bool guidance_ready = guidance_enabled_
             && fresh(arm.operator_stamp, guidance_timeout_s_)
             && fresh(arm.guidance_target_stamp, guidance_timeout_s_);
         if (guidance_ready) {
-            GuidanceInput input;
-            input.target = arm.guidance_target;
-            input.operator_state = arm.operator_state;
-            input.stiffness_scale_linear = stiffness_scale_linear_;
-            input.stiffness_scale_angular = stiffness_scale_angular_;
-            input.authority_linear = authority_linear_.load();
-            input.authority_angular = authority_angular_.load();
-            guidance = guidance_component_.compute(input);
+            if (guidance_renderer_ == "impedance") {
+                GuidanceInput input;
+                input.target = arm.guidance_target;
+                input.operator_state = arm.operator_state;
+                input.stiffness_scale_linear = stiffness_scale_linear_;
+                input.stiffness_scale_angular = stiffness_scale_angular_;
+                input.authority_linear = authority_linear_.load();
+                input.authority_angular = authority_angular_.load();
+                guidance = guidance_component_.compute(input);
+                policy_field_guidance_component_.reset();
+            } else {  // "vector_field"
+                PolicyFieldGuidanceInput input;
+                input.linear_field = arm.guidance_target.linear_velocity;
+                input.angular_field = arm.guidance_target.angular_velocity;
+                input.stiffness_scale_linear = stiffness_scale_linear_;
+                input.stiffness_scale_angular = stiffness_scale_angular_;
+                input.authority_linear = authority_linear_.load();
+                input.authority_angular = authority_angular_.load();
+                guidance = policy_field_guidance_component_.compute(input);
+                guidance_component_.reset();
+            }
         } else {
             guidance_component_.reset();
+            policy_field_guidance_component_.reset();
         }
 
         Wrench6d total = sync;
@@ -295,6 +371,8 @@ private:
 
     SyncFeedbackComponent sync_component_;
     GuidanceFeedbackComponent guidance_component_;
+    PolicyFieldGuidanceComponent policy_field_guidance_component_;
+    std::string guidance_renderer_{"impedance"};
     bool guidance_enabled_{false};
     double input_timeout_s_{0.25};
     double guidance_timeout_s_{0.25};

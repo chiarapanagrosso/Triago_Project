@@ -143,24 +143,54 @@
     feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 1.0
     feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
     feedback.clutch_shared_autonomy.sync.enable_torque: false
-    # W_guide (explicit ProDMP guidance, only in CF/CFB). Identical law for
-    # both -- see the core experimental invariant in CONTEXT.md.
-    feedback.clutch_shared_autonomy.guidance.linear_stiffness_n_per_m: 30.0
-    feedback.clutch_shared_autonomy.guidance.linear_damping_ns_per_m: 3.0
-    feedback.clutch_shared_autonomy.guidance.angular_stiffness_nm_per_rad: 0.3
-    feedback.clutch_shared_autonomy.guidance.angular_damping_nms_per_rad: 0.1
-    feedback.clutch_shared_autonomy.guidance.max_position_error_m: 0.05
-    feedback.clutch_shared_autonomy.guidance.max_orientation_error_rad: 0.20
-    feedback.clutch_shared_autonomy.guidance.max_force_n: 4.0
-    feedback.clutch_shared_autonomy.guidance.max_torque_nm: 0.15
-    feedback.clutch_shared_autonomy.guidance.lpf_alpha: 0.15
-    feedback.clutch_shared_autonomy.guidance.enable_torque: false
-    feedback.clutch_shared_autonomy.guidance.use_covariance_scaling: true
+
+    # W_guide renderer selector: which physical law renders the explicit
+    # ProDMP guidance signal when guidance_enabled is true. "impedance" and
+    # "vector_field" are two interchangeable renderings of the SAME upstream
+    # arbitrator signal (/arbitrator/guidance_target/<arm> etc.) -- selecting
+    # one does not change F on/off, does not change B, and CF/CFB use
+    # identical W_guide for a given renderer and identical inputs. See
+    # haption_force_manager/README.md and CONTEXT.md.
+    feedback.clutch_shared_autonomy.guidance.renderer: "impedance"  # impedance | vector_field
+
+    # W_guide "impedance" renderer (spring-damper toward the ProDMP
+    # look-ahead POSE). Identical law for both CF and CFB -- see the core
+    # experimental invariant in CONTEXT.md.
+    feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 30.0
+    feedback.clutch_shared_autonomy.guidance.impedance.linear_damping_ns_per_m: 3.0
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.3
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_damping_nms_per_rad: 0.1
+    feedback.clutch_shared_autonomy.guidance.impedance.max_position_error_m: 0.05
+    feedback.clutch_shared_autonomy.guidance.impedance.max_orientation_error_rad: 0.20
+    feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 4.0
+    feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm: 0.15
+    feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha: 0.15
+    feedback.clutch_shared_autonomy.guidance.impedance.enable_torque: false
+    feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling: true
     # Off by default: start with covariance scaling only (handoff Point 14).
     # Multiplying several confidence gates can make guidance disappear and
     # complicate debugging. Enable only after the baseline guidance behavior
     # is validated.
-    feedback.clutch_shared_autonomy.guidance.use_authority_scaling: false
+    feedback.clutch_shared_autonomy.guidance.impedance.use_authority_scaling: false
+
+    # W_guide "vector_field" renderer (bounded tanh feed-forward rendering
+    # of the ProDMP look-ahead TWIST, i.e. assist_lin/assist_ang -- the
+    # closest analogue of the original repository's policy velocity
+    # pi_blend). These numeric gains are the ORIGINAL REPOSITORY'S VALUES,
+    # adjusted only for this project's 250 Hz loop (vs. ~150 Hz originally);
+    # they are a starting point only, NOT validated for this hardware -- see
+    # CONTEXT.md. Start with lower gains on hardware and tune upward.
+    feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 33.6
+    feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain: 0.54
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 4.2
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 0.10
+    feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.09
+    feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: false
+    # Recommended first implementation: both scalings OFF so the renderer can
+    # be characterized in isolation (handoff Section 6.6). Enable one at a
+    # time after the raw field rendering is validated.
+    feedback.clutch_shared_autonomy.guidance.vector_field.use_covariance_scaling: false
+    feedback.clutch_shared_autonomy.guidance.vector_field.use_authority_scaling: false
 
     # The router is the only publisher of virtuose/force_cmd. It combines the
     # joystick centering request, optional external feedback, and—in direct or

@@ -22,6 +22,7 @@
 // non-committed Eigen3 + gtest shim (see CONTEXT.md).
 
 #include "haption_force_manager/components/guidance_feedback_component.hpp"
+#include "haption_force_manager/components/policy_field_guidance_component.hpp"
 #include "haption_force_manager/components/sync_feedback_component.hpp"
 #include "haption_force_manager/model/haptic_types.hpp"
 
@@ -119,6 +120,72 @@ TEST(GuidanceRendererInvariants, ComposedTotalChangesOnlyThroughSyncWhenReferenc
         (total_a.force - total_b.force).norm(),
         (sync_a.force - sync_b.force).norm(),
         1e-9);
+}
+
+// --- vector_field renderer: the SAME invariants, for PolicyFieldGuidanceComponent ---
+
+TEST(GuidanceRendererInvariants, VectorFieldGuidanceIgnoresExecutedReference) {
+    // Structural fact: PolicyFieldGuidanceInput (like GuidanceInput) has no
+    // field representing the executed QP reference. Proven at runtime the
+    // same way as the impedance case above: compute W_sync for two
+    // DIFFERENT executed references while holding the field input fixed,
+    // and check the vector_field W_guide is bit-for-bit identical.
+    PolicyFieldGuidanceConfig field_config;
+    field_config.linear_field_gain = 20.0;
+    field_config.max_force = 1000.0;
+    field_config.lpf_alpha = 1.0;
+    PolicyFieldGuidanceComponent field_component(field_config);
+
+    SyncFeedbackConfig sync_config;
+    SyncFeedbackComponent sync_component(sync_config);
+
+    CartesianState actual;
+    actual.position = Eigen::Vector3d(0.1, 0.2, 0.3);
+
+    PolicyFieldGuidanceInput field_input;
+    field_input.linear_field = Eigen::Vector3d(0.5, -0.5, 0.2);  // e.g. assist_lin
+
+    CartesianState executed_reference_cf;
+    executed_reference_cf.position = Eigen::Vector3d(0.2, 0.1, 0.0);
+    CartesianState executed_reference_cfb;
+    executed_reference_cfb.position = Eigen::Vector3d(9.0, -9.0, 4.0);
+
+    const Wrench6d sync_cf = sync_component.compute(executed_reference_cf, actual);
+    const Wrench6d guidance_cf = field_component.compute(field_input);
+
+    const Wrench6d sync_cfb = sync_component.compute(executed_reference_cfb, actual);
+    const Wrench6d guidance_cfb = field_component.compute(field_input);
+
+    EXPECT_NE(sync_cf.force.x(), sync_cfb.force.x());
+    EXPECT_DOUBLE_EQ(guidance_cf.force.x(), guidance_cfb.force.x());
+    EXPECT_DOUBLE_EQ(guidance_cf.force.y(), guidance_cfb.force.y());
+    EXPECT_DOUBLE_EQ(guidance_cf.force.z(), guidance_cfb.force.z());
+}
+
+TEST(GuidanceRendererInvariants, BothRenderersAgreeOnCfEqualsCfbGivenIdenticalFieldInput) {
+    // Renderer invariant (handoff Section 7.5): "For a given renderer
+    // selection, CF and CFB must use exactly the same W_guide computation
+    // and the same guidance inputs." Checked here for vector_field with an
+    // INDEPENDENT pair of components (as the real composite strategy would
+    // have -- it does not reuse component instances across conditions,
+    // but each instance's output for identical input is what must match).
+    PolicyFieldGuidanceConfig field_config;
+    field_config.linear_field_gain = 15.0;
+    field_config.max_force = 1000.0;
+    field_config.lpf_alpha = 1.0;
+
+    PolicyFieldGuidanceInput field_input;
+    field_input.linear_field = Eigen::Vector3d(0.3, 0.1, -0.2);
+
+    PolicyFieldGuidanceComponent component_cf(field_config);
+    PolicyFieldGuidanceComponent component_cfb(field_config);
+
+    const Wrench6d guidance_cf = component_cf.compute(field_input);
+    const Wrench6d guidance_cfb = component_cfb.compute(field_input);
+
+    EXPECT_DOUBLE_EQ(guidance_cf.force.x(), guidance_cfb.force.x());
+    EXPECT_DOUBLE_EQ(guidance_cf.force.y(), guidance_cfb.force.y());
+    EXPECT_DOUBLE_EQ(guidance_cf.force.z(), guidance_cfb.force.z());
 }
 
 }  // namespace
