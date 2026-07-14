@@ -231,10 +231,10 @@ public:
 
         // Convergence parameters (Section 13 of the brief).
         convergence_enabled_ = this->declare_parameter<bool>("convergence.enabled", true);
-        convergence_min_confidence_ = this->declare_parameter<double>("convergence.min_object_confidence", 0.80);
-        convergence_max_position_drift_m_ = this->declare_parameter<double>("convergence.max_position_drift_m", 0.005);
-        convergence_max_dimension_drift_m_ = this->declare_parameter<double>("convergence.max_dimension_drift_m", 0.005);
-        convergence_stable_frames_required_ = this->declare_parameter<int>("convergence.stable_frames_required", 15);
+        convergence_min_confidence_ = this->declare_parameter<double>("convergence.min_object_confidence", 0.60);
+        convergence_max_position_drift_m_ = this->declare_parameter<double>("convergence.max_position_drift_m", 0.01);
+        convergence_max_dimension_drift_m_ = this->declare_parameter<double>("convergence.max_dimension_drift_m", 0.01);
+        convergence_stable_frames_required_ = this->declare_parameter<int>("convergence.stable_frames_required", 5);
         convergence_max_cloud_age_s_ = this->declare_parameter<double>("convergence.max_cloud_age_s", 3.0);
 
         // --- Cloud watchdog (Section 16 of the brief, minimal Phase-1 form). ---
@@ -321,10 +321,10 @@ private:
 
     // --- Phase 4: convergence state ---
     bool convergence_enabled_ = true;
-    double convergence_min_confidence_ = 0.80;
-    double convergence_max_position_drift_m_ = 0.005;
-    double convergence_max_dimension_drift_m_ = 0.005;
-    int convergence_stable_frames_required_ = 15;
+    double convergence_min_confidence_ = 0.60;
+    double convergence_max_position_drift_m_ = 0.01;
+    double convergence_max_dimension_drift_m_ = 0.01;
+    int convergence_stable_frames_required_ = 5;
     double convergence_max_cloud_age_s_ = 3.0;
     int convergence_stable_frame_count_ = 0;
     bool scene_converged_ = false;

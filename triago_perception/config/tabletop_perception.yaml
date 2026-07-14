@@ -144,8 +144,8 @@ tabletop_perception_node:
     # ------------------------------------------------------------------
     convergence:
       enabled: true
-      min_object_confidence: 0.80
-      max_position_drift_m: 0.005
-      max_dimension_drift_m: 0.005
-      stable_frames_required: 15
+      min_object_confidence: 0.60
+      max_position_drift_m: 0.01
+      max_dimension_drift_m: 0.01
+      stable_frames_required: 5
       max_cloud_age_s: 3.0
