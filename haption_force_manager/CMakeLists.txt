@@ -76,9 +76,11 @@ if(BUILD_TESTING)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     ${EIGEN3_INCLUDE_DIRS})
 
-  # test_policy_field_guidance_component is registered alongside the
-  # vector_field renderer component (see components/
-  # policy_field_guidance_component.hpp), added in a follow-up commit.
+  ament_add_gtest(test_policy_field_guidance_component
+    test/test_policy_field_guidance_component.cpp)
+  target_include_directories(test_policy_field_guidance_component PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS})
 endif()
 
 ament_package()
