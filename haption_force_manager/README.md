@@ -108,31 +108,49 @@ parameter in this package.** `clutch_shared_autonomy` has exactly one
 runtime branch, `guidance_enabled` (the F axis); there is no
 `blending_enabled` parameter anywhere in this package's force equation.
 
-To run each condition:
+### Recommended: the `condition` launch argument
+
+`triago_teleop_arms`'s launch files expose a single
+`condition:=C|CF|CB|CFB` argument that resolves the whole table below for
+you (see `triago_teleop_arms/condition_mapping.py`, the single source of
+truth for this mapping, and that package's README):
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field \
+  world_name:=handover
+```
 
 | Condition | Arbitrator behavior (upstream) | `feedback.strategy` | `feedback.clutch_shared_autonomy.guidance_enabled` |
 |---|---|---|---|
-| C   | Human reference only (e.g. `guidance_mode:=haptic_only`)   | `clutch_shared_autonomy` | `false` |
-| CF  | Human reference only                                       | `clutch_shared_autonomy` | `true`  |
-| CB  | Blended reference (e.g. `guidance_mode:=blending_only`)     | `clutch_shared_autonomy` | `false` |
-| CFB | Blended reference (e.g. `guidance_mode:=haptic_and_blending`)| `clutch_shared_autonomy` | `true`  |
+| C   | Human reference only (`guidance_mode:=haptic_only`)   | `clutch_shared_autonomy` | `false` |
+| CF  | Human reference only (`guidance_mode:=haptic_only`)   | `clutch_shared_autonomy` | `true`  |
+| CB  | Blended reference (`guidance_mode:=blending_only`)     | `clutch_shared_autonomy` | `false` |
+| CFB | Blended reference (`guidance_mode:=haptic_and_blending`)| `clutch_shared_autonomy` | `true`  |
+
+`guidance_renderer:=impedance|vector_field` (see "Guidance renderers" below)
+is orthogonal to `condition` and can be combined freely with any of the four
+cells above.
+
+If you prefer to set the lower-level arguments directly instead of
+`condition:=`, the manual equivalent is:
 
 ```bash
-# Example: CFB
+# Example: CFB, set manually
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
   strategy:=haption_clutch feedback:=clutch_shared_autonomy \
-  # + shared_autonomy_arbitrator launched with guidance_mode:=haptic_and_blending
-  # + feedback.clutch_shared_autonomy.guidance_enabled:=true
+  mode:=shared guidance_mode:=haptic_and_blending \
+  clutch_guidance_enabled:=true
 ```
 
-**Status:** `shared_autonomy_arbitrator` does not yet publish the guidance
+**Status:** `shared_autonomy_arbitrator` now publishes the guidance
 contract this package expects (`/arbitrator/guidance_target/<arm>` as a
-stable `QpTarget`, plus the covariance-scale topics) in a form usable by CF
-and CFB — see `shared_autonomy_arbitrator`'s README and this package's
-`CONTEXT.md` "Known gaps" section. `clutch_shared_autonomy` is built to
-**fail safe to sync-only** (equivalent to C/CB) when guidance input is
-missing or stale, so it is always safe to run with `guidance_enabled:=true`
-even before that upstream wiring lands; C and CB work today.
+stable `QpTarget`, plus the covariance-scale topics) -- see that package's
+README for the publisher semantics and startup/invalid-state behavior.
+`clutch_shared_autonomy` is still built to **fail safe to sync-only**
+(equivalent to C/CB) whenever guidance input is missing or stale (e.g.
+before the trajectory tables are ready, or during grasp autonomy), so it
+remains always safe to run with `guidance_enabled:=true`.
 
 ## Debug topics
 

@@ -187,6 +187,24 @@ Item 6 is explicitly deferred -- see "Known gaps" below.
 Each commit in this sequence is kept small and independently checkable, per
 the user's request. Do not squash steps together.
 
+## Objective A launch-selector status (second handoff)
+
+`condition:=C|CF|CB|CFB` is now implemented in BOTH
+`triago_teleop_arms/launch/teleop_arms_robot.launch.py` and
+`teleop_arms_sim.launch.py`, via a shared `OpaqueFunction`
+(`_resolve_condition_launch_config`) that imports the single mapping
+definition from `triago_teleop_arms/triago_teleop_arms/condition_mapping.py`
+(so the mapping cannot drift out of sync between the two launch files). When
+`condition` is left at its default empty string, this is a complete no-op
+and the pre-existing manual `mode`/`guidance_mode`/`feedback` workflow is
+unchanged (backward compatible). A `guidance_renderer:=impedance|vector_field`
+argument was also added to both launch files, forwarded as
+`feedback.clutch_shared_autonomy.guidance.renderer` only when non-empty (see
+Objective C below for the renderer itself). Both launch files were verified
+with `python3 -m py_compile` and `ast.parse` in this sandbox (no `ros2 launch
+--show-args` dry-run possible without a ROS 2 install -- flagged as a
+follow-up verification step, see "Known gaps").
+
 ## CMakeLists.txt / package.xml note
 
 Neither file required changes for this refactor: all new/changed
@@ -277,6 +295,11 @@ second handoff document, Section 17).
 - No real ROS 2 build/test has been run against this code in this session
   (see "Sandbox / verification constraints" above). Do this before merging
   to a robot-facing branch.
+- The new `condition:=`/`guidance_renderer:=` launch wiring in
+  `triago_teleop_arms` was verified only with `python3 -m py_compile` and
+  `ast.parse` (syntax-level) in this sandbox -- there is no ROS 2 install to
+  actually run `ros2 launch ... --show-args` or a real launch. Do this on a
+  ROS 2 workstation before relying on it operationally.
 - The `test/test_*_pbt.cpp` mirror files are still not wired into
   `ament_cmake_gtest`/CMake (matching the pre-existing convention for the two
   original pulse tests) -- they remain supplementary regression checks per

@@ -176,6 +176,43 @@ Grasping is unaffected by `mode:=shared`: the grasp module always runs in
 full autonomy, and the arbitrator pauses blending (passes the teleop target
 straight through) whenever a grasp is `APPROACHING` or `ATTACHED` on its arm.
 
+## The C/CF/CB/CFB shared-autonomy experiment
+
+Both entry points accept a single `condition:=C|CF|CB|CFB` argument that
+selects the complete clutch shared-autonomy factorial condition, instead of
+having to hand-coordinate `mode`, `guidance_mode`, `feedback`, and
+`feedback.clutch_shared_autonomy.guidance_enabled` yourself:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field \
+  world_name:=handover
+```
+
+| Condition | `mode` | `guidance_mode` | `feedback` | `guidance_enabled` |
+| --- | --- | --- | --- | --- |
+| `C`   | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `false` |
+| `CF`  | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `true`  |
+| `CB`  | `shared` | `blending_only`       | `clutch_shared_autonomy` | `false` |
+| `CFB` | `shared` | `haptic_and_blending` | `clutch_shared_autonomy` | `true`  |
+
+`condition` is case-insensitive and validated: an unrecognized value fails
+the launch with a clear error rather than silently falling back to a
+default. `feedback` is always `clutch_shared_autonomy` for every condition
+-- only `guidance_mode` (the **B**lending axis, owned entirely by
+`shared_autonomy_arbitrator`) and `guidance_enabled` (the explicit haptic
+**F**eedback axis, owned entirely by `haption_force_manager`) vary between
+conditions. This mapping is defined once, in
+`triago_teleop_arms/condition_mapping.py`, and imported by both launch
+files, so it cannot drift out of sync between them.
+
+`condition:=` is purely additive: leaving it at its default empty string
+falls back to the pre-existing manual workflow (`mode`/`guidance_mode`/
+`feedback` set individually), so this does not change any existing
+behaviour. `guidance_renderer:=impedance|vector_field` is orthogonal to
+`condition` and selects how the explicit guidance force (F) is physically
+rendered when it's on -- see `haption_force_manager`'s README.
+
 ## Optional force feedback
 
 Feedback is disabled by default. For a Haption direct or clutch session, select
@@ -186,21 +223,19 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
   strategy:=haption_clutch feedback:=pose_error
 ```
 
-Available types are `pose_error`, `qp_residual`, `workspace_boundaries`, and
-`pulse_only`. They are implemented by `haption_force_manager`; its single
+Available types are `pose_error`, `qp_residual`, `workspace_boundaries`,
+`pulse_only`, and `clutch_shared_autonomy` (see the "C/CF/CB/CFB experiment"
+section below). They are implemented by `haption_force_manager`; its single
 configuration file is `haption_force_manager/config/haption_feedback.yaml`.
 `feedback:=none` sends no force feedback.
 
-Two further strategies, `trajectory_guidance` (spring toward the ProDMP mean
-`mu(s)`) and `blended_guidance` (spring toward
-`shared_autonomy_arbitrator`'s blended command), exist in
-`haption_force_manager` and are selectable from this launch file, but they
-are not currently functional: the arbitrator's present implementation does
-not publish the `/arbitrator/guidance_target/<arm>` or
-`/arbitrator/blended_reference/<arm>` topics they read. Haptic feedback for
-shared autonomy (`guidance_mode:=haptic_only` /
-`haptic_and_blending`) is a planned addition — see
-`shared_autonomy_arbitrator`'s README.
+`trajectory_guidance` (spring toward the ProDMP mean `mu(s)`) and
+`blended_guidance` (spring toward `shared_autonomy_arbitrator`'s blended
+command) also exist in `haption_force_manager`, but `clutch_shared_autonomy`
+is the canonical strategy for shared-autonomy experiments -- see
+`haption_force_manager`'s README for why (it composes one common
+synchronization spring with an optional, independently-selectable explicit
+guidance term, rather than mixing both concerns into a single force law).
 In `haption_clutch` mode, holding the clutch button disables external feedback
 until the button is released, so repositioning the device feels unresisted.
 Feedback can also be selected with `haption_joystick`; its internal centering
