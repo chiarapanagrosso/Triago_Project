@@ -159,6 +159,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `include/haption_force_manager/components/first_order_filter.hpp` | done | `FirstOrderVectorFilter`. Mirror-tested in `test/test_first_order_filter_pbt.cpp` |
 | `include/haption_force_manager/components/sync_feedback_component.hpp` | done | canonical `W_sync`. Mirror-tested in `test/test_sync_feedback_component_pbt.cpp`, incl. numerical-equivalence check vs. legacy `PoseErrorStrategy` formula |
 | `include/haption_force_manager/components/guidance_feedback_component.hpp` | done | canonical `W_guide`. Mirror-tested in `test/test_guidance_feedback_component_pbt.cpp` |
+| `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_ros_wrench`/`from_qp_target`/`from_qp_pose_twist`/`from_qp_pose` — thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review against the pre-existing per-strategy helpers it replaces) |
 | `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | pending | new composite strategy |
 | `include/haption_force_manager/strategies/pose_error_strategy.hpp` | pending refactor | → thin wrapper over `SyncFeedbackComponent` |
 | `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | pending refactor | → thin wrapper over `GuidanceFeedbackComponent` |
