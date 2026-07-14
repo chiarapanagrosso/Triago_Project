@@ -122,6 +122,8 @@ class PerceptionGroundTruthNode(Node):
         self.create_subscription(
             PoseStamped, "/perception/target_pose", self._pose_cb, 10)
         self.create_subscription(
+            PoseStamped, "/perception/table_pose", self._table_pose_cb, 10)
+        self.create_subscription(
             PointCloud2, "/perception/table_cloud", self._table_cb, 10)
         self.create_subscription(
             PointCloud2, "/perception/objects_cloud", self._objects_cb,
@@ -138,14 +140,20 @@ class PerceptionGroundTruthNode(Node):
         t = self.now()
         target_boxes = []      # (x, y, z, sx, sy, sz, qx, qy, qz, qw)
         obstacle_centers = []
-        plane_z = None
         for m in msg.markers:
             if m.action == Marker.DELETE or m.action == Marker.DELETEALL:
                 continue
             c = m.pose.position
             o = m.pose.orientation
             if m.ns == NS_TABLE:
-                plane_z = c.z + m.scale.z / 2.0  # top face of the table AABB
+                # Table-top Z is read from /perception/table_pose instead of
+                # reconstructed from this marker: as of Phase 2 the table
+                # marker is an ORIENTED rectangle following the fitted
+                # plane's own (u, v, normal) basis (not necessarily an
+                # axis-aligned box with z="up"), so "c.z + scale.z/2" is no
+                # longer a reliable way to recover the table-top height. See
+                # _table_pose_cb below.
+                continue
             elif m.ns.startswith(NS_TARGET_PREFIX):
                 target_boxes.append((c.x, c.y, c.z, m.scale.x, m.scale.y,
                                      m.scale.z, o.x, o.y, o.z, o.w))
@@ -156,8 +164,6 @@ class PerceptionGroundTruthNode(Node):
             self.n_targets.append((t, len(target_boxes)))
             self.n_obstacles.append((t, len(obstacle_centers)))
             self.det_obstacles_xy = obstacle_centers
-            if plane_z is not None:
-                self.plane_z.append((t, plane_z))
 
             # Pick the target nearest the GT (or first one) as the "primary".
             if target_boxes:
@@ -186,6 +192,14 @@ class PerceptionGroundTruthNode(Node):
         # can see when it lags or goes missing while a target is still detected.
         with self.lock:
             self.attractor_xy = (msg.pose.position.x, msg.pose.position.y)
+
+    def _table_pose_cb(self, msg: PoseStamped):
+        # Authoritative table-top Z: as of Phase 2 this is derived by the
+        # node from the fitted plane equation evaluated at the plane
+        # centroid (not the raw max-inlier-point Z), so read it directly
+        # here rather than re-deriving it from the table marker's geometry.
+        with self.lock:
+            self.plane_z.append((self.now(), msg.pose.position.z))
 
     def _table_cb(self, msg: PointCloud2):
         with self.lock:
