@@ -1,0 +1,201 @@
+# CONTEXT.md — for agents working on `haption_force_manager`
+
+This file is maintained for AI coding agents (and future maintainers) picking
+up work on this package. Read it before making changes. Keep it updated after
+every step of ongoing work — it is the single source of truth for *why* the
+code looks the way it does, not just *what* it does (that's what the code and
+README.md are for).
+
+## Where this refactor came from
+
+This refactor is driven by a handoff document titled *"Haption Force Manager
+Refactor — Implementation Handoff"* (repo: `chiarapanagrosso/Triago_Project`,
+base branch: `feature/shared-autonomy-arbitrator`). The document is not
+committed to the repo (it was supplied out-of-band to the implementing
+agent), so this CONTEXT.md is the durable record of its content and intent.
+
+Working branch: `feature/haption-force-manager`, branched from
+`feature/shared-autonomy-arbitrator`.
+
+## The problem being solved
+
+`haption_force_manager` is strategy-oriented: one runtime parameter
+(`feedback.strategy`) selects exactly one complete `HapticStrategyBase`
+subclass, and each strategy currently owns *both* its ROS wiring and its
+force equation. That is fine for isolated experiments, but the project now
+needs a **factorial shared-autonomy experiment** with two independent axes:
+
+- **F (haptic guidance factor):** off or on — does the operator feel an
+  explicit ProDMP guidance force on top of the baseline clutch-sync feedback?
+- **B (blending factor):** human-only or blended — does the QP execute the
+  raw human reference, or a reference blended with ProDMP assistance
+  (owned by `shared_autonomy_arbitrator`)?
+
+Crossed, these give four experimental conditions:
+
+| Condition | Executed QP reference | Explicit guidance |
+|---|---|---|
+| C   | human reference   | off |
+| CF  | human reference   | on  |
+| CB  | blended reference | off |
+| CFB | blended reference | on  |
+
+**Core experimental invariant:** CF and CFB must use *exactly* the same
+explicit guidance law. The only difference between them is that the executed
+QP reference is human-only in CF and blended in CFB. So
+`W_guide^CF == W_guide^CFB` for identical operator/guidance inputs.
+
+The old approach of picking `trajectory_guidance` for CF and
+`blended_guidance` for CFB would change F *and* B at once, confounding the
+experiment. Hence the refactor.
+
+## Target architecture
+
+Component-oriented, not strategy-oriented:
+
+- **`W_sync`** (`SyncFeedbackComponent`) — the common clutch synchronization
+  spring-damper: `actual robot EE` vs. `executed QP reference`
+  (`/qp/target_state/<arm>`). This is what the operator feels in *every*
+  condition (C, CF, CB, CFB). This is exactly what `PoseErrorStrategy`
+  already computes — it becomes the regression anchor.
+- **`W_guide`** (`GuidanceFeedbackComponent`) — the single canonical explicit
+  ProDMP guidance spring-damper: `operator's raw teleop target`
+  (`/teleop/target_state/<arm>`) vs. `ProDMP guidance target`
+  (`/arbitrator/guidance_target/<arm>`), with per-axis covariance-derived
+  stiffness scaling. This is what `TrajectoryGuidanceStrategy` already
+  computes — it becomes the second regression anchor.
+- **`ClutchSharedAutonomyStrategy`** — the new composite strategy:
+  `W_external = W_sync + (guidance_enabled ? W_guide : 0)`. **No
+  `blending_enabled` branch anywhere in this equation.** B is *automatically*
+  reflected because `W_sync` reads whatever is currently published on
+  `/qp/target_state/<arm>` — human-only in C/CF, blended in CB/CFB. The force
+  manager does not know or care which.
+- `HapticStrategyBase` keeps owning: robot→Haption frame rotation, global
+  force/torque limiting, the boundary-pulse overlay, and publication to
+  `virtuose/external_force_cmd`. Components never do frame conversion.
+- `force_router_node.cpp` keeps being the *sole* publisher of
+  `virtuose/force_cmd` (external + joystick + optional deadman hold, final
+  limits). The router never learns about C/CF/CB/CFB.
+
+## Non-negotiable invariants (do not violate these while working here)
+
+1. Do **not** create four separate strategy classes for C/CF/CB/CFB.
+2. Do **not** put an `if (blending_enabled)` branch inside the force
+   equation. Blending is already reflected in the executed reference
+   (`/qp/target_state/<arm>`) and belongs to `shared_autonomy_arbitrator`.
+3. `W_sync`'s reference input is always `/qp/target_state/<arm>` (the
+   *executed* reference, whatever it is).
+4. `W_guide`'s operator anchor is always `/teleop/target_state/<arm>` (the
+   *raw* operator command), **never** `/qp/target_state/<arm>` — using the
+   (possibly blended) executed reference as the guidance anchor would couple
+   B into F and make the guidance force collapse as blending authority grows.
+5. Exactly one `W_guide` implementation is used for both CF and CFB.
+6. `force_router_node.cpp` remains the only publisher of
+   `virtuose/force_cmd`. New strategies publish to
+   `virtuose/external_force_cmd` only.
+7. Preserve the existing robot→Haption rotation and existing global safety
+   limits (`feedback.max_force_n`, `feedback.max_torque_nm`,
+   `router.max_force_n`, `router.max_torque_nm`).
+8. Preserve the current clutch behavior: `haption_strategy_clutch.py`
+   disables external feedback (`feedback_enabled=false`) while the clutch
+   button is held, and re-enables it on release. Do **not** change this in
+   this refactor (no "freeze-at-half-wrench" behavior yet).
+9. Missing/stale *guidance* input degrades to sync-only feedback (never total
+   silence). Missing/stale *actual state or executed reference* degrades to
+   zero external feedback (matches existing "invalid strategy state ⇒ zero"
+   behavior in every existing strategy).
+10. Legacy strategies (`qp_residual`, `pose_error`, `workspace_boundaries`,
+    `pulse_only`, `trajectory_guidance`, `blended_guidance`) must keep
+    working exactly as before. `blended_guidance` is retained as a
+    documented legacy/alternative experiment, not deleted.
+
+## Anti-patterns explicitly called out by the handoff (do not do these)
+
+- `ClutchCStrategy` / `ClutchCFStrategy` / `ClutchCBStrategy` /
+  `ClutchCFBStrategy` — four separate classes.
+- Recomputing the arbitrator's `alpha` or `v_blend` inside
+  `haption_force_manager`.
+- Using the blended QP reference as the operator anchor for `W_guide`.
+- Using `TrajectoryGuidanceStrategy` for CF and `BlendedGuidanceStrategy` for
+  CFB (this is exactly the confound the refactor removes).
+- Applying the robot→Haption transform separately inside `W_sync`/`W_guide`
+  components (it belongs solely in `HapticStrategyBase`).
+- Publishing more than one final force command directly to
+  `virtuose/force_cmd`.
+- Zeroing *all* external feedback just because the guidance stream is stale.
+- Changing clutch-button semantics in the same patch as this structural
+  refactor.
+
+## Sandbox / verification constraints for this session
+
+**There is no ROS 2 / colcon / Eigen3 toolchain available in this sandbox**
+(no `colcon`, no `ros2`, no `eigen3-devel`, no network access to install
+either — `dnf` cannot reach package mirrors here). This means:
+
+- New header-only components **cannot be compiled against real ROS 2/Eigen
+  headers in this session**. They are written to compile *once ported to a
+  ROS 2 workspace*, following the exact style/signatures specified in the
+  handoff document (Eigen types, `rclcpp` in strategy headers only, never in
+  `model/` or `components/` headers).
+- Verification in this session instead follows the **existing repo
+  convention** established by `test/test_pulse_force_pbt.cpp` and
+  `test/test_pulse_feedback_integration.cpp`: a *plain C++17, no-Eigen,
+  no-ROS* mirror of the new math, compiled directly with `g++`/`clang++` (both
+  available in this sandbox) and run as a property-based/regression test with
+  a fixed RNG seed. Each new component gets a `test/test_<component>_pbt.cpp`
+  mirroring its math this way.
+- These mirror tests are a **substitute for, not a replacement of**, real
+  `colcon build` + `ament_cmake_gtest` verification. Anyone continuing this
+  work on a machine with ROS 2 installed MUST additionally run a real
+  `colcon build --packages-select triago_qp_msgs haption_force_manager` and
+  the real gtest suite before merging. This is called out again in the
+  Definition of Done section of README.md.
+
+## File map (kept in sync with actual repo state — update as you go)
+
+| File | Status | Notes |
+|---|---|---|
+| `include/haption_force_manager/model/haptic_types.hpp` | pending | `CartesianState`, `Wrench6d`, `GuidanceInput` — Eigen only, no ROS |
+| `include/haption_force_manager/components/first_order_filter.hpp` | pending | `FirstOrderVectorFilter` |
+| `include/haption_force_manager/components/sync_feedback_component.hpp` | pending | canonical `W_sync` |
+| `include/haption_force_manager/components/guidance_feedback_component.hpp` | pending | canonical `W_guide` |
+| `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | pending | new composite strategy |
+| `include/haption_force_manager/strategies/pose_error_strategy.hpp` | pending refactor | → thin wrapper over `SyncFeedbackComponent` |
+| `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | pending refactor | → thin wrapper over `GuidanceFeedbackComponent` |
+| `include/haption_force_manager/strategies/blended_guidance_strategy.hpp` | pending annotation | mark legacy, keep as-is otherwise |
+| `include/haption_force_manager/haption_strategy_base.hpp` | unchanged | publication/safety boundary — do not move logic out of here |
+| `src/feedback_node.cpp` | pending | register `clutch_shared_autonomy` |
+| `src/force_router_node.cpp` | unchanged | sole owner of `virtuose/force_cmd` |
+| `config/haption_feedback.yaml` | pending | add `feedback.clutch_shared_autonomy.*` namespace |
+| `launch/haption_feedback.launch.py` | pending | list new strategy name |
+| `test/test_*_pbt.cpp` | pending additions | new standalone mirror tests, following existing convention |
+| `README.md` | pending rewrite | composable-component architecture, C/CF/CB/CFB table |
+
+## Commit sequence being followed (mirrors handoff Section 9)
+
+1. Bootstrap docs (this commit).
+2. Haptic types + LPF + `W_sync` + `W_guide` components, pure unit tests. Low risk.
+3. Refactor `pose_error` / `trajectory_guidance` to use the components. Medium risk (regression-sensitive) — verified against legacy formulas.
+4. Add `ClutchSharedAutonomyStrategy` with guidance disabled by default. Low/medium risk.
+5. Debug topics, freshness watchdogs, config/launch wiring. Low risk.
+6. (Out of scope for this session — requires `shared_autonomy_arbitrator` to actually publish the guidance topics, which it does not yet) Wire arbitrator guidance publishers and validate CF/CFB end-to-end on real hardware/ROS.
+
+Each commit in this sequence is kept small and independently checkable, per
+the user's request. Do not squash steps together.
+
+## Known gaps / follow-up work (deliberately out of scope here)
+
+- `shared_autonomy_arbitrator` does **not yet** publish
+  `/arbitrator/guidance_target/<arm>`,
+  `/arbitrator/guidance_stiffness_scale_lin`,
+  `/arbitrator/guidance_stiffness_scale_ang`, `/arbitrator/alpha_lin`, or
+  `/arbitrator/alpha_ang` in a form consumable as specified here (it publishes
+  diagnostics like `/arbitrator/alpha_lin` already, but the *guidance target*
+  contract described in the handoff — a stable `QpTarget` on
+  `/arbitrator/guidance_target/<arm>` — is not wired end-to-end). The
+  `ClutchSharedAutonomyStrategy` is built to **fail safe to sync-only** when
+  these are absent or stale, so `guidance_enabled=true` is safe to leave set
+  even before that wiring exists.
+- No real ROS 2 build/test has been run against this code in this session
+  (see "Sandbox / verification constraints" above). Do this before merging
+  to a robot-facing branch.

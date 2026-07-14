@@ -62,3 +62,14 @@ This package depends on the shared `triago_qp_msgs` interfaces (notably
 available; a plain `colcon build` honours this automatically because the
 `triago_qp_msgs` dependency is declared in `package.xml` and `CMakeLists.txt`,
 which places it earlier in the topological build order.
+
+## In-progress refactor: composable clutch shared-autonomy feedback
+
+This package is being refactored from a "one strategy = one complete force
+equation" design into a component-oriented design (`W_sync` + optional
+`W_guide`), so a `clutch_shared_autonomy` strategy can support a clean
+C/CF/CB/CFB factorial shared-autonomy experiment without duplicating force
+equations. This section will be replaced by full architecture documentation
+once the refactor lands; until then, see `CONTEXT.md` in this directory for
+the full design rationale, invariants, and current progress. If you are an
+agent picking up this work, **read `CONTEXT.md` first**.
