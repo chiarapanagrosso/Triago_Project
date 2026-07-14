@@ -93,11 +93,34 @@ tabletop_perception_node:
       max_points: 100000
 
     # ------------------------------------------------------------------
-    # Tracking (Phase 1, unchanged).
+    # Tracking (Phase 3: one-to-one assignment, EMA dimensions,
+    # orientation stabilization, lifecycle, confidence).
     # ------------------------------------------------------------------
     tracking:
-      matching_distance_m: 0.15
-      max_unseen_frames: 10
+      # One-to-one greedy assignment: max distance between an observation
+      # and a track's predicted position for them to be candidates for
+      # matching. Tighter than Phase 1's 0.15m, per the brief's Section 10.
+      assignment_position_gate_m: 0.12
+      # Track lifecycle: a track is CONFIRMED after this many consecutive
+      # observations. Until confirmed, it is TENTATIVE and NOT published
+      # as safety geometry to the CBF.
+      confirmation_hits: 3
+      # Expiration: a track goes OCCLUDED -> STALE -> DELETED after either
+      # max_missed_frames OR max_missed_seconds, whichever comes first.
+      max_missed_frames: 10
+      max_missed_seconds: 1.0
+      # EMA smoothing factor for dimensions (0 = never update, 1 = instant).
+      # Replaces the Phase-1/2 "grow-only" policy that permanently enlarged
+      # objects from a single noisy frame.
+      dimension_ema_alpha: 0.3
+      # EMA smoothing factor for velocity estimation.
+      velocity_ema_alpha: 0.2
+      # Orientation degeneracy threshold: when |length-width|/max(l,w) is
+      # below this value, the footprint is considered near-square/near-
+      # circular and the PCA yaw is treated as unobservable (previous
+      # orientation is preserved instead of updating from the noisy PCA
+      # result). See Section 9 of the brief.
+      orientation_degeneracy_threshold: 0.15
 
     # Cloud watchdog (Phase 1, unchanged): publishes perception/scene_stale=
     # true when no input cloud has been received within max_cloud_timeout_s.

@@ -35,15 +35,47 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 }  // namespace
 
-// --- MEMORY TRACKING STRUCTURE ---
+// --- Phase 3: MEMORY TRACKING STRUCTURE (replaces Phase 1/2 TrackedObject). ---
+// Implements Section 10 (one-to-one assignment), 11 (filtered dimensions),
+// 9 (orientation stabilization), and 12 (confidence/uncertainty) of the
+// engineering brief. Track lifecycle from Section 10:
+//   TENTATIVE -> CONFIRMED -> OCCLUDED -> STALE -> DELETED
+enum class TrackState : uint8_t {
+    TENTATIVE = 0,  // Recently created, not yet confirmed
+    CONFIRMED = 1,  // Seen enough consecutive frames to trust
+    OCCLUDED  = 2,  // Was confirmed but currently not observed
+    STALE     = 3,  // Occluded for too long, about to be deleted
+    DELETED   = 4   // Marked for removal this frame
+};
+
 struct TrackedObject {
     int id;
-    Eigen::Vector3f position;
-    Eigen::Quaternionf orientation;
-    Eigen::Vector3f dimensions;
-    int frames_unseen;
-    bool matched_this_frame;
-    bool is_obstacle; // To remember its classification for safe deletion
+
+    // --- Pose (filtered) ---
+    Eigen::Vector3f position = Eigen::Vector3f::Zero();
+    Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
+    Eigen::Vector3f velocity = Eigen::Vector3f::Zero(); // Phase 3: constant-velocity prediction
+
+    // --- Dimensions (EMA-filtered, Section 11) ---
+    Eigen::Vector3f dimensions = Eigen::Vector3f::Zero();
+    Eigen::Vector3f dimensions_variance = Eigen::Vector3f(0.01f, 0.01f, 0.01f);
+
+    // --- Lifecycle (Section 10) ---
+    TrackState state = TrackState::TENTATIVE;
+    int consecutive_hits = 0;        // How many consecutive frames matched
+    int frames_unseen = 0;
+    double last_seen_time_s = 0.0;   // Wall-clock time of last observation
+    double creation_time_s = 0.0;
+
+    // --- Matching bookkeeping ---
+    bool matched_this_frame = false;
+    bool is_obstacle = false;
+
+    // --- Confidence (Section 12) ---
+    float confidence = 0.0f;
+
+    // --- Orientation stability (Section 9) ---
+    bool yaw_observable = true;      // false for near-square/near-circular footprints
 };
 
 // --- Phase 2: support-plane candidate under evaluation. -------------------
@@ -148,10 +180,18 @@ public:
         cluster_min_points_ = this->declare_parameter<int>("clustering.min_points", 30);
         cluster_max_points_ = this->declare_parameter<int>("clustering.max_points", 100000);
 
-        // --- Phase 1 tracking / watchdog parameters (unchanged). -----------
+        // --- Phase 3 tracking parameters (replaces Phase 1 minimal set). ----
         matching_distance_threshold_ = static_cast<float>(
-            this->declare_parameter<double>("tracking.matching_distance_m", 0.15));
-        max_unseen_frames_ = this->declare_parameter<int>("tracking.max_unseen_frames", 10);
+            this->declare_parameter<double>("tracking.assignment_position_gate_m", 0.12));
+        max_unseen_frames_ = this->declare_parameter<int>("tracking.max_missed_frames", 10);
+        max_unseen_seconds_ = this->declare_parameter<double>("tracking.max_missed_seconds", 1.0);
+        confirmation_hits_ = this->declare_parameter<int>("tracking.confirmation_hits", 3);
+        dimension_alpha_ = static_cast<float>(
+            this->declare_parameter<double>("tracking.dimension_ema_alpha", 0.3));
+        orientation_degeneracy_threshold_ = static_cast<float>(
+            this->declare_parameter<double>("tracking.orientation_degeneracy_threshold", 0.15));
+        velocity_alpha_ = static_cast<float>(
+            this->declare_parameter<double>("tracking.velocity_ema_alpha", 0.2));
 
         max_cloud_timeout_s_ = this->declare_parameter<double>("watchdog.max_cloud_timeout_s", 1.0);
         watchdog_check_rate_hz_ = this->declare_parameter<double>("watchdog.check_rate_hz", 2.0);
@@ -174,6 +214,10 @@ public:
         watchdog_timer_ = this->create_wall_timer(
             std::chrono::duration<double>(watchdog_period_s),
             std::bind(&TabletopPerceptionNode::checkStaleness, this));
+
+        RCLCPP_INFO(this->get_logger(),
+            "Cloud watchdog active: publishing 'perception/scene_stale' every %.2fs "
+            "(timeout=%.2fs).", watchdog_period_s, max_cloud_timeout_s_);
 
         // --- One-shot multi-source guard (Section 1.4 of the brief). --------
         multi_source_check_timer_ = this->create_wall_timer(
@@ -234,11 +278,17 @@ private:
     int cluster_min_points_ = 30;
     int cluster_max_points_ = 100000;
 
-    // Tracking (Phase 1, unchanged in Phase 2)
+    // Tracking (Phase 3)
     std::vector<TrackedObject> tracked_objects_;
     int next_marker_id_ = 10;
     int max_unseen_frames_ = 10;
-    float matching_distance_threshold_ = 0.15f;
+    double max_unseen_seconds_ = 1.0;
+    float matching_distance_threshold_ = 0.12f;
+    int confirmation_hits_ = 3;
+    float dimension_alpha_ = 0.3f;  // EMA smoothing for dimensions
+    float orientation_degeneracy_threshold_ = 0.15f; // |length-width|/max(l,w) below this -> yaw unobservable
+    float velocity_alpha_ = 0.2f;   // EMA smoothing for velocity estimation
+    double prev_cloud_time_s_ = 0.0; // For dt computation between frames
 
     // Watchdog state
     double max_cloud_timeout_s_ = 1.0;
@@ -811,14 +861,30 @@ private:
         ec.setInputCloud(cloud_objects);
         ec.extract(cluster_indices);
 
-        // --- RESET MATCHING FLAGS FOR MEMORY ---
+        // ============================================================
+        // Phase 3: one-to-one greedy assignment, EMA dimensions,
+        // orientation stabilization, lifecycle, confidence.
+        // ============================================================
+        double now_s = this->now().seconds();
+        double dt = (prev_cloud_time_s_ > 0.0) ? (now_s - prev_cloud_time_s_) : 0.2;
+        dt = std::clamp(dt, 0.01, 2.0); // Guard against absurd dt
+        prev_cloud_time_s_ = now_s;
+
+        // --- Reset matching flags ---
         for (auto& obj : tracked_objects_) {
             obj.matched_this_frame = false;
         }
 
-        // --- Process New Clusters & Match to Memory (Phase 1, + Section 8.1
-        // partial robustness improvement: percentile-trimmed extents instead
-        // of raw min/max when computing the OBB dimensions). ---------------
+        // --- Extract per-cluster observations (OBB pose + dims). -----------
+        struct ClusterObs {
+            Eigen::Vector3f position;
+            Eigen::Quaternionf orientation;
+            Eigen::Vector3f dimensions;
+            int num_points;
+        };
+        std::vector<ClusterObs> observations;
+        observations.reserve(cluster_indices.size());
+
         for (const auto& indices : cluster_indices)
         {
             pcl::PointCloud<pcl::PointXYZ>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZ>());
@@ -832,21 +898,21 @@ private:
             // Compute Z-Aligned PCA (2D)
             Eigen::Vector4f centroid_3d;
             pcl::compute3DCentroid(*cluster, centroid_3d);
-            
+
             pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_2d(new pcl::PointCloud<pcl::PointXYZ>);
             *cloud_2d = *cluster;
             for (auto& p : cloud_2d->points) { p.z = 0.0; }
 
             Eigen::Vector4f centroid_2d;
             pcl::compute3DCentroid(*cloud_2d, centroid_2d);
-            
+
             Eigen::Matrix3f covariance_3d;
             pcl::computeCovarianceMatrixNormalized(*cloud_2d, centroid_2d, covariance_3d);
-            
+
             Eigen::Matrix2f covariance_2d = covariance_3d.block<2,2>(0,0);
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix2f> eigen_solver(covariance_2d, Eigen::ComputeEigenvectors);
             Eigen::Matrix2f eig_vecs2d = eigen_solver.eigenvectors();
-            
+
             Eigen::Matrix3f eigenVectorsPCA = Eigen::Matrix3f::Identity();
             eigenVectorsPCA.block<2,2>(0,0) = eig_vecs2d;
             eigenVectorsPCA.col(1) = eigenVectorsPCA.col(2).cross(eigenVectorsPCA.col(0)).normalized();
@@ -854,13 +920,11 @@ private:
             Eigen::Matrix4f projectionTransform(Eigen::Matrix4f::Identity());
             projectionTransform.block<3,3>(0,0) = eigenVectorsPCA.transpose();
             projectionTransform.block<3,1>(0,3) = -1.f * (projectionTransform.block<3,3>(0,0) * centroid_3d.head(3));
-            
+
             pcl::PointCloud<pcl::PointXYZ>::Ptr cloudPointsProjected(new pcl::PointCloud<pcl::PointXYZ>);
             pcl::transformPointCloud(*cluster, *cloudPointsProjected, projectionTransform);
 
-            // Robust percentile-trimmed extents (Section 8.1: "Robust
-            // percentiles instead of raw min/max"), applied per projected
-            // axis, in place of pcl::getMinMax3D's raw min/max.
+            // Percentile-trimmed extents (Section 8.1)
             std::vector<float> xs, ys, zs;
             xs.reserve(cloudPointsProjected->points.size());
             ys.reserve(cloudPointsProjected->points.size());
@@ -868,7 +932,7 @@ private:
             for (const auto& pp : cloudPointsProjected->points) {
                 xs.push_back(pp.x); ys.push_back(pp.y); zs.push_back(pp.z);
             }
-            const float kObbTrimPercentile = 1.0f; // trim to [1, 99] percentile
+            const float kObbTrimPercentile = 1.0f;
             float min_x = percentile(xs, kObbTrimPercentile), max_x = percentile(xs, 100.0f - kObbTrimPercentile);
             float min_y = percentile(ys, kObbTrimPercentile), max_y = percentile(ys, 100.0f - kObbTrimPercentile);
             float min_z = percentile(zs, kObbTrimPercentile), max_z = percentile(zs, 100.0f - kObbTrimPercentile);
@@ -879,107 +943,227 @@ private:
             Eigen::Vector3f obb_position = eigenVectorsPCA * meanDiagonal + centroid_3d.head(3);
             Eigen::Quaternionf obb_orientation(eigenVectorsPCA);
 
-            // --- REJECT DEGENERATE GEOMETRY (Section 1.3 / 6 of the brief). ---
+            // Reject degenerate geometry
             bool dims_valid = dimensions.allFinite()
                 && dimensions.x() > 0.0f && dimensions.y() > 0.0f && dimensions.z() > 0.0f;
             bool pose_valid = obb_position.allFinite() && obb_orientation.coeffs().allFinite();
             if (!dims_valid || !pose_valid) {
-                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
-                    "Skipping cluster with degenerate dimensions/pose (dims=[%.4f, %.4f, %.4f]).",
-                    dimensions.x(), dimensions.y(), dimensions.z());
                 continue;
             }
 
-            // --- HYSTERESIS & MATCHING LOGIC ---
-            float min_dist = 1e9;
-            TrackedObject* best_match = nullptr;
-            
-            for (auto& obj : tracked_objects_) {
-                float dist = (obj.position - obb_position).norm();
-                if (dist < min_dist && dist < matching_distance_threshold_) {
-                    min_dist = dist;
-                    best_match = &obj;
-                }
-            }
+            observations.push_back({obb_position, obb_orientation, dimensions, static_cast<int>(cluster->size())});
+        }
 
-            if (best_match != nullptr) {
-                best_match->position = obb_position; 
-                best_match->orientation = obb_orientation;
-                
-                best_match->dimensions.x() = std::max(best_match->dimensions.x(), dimensions.x());
-                best_match->dimensions.y() = std::max(best_match->dimensions.y(), dimensions.y());
-                best_match->dimensions.z() = std::max(best_match->dimensions.z(), dimensions.z());
-                
-                best_match->frames_unseen = 0;
-                best_match->matched_this_frame = true;
-            } else {
-                TrackedObject new_obj;
-                new_obj.id = next_marker_id_++;
-                new_obj.position = obb_position;
-                new_obj.orientation = obb_orientation;
-                new_obj.dimensions = dimensions;
-                new_obj.frames_unseen = 0;
-                new_obj.matched_this_frame = true;
-                tracked_objects_.push_back(new_obj);
+        // --- One-to-one greedy sorted assignment (Section 10). -------------
+        // Build cost matrix: distance from each observation to each track's
+        // PREDICTED position (constant-velocity prediction).
+        struct Assignment {
+            size_t obs_idx;
+            size_t track_idx;
+            float cost;
+        };
+        std::vector<Assignment> candidates;
+        candidates.reserve(observations.size() * tracked_objects_.size());
+
+        for (size_t oi = 0; oi < observations.size(); ++oi) {
+            for (size_t ti = 0; ti < tracked_objects_.size(); ++ti) {
+                auto& trk = tracked_objects_[ti];
+                if (trk.state == TrackState::DELETED) continue;
+                // Predict position using constant-velocity model
+                Eigen::Vector3f predicted_pos = trk.position + trk.velocity * static_cast<float>(dt);
+                float dist = (predicted_pos - observations[oi].position).norm();
+                if (dist < matching_distance_threshold_) {
+                    candidates.push_back({oi, ti, dist});
+                }
             }
         }
 
-        // --- PUBLISH TRACKED OBJECTS & HANDLE PERSISTENCE ---
-        bool primary_target_published = false;
+        // Sort by cost (cheapest first), then greedily assign ensuring
+        // one-to-one exclusion (each observation matches at most one track
+        // and vice versa).
+        std::sort(candidates.begin(), candidates.end(),
+            [](const Assignment& a, const Assignment& b) { return a.cost < b.cost; });
 
-        for (auto it = tracked_objects_.begin(); it != tracked_objects_.end(); ) 
-        {
-            if (!it->matched_this_frame) {
-                it->frames_unseen++;
+        std::vector<bool> obs_assigned(observations.size(), false);
+        std::vector<bool> track_assigned(tracked_objects_.size(), false);
+
+        for (const auto& c : candidates) {
+            if (obs_assigned[c.obs_idx] || track_assigned[c.track_idx]) continue;
+            obs_assigned[c.obs_idx] = true;
+            track_assigned[c.track_idx] = true;
+
+            auto& trk = tracked_objects_[c.track_idx];
+            const auto& obs = observations[c.obs_idx];
+
+            // --- Update velocity (EMA) ---
+            Eigen::Vector3f obs_velocity = (obs.position - trk.position) / static_cast<float>(dt);
+            trk.velocity = velocity_alpha_ * obs_velocity + (1.0f - velocity_alpha_) * trk.velocity;
+
+            // --- Update position ---
+            trk.position = obs.position;
+
+            // --- EMA-filtered dimensions (Section 11, replaces grow-only). ---
+            trk.dimensions = dimension_alpha_ * obs.dimensions + (1.0f - dimension_alpha_) * trk.dimensions;
+            // Update variance estimate (simple running EMA of squared error)
+            Eigen::Vector3f dim_err = (obs.dimensions - trk.dimensions);
+            trk.dimensions_variance = dimension_alpha_ * dim_err.cwiseAbs2()
+                + (1.0f - dimension_alpha_) * trk.dimensions_variance;
+
+            // --- Orientation stabilization (Section 9). ---
+            Eigen::Quaternionf q_new = obs.orientation;
+            // 1. Sort horizontal axes by corresponding dimensions (stable axis ordering)
+            if (trk.dimensions.x() < trk.dimensions.y()) {
+                // Swap X/Y axes to ensure longest axis is always X
+                Eigen::Matrix3f rot = q_new.toRotationMatrix();
+                Eigen::Vector3f col0 = rot.col(0);
+                rot.col(0) = rot.col(1);
+                rot.col(1) = -col0; // maintain right-handedness
+                q_new = Eigen::Quaternionf(rot);
+            }
+            // 2. Quaternion hemisphere consistency (Section 9, step 4)
+            if (q_new.coeffs().dot(trk.orientation.coeffs()) < 0.0f) {
+                q_new.coeffs() = -q_new.coeffs();
+            }
+            // 3. Select candidate minimizing angular distance (among sign-flipped variants)
+            //    Since we already did hemisphere consistency, just use q_new directly.
+            // 4. Detect orientation degeneracy (Section 9, step 5)
+            float len = std::max(trk.dimensions.x(), trk.dimensions.y());
+            float wid = std::min(trk.dimensions.x(), trk.dimensions.y());
+            trk.yaw_observable = (len > 1e-6f) && (std::abs(len - wid) / len > orientation_degeneracy_threshold_);
+            if (!trk.yaw_observable) {
+                // Preserve previous orientation for near-square/near-circular objects
+                // (don't update from the noisy PCA result)
+            } else {
+                trk.orientation = q_new;
             }
 
-            if (it->frames_unseen >= max_unseen_frames_) {
+            // --- Lifecycle update ---
+            trk.frames_unseen = 0;
+            trk.last_seen_time_s = now_s;
+            trk.consecutive_hits++;
+            trk.matched_this_frame = true;
+
+            if (trk.state == TrackState::TENTATIVE && trk.consecutive_hits >= confirmation_hits_) {
+                trk.state = TrackState::CONFIRMED;
+            } else if (trk.state == TrackState::OCCLUDED || trk.state == TrackState::STALE) {
+                // Re-observed: promote back to confirmed
+                trk.state = TrackState::CONFIRMED;
+            }
+        }
+
+        // --- Create new tracks for unassigned observations. ----------------
+        for (size_t oi = 0; oi < observations.size(); ++oi) {
+            if (obs_assigned[oi]) continue;
+            const auto& obs = observations[oi];
+            TrackedObject new_obj;
+            new_obj.id = next_marker_id_++;
+            new_obj.position = obs.position;
+            new_obj.orientation = obs.orientation;
+            new_obj.dimensions = obs.dimensions;
+            new_obj.velocity = Eigen::Vector3f::Zero();
+            new_obj.state = TrackState::TENTATIVE;
+            new_obj.consecutive_hits = 1;
+            new_obj.frames_unseen = 0;
+            new_obj.last_seen_time_s = now_s;
+            new_obj.creation_time_s = now_s;
+            new_obj.matched_this_frame = true;
+            new_obj.yaw_observable = true;
+            tracked_objects_.push_back(new_obj);
+        }
+
+        // --- Update unmatched tracks: advance lifecycle toward deletion. ----
+        for (auto& trk : tracked_objects_) {
+            if (trk.matched_this_frame) continue;
+            trk.frames_unseen++;
+            trk.consecutive_hits = 0;
+            double time_since_seen = now_s - trk.last_seen_time_s;
+
+            if (trk.state == TrackState::CONFIRMED) {
+                trk.state = TrackState::OCCLUDED;
+            } else if (trk.state == TrackState::OCCLUDED &&
+                       (trk.frames_unseen >= max_unseen_frames_ || time_since_seen >= max_unseen_seconds_)) {
+                trk.state = TrackState::STALE;
+            } else if (trk.state == TrackState::STALE) {
+                trk.state = TrackState::DELETED;
+            } else if (trk.state == TrackState::TENTATIVE && trk.frames_unseen >= 2) {
+                // Tentative tracks die quickly if not confirmed
+                trk.state = TrackState::DELETED;
+            }
+        }
+
+        // --- Compute confidence (Section 12). ------------------------------
+        for (auto& trk : tracked_objects_) {
+            if (trk.state == TrackState::DELETED) continue;
+            // Temporal quality: fraction of frames observed since creation
+            float track_age_s = static_cast<float>(now_s - trk.creation_time_s);
+            float temporal_q = (track_age_s > 0.1f)
+                ? std::clamp(static_cast<float>(trk.consecutive_hits) / (track_age_s * 5.0f), 0.0f, 1.0f)
+                : 0.5f;
+            // Lifecycle quality
+            float lifecycle_q = 0.0f;
+            switch (trk.state) {
+                case TrackState::CONFIRMED: lifecycle_q = 1.0f; break;
+                case TrackState::OCCLUDED:  lifecycle_q = 0.7f; break;
+                case TrackState::TENTATIVE: lifecycle_q = 0.3f; break;
+                case TrackState::STALE:     lifecycle_q = 0.1f; break;
+                default: break;
+            }
+            // Dimension stability quality
+            float dim_stability = 1.0f / (1.0f + trk.dimensions_variance.norm());
+            trk.confidence = temporal_q * lifecycle_q * dim_stability;
+        }
+
+        // --- Publish tracked objects and handle deletion. -------------------
+        bool primary_target_published = false;
+
+        for (auto it = tracked_objects_.begin(); it != tracked_objects_.end(); ) {
+            if (it->state == TrackState::DELETED) {
                 visualization_msgs::msg::Marker delete_marker;
                 delete_marker.header.frame_id = transformed_msg.header.frame_id;
                 delete_marker.ns = trackNamespace(*it);
                 delete_marker.id = it->id;
                 delete_marker.action = visualization_msgs::msg::Marker::DELETE;
                 marker_array.markers.push_back(delete_marker);
-                
                 it = tracked_objects_.erase(it);
                 continue;
             }
 
-            // Classify current object based on plane-equation-derived table
-            // height (not the raw max-point Z used in Phase 1).
+            // Only publish CONFIRMED and OCCLUDED tracks as safety geometry.
+            // TENTATIVE tracks are NOT sent to the CBF (Section 2 of the
+            // brief: "Do not publish every single-frame cluster directly as
+            // safety-critical geometry").
+            if (it->state == TrackState::TENTATIVE) {
+                ++it;
+                continue;
+            }
+
+            // Classify object based on plane-equation-derived table height.
             it->is_obstacle = (it->position.z() < table_surface_z);
 
-            if (it->is_obstacle) 
-            {
-                float obstacle_padding = 0.005; 
+            if (it->is_obstacle) {
+                float obstacle_padding = 0.005;
                 visualization_msgs::msg::Marker obs_marker = createOrientedBoundingBoxMarker(
-                    it->position, it->orientation, it->dimensions, 
+                    it->position, it->orientation, it->dimensions,
                     trackNamespace(*it), it->id, 1.0, 0.5, 0.0, transformed_msg.header.frame_id, obstacle_padding);
                 marker_array.markers.push_back(obs_marker);
-            }
-            else 
-            {
-                float target_padding = 0.005; 
+            } else {
+                float target_padding = 0.005;
                 visualization_msgs::msg::Marker target_marker = createOrientedBoundingBoxMarker(
-                    it->position, it->orientation, it->dimensions, 
+                    it->position, it->orientation, it->dimensions,
                     trackNamespace(*it), it->id, 1.0, 0.0, 0.0, transformed_msg.header.frame_id, target_padding);
                 marker_array.markers.push_back(target_marker);
-                
-                if (!primary_target_published && it->frames_unseen == 0) 
-                {
+
+                if (!primary_target_published && it->state == TrackState::CONFIRMED && it->frames_unseen == 0) {
                     geometry_msgs::msg::PoseStamped target_pose_msg;
                     target_pose_msg.header.frame_id = transformed_msg.header.frame_id;
                     target_pose_msg.header.stamp = transformed_msg.header.stamp;
-                    
                     target_pose_msg.pose.position.x = it->position.x();
                     target_pose_msg.pose.position.y = it->position.y();
                     target_pose_msg.pose.position.z = it->position.z();
-                    
                     target_pose_msg.pose.orientation.x = it->orientation.x();
                     target_pose_msg.pose.orientation.y = it->orientation.y();
                     target_pose_msg.pose.orientation.z = it->orientation.z();
                     target_pose_msg.pose.orientation.w = it->orientation.w();
-                    
                     target_pose_publisher_->publish(target_pose_msg);
                     primary_target_published = true;
                 }
