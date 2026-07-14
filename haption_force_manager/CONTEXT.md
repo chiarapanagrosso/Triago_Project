@@ -165,10 +165,10 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | done | refactored to a thin wrapper over `GuidanceFeedbackComponent`; topics/params/behavior unchanged INCLUDING the pre-existing dead `gain_lin_`/`gain_ang_` subscriptions and the linear-vs-angular covariance-scale default asymmetry (1.0 vs 0.0). Regression-tested in `test/test_trajectory_guidance_regression_pbt.cpp` |
 | `include/haption_force_manager/strategies/blended_guidance_strategy.hpp` | done | annotated as legacy/non-canonical (comment only); math/subscriptions untouched |
 | `include/haption_force_manager/haption_strategy_base.hpp` | unchanged | publication/safety boundary — do not move logic out of here |
-| `src/feedback_node.cpp` | pending | register `clutch_shared_autonomy` |
+| `src/feedback_node.cpp` | done | registered `clutch_shared_autonomy`, updated error message |
 | `src/force_router_node.cpp` | unchanged | sole owner of `virtuose/force_cmd` |
-| `config/haption_feedback.yaml` | pending | add `feedback.clutch_shared_autonomy.*` namespace |
-| `launch/haption_feedback.launch.py` | pending | list new strategy name |
+| `config/haption_feedback.yaml` | done | added `feedback.clutch_shared_autonomy.*` namespace with handoff Point 20 defaults; all legacy params untouched |
+| `launch/haption_feedback.launch.py` | done | strategy argument description now lists `clutch_shared_autonomy` (and `blended_guidance`, which was missing from the description even before this refactor) |
 | `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_trajectory_guidance_regression_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp` added this refactor, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
 | `README.md` | pending rewrite | composable-component architecture, C/CF/CB/CFB table |
 
@@ -183,6 +183,24 @@ either — `dnf` cannot reach package mirrors here). This means:
 
 Each commit in this sequence is kept small and independently checkable, per
 the user's request. Do not squash steps together.
+
+## CMakeLists.txt / package.xml note
+
+Neither file required changes for this refactor: all new/changed
+force-computation code lives in header-only `include/` files (picked up by
+the existing `install(DIRECTORY include/ DESTINATION include)` rule), and
+`src/feedback_node.cpp` (already compiled via the existing
+`haption_manager_node` target) just gained one more `#include` and one more
+`else if` branch. The `test/*.cpp` files are standalone, ROS-independent
+binaries (see "Sandbox / verification constraints" above) and are NOT wired
+into `CMakeLists.txt`/`ament_cmake_gtest` -- this matches the pre-existing
+convention already used by `test/test_pulse_force_pbt.cpp` and
+`test/test_pulse_feedback_integration.cpp`, which were also never registered
+as CMake tests. If real `ament_cmake_gtest` coverage is added later (e.g. to
+run these checks automatically in CI on a ROS 2 machine), that would need
+new `find_package(ament_cmake_gtest)` / `ament_add_gtest(...)` calls in
+`CMakeLists.txt` and a corresponding `test_depend` in `package.xml` --
+tracked as a known gap below, not done in this session.
 
 ## Known gaps / follow-up work (deliberately out of scope here)
 
@@ -200,3 +218,8 @@ the user's request. Do not squash steps together.
 - No real ROS 2 build/test has been run against this code in this session
   (see "Sandbox / verification constraints" above). Do this before merging
   to a robot-facing branch.
+- The new `test/test_*_pbt.cpp` files are not wired into
+  `ament_cmake_gtest`/CMake (matching the pre-existing convention for the two
+  original pulse tests). If CI-integrated testing is desired, add
+  `find_package(ament_cmake_gtest)` and `ament_add_gtest(...)` entries to
+  `CMakeLists.txt` and the corresponding `test_depend` to `package.xml`.

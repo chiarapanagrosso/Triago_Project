@@ -126,6 +126,42 @@
     feedback.pulse.max_force_n: 6.0
     feedback.pulse.require_active_arm_match: true
 
+    # clutch_shared_autonomy (feedback:=clutch_shared_autonomy): the NEW
+    # canonical composite strategy for the C/CF/CB/CFB shared-autonomy
+    # factorial experiment. W_external = W_sync + (guidance_enabled ? W_guide
+    # : 0). B (blending) is NOT a parameter here -- it is reflected
+    # automatically because W_sync reads whatever is currently published on
+    # qp/target_state/<arm> (human-only or blended). See
+    # haption_force_manager/CONTEXT.md and README.md for the full
+    # architecture and the condition -> parameter mapping table.
+    feedback.clutch_shared_autonomy.guidance_enabled: false
+    feedback.clutch_shared_autonomy.input_timeout_s: 0.25
+    feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
+    # W_sync (clutch synchronization feedback, felt in EVERY condition).
+    feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m: 30.0
+    feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 0.0
+    feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 1.0
+    feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
+    feedback.clutch_shared_autonomy.sync.enable_torque: false
+    # W_guide (explicit ProDMP guidance, only in CF/CFB). Identical law for
+    # both -- see the core experimental invariant in CONTEXT.md.
+    feedback.clutch_shared_autonomy.guidance.linear_stiffness_n_per_m: 30.0
+    feedback.clutch_shared_autonomy.guidance.linear_damping_ns_per_m: 3.0
+    feedback.clutch_shared_autonomy.guidance.angular_stiffness_nm_per_rad: 0.3
+    feedback.clutch_shared_autonomy.guidance.angular_damping_nms_per_rad: 0.1
+    feedback.clutch_shared_autonomy.guidance.max_position_error_m: 0.05
+    feedback.clutch_shared_autonomy.guidance.max_orientation_error_rad: 0.20
+    feedback.clutch_shared_autonomy.guidance.max_force_n: 4.0
+    feedback.clutch_shared_autonomy.guidance.max_torque_nm: 0.15
+    feedback.clutch_shared_autonomy.guidance.lpf_alpha: 0.15
+    feedback.clutch_shared_autonomy.guidance.enable_torque: false
+    feedback.clutch_shared_autonomy.guidance.use_covariance_scaling: true
+    # Off by default: start with covariance scaling only (handoff Point 14).
+    # Multiplying several confidence gates can make guidance disappear and
+    # complicate debugging. Enable only after the baseline guidance behavior
+    # is validated.
+    feedback.clutch_shared_autonomy.guidance.use_authority_scaling: false
+
     # The router is the only publisher of virtuose/force_cmd. It combines the
     # joystick centering request, optional external feedback, and—in direct or
     # clutch mode—the released-deadman parking wrench.

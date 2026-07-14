@@ -3,6 +3,7 @@
 #include <string>
 
 #include "haption_force_manager/strategies/blended_guidance_strategy.hpp"
+#include "haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp"
 #include "haption_force_manager/strategies/pose_error_strategy.hpp"
 #include "haption_force_manager/strategies/pulse_only_strategy.hpp"
 #include "haption_force_manager/strategies/qp_residual_strategy.hpp"
@@ -31,10 +32,13 @@ int main(int argc, char ** argv) {
         node = std::make_shared<haption_force_manager::TrajectoryGuidanceStrategy>(options);
     } else if (strategy == "blended_guidance") {
         node = std::make_shared<haption_force_manager::BlendedGuidanceStrategy>(options);
+    } else if (strategy == "clutch_shared_autonomy") {
+        node = std::make_shared<haption_force_manager::ClutchSharedAutonomyStrategy>(options);
     } else {
         RCLCPP_ERROR(rclcpp::get_logger("haption_force_manager"),
             "feedback.strategy must be qp_residual, pose_error, workspace_boundaries, "
-            "pulse_only, trajectory_guidance, or blended_guidance; got '%s'.", strategy.c_str());
+            "pulse_only, trajectory_guidance, blended_guidance, or clutch_shared_autonomy; "
+            "got '%s'.", strategy.c_str());
         rclcpp::shutdown();
         return 1;
     }

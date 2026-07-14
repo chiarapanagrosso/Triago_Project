@@ -14,7 +14,8 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('strategy', default_value='pose_error',
                               description='qp_residual, pose_error, workspace_boundaries, '
-                                          'pulse_only, or trajectory_guidance'),
+                                          'pulse_only, trajectory_guidance, blended_guidance, '
+                                          'or clutch_shared_autonomy'),
         DeclareLaunchArgument('config', default_value=os.path.join(share, 'config', 'haption_feedback.yaml')),
         Node(package='haption_force_manager', executable='haption_manager_node',
              name='haption_force_manager', output='screen',
