@@ -77,6 +77,47 @@ one-shot broadcast arrives, then rebuilds mu_t/Sigma_t from it so arbitration
 tracks exactly the path shown in RViz.
 
 --------------------------------------------------------------------------
+HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager)
+--------------------------------------------------------------------------
+This node also publishes the explicit-guidance contract that
+haption_force_manager's ClutchSharedAutonomyStrategy subscribes to for its
+optional W_guide term (F axis). This is NOT a second policy: it publishes
+the SAME j_target look-ahead point, mu_t[j_target] / assist_lin / assist_ang,
+that this node already computes for its own blending above -- the haptic
+renderer and the blending logic are driven from one source of truth.
+
+  * /arbitrator/guidance_target/<arm>            (QpTarget)
+        pose  = mu_t[j_target] (position) + the look-ahead orientation
+                (rotvec_to_quaternion(mu_t_ori[j_target], q0_nom) when an
+                orientation model is loaded, else the current reference
+                orientation with zero angular assist -- see below).
+        twist = assist_lin (linear) / assist_ang (angular), the SAME
+                assistive velocity used internally for v_blend.
+        duration = gen_tau (current generalized trajectory duration).
+  * /arbitrator/guidance_stiffness_scale_lin     (Vector3, per-axis, [0,1])
+  * /arbitrator/guidance_stiffness_scale_ang     (Vector3, per-axis, [0,1])
+        Per-axis covariance-derived stiffness scale at j_target:
+            scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
+        (sigma_ref set by guidance_stiffness_sigma_ref_m/_rad parameters).
+        Small variance (demos agreed) -> scale near 1 (firm guidance);
+        large variance (demos varied) -> scale near 0 (compliant).
+
+Startup / invalid-state behaviour (all three enforced by _timer_callback's
+existing early-returns, which occur BEFORE _publish_guidance_target is
+called):
+  * Before the trajectory tables are ready (_tables_ready is False): nothing
+    is published at all (function returns before reaching the publisher).
+  * When this arm is not the active arm: nothing is published (no stale
+    nonzero guidance for an inactive arm).
+  * During grasp autonomy on this arm: nothing is published (the guidance
+    topic goes stale; haption_force_manager already treats stale guidance
+    input safely by degrading to sync-only feedback).
+  * When no orientation model is loaded: the angular assist is explicitly
+    zero and the angular stiffness scale is explicitly zero (not simply
+    "whatever was last published"), so a haptic renderer with
+    enable_torque=true still receives a well-defined (zero) angular signal.
+
+--------------------------------------------------------------------------
 TOPIC WIRING
 --------------------------------------------------------------------------
   * ee_state_topic       (/qp_debug/ee_real, QpState)  -- current EE pose,
@@ -102,7 +143,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, Vector3
 from std_msgs.msg import ColorRGBA, Float64, Float64MultiArray, String
 from triago_qp_msgs.msg import QpState, QpTarget
 from triago_cbf_msgs.msg import GraspStateUpdate
@@ -111,7 +152,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 from prodmp_processing.prodmp_extractor import (
     _quat_conjugate, _quat_multiply, _quat_to_rotvec,
-    rotvec_rate_to_angular_velocity)
+    rotvec_rate_to_angular_velocity, rotvec_to_quaternion)
 
 
 # Valid values for the guidance_mode parameter (see module docstring).
@@ -247,6 +288,20 @@ class SharedAutonomyArbitrator(Node):
             Float64MultiArray, '/arbitrator/confidence_debug_lin', 10)
         self.pub_conf_debug_ang = self.create_publisher(
             Float64MultiArray, '/arbitrator/confidence_debug_ang', 10)
+
+        # --- Haptic guidance publishers (consumed by haption_force_manager's
+        # ClutchSharedAutonomyStrategy for the explicit W_guide term -- see
+        # module docstring "HAPTIC GUIDANCE PUBLISHERS" below). These publish
+        # the SAME look-ahead target and assistive twist this node already
+        # uses internally for blending, so the haptic renderer and the
+        # blending logic are driven from one source of truth (no second
+        # ProDMP policy is computed here).
+        self.pub_guidance_target = self.create_publisher(
+            QpTarget, f'/arbitrator/guidance_target/{self.arm}', 10)
+        self.pub_guidance_scale_lin = self.create_publisher(
+            Vector3, '/arbitrator/guidance_stiffness_scale_lin', 10)
+        self.pub_guidance_scale_ang = self.create_publisher(
+            Vector3, '/arbitrator/guidance_stiffness_scale_ang', 10)
 
         # RViz debug markers: the reference the QP actually tracks (x_ref) and
         # the nearest point on the learned path (x_near = mu_t[j*], the target
@@ -390,6 +445,21 @@ class SharedAutonomyArbitrator(Node):
         # RViz debug-marker publish rate [Hz] for x_ref / x_near / assist arrow.
         self.declare_parameter('rviz_marker_hz', 20.0)
 
+        # --- Haptic guidance covariance-to-stiffness mapping ---
+        # Per-axis stiffness scale published on
+        # /arbitrator/guidance_stiffness_scale_lin / _ang, consumed by
+        # haption_force_manager's GuidanceFeedbackComponent:
+        #   scale_i = clamp(sigma_ref_sq / (sigma_ref_sq + variance_i), 0, 1)
+        # Small variance_i (tight covariance, demos agreed) -> scale near 1
+        # (firm guidance); large variance_i (demos varied) -> scale near 0
+        # (compliant, let the operator roam). sigma_ref is the reference std
+        # [m or rad] at which the scale crosses 0.5 -- i.e. the "typical"
+        # spread you consider the boundary between firm and compliant
+        # guidance. This is the SAME mapping documented in
+        # haption_force_manager/CONTEXT.md; do not invent a second one.
+        self.declare_parameter('guidance_stiffness_sigma_ref_m', 0.02)
+        self.declare_parameter('guidance_stiffness_sigma_ref_rad', 0.2618)  # ~15 deg
+
         gp = self.get_parameter
         self.data_dir = os.path.expanduser(
             gp('data_dir').get_parameter_value().string_value)
@@ -438,6 +508,11 @@ class SharedAutonomyArbitrator(Node):
             gp('alpha_max').get_parameter_value().double_value)))
 
         self.rviz_marker_hz = gp('rviz_marker_hz').get_parameter_value().double_value
+
+        self.guidance_stiffness_sigma_ref_m = float(max(1e-9, gp(
+            'guidance_stiffness_sigma_ref_m').get_parameter_value().double_value))
+        self.guidance_stiffness_sigma_ref_rad = float(max(1e-9, gp(
+            'guidance_stiffness_sigma_ref_rad').get_parameter_value().double_value))
 
         self.guidance_mode = str(
             gp('guidance_mode').get_parameter_value().string_value).strip().lower()
@@ -760,6 +835,81 @@ class SharedAutonomyArbitrator(Node):
         return j
 
     @staticmethod
+    def _covariance_to_stiffness_scale(sigma_j: np.ndarray, sigma_ref: float) -> np.ndarray:
+        """Per-axis covariance -> guidance stiffness scale in [0, 1]:
+            scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
+        variance_i is the i-th diagonal of sigma_j (per-axis variance, NOT
+        the full covariance -- the scale is applied element-wise downstream
+        by GuidanceFeedbackComponent, matching this per-axis convention).
+        Small variance -> scale near 1 (firm guidance); large variance ->
+        scale near 0 (compliant). See the guidance_stiffness_sigma_ref_m/_rad
+        parameter docs above for sigma_ref's meaning. This is the single
+        canonical mapping (see haption_force_manager/CONTEXT.md) -- do not
+        reimplement a different formula elsewhere."""
+        variance = np.clip(np.diag(sigma_j), 0.0, None)
+        sigma_ref_sq = sigma_ref * sigma_ref
+        scale = sigma_ref_sq / (sigma_ref_sq + variance)
+        return np.clip(scale, 0.0, 1.0)
+
+    def _publish_guidance_target(self, j_target, assist_lin, assist_ang):
+        """Publish the SAME look-ahead target and assistive twist this node
+        already uses internally for blending, plus the per-axis covariance
+        stiffness scales, for haption_force_manager's explicit W_guide term.
+        See module docstring "HAPTIC GUIDANCE PUBLISHERS" for the full
+        contract and the startup/invalid-state policy this method
+        implements (Section 5.6 of the completion handoff)."""
+        if self.has_orientation and self.mu_t_ori is not None:
+            q_target = rotvec_to_quaternion(self.mu_t_ori[j_target], self.q0_nom)
+        else:
+            # No orientation model: publish the CURRENT reference orientation
+            # (not a fabricated one) with zero angular assist -- see
+            # _timer_callback's has_orientation=False branch, which already
+            # sets assist_ang = zeros(3) for this case.
+            q_target = self._q_ref
+
+        msg = QpTarget()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "base_footprint"
+        msg.pose.position.x = float(self.mu_t[j_target][0])
+        msg.pose.position.y = float(self.mu_t[j_target][1])
+        msg.pose.position.z = float(self.mu_t[j_target][2])
+        msg.pose.orientation.x = float(q_target[0])
+        msg.pose.orientation.y = float(q_target[1])
+        msg.pose.orientation.z = float(q_target[2])
+        msg.pose.orientation.w = float(q_target[3])
+        msg.twist.linear.x = float(assist_lin[0])
+        msg.twist.linear.y = float(assist_lin[1])
+        msg.twist.linear.z = float(assist_lin[2])
+        msg.twist.angular.x = float(assist_ang[0])
+        msg.twist.angular.y = float(assist_ang[1])
+        msg.twist.angular.z = float(assist_ang[2])
+        msg.duration = self.gen_tau
+        self.pub_guidance_target.publish(msg)
+
+        scale_lin = self._covariance_to_stiffness_scale(
+            self.sigma_t[j_target], self.guidance_stiffness_sigma_ref_m)
+        self._publish_vector3(self.pub_guidance_scale_lin, scale_lin)
+
+        if self.has_orientation and self.sigma_t_ori is not None:
+            scale_ang = self._covariance_to_stiffness_scale(
+                self.sigma_t_ori[j_target], self.guidance_stiffness_sigma_ref_rad)
+        else:
+            # No orientation model -> zero angular stiffness scale, per the
+            # handoff's explicit startup/invalid-state policy (Section 5.6:
+            # "When orientation modeling is unavailable: ... angular
+            # stiffness scales set to zero.").
+            scale_ang = np.zeros(3)
+        self._publish_vector3(self.pub_guidance_scale_ang, scale_ang)
+
+    @staticmethod
+    def _publish_vector3(publisher, values):
+        msg = Vector3()
+        msg.x = float(values[0])
+        msg.y = float(values[1])
+        msg.z = float(values[2])
+        publisher.publish(msg)
+
+    @staticmethod
     def _compute_robot_confidence(sigma_j: np.ndarray) -> float:
         """C_R = -log(trace(Sigma_j*))."""
         return -np.log(max(float(np.trace(sigma_j)), 1e-20))
@@ -986,6 +1136,13 @@ class SharedAutonomyArbitrator(Node):
             C_Hs_ang = 0.0
             diag_ang = [0.0] * 11
             v_blend_ang = user_ang
+            # No orientation model: the guidance-target publisher (below) must
+            # advertise zero angular assist and zero angular stiffness scale
+            # (see module docstring "HAPTIC GUIDANCE PUBLISHERS", startup/
+            # invalid-state behaviour: "When orientation modeling is
+            # unavailable: publish the current reference orientation and zero
+            # angular assist, with angular stiffness scales set to zero.").
+            assist_ang = np.zeros(3)
 
         # ---- select the reference velocity per guidance_mode ----------------
         # blending_only / haptic_and_blending: x_ref integrates the blend.
@@ -1001,6 +1158,16 @@ class SharedAutonomyArbitrator(Node):
         self._x_ref = self._x_ref + v_ref_lin * self._dt_loop
         self._q_ref = self._integrate_quaternion(self._q_ref, v_ref_ang, self._dt_loop)
         self._publish_reference(v_ref_lin, v_ref_ang)
+
+        # ---- haptic guidance target for haption_force_manager ---------------
+        # Published every valid tick (i.e. tables ready, this arm active, no
+        # grasp in progress -- all three early-returns above already exit
+        # before reaching here, so nothing is published in those states,
+        # satisfying the handoff's startup/invalid-state policy: "do not
+        # publish arbitrary guidance" / "do not publish stale nonzero
+        # guidance for the inactive arm" / "publish zero assistive twist
+        # and/or allow the guidance topic to go stale" during grasp).
+        self._publish_guidance_target(j_target, assist_lin, assist_ang)
 
         # ---- diagnostics ----------------------------------------------------
         self._publish_float(self.pub_alpha_lin, self.alpha_lin)
@@ -1023,7 +1190,6 @@ class SharedAutonomyArbitrator(Node):
         if self._marker_tick % self._marker_decim == 0:
             # Orientation at the look-ahead target for the blue gripper marker.
             if self.has_orientation and self.mu_t_ori is not None:
-                from prodmp_processing.prodmp_extractor import rotvec_to_quaternion
                 q_target = rotvec_to_quaternion(self.mu_t_ori[j_target], self.q0_nom)
             else:
                 q_target = self._q_ref

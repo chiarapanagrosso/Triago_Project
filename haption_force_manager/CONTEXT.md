@@ -279,22 +279,51 @@ ROS 2 workstation, which remains required before merging to a robot-facing
 branch (see the Definition of Done in README.md and the checklist in the
 second handoff document, Section 17).
 
-## Known gaps / follow-up work (deliberately out of scope here)
+## Objective B status (second handoff): upstream guidance contract — DONE
 
-- `shared_autonomy_arbitrator` does **not yet** publish
-  `/arbitrator/guidance_target/<arm>`,
-  `/arbitrator/guidance_stiffness_scale_lin`,
-  `/arbitrator/guidance_stiffness_scale_ang`, `/arbitrator/alpha_lin`, or
-  `/arbitrator/alpha_ang` in a form consumable as specified here (it publishes
-  diagnostics like `/arbitrator/alpha_lin` already, but the *guidance target*
-  contract described in the handoff — a stable `QpTarget` on
-  `/arbitrator/guidance_target/<arm>` — is not wired end-to-end). The
-  `ClutchSharedAutonomyStrategy` is built to **fail safe to sync-only** when
-  these are absent or stale, so `guidance_enabled=true` is safe to leave set
-  even before that wiring exists.
+`shared_autonomy_arbitrator/arbitrator_node.py` now publishes the full
+guidance contract `ClutchSharedAutonomyStrategy` was already built to
+consume:
+
+- `/arbitrator/guidance_target/<arm>` (`triago_qp_msgs/QpTarget`): pose =
+  `mu_t[j_target]` (position) + look-ahead orientation
+  (`rotvec_to_quaternion(mu_t_ori[j_target], q0_nom)` when an orientation
+  model is loaded, else the current reference orientation with zero angular
+  assist); twist = `assist_lin`/`assist_ang` -- the SAME assistive velocity
+  the node already computes for its own `v_blend`, not a second policy;
+  `duration` = `gen_tau`.
+- `/arbitrator/guidance_stiffness_scale_lin` / `_ang`
+  (`geometry_msgs/Vector3`): per-axis covariance-to-stiffness mapping
+  `scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)`,
+  implemented once as `SharedAutonomyArbitrator._covariance_to_stiffness_scale`
+  (new `guidance_stiffness_sigma_ref_m`/`_rad` parameters control
+  `sigma_ref`).
+- Startup/invalid-state policy (handoff Section 5.6) is satisfied by
+  construction: the new `_publish_guidance_target` call in
+  `_timer_callback` is placed AFTER the three pre-existing early-returns
+  (`not _tables_ready`, inactive arm, grasp active), so nothing is published
+  in any of those states -- the guidance topics simply go stale, which
+  `ClutchSharedAutonomyStrategy` already degrades from safely. When no
+  orientation model is loaded, angular assist and angular stiffness scale
+  are explicitly published as zero (not left stale).
+
+CF and CFB are now structurally end-to-end wired. **Not yet done in this
+session:** actually running this on a real robot/ROS 2 install to observe
+`ros2 topic echo /arbitrator/guidance_target/<arm>` producing sane values
+during a live trajectory -- see "Known gaps" below.
+
+## Known gaps / follow-up work (deliberately out of scope here)
 - No real ROS 2 build/test has been run against this code in this session
   (see "Sandbox / verification constraints" above). Do this before merging
   to a robot-facing branch.
+- `arbitrator_node.py`'s new publisher code was verified with
+  `python3 -m py_compile` and `ruff check --select F,E9` (no undefined
+  names, no unused imports, no syntax errors) plus a standalone plain-Python
+  re-derivation of the covariance-to-stiffness scalar math (monotonicity,
+  bounds, the sigma_ref crossover point) -- but NOT run against a live
+  `rclpy`/numpy install in this sandbox (neither is available here). Verify
+  with `ros2 topic echo` on a real workstation before relying on it
+  operationally.
 - The new `condition:=`/`guidance_renderer:=` launch wiring in
   `triago_teleop_arms` was verified only with `python3 -m py_compile` and
   `ast.parse` (syntax-level) in this sandbox -- there is no ROS 2 install to

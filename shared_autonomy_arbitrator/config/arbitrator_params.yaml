@@ -138,14 +138,31 @@ shared_autonomy_arbitrator:
     alpha_max: 0.8
 
     # --- Guidance / arbitration mode ---
-    # How the architecture runs (set from the launch file). Only the two
+    # How the architecture runs (set from the launch file, or automatically by
+    # triago_teleop_arms' condition:=C|CF|CB|CFB selector). Only the two
     # blending modes forward the blend to the QP:
     #   'blending_only'       : the QP follows the BLENDED reference (x_ref
-    #                           integrates v_blend). No haptic feedback. This is
-    #                           the mode this refactor targets.
+    #                           integrates v_blend). No haptic feedback.
     #   'haptic_only'         : x_ref integrates the operator's twist ONLY (pure
-    #                           teleop reference); the QP follows that. Reserved
-    #                           for the haptic-feedback layer (not wired yet).
+    #                           teleop reference); the QP follows that. Haptic
+    #                           guidance (haption_force_manager's W_guide) can
+    #                           still be felt on the handle in this mode -- see
+    #                           /arbitrator/guidance_target/<arm> below.
     #   'haptic_and_blending' : the QP follows the blended reference AND the
-    #                           operator feels the guidance (haptic layer TBD).
+    #                           operator feels the guidance.
+    # See arbitrator_node.py's module docstring, "HAPTIC GUIDANCE PUBLISHERS",
+    # for the /arbitrator/guidance_target/<arm> +
+    # /arbitrator/guidance_stiffness_scale_lin/_ang contract published on
+    # every valid tick regardless of guidance_mode (haption_force_manager
+    # decides whether to consume it via its own guidance_enabled parameter).
     guidance_mode: "blending_only"
+
+    # --- Haptic guidance covariance-to-stiffness mapping ---
+    # Reference std [m/rad] at which the per-axis guidance stiffness scale
+    # (published on /arbitrator/guidance_stiffness_scale_lin / _ang) crosses
+    # 0.5: scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1).
+    # Tune to the covariance range of the loaded model. Smaller sigma_ref ->
+    # guidance stiffness falls off faster as covariance grows (more
+    # conservative, guidance only firm where demos agreed very tightly).
+    guidance_stiffness_sigma_ref_m: 0.02
+    guidance_stiffness_sigma_ref_rad: 0.2618  # ~15 deg

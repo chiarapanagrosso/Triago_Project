@@ -87,8 +87,9 @@ arm on its own.
 
 ### `guidance_mode`
 
-Set from the launch file, this selects what `x_ref` integrates and whether
-it reaches the QP:
+Set from the launch file (or automatically by `triago_teleop_arms`'s
+`condition:=C|CF|CB|CFB` selector), this selects what `x_ref` integrates and
+whether it reaches the QP:
 
 | Mode | `x_ref` integrates | Sent to QP |
 | --- | --- | --- |
@@ -96,11 +97,48 @@ it reaches the QP:
 | `haptic_only` | `user_twist` only (pure teleop reference) | yes (unblended) |
 | `haptic_and_blending` | `v_blend` | yes |
 
-`haptic_only` and `haptic_and_blending` are the entry points for a haptic
-feedback layer that renders the assistance on the input device; that layer
-is not implemented in this package yet, so today all three modes drive the
-QP directly and only `blending_only` and `haptic_and_blending` differ from
-plain teleoperation.
+`guidance_mode` controls whether the QP's *executed reference* is human-only
+or blended (the "B" axis of `haption_force_manager`'s C/CF/CB/CFB
+experiment). It is independent of whether the operator *feels* explicit
+haptic guidance (the "F" axis) -- see "Haptic guidance publishers" below.
+
+## Haptic guidance publishers (for `haption_force_manager`)
+
+Regardless of `guidance_mode`, this node ALSO publishes the assistive
+target and twist it already computes internally for blending, so
+`haption_force_manager`'s `ClutchSharedAutonomyStrategy` can render an
+explicit haptic guidance force (W_guide) from the SAME source of truth --
+no second ProDMP policy is computed anywhere:
+
+| Topic | Type | Contents |
+| --- | --- | --- |
+| `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | `pose` = the look-ahead attractor `mu_t[j_target]` (position) + look-ahead orientation; `twist` = `assist_lin`/`assist_ang`, the SAME assistive velocity used for `v_blend`; `duration` = the current generalized trajectory's `tau`. |
+| `/arbitrator/guidance_stiffness_scale_lin` | `geometry_msgs/Vector3` | Per-axis linear stiffness scale in `[0, 1]`, from the covariance at `j_target`. |
+| `/arbitrator/guidance_stiffness_scale_ang` | `geometry_msgs/Vector3` | Per-axis angular stiffness scale in `[0, 1]`. Zero when no orientation model is loaded. |
+
+The covariance-to-stiffness mapping is:
+
+```
+scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
+```
+
+where `variance_i` is the per-axis variance at `j_target` and `sigma_ref`
+(`guidance_stiffness_sigma_ref_m` / `_rad`) is the reference std at which the
+scale crosses 0.5. Small variance (demos agreed tightly) -> scale near 1
+(firm guidance); large variance (demos varied) -> scale near 0 (compliant).
+
+**Startup / invalid-state behavior:** nothing is published on any of these
+three topics until the trajectory tables are built (first goal-generalization
+broadcast received); nothing is published while this arm is inactive
+(dual-arm switching) or while a grasp is `APPROACHING`/`ATTACHED` on this arm
+(the same pass-through conditions that also skip the blended-reference
+publish -- see "Pausing arbitration for full autonomy" below). This means the
+guidance topics simply go stale in those states, which
+`haption_force_manager` already handles safely by degrading to sync-only
+feedback (see that package's README/CONTEXT.md). When no orientation model
+is loaded, the angular assist and angular stiffness scale are both
+explicitly published as zero (not merely left stale), so a haptic renderer
+with torque enabled still receives a well-defined signal.
 
 ### Why the search is windowed, and why orientation is excluded from it
 
@@ -164,6 +202,8 @@ reported on `virtuose/active_arm` (dual-arm Haption switching).
 | `/grasp_module/grasp_state` | `triago_cbf_msgs/GraspStateUpdate` | in | Pauses arbitration during `APPROACHING`/`ATTACHED`. |
 | `generalization_topic` (`/prodmp/generalization/<arm>`) | `std_msgs/Float64MultiArray`, latched | in | Resolved start/goal/orientation-goal/tau from `prodmp_reference_generator`; the arbitration loop no-ops until this arrives. |
 | `blended_target_topic` (`/qp/target_state/<arm>`) | `triago_qp_msgs/QpTarget` | out | The only publisher on this topic while `teleop.mode='shared'` is active. |
+| `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | out | Explicit haptic guidance contract for `haption_force_manager` -- see "Haptic guidance publishers" below. |
+| `/arbitrator/guidance_stiffness_scale_{lin,ang}` | `geometry_msgs/Vector3` | out | Per-axis covariance-derived guidance stiffness scale in `[0,1]`. |
 | `/rviz/arbitrator_<arm>` | `visualization_msgs/MarkerArray` | out | Debug view — see below. |
 | `/arbitrator/alpha_{lin,ang}`, `/arbitrator/C_{R,H}{,s}_{lin,ang}`, `/arbitrator/j_star`, `/arbitrator/confidence_debug_{lin,ang}` | `std_msgs/Float64`, `Float64MultiArray` | out | Diagnostics, consumed by the live plotters below. |
 
@@ -227,6 +267,7 @@ Key launch arguments:
 | `auto_calibrate_cr_bounds` | `true` | Rebuild `C_R_{lin,ang}_{min,max}` from the actual per-trajectory range of `C_R` on every generalization; disable to use the manual `C_R_*_min/max` values instead. |
 | `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
 | `guidance_mode` | `blending_only` | See table above. |
+| `guidance_stiffness_sigma_ref_m`, `_rad` | `0.02`, `0.2618` | Reference std [m/rad] at which the guidance stiffness scale crosses 0.5 -- see "Haptic guidance publishers" above. |
 
 ## Live plotters
 
