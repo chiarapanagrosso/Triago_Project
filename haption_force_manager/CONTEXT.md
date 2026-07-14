@@ -205,6 +205,62 @@ new `find_package(ament_cmake_gtest)` / `ament_add_gtest(...)` calls in
 `CMakeLists.txt` and a corresponding `test_depend` in `package.xml` --
 tracked as a known gap below, not done in this session.
 
+## Second handoff: completion, upstream contract, and vector-field guidance
+
+A second handoff document ("Haption Force Manager — Completion, Upstream
+Contract, and Vector-Field Guidance Handoff") was supplied after the first
+refactor above landed and PR #12 was opened. It explicitly states the
+existing W_sync/W_guide/ClutchSharedAutonomyStrategy architecture is correct
+and must NOT be redesigned. It asks for three additional objectives:
+
+- **Objective A — finish the refactor properly**: replace mirror-only
+  verification with tests that compile and instantiate the real production
+  headers (via `ament_cmake_gtest`), and add a single `condition:=C|CF|CB|CFB`
+  launch selector so experimenters don't have to hand-coordinate `mode`,
+  `guidance_mode`, `feedback.strategy`, and YAML overrides.
+- **Objective B — complete the upstream guidance contract**: make
+  `shared_autonomy_arbitrator` actually publish
+  `/arbitrator/guidance_target/<arm>` (pose = ProDMP look-ahead target,
+  twist = `assist_lin`/`assist_ang`) and the covariance-derived stiffness
+  scale topics that `ClutchSharedAutonomyStrategy` already subscribes to but
+  that nothing currently publishes. Without this, CF and CFB structurally
+  exist but never actually feel guidance.
+- **Objective C — add a `vector_field` guidance renderer**: a second,
+  alternative way to render the SAME arbitrator guidance signal (assistive
+  velocity field, closest analogue of the original repository's `pi_blend`),
+  as a bounded `tanh`-shaped feed-forward force rather than a spring-damper.
+  Selectable via `feedback.clutch_shared_autonomy.guidance.renderer:
+  impedance|vector_field`. Must obey the same B-independence and CF==CFB
+  invariants as the existing impedance renderer, and must not introduce a
+  second upstream policy stack (it reuses `assist_lin`/`assist_ang` computed
+  by the arbitrator, does not recompute anything).
+
+This second handoff is likewise not committed to the repo; this section is
+the durable record of it. See the per-objective progress notes in the file
+map and commit-sequence sections below (updated as this second round of work
+proceeds).
+
+### Additional sandbox constraint: local Eigen3 + gtest shim (not committed)
+
+To write and sanity-verify the new `ament_cmake_gtest`-based production
+tests required by Objective A, this session built a **minimal, throwaway
+Eigen3 + gtest shim** at `/projects/sandbox/.devshim/` (a sibling of the
+repo checkout, NOT inside `Triago_Project/`, and NOT committed to git). It
+implements only the small subset of `Eigen::Vector3d`, `Eigen::Quaterniond`,
+`Eigen::AngleAxisd`, and `TEST`/`EXPECT_*` used by the production headers
+under test, matching the standard Eigen3/gtest API surface and conventions
+(Hamilton quaternion product, `AngleAxisd(quat)` canonicalized to angle in
+`[0, pi]`, etc. -- verified against known reference cases, e.g. a 180°
+rotation about X). Test files written against this shim use nothing beyond
+that standard subset, so they are expected to compile unchanged against a
+real Eigen3 + `ament_cmake_gtest` install.
+
+**This shim is a sandbox convenience only.** It does NOT replace a real
+`colcon build && colcon test --packages-select haption_force_manager` on a
+ROS 2 workstation, which remains required before merging to a robot-facing
+branch (see the Definition of Done in README.md and the checklist in the
+second handoff document, Section 17).
+
 ## Known gaps / follow-up work (deliberately out of scope here)
 
 - `shared_autonomy_arbitrator` does **not yet** publish
@@ -221,8 +277,9 @@ tracked as a known gap below, not done in this session.
 - No real ROS 2 build/test has been run against this code in this session
   (see "Sandbox / verification constraints" above). Do this before merging
   to a robot-facing branch.
-- The new `test/test_*_pbt.cpp` files are not wired into
+- The `test/test_*_pbt.cpp` mirror files are still not wired into
   `ament_cmake_gtest`/CMake (matching the pre-existing convention for the two
-  original pulse tests). If CI-integrated testing is desired, add
-  `find_package(ament_cmake_gtest)` and `ament_add_gtest(...)` entries to
-  `CMakeLists.txt` and the corresponding `test_depend` to `package.xml`.
+  original pulse tests) -- they remain supplementary regression checks per
+  the second handoff. The NEW `test/test_*.cpp` production-header tests
+  (added for Objective A, see below) ARE wired into `ament_cmake_gtest` in
+  `CMakeLists.txt` and `package.xml`.
