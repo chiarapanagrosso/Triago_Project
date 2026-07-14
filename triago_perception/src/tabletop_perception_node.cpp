@@ -193,7 +193,7 @@ public:
         velocity_alpha_ = static_cast<float>(
             this->declare_parameter<double>("tracking.velocity_ema_alpha", 0.2));
 
-        max_cloud_timeout_s_ = this->declare_parameter<double>("watchdog.max_cloud_timeout_s", 1.0);
+        max_cloud_timeout_s_ = this->declare_parameter<double>("watchdog.max_cloud_timeout_s", 3.0);
         watchdog_check_rate_hz_ = this->declare_parameter<double>("watchdog.check_rate_hz", 2.0);
 
         cloud_subscriber_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -291,7 +291,7 @@ private:
     double prev_cloud_time_s_ = 0.0; // For dt computation between frames
 
     // Watchdog state
-    double max_cloud_timeout_s_ = 1.0;
+    double max_cloud_timeout_s_ = 3.0;
     double watchdog_check_rate_hz_ = 2.0;
     bool received_any_cloud_ = false;
     bool was_stale_ = false;

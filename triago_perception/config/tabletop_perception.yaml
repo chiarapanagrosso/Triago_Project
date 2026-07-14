@@ -122,8 +122,10 @@ tabletop_perception_node:
       # result). See Section 9 of the brief.
       orientation_degeneracy_threshold: 0.15
 
-    # Cloud watchdog (Phase 1, unchanged): publishes perception/scene_stale=
+    # Cloud watchdog (Phase 1): publishes perception/scene_stale=
     # true when no input cloud has been received within max_cloud_timeout_s.
+    # Default set to 3.0s to accommodate the ~1Hz (with jitter up to ~2s)
+    # rate of /filtered_cloud after topic_tools throttle in simulation.
     watchdog:
-      max_cloud_timeout_s: 1.0
+      max_cloud_timeout_s: 3.0
       check_rate_hz: 2.0
