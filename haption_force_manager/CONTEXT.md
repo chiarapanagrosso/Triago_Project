@@ -89,7 +89,11 @@ Component-oriented, not strategy-oriented:
    *raw* operator command), **never** `/qp/target_state/<arm>` — using the
    (possibly blended) executed reference as the guidance anchor would couple
    B into F and make the guidance force collapse as blending authority grows.
-5. Exactly one `W_guide` implementation is used for both CF and CFB.
+5. Exactly one `W_guide` implementation is used for both CF and CFB **for a
+   given renderer selection**. (Two interchangeable renderer implementations
+   now exist -- "impedance" and "vector_field", added by the second handoff
+   -- but switching renderers is a config-time choice, never a per-tick or
+   per-condition branch, and both satisfy CF==CFB independently.)
 6. `force_router_node.cpp` remains the only publisher of
    `virtuose/force_cmd`. New strategies publish to
    `virtuose/external_force_cmd` only.
@@ -169,8 +173,10 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `src/force_router_node.cpp` | unchanged | sole owner of `virtuose/force_cmd` |
 | `config/haption_feedback.yaml` | done | added `feedback.clutch_shared_autonomy.*` namespace with handoff Point 20 defaults; all legacy params untouched |
 | `launch/haption_feedback.launch.py` | done | strategy argument description now lists `clutch_shared_autonomy` (and `blended_guidance`, which was missing from the description even before this refactor) |
-| `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_trajectory_guidance_regression_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp` added this refactor, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
-| `README.md` | done | rewritten with composable-component architecture, C/CF/CB/CFB table + condition-to-parameter mapping, debug topics, strategy catalog, legacy annotation, testing instructions |
+| `include/haption_force_manager/components/policy_field_guidance_component.hpp` | done | canonical `W_guide` "vector_field" renderer (Objective C, second handoff). gtest-tested in `test/test_policy_field_guidance_component.cpp`; mirror-tested in `test/test_policy_field_guidance_component_pbt.cpp` |
+| `test/test_*_pbt.cpp` | done (9 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_trajectory_guidance_regression_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp`, `test_policy_field_guidance_component_pbt.cpp` added across both handoffs, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
+| `test/test_first_order_filter.cpp`, `test_sync_feedback_component.cpp`, `test_guidance_feedback_component.cpp`, `test_guidance_renderer_invariants.cpp`, `test_policy_field_guidance_component.cpp` | done (5 files, Objective A + C) | real `ament_cmake_gtest` tests against the actual production headers (not mirrors); wired into `CMakeLists.txt`/`package.xml`. Compiled+run in this sandbox against a local, non-committed Eigen3+gtest shim (see "Additional sandbox constraint" below) -- ALL PASS. |
+| `README.md` | done | rewritten with composable-component architecture, C/CF/CB/CFB table + condition-to-parameter mapping, guidance-renderer selector, debug topics, strategy catalog, legacy annotation, testing instructions |
 
 ## Commit sequence being followed (mirrors handoff Section 9)
 
@@ -312,7 +318,72 @@ session:** actually running this on a real robot/ROS 2 install to observe
 `ros2 topic echo /arbitrator/guidance_target/<arm>` producing sane values
 during a live trajectory -- see "Known gaps" below.
 
+## Objective C status (second handoff): vector_field guidance renderer — DONE
+
+Added `include/haption_force_manager/components/policy_field_guidance_component.hpp`
+(`PolicyFieldGuidanceComponent`, `PolicyFieldGuidanceConfig`,
+`PolicyFieldGuidanceInput`): the "vector_field" alternative rendering of
+`W_guide`, alongside the pre-existing "impedance" (`GuidanceFeedbackComponent`).
+
+- Renders the arbitrator's assistive velocity field
+  (`assist_lin`/`assist_ang`, carried as the twist of
+  `/arbitrator/guidance_target/<arm>`) directly, as a bounded per-axis
+  feed-forward force: `raw_force_i = max_force * tanh(linear_field_gain *
+  field_i / max_force)`. No position/pose comparison, no damping against
+  handle velocity -- direction and intensity come entirely from the field.
+  This is the closest analogue of the original reference implementation's
+  belief-weighted policy velocity `pi_blend`; no second upstream policy is
+  computed anywhere (it consumes exactly what the arbitrator already
+  publishes).
+- `PolicyFieldGuidanceInput` is a SEPARATE type from `GuidanceInput` (not a
+  reused/partially-ignored one), so it is structurally impossible to feed a
+  position/target error into this renderer.
+- Stays in the robot frame; no manual Haption axis mapping (matches every
+  other component -- `HapticStrategyBase` performs that rotation once,
+  centrally, for the composed wrench).
+- `ClutchSharedAutonomyStrategy` gained exactly ONE additional selector,
+  `feedback.clutch_shared_autonomy.guidance.renderer` (`"impedance"`
+  default, or `"vector_field"`), validated in the constructor
+  (`std::invalid_argument` on anything else). `compute_feedback_force()`
+  gained exactly one nested branch INSIDE the existing single
+  `guidance_ready` modality branch -- selecting which renderer component to
+  call -- not a new per-tick branch on B. Both renderer components are
+  `reset()` whenever guidance is not ready OR the other renderer is active,
+  so switching renderers or losing freshness never leaves stale LPF state
+  behind.
+- `config/haption_feedback.yaml`'s previously-flat
+  `feedback.clutch_shared_autonomy.guidance.*` namespace is now nested:
+  `guidance.renderer` (selector), `guidance.impedance.*` (same values,
+  renamed/nested, no numeric changes), and new `guidance.vector_field.*`
+  (original repository's gains, adjusted only for the 250 Hz vs. ~150 Hz
+  loop-rate difference -- explicitly NOT validated for this hardware).
+  Cross-verified with a text-extraction script that every
+  `declare_parameter<>()` string in the header has an exact match in the
+  YAML and vice versa (29/29 parameter paths agree).
+- `test/test_guidance_renderer_invariants.cpp` gained two more cases proving
+  `PolicyFieldGuidanceComponent` also satisfies executed-reference
+  independence and CF==CFB agreement, mirroring the pre-existing impedance
+  cases in the same file.
+
+**Verification gap:** the full `ClutchSharedAutonomyStrategy` header
+(depends on `rclcpp::Node`, ROS message types, publishers/subscriptions)
+could NOT be compiled in this sandbox -- building a full `rclcpp` shim was
+judged out of proportion given the underlying math is already covered by
+direct component-level gtest+PBT tests. The renderer-selector integration
+was instead verified by: (1) careful manual re-read of the complete file
+diff, (2) the parameter-path cross-check script above, and (3) compiling and
+running the two components it wires together (individually, and via the
+renderer-invariant tests). **A real `colcon build` on a ROS 2 workstation is
+required to confirm this header actually compiles** before merging to a
+robot-facing branch -- flagged again below.
+
 ## Known gaps / follow-up work (deliberately out of scope here)
+
+- **The full `ClutchSharedAutonomyStrategy` header has never been compiled**
+  in this session (see "Objective C status" above) -- only its two
+  constituent guidance-renderer components were compiled and tested
+  directly. A real `colcon build --packages-select triago_qp_msgs
+  haption_force_manager` is the first thing to run on a ROS 2 workstation.
 - No real ROS 2 build/test has been run against this code in this session
   (see "Sandbox / verification constraints" above). Do this before merging
   to a robot-facing branch.

@@ -46,20 +46,22 @@ include/haption_force_manager/
 ├── components/
 │   ├── first_order_filter.hpp       # FirstOrderVectorFilter (LPF)
 │   ├── sync_feedback_component.hpp  # W_sync: clutch synchronization spring
-│   └── guidance_feedback_component.hpp  # W_guide: explicit ProDMP guidance
+│   ├── guidance_feedback_component.hpp       # W_guide, "impedance" renderer
+│   └── policy_field_guidance_component.hpp   # W_guide, "vector_field" renderer
 ├── ros_conversions.hpp              # ROS message <-> haptic_types.hpp helpers
 ├── haption_strategy_base.hpp        # frame conversion, limits, pulse overlay, publication
 └── strategies/
     ├── pose_error_strategy.hpp            # thin wrapper over W_sync
-    ├── trajectory_guidance_strategy.hpp   # thin wrapper over W_guide
-    ├── clutch_shared_autonomy_strategy.hpp  # W_sync + optional W_guide (NEW)
+    ├── trajectory_guidance_strategy.hpp   # thin wrapper over W_guide (impedance)
+    ├── clutch_shared_autonomy_strategy.hpp  # W_sync + optional W_guide, either renderer
     ├── blended_guidance_strategy.hpp      # legacy/alternative, see below
     ├── qp_residual_strategy.hpp
     ├── workspace_boundaries_strategy.hpp
     └── pulse_only_strategy.hpp
 ```
 
-The two components are the canonical, single-source-of-truth force laws:
+`W_sync` has one canonical implementation. `W_guide` has **two** canonical,
+interchangeable implementations -- see "Guidance renderers" below.
 
 - **`SyncFeedbackComponent` (`W_sync`)**: a virtual spring-damper between the
   robot's *actual* end-effector pose and the QP's *executed* reference pose
@@ -67,12 +69,27 @@ The two components are the canonical, single-source-of-truth force laws:
   "clutch synchronization" feedback felt in **every** experimental condition.
   It has no notion of blending or guidance -- it only ever compares actual vs.
   executed reference.
-- **`GuidanceFeedbackComponent` (`W_guide`)**: an attractive spring-damper
-  from the operator's *raw* commanded pose
+- **`GuidanceFeedbackComponent` (`W_guide`, renderer `"impedance"`)**: an
+  attractive spring-damper from the operator's *raw* commanded pose
   (`/teleop/target_state/<arm>`, never the executed/blended reference) toward
-  the ProDMP guidance target (`/arbitrator/guidance_target/<arm>`), with
-  per-axis covariance-derived stiffness scaling and optional authority
-  scaling. This is the single, canonical explicit-guidance force law.
+  the ProDMP guidance target's *pose* (`/arbitrator/guidance_target/<arm>`),
+  with per-axis covariance-derived stiffness scaling and optional authority
+  scaling.
+- **`PolicyFieldGuidanceComponent` (`W_guide`, renderer `"vector_field"`)**: a
+  bounded, per-axis `tanh`-shaped feed-forward rendering of the ProDMP
+  guidance target's *twist* (`assist_lin`/`assist_ang`), the closest analogue
+  in this project of the original reference implementation's belief-weighted
+  policy velocity `pi_blend`. It does not compare any pose/position error --
+  the direction and intensity come entirely from the arbitrator's already-
+  computed assistive velocity field.
+
+Both `W_guide` implementations consume the exact same upstream signal
+(`/arbitrator/guidance_target/<arm>` plus the covariance-scale topics) and
+satisfy the same invariants (never reads the executed QP reference, never
+knows whether B is enabled, `W_guide^CF == W_guide^CFB` for identical
+inputs). Selecting between them is a config-time choice
+(`feedback.clutch_shared_autonomy.guidance.renderer`), never a per-tick
+branch tied to B.
 
 `HapticStrategyBase` remains the sole owner of: robot→Haption frame rotation,
 global force/torque limiting, the workspace-boundary pulse overlay, and
@@ -152,6 +169,39 @@ README for the publisher semantics and startup/invalid-state behavior.
 before the trajectory tables are ready, or during grasp autonomy), so it
 remains always safe to run with `guidance_enabled:=true`.
 
+## Guidance renderers
+
+`feedback.clutch_shared_autonomy.guidance.renderer` selects which of the two
+`W_guide` implementations above is used when `guidance_enabled` (F) is on.
+It is completely orthogonal to `condition`/`guidance_enabled`/`guidance_mode`
+-- changing it never changes F on/off or B, and does not require re-deriving
+any other argument:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field
+```
+
+| `renderer` | Component | What it compares | Nested config namespace |
+|---|---|---|---|
+| `impedance` (default) | `GuidanceFeedbackComponent` | operator raw pose vs. guidance target pose | `feedback.clutch_shared_autonomy.guidance.impedance.*` |
+| `vector_field` | `PolicyFieldGuidanceComponent` | *(nothing -- renders the guidance target's twist directly)* | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
+
+`vector_field`'s numeric gain defaults (`linear_field_gain: 33.6`,
+`angular_field_gain: 0.54`, `max_force_n: 4.2`, `max_torque_nm: 0.10`,
+`lpf_alpha: 0.09`) are the **original reference implementation's values**,
+adjusted only for this project's 250 Hz control loop (vs. ~150 Hz
+originally). They are a starting point, not a validated tuning for this
+hardware -- start with lower gains and increase gradually. Both renderers
+default `use_covariance_scaling`/`use_authority_scaling` off so each can be
+characterized in isolation before combining scaling mechanisms (enable one
+at a time).
+
+`vector_field` intentionally never applies its own robot→Haption frame
+mapping -- like `impedance`, its output stays in the robot frame, and
+`HapticStrategyBase` performs that rotation once, centrally, for the
+composed wrench.
+
 ## Debug topics
 
 `clutch_shared_autonomy` publishes robot-frame, pre-Haption-transform
@@ -195,14 +245,15 @@ Choose exactly one `feedback.strategy`:
   and B axes in the same comparison. It remains fully supported as a
   standalone experiment outside that factorial design.
 
-`trajectory_guidance`, `blended_guidance`, and `clutch_shared_autonomy` (when
-`guidance_enabled:=true`) read arbitrator topics
+`trajectory_guidance`, `clutch_shared_autonomy` (when `guidance_enabled:=true`,
+either renderer), and `blended_guidance` (when paired with
+`guidance_mode:=haptic_and_blending`) read arbitrator topics
 (`/arbitrator/guidance_target/<arm>`, `/arbitrator/blended_reference/<arm>`,
-and the associated stiffness-scale topics) that
-`shared_autonomy_arbitrator`'s current implementation does not fully publish
-yet — see that package's README. `trajectory_guidance`/`blended_guidance`
-will not produce force feedback until that topic wiring is added;
-`clutch_shared_autonomy` degrades safely to sync-only feedback instead.
+and the associated stiffness-scale topics). `shared_autonomy_arbitrator` now
+publishes `/arbitrator/guidance_target/<arm>` and the stiffness-scale topics
+-- see that package's README for the publisher contract and startup/
+invalid-state semantics. `clutch_shared_autonomy` always degrades safely to
+sync-only feedback (both renderers) when this input is missing or stale.
 
 ## Build order
 
@@ -215,19 +266,32 @@ which places it earlier in the topological build order.
 
 ## Testing
 
-`test/*_pbt.cpp` are standalone, ROS/Eigen-independent property-based tests
-that mirror the force-computation math in plain C++ and can be compiled and
-run directly with any C++17 compiler (no `colcon`/ROS 2 required):
+Two kinds of tests live in `test/`:
 
-```bash
-g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic test/test_clutch_shared_autonomy_pbt.cpp -o /tmp/t && /tmp/t
-```
+- **`test/test_<component>.cpp`** -- real `ament_cmake_gtest` tests that
+  `#include` and instantiate the actual production headers (e.g.
+  `test/test_sync_feedback_component.cpp` includes
+  `components/sync_feedback_component.hpp` directly). These are wired into
+  `CMakeLists.txt`/`package.xml` and run via:
+  ```bash
+  colcon build --packages-select triago_qp_msgs haption_force_manager
+  colcon test --packages-select haption_force_manager --event-handlers console_direct+
+  colcon test-result --verbose
+  ```
+- **`test/test_*_pbt.cpp`** -- standalone, ROS/Eigen-independent
+  property-based tests that mirror the same force-computation math in plain
+  C++ and can be compiled and run directly with any C++17 compiler (no
+  `colcon`/ROS 2 required):
+  ```bash
+  g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic test/test_clutch_shared_autonomy_pbt.cpp -o /tmp/t && /tmp/t
+  ```
+  These are supplementary regression checks (matching the pre-existing
+  convention for the original pulse-overlay tests) and remain useful even
+  though the production-header tests now also exist -- they protect the
+  math independently of whether the real headers happen to compile.
 
-These are **not** currently wired into `ament_cmake_gtest`/CMake (matching
-the pre-existing convention for the original pulse-overlay tests). They are
-a regression safety net for the force-computation math, not a substitute for
-a real `colcon build` + integration test on a ROS 2 workstation/robot before
-deploying changes.
+Neither replaces a real `colcon build` + integration test on a ROS 2
+workstation/robot before deploying changes.
 
 ## For agents and maintainers
 
