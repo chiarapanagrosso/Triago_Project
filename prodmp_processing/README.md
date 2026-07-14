@@ -1,8 +1,97 @@
-# ProDMP processing notes
+# prodmp_processing
 
-This package extracts a probabilistic DMP model from recorded demonstrations and
-uses it to validate a shared-autonomy reference. The most important modeling
-choice is the meaning of the ProDMP weight covariance.
+Offline extraction, online rollout, and validation utilities for
+Probabilistic Dynamic Movement Primitives (ProDMP) used by the TRIAGo
+shared-autonomy stack. This package is the single source of truth for the
+ProDMP math (`prodmp_core.ProDMP`): it is used both to train a model from
+recorded demonstrations and, at runtime, to compute the learned
+trajectory/covariance tables that `shared_autonomy_arbitrator` blends into
+the teleoperation command.
+
+## Pipeline overview
+
+```
+1. RECORD     data_recorder_node        -> demo_<arm>_*.csv  (per-take demonstrations)
+2. EXTRACT    extractor_node            -> <data_dir>/<arm>/<output_filename>_<arm>.npz
+                                             (mu_w, sigma_w, y0_nom, g_nom, tau_avg, ...)
+3. VALIDATE   validate_prodmp_extraction.py, prodmp_visualizer, scripts/*
+4. GENERALIZE prodmp_reference_generator (+_with_arbitrator_phase)
+                 -> rolls out the model online, anchored to the live EE pose
+                    and a (possibly grasp-derived) goal
+                 -> publishes /prodmp/target_state/<arm>       (raw autonomous reference)
+                 -> publishes /prodmp/generalization/<arm>     (latched; consumed by
+                                                                 shared_autonomy_arbitrator)
+                 -> publishes /rviz/prodmp_reference_<arm>     (MarkerArray, live view)
+```
+
+Steps 1–3 are run once per demonstrated task, offline, to produce the
+`.npz` model. Step 4 runs online, every time the shared-autonomy pipeline is
+launched.
+
+## Nodes
+
+| Node (executable) | Source | Purpose |
+| --- | --- | --- |
+| `data_recorder_node` | `data_recorder_node.py` | Records one arm's end-effector demonstrations to timestamped CSVs. Starts on the first `QpTarget` for the selected arm; stops automatically when the grasp module accepts a GRASP READY action (`GraspStateUpdate.APPROACHING`), or manually via the `~/start_recording` / `~/stop_recording` services. |
+| `extractor_node` | `extractor_node.py` | Offline: loads `demo_<arm>_*.csv`, DTW-aligns and barycenter-averages them, fits a ProDMP weight distribution (`mu_w`, `sigma_w`, and the orientation equivalents), and writes the `.npz` model. Falls back to a synthetic dataset if fewer than 3 demo files are found — this is deliberate for the (currently un-recorded) left arm; do not extract for an arm you have not actually recorded. |
+| `prodmp_reference_generator` | `prodmp_reference_generator_with_arbitrator_phase.py` (registered under this name; see "Which class actually runs" below) | Online: integrates the learned ProDMP in real time, anchored to the live end-effector pose, and publishes the position/velocity reference, the goal-generalization broadcast, and the RViz view. |
+| `prodmp_visualizer` | `prodmp_visualizer.py` | Combines Phase-1 validation, 3D geometry, covariance heatmaps, and a temporal/spatial generalization simulator into one diagnostic tool. |
+| `validate_prodmp_extraction` | `validate_prodmp_extraction.py` | Offline, deterministic validation plots: nominal rollout vs. DBA barycenter, aligned demonstrations vs. learned mean, the ±σ covariance tube, and empirical coverage of the demonstrations inside that tube. Run this after every extraction, before trusting the model. |
+
+### Which class actually runs `prodmp_reference_generator`
+
+There are two closely related classes and the executable name stays the
+same across both, so it is worth being explicit:
+
+- `prodmp_reference_generator.py` defines `ProDMPReferenceGenerator`, the
+  base online rollout: it delegates all ProDMP math to `prodmp_core.ProDMP`,
+  handles the Cai & Liu (2023) spatial/temporal generalization (Eq. 4–6),
+  integrates orientation as a parallel rotation-vector system when the model
+  has one, and publishes the raw target, the RViz MarkerArray, and the
+  goal-generalization broadcast.
+- `prodmp_reference_generator_with_arbitrator_phase.py` defines
+  `ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator)`,
+  which is what the `prodmp_reference_generator` executable actually runs
+  (see `setup.py`). It adds two things on top of the base class: (1)
+  optionally replacing the trained nominal goal with a live, perception
+  -derived top-down pre-grasp pose for a configured object (see "Grasp-derived
+  goal" below), and (2) a phase-locked gripper marker on the RViz view,
+  placed at the arbitrator's current index `j*` (read from
+  `arbitrator_phase_topic`) on this node's own generalized rollout.
+
+Keep any behavioral change to the base rollout in
+`prodmp_reference_generator.py`; keep grasp-goal selection and RViz-only
+additions in the `_with_arbitrator_phase` subclass. Do not fork the
+rollout math into a second copy — both the arbitrator and the reference
+generator must roll out from the *same* `prodmp_core.ProDMP` implementation
+or their trajectories will silently diverge.
+
+## The core math (`prodmp_core.py`, `prodmp_extractor.py`)
+
+`prodmp_core.ProDMP` is the shared implementation of:
+
+- the RBF forcing basis and canonical phase `s(t) = exp(-(alpha_s/tau) t)`;
+- weight fitting (`solver='lwr'`, paper-exact locally-weighted regression, or
+  `'ridge'`);
+- the transformation-system rollout
+  `tau^2 * y_ddot = K(g - y) - D*tau*y_dot + f(s)` (Eq. 4);
+- spatial generalization `f(s) = gamma * R * f_d(s)` (Eq. 5), with
+  `gamma = ||g - y0|| / ||g_d - y0_d||` (Eq. 6) and `R` the minimal rotation
+  aligning the nominal reach direction to the live one;
+- closed-form Gaussian covariance propagation through the (affine-in-weights)
+  rollout, used to build the trajectory-distribution tables `mu_t`/`Sigma_t`
+  that both the RViz tube and `shared_autonomy_arbitrator`'s confidence
+  computation consume.
+
+`prodmp_extractor.py` implements offline extraction: demonstration loading,
+leading-dwell trimming, DTW alignment, DBA barycenter averaging, weight
+fitting per demonstration, and the quaternion helpers
+(`_quat_multiply`, `_quat_conjugate`, `_quat_to_rotvec`,
+`rotvec_to_quaternion`, `rotvec_rate_to_angular_velocity`) used everywhere
+orientation is expressed as a rotation vector relative to `q0_nom`.
+
+`shared_autonomy_arbitrator` imports both modules directly as a library —
+it does not reimplement or copy any of this math.
 
 ## Mean trajectory and covariance are different questions
 
@@ -49,12 +138,12 @@ These two weight means answer different questions:
 They may be close in trajectory space even when they are not close in weight
 space, because DMP weights can be redundant or ill-conditioned.
 
-## Two covariance modes
+### Two covariance modes
 
 The extractor supports two covariance-centering modes and can compute both for
-validation.
+validation (`covariance_center: "sample" | "dba" | "both"`).
 
-### Sample-centered covariance
+**Sample-centered covariance**
 
 \[
 \Sigma_w^{sample}
@@ -64,14 +153,11 @@ validation.
 (w_i - \bar{w})(w_i - \bar{w})^T.
 \]
 
-This answers:
+This answers: *how different are the aligned demonstrated shapes from each
+other?* It is the standard sample covariance of the fitted demonstration
+weights.
 
-> How different are the aligned demonstrated shapes from each other?
-
-This is the standard sample covariance of the fitted demonstration weights. It
-is statistically natural if the random variable is the weight vector itself.
-
-### DBA-centered covariance
+**DBA-centered covariance**
 
 \[
 \Sigma_w^{DBA}
@@ -81,49 +167,27 @@ is statistically natural if the random variable is the weight vector itself.
 (w_i - \mu_w^{DBA})(w_i - \mu_w^{DBA})^T.
 \]
 
-This answers:
+This answers: *how different are the aligned demonstrated shapes from the
+nominal DBA shape?* It is not the unbiased sample covariance around the
+empirical weight mean; it is a covariance-like second moment around the
+exact nominal trajectory that is used as the autonomous reference.
 
-> How different are the aligned demonstrated shapes from the nominal DBA shape?
+### Interpretation for shared autonomy
 
-This is not the unbiased sample covariance around the empirical weight mean.
-Instead, it is a covariance-like second moment around the exact nominal
-trajectory that will be used as the autonomous reference.
+The desired confidence region is not only the variability of demonstrations
+among themselves; it is the allowed region around the nominal DBA reference
+`y_nom(s)` that the ProDMP reference generator actually rolls out and that
+`shared_autonomy_arbitrator` guides toward. The intended behavior is:
 
-## Interpretation for shared autonomy
-
-For this project, the desired confidence region is not only the variability of
-demonstrations among themselves. It is the allowed region around the nominal DBA
-reference:
-
-\[
-y_{nom}(s) = y(s; \mu_w^{DBA}).
-\]
-
-The intended behavior is:
-
-- If demonstrations agree closely with the DBA trajectory at a phase \(s\), the
-  covariance tube should be narrow and the user should be strongly guided toward
-  the nominal motion.
+- If demonstrations agree closely with the DBA trajectory at a phase `s`,
+  the covariance tube should be narrow and the operator should be strongly
+  guided toward the nominal motion.
 - If demonstrations differ significantly from the DBA trajectory at a phase
-  \(s\), the covariance tube should be wider and the user should have more
-  freedom inside the demonstrated variability region.
+  `s`, the tube should be wider and the operator should have more freedom.
 
-Under this interpretation, the DBA-centered covariance is often the more direct
-choice:
-
-\[
-\Sigma_w^{DBA}
-\quad\text{measures dispersion around the actual reference trajectory.}
-\]
-
-The sample-centered covariance is still important because it is the statistically
-standard covariance of the demo-weight cloud. However, it measures shape spread
-around \(\bar{w}\), not necessarily around the commanded reference
-\(\mu_w^{DBA}\). If \(\bar{w}\neq\mu_w^{DBA}\), then a tube centered on the DBA
-trajectory but sized using \(\Sigma_w^{sample}\) may under-represent how far the
-demos are from the nominal DBA trajectory.
-
-This is the mathematical difference:
+Under this interpretation, `Sigma_w^DBA` is the more direct choice, because
+`Sigma_w^sample` measures spread around `w_bar`, not necessarily around the
+commanded reference `mu_w^DBA`:
 
 \[
 \frac{1}{M-1}\sum_i (w_i - \mu_w^{DBA})(w_i - \mu_w^{DBA})^T
@@ -133,60 +197,175 @@ This is the mathematical difference:
 \underbrace{\frac{M}{M-1}(\bar{w}-\mu_w^{DBA})(\bar{w}-\mu_w^{DBA})^T}_{\text{offset of demo cloud from DBA reference}}.
 \]
 
-Thus, \(\Sigma_w^{DBA}\) contains both:
+So `Sigma_w^DBA` contains both the spread of the aligned demonstrations *and*
+the offset between the empirical demo-weight mean and the DBA nominal
+weight — meaningful extra uncertainty when the demonstrations do not agree
+with the chosen DBA reference.
 
-1. the spread of the aligned demonstrations; and
-2. the offset between the empirical demo-weight mean and the DBA nominal weight.
-
-For shared autonomy, this second term can be meaningful, because it increases
-uncertainty when the demonstrated motions do not agree with the chosen DBA
-reference.
-
-## Practical observation from validation
-
-The validation script plots both modes side by side in aligned phase \(s\):
+### Practical observation from validation
 
 ```bash
 python3 prodmp_processing/scripts/validate_bimanual_prodmp.py --plot --covariance-center both
 ```
 
-The most relevant plots are:
+produces, among others,
+`prodmp_bimanual_<arm>_covariance_modes_position_phase.png` and
+`prodmp_bimanual_<arm>_covariance_modes_heatmap.png`. In the current
+real-data validation the two covariance modes were similar, suggesting the
+DBA reference is not far from the empirical demonstration-weight cloud.
 
-```text
-prodmp_bimanual_<arm>_covariance_modes_position_phase.png
-prodmp_bimanual_<arm>_covariance_modes_heatmap.png
+### Recommended usage
+
+- `covariance_center: "dba"` (the current default) for the shared-autonomy
+  objective above — the tube describes freedom around the nominal DBA
+  trajectory used as the autonomous reference.
+- `covariance_center: "both"` when validating, tuning, or comparing the two
+  interpretations.
+- `covariance_center: "sample"` when the goal is a purely statistical
+  estimate of shape variability among the aligned demonstration weights,
+  independent of the selected DBA nominal.
+
+## Running it
+
+### 1. Record demonstrations (per arm)
+
+```bash
+ros2 run prodmp_processing data_recorder_node --ros-args \
+    -p arm:=right -p output_dir:=/path/to/demos
 ```
 
-In the current real-data validation, the two covariance modes were observed to be
-similar. The DBA-centered covariance also appeared to encode the aligned
-phase-space trajectory spread well. This is a useful result: it suggests that the
-DBA reference is not far from the empirical demonstration-weight cloud, so the
-choice of covariance center does not drastically change the confidence tube.
+Recording starts on the first `QpTarget` published for the selected arm
+(typically while teleoperating) and stops automatically when the grasp
+module accepts a GRASP READY action. Restart the node for the next take.
 
-## Recommended usage
+### 2. Extract the model
 
-For the shared-autonomy objective described above, prefer:
-
-```yaml
-covariance_center: "dba"
+```bash
+ros2 run prodmp_processing extractor_node --ros-args \
+    -p arm:=right -p demo_dir:=/path/to/demos
 ```
 
-because the covariance region is intended to describe freedom around the nominal
-DBA trajectory used as the autonomous reference.
+Defaults for every parameter come from `config/prodmp_params.yaml`'s
+`prodmp_offline_extractor` section (merged with the `shared_prodmp_params`
+YAML anchor). This writes
+`<data_dir>/<arm>/<output_filename>_<arm>.npz`.
 
-Use:
+### 3. Validate
 
-```yaml
-covariance_center: "both"
+```bash
+python3 prodmp_processing/prodmp_processing/validate_prodmp_extraction.py \
+    <data_dir>/right/prodmp_extracted_data_right.npz
+ros2 run prodmp_processing prodmp_visualizer
 ```
 
-when validating, tuning, or comparing the two interpretations.
+### 4. Launch the online reference generator
 
-Use:
-
-```yaml
-covariance_center: "sample"
+```bash
+ros2 launch prodmp_processing prodmp_reference.launch.py arm:=right
 ```
 
-when the goal is a purely statistical estimate of shape variability among the
-aligned demonstration weights, independent of the selected DBA nominal.
+Normally this is started for you by
+`triago_teleop_arms/launch/teleop_arms_sim.launch.py` (or
+`teleop_arms_robot.launch.py`) with `mode:=shared`, alongside
+`target_manager` and `shared_autonomy_arbitrator` — see
+`triago_teleop_arms`'s README.
+
+Key launch arguments:
+
+| Argument | Default | Purpose |
+| --- | --- | --- |
+| `arm` | `right` | Which arm to drive (only `right` has recorded demonstrations today). |
+| `both_arms` | `false` | Also start a second generator for the left arm. |
+| `rviz_phase_gripper_source` | `prodmp_rollout` | `prodmp_rollout` shows the generalized ProDMP reference at `j*`; `blended_reference` shows the arbitrator's actual blended command instead (used when `guidance_mode:=haptic_and_blending`). |
+| `use_sim_time` | `true` | Must match the QP controller / `target_manager` / arbitrator clock policy. |
+| `top_down_pregrasp_distance_m` | `0.10` | Forwarded to `grasp_goal.top_down_pregrasp_distance_m`; keep this equal to `triago_teleop_arms`'s `grasp_module.top_down_pregrasp_distance_m` (single source of truth — see below). |
+
+### Grasp-derived goal
+
+With `grasp_goal.enabled: true` (the current default in
+`config/prodmp_params.yaml`), the reference generator waits for the
+configured `grasp_goal.object_id` (default `black_box`) to appear on
+`grasp_goal.model_states_topic` (`/model_states`), computes a top-down
+pre-grasp pose for it using the same box-grasp solver
+(`DiscreteBoxGraspSolver`) used by `triago_teleop_arms`'s grasp module, and
+uses that pose (and, if `grasp_goal.use_orientation` is true, its
+orientation) as the ProDMP goal instead of the trained nominal `g_nom`. This
+only fires if the configured object actually exists in the running Gazebo
+world (e.g. the `handover` world) — otherwise it waits indefinitely instead
+of falling back to the nominal goal; check the node's log for
+`"Waiting for '<object_id>' in /model_states..."` if the goal does not look
+grasp-derived.
+
+`DiscreteBoxGraspSolver.solve()` returns 8 lateral candidates (4 faces × 2
+Z-signs) followed by 4 top-down candidates; `grasp_goal.top_down_candidate_index`
+selects among the *top-down* ones only (indices 8–11 of the full list).
+
+**Pregrasp distances have one source of truth.** They are configured in
+`triago_teleop_arms`'s teleop config (`grasp_module.pregrasp_distance_m`,
+`grasp_module.top_down_pregrasp_distance_m`) because that is what the grasp
+module itself uses to execute the grasp. `teleop_arms_sim.launch.py` forwards
+`top_down_pregrasp_distance_m` down to this package's launch file, which
+overrides the `grasp_goal.top_down_pregrasp_distance_m` parameter — do not
+edit the value in `prodmp_params.yaml` and expect it to take effect when
+launched through the teleop stack; edit it at the teleop config level (or
+override the launch argument) instead.
+
+## Configuration (`config/prodmp_params.yaml`)
+
+One file, one `shared_prodmp_params` YAML anchor merged into three
+`ros__parameters` sections (`prodmp_offline_extractor`,
+`prodmp_reference_generator`, `prodmp_data_recorder`) so the model
+hyperparameters (`alpha_z`, `alpha_s`, `num_basis`, `basis_width`, `dt`,
+`data_dir`, `output_filename`, `arm`) are declared once and always agree
+between extraction and rollout.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `alpha_z`, `alpha_s`, `num_basis`, `basis_width`, `dt` | `30.0`, `4.0`, `700`, `1.0`, `0.1` | ProDMP model hyperparameters; must be identical between extraction and every consumer (reference generator, arbitrator). Re-run `scripts/tune_prodmp_params.py` if the task duration changes significantly. |
+| `weight_reg`, `lwr_reg` | `1e-2`, `1e-1` | Weight-fitting regularization (ridge L2 penalty, or LWR kernel-support floor). |
+| `cov_shrinkage`, `cov_floor` | `0.1`, `1e-8` | Covariance shrinkage toward `(trace(S)/K) I`, plus a numerical floor. |
+| `covariance_center` | `"dba"` | See "Two covariance modes" above. |
+| `data_dir`, `output_filename`, `arm` | — | Model file location, `<data_dir>/<arm>/<output_filename>_<arm>.npz`. |
+| `solver` (extractor only) | `"lwr"` | `"lwr"` (paper-exact) or `"ridge"`. |
+| `demo_dir` (extractor only) | `""` | Demonstration CSV folder; empty defaults to `<data_dir>/bimanual_demos`. |
+| `trim_dwell`, `dwell_speed_threshold`, `dwell_min_hold` (extractor only) | `true`, `0.005`, `0.15` | Trims the variable-length leading static segment before DTW/DBA. |
+| `use_nominal_goal` (reference generator only) | `false` | `false` + `goal_position`/`goal_orientation` generalizes to a new pose; `true` reproduces the trained nominal. Overridden by `grasp_goal.*` when the grasp-derived goal is enabled. |
+| `temporal_scaling_with_gamma` (reference generator only) | `false` | Scale `tau` by the spatial scaling factor `gamma`. |
+| `publish_rviz`, `rviz_*` (reference generator only) | `true`, ... | Controls the `/rviz/prodmp_reference_<arm>` MarkerArray: rate, tube sample count, tube width in sigmas, orientation arrows, and the arbitrator phase-gripper marker. |
+| `grasp_goal.*` (reference generator only) | see above | Grasp-derived goal selection; see "Grasp-derived goal" above. |
+
+## Data layout
+
+```
+<data_dir>/
+  <arm>/
+    <output_filename>_<arm>.npz    # mu_w, sigma_w, y0_nom, g_nom, tau_avg,
+                                    # mu_w_ori, sigma_w_ori, q0_nom, g_ori_nom
+                                    # (orientation keys optional)
+  bimanual_demos/                  # default demo_dir if not overridden
+    demo_<arm>_<timestamp>.csv
+```
+
+## Diagnostic / offline scripts (`scripts/`)
+
+| Script | Purpose |
+| --- | --- |
+| `validate_bimanual_prodmp.py` | Compares covariance-centering modes; the source of the plots referenced above. |
+| `diagnose_forcing_variance.py` | Inspects per-basis forcing-term variance to spot ill-conditioned regions of the model. |
+| `sweep_weight_regularization.py` | Sweeps `weight_reg`/`lwr_reg` to find a stable fitting regularization before tuning covariance shrinkage. |
+| `tune_prodmp_params.py` | Helper for re-tuning `num_basis`/`basis_width`/`alpha_s` when the demonstrated task duration changes. |
+
+## Design boundary
+
+- All ProDMP math lives in `prodmp_core.py`; every consumer (offline
+  extraction, the reference generator, `shared_autonomy_arbitrator`) imports
+  it rather than reimplementing any part of the rollout, basis functions, or
+  covariance propagation.
+- Grasp-*execution* parameters (pregrasp distances, approach/lift durations,
+  timeouts) belong to `triago_teleop_arms`'s grasp module; this package only
+  ever *reads* the pregrasp distance it needs for goal selection, forwarded
+  through the launch chain — see "Grasp-derived goal" above.
+- Only the right arm has recorded demonstrations today. The extractor's
+  synthetic-dataset fallback exists to keep the launch graph runnable for
+  the left arm during development; it must never be relied on for anything
+  that needs a real, trained trajectory.

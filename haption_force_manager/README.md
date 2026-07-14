@@ -19,6 +19,20 @@ Feedback is off by default. Choose exactly one type:
   target end-effector pose.
 - `workspace_boundaries`: forwards and scales per-arm workspace/CBF wrenches
   supplied by the QP stack.
+- `pulse_only`: one-shot vibration pulse on a workspace-boundary hit event
+  (`teleop/workspace_boundary_event`); no continuous force.
+- `trajectory_guidance`: spring toward the ProDMP mean `mu(s)` published by
+  `prodmp_processing`'s reference generator, with a covariance-derived
+  stiffness scale.
+- `blended_guidance`: spring toward `shared_autonomy_arbitrator`'s blended
+  reference (pair with `mode:=shared guidance_mode:=haptic_and_blending`).
+
+`trajectory_guidance` and `blended_guidance` read topics
+(`/arbitrator/guidance_target/<arm>`, `/arbitrator/blended_reference/<arm>`,
+and the associated stiffness-scale topics) that
+`shared_autonomy_arbitrator`'s current implementation does not publish yet —
+see that package's README. Selecting either strategy today will not produce
+force feedback until that topic wiring is added.
 
 It can also run independently:
 
