@@ -1,30 +1,131 @@
 # ROS 2 parameters for tabletop_perception_node (triago_perception).
 #
-# Phase-1 correctness pass: these values match the previous hard-coded
-# behaviour of the node exactly. Nothing here changes perception output;
-# it only makes the previously-fixed constants tunable without a rebuild.
+# Phase 1 made previously hard-coded constants tunable without changing
+# behaviour. Phase 2 (this revision) introduces a real preprocessing
+# pipeline, a robot self-filter, and constrained/scored support-plane
+# detection -- these DO intentionally change perception output relative to
+# Phase 1 (e.g. tighter plane.distance_threshold_m, robot self-filter
+# enabled by default). See the Phase 2 section headers below for what
+# changed and why.
 tabletop_perception_node:
   ros__parameters:
     target_frame: base_footprint
     cloud_topic: /filtered_cloud
 
+    # ------------------------------------------------------------------
+    # Phase 2, Section 3: point-cloud preprocessing pipeline.
+    # Order: NaN/Inf removal -> range filter -> robot self-filter
+    #        -> workspace crop -> voxel downsample -> outlier removal
+    #        -> support-plane detection.
+    # ------------------------------------------------------------------
+    range:
+      min_m: 0.25
+      max_m: 2.5
+
+    # Phase 2, Section 4: robot self-filter (link-frame exclusion volumes).
+    # NOTE: this repository does not vendor a URDF/xacro description, so
+    # these radii are conservative HAND-TUNED ESTIMATES, not derived from
+    # real link collision geometry. Retune against the real robot/description
+    # (or replace with a URDF-based self-filter) before relying on this for
+    # tight-clearance scenarios. link_names/link_radii_m must have equal length.
+    self_filter:
+      enabled: true
+      link_names:
+        - torso_lift_link
+        - torso_fixed_link
+        - arm_left_7_link
+        - arm_right_7_link
+        - gripper_left_base_link
+        - gripper_right_base_link
+        - arm_head_2_link
+        - base_footprint
+      link_radii_m:
+        - 0.35
+        - 0.30
+        - 0.12
+        - 0.12
+        - 0.12
+        - 0.12
+        - 0.15
+        - 0.40
+      tf_lookup_timeout_s: 0.02
+
+    workspace:
+      enabled: true
+      min_x: 0.2
+      max_x: 1.8
+      min_y: -1.0
+      max_y: 1.0
+      min_z: 0.05
+      max_z: 1.8
+
+    voxel:
+      enabled: true
+      leaf_size_m: 0.005
+
+    outlier_filter:
+      enabled: true
+      mean_k: 20
+      stddev_multiplier: 1.0
+
+    # ------------------------------------------------------------------
+    # Phase 2, Section 5: constrained, scored support-plane detection.
+    # Replaces Phase 1's plain "biggest plane wins" RANSAC. Defaults below
+    # are the brief's Section 5 recommended values (an intentional behaviour
+    # change, not a Phase-1-preserving default).
+    # ------------------------------------------------------------------
     plane:
-      max_iterations: 100
-      distance_threshold_m: 0.02
+      max_iterations: 200
+      distance_threshold_m: 0.01
+      min_inlier_count: 200
+      min_inlier_ratio: 0.08
+      expected_normal: [0.0, 0.0, 1.0]
+      max_normal_angle_deg: 15.0
+      min_height_m: 0.3
+      max_height_m: 1.3
+      min_area_m2: 0.08
+      # How many successive planes to search for (via iterative inlier
+      # removal) before picking the best-scoring gate-passing candidate.
+      max_candidates: 4
+      # Robust table footprint: percentile trim + outward margin (Section 5
+      # "Robust table footprint" -- avoids raw min/max of plane inliers).
+      footprint_trim_percentile: 2.0
+      footprint_outward_margin_m: 0.02
+      # Candidate-scoring weights (Section 5 "Candidate scoring").
+      score_weights:
+        normal_alignment: 1.0
+        inlier_count: 1.0
+        area: 1.0
+        height_plausibility: 0.5
+        distance_from_robot: 0.5
+        temporal_consistency: 1.0
 
+    # ------------------------------------------------------------------
+    # Phase 2, Section 6: above-plane object filtering.
+    # ------------------------------------------------------------------
+    objects:
+      min_height_above_plane_m: 0.008
+      max_height_above_plane_m: 0.50
+      footprint_margin_m: 0.03
+
+    # ------------------------------------------------------------------
+    # Phase 2, Section 7: clustering. Brief's recommended defaults (tighter
+    # tolerance / lower min_points than Phase 1's carried-over values).
+    # ------------------------------------------------------------------
     clustering:
-      tolerance_m: 0.03
-      min_points: 50
-      max_points: 25000
+      tolerance_m: 0.02
+      min_points: 30
+      max_points: 100000
 
+    # ------------------------------------------------------------------
+    # Tracking (Phase 1, unchanged).
+    # ------------------------------------------------------------------
     tracking:
       matching_distance_m: 0.15
       max_unseen_frames: 10
 
-    # Cloud watchdog: publishes perception/scene_stale=true when no input
-    # cloud has been received within max_cloud_timeout_s. Independent of the
-    # cloud callback (wall-clock based), so a dead camera stream is detected
-    # even though no callback fires to notice it.
+    # Cloud watchdog (Phase 1, unchanged): publishes perception/scene_stale=
+    # true when no input cloud has been received within max_cloud_timeout_s.
     watchdog:
       max_cloud_timeout_s: 1.0
       check_rate_hz: 2.0
