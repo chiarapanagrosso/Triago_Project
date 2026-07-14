@@ -155,7 +155,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 
 | File | Status | Notes |
 |---|---|---|
-| `include/haption_force_manager/model/haptic_types.hpp` | pending | `CartesianState`, `Wrench6d`, `GuidanceInput` — Eigen only, no ROS |
+| `include/haption_force_manager/model/haptic_types.hpp` | done | `CartesianState`, `Wrench6d`, `GuidanceInput` — Eigen only, no ROS. Mirror-tested in `test/test_haptic_types_mirror.cpp` |
 | `include/haption_force_manager/components/first_order_filter.hpp` | pending | `FirstOrderVectorFilter` |
 | `include/haption_force_manager/components/sync_feedback_component.hpp` | pending | canonical `W_sync` |
 | `include/haption_force_manager/components/guidance_feedback_component.hpp` | pending | canonical `W_guide` |
@@ -173,8 +173,8 @@ either — `dnf` cannot reach package mirrors here). This means:
 
 ## Commit sequence being followed (mirrors handoff Section 9)
 
-1. Bootstrap docs (this commit).
-2. Haptic types + LPF + `W_sync` + `W_guide` components, pure unit tests. Low risk.
+1. Bootstrap docs (this commit). **Done.**
+2. Haptic types + LPF + `W_sync` + `W_guide` components, pure unit tests. Low risk. **In progress — haptic_types.hpp done.**
 3. Refactor `pose_error` / `trajectory_guidance` to use the components. Medium risk (regression-sensitive) — verified against legacy formulas.
 4. Add `ClutchSharedAutonomyStrategy` with guidance disabled by default. Low/medium risk.
 5. Debug topics, freshness watchdogs, config/launch wiring. Low risk.
