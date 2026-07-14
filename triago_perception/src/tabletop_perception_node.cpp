@@ -23,6 +23,12 @@
 #include <pcl/segmentation/extract_clusters.h> 
 #include <visualization_msgs/msg/marker_array.hpp>
 
+// Phase 4: PerceivedScene interface
+#include <triago_perception_msgs/msg/perceived_scene.hpp>
+#include <triago_perception_msgs/msg/perceived_object.hpp>
+#include <triago_perception_msgs/msg/support_surface.hpp>
+#include <triago_perception_msgs/srv/request_snapshot.hpp>
+
 #include <cmath>
 #include <algorithm>
 #include <optional>
@@ -208,6 +214,29 @@ public:
         target_pose_publisher_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("perception/target_pose", 10);
         table_pose_publisher_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("perception/table_pose", 10);
 
+        // --- Phase 4: PerceivedScene publishers + RequestSnapshot service. ---
+        tracked_scene_publisher_ = this->create_publisher<triago_perception_msgs::msg::PerceivedScene>(
+            "perception/tracked_scene", 10);
+        // world_snapshot uses transient-local + reliable QoS so late-joining
+        // subscribers immediately get the last converged scene.
+        rclcpp::QoS snapshot_qos(1);
+        snapshot_qos.transient_local();
+        snapshot_qos.reliable();
+        world_snapshot_publisher_ = this->create_publisher<triago_perception_msgs::msg::PerceivedScene>(
+            "perception/world_snapshot", snapshot_qos);
+        request_snapshot_service_ = this->create_service<triago_perception_msgs::srv::RequestSnapshot>(
+            "perception/request_snapshot",
+            std::bind(&TabletopPerceptionNode::handleRequestSnapshot, this,
+                      std::placeholders::_1, std::placeholders::_2));
+
+        // Convergence parameters (Section 13 of the brief).
+        convergence_enabled_ = this->declare_parameter<bool>("convergence.enabled", true);
+        convergence_min_confidence_ = this->declare_parameter<double>("convergence.min_object_confidence", 0.80);
+        convergence_max_position_drift_m_ = this->declare_parameter<double>("convergence.max_position_drift_m", 0.005);
+        convergence_max_dimension_drift_m_ = this->declare_parameter<double>("convergence.max_dimension_drift_m", 0.005);
+        convergence_stable_frames_required_ = this->declare_parameter<int>("convergence.stable_frames_required", 15);
+        convergence_max_cloud_age_s_ = this->declare_parameter<double>("convergence.max_cloud_age_s", 3.0);
+
         // --- Cloud watchdog (Section 16 of the brief, minimal Phase-1 form). ---
         scene_stale_publisher_ = this->create_publisher<std_msgs::msg::Bool>("perception/scene_stale", 10);
         double watchdog_period_s = 1.0 / std::max(0.1, watchdog_check_rate_hz_);
@@ -290,6 +319,20 @@ private:
     float velocity_alpha_ = 0.2f;   // EMA smoothing for velocity estimation
     double prev_cloud_time_s_ = 0.0; // For dt computation between frames
 
+    // --- Phase 4: convergence state ---
+    bool convergence_enabled_ = true;
+    double convergence_min_confidence_ = 0.80;
+    double convergence_max_position_drift_m_ = 0.005;
+    double convergence_max_dimension_drift_m_ = 0.005;
+    int convergence_stable_frames_required_ = 15;
+    double convergence_max_cloud_age_s_ = 3.0;
+    int convergence_stable_frame_count_ = 0;
+    bool scene_converged_ = false;
+    uint64_t scene_version_ = 0;
+    // Snapshot of positions/dims from last frame, used to detect drift.
+    std::vector<std::pair<int, Eigen::Vector3f>> prev_positions_; // track_id -> position
+    std::vector<std::pair<int, Eigen::Vector3f>> prev_dimensions_; // track_id -> dimensions
+
     // Watchdog state
     double max_cloud_timeout_s_ = 3.0;
     double watchdog_check_rate_hz_ = 2.0;
@@ -351,6 +394,165 @@ private:
                 count, count - 1);
         }
         multi_source_check_timer_->cancel();
+    }
+
+    void handleRequestSnapshot(
+        const std::shared_ptr<triago_perception_msgs::srv::RequestSnapshot::Request> /*request*/,
+        std::shared_ptr<triago_perception_msgs::srv::RequestSnapshot::Response> response)
+    {
+        // Reset convergence state so the pipeline re-acquires a fresh snapshot.
+        convergence_stable_frame_count_ = 0;
+        scene_converged_ = false;
+        response->accepted = true;
+        response->message = "Convergence reset. Pipeline will re-converge and publish a new world_snapshot.";
+        RCLCPP_INFO(this->get_logger(), "RequestSnapshot service called: convergence reset.");
+    }
+
+    // Build a PerceivedScene message from the current tracked_objects_ state.
+    triago_perception_msgs::msg::PerceivedScene buildPerceivedScene(
+        const std_msgs::msg::Header& header, bool converged, bool stale,
+        float table_surface_z, const std::optional<PlaneCandidate>& accepted_plane)
+    {
+        triago_perception_msgs::msg::PerceivedScene scene;
+        scene.header = header;
+        scene.scene_version = scene_version_;
+        scene.converged = converged;
+        scene.stale = stale;
+        scene.source = "rgbd";
+
+        // Support surface
+        if (accepted_plane.has_value()) {
+            triago_perception_msgs::msg::SupportSurface surf;
+            surf.surface_id = "table_0";
+            const auto& c = accepted_plane->coefficients->values;
+            surf.plane_coefficients = {c[0], c[1], c[2], c[3]};
+            surf.centroid.x = accepted_plane->centroid.x();
+            surf.centroid.y = accepted_plane->centroid.y();
+            surf.centroid.z = accepted_plane->centroid.z();
+            surf.normal.x = accepted_plane->normal_up.x();
+            surf.normal.y = accepted_plane->normal_up.y();
+            surf.normal.z = accepted_plane->normal_up.z();
+            surf.surface_height_m = table_surface_z;
+            surf.confidence = 1.0; // TODO: real surface confidence in Phase 5+
+            scene.surfaces.push_back(surf);
+        }
+
+        // Objects
+        for (const auto& trk : tracked_objects_) {
+            if (trk.state == TrackState::DELETED) continue;
+            triago_perception_msgs::msg::PerceivedObject obj;
+            obj.object_id = trackNamespace(trk);
+            obj.track_id = static_cast<uint32_t>(trk.id);
+            obj.role = trk.is_obstacle
+                ? triago_perception_msgs::msg::PerceivedObject::ROLE_OBSTACLE
+                : triago_perception_msgs::msg::PerceivedObject::ROLE_GRASPABLE;
+            obj.shape_type = triago_perception_msgs::msg::PerceivedObject::SHAPE_BOX; // TODO: Phase 5 shape estimators
+            obj.pose.position.x = trk.position.x();
+            obj.pose.position.y = trk.position.y();
+            obj.pose.position.z = trk.position.z();
+            obj.pose.orientation.x = trk.orientation.x();
+            obj.pose.orientation.y = trk.orientation.y();
+            obj.pose.orientation.z = trk.orientation.z();
+            obj.pose.orientation.w = trk.orientation.w();
+            obj.velocity.linear.x = trk.velocity.x();
+            obj.velocity.linear.y = trk.velocity.y();
+            obj.velocity.linear.z = trk.velocity.z();
+            obj.dimensions = {
+                static_cast<double>(trk.dimensions.x()),
+                static_cast<double>(trk.dimensions.y()),
+                static_cast<double>(trk.dimensions.z())};
+            obj.confidence = trk.confidence;
+            // Dimension variance
+            obj.dimension_variance = {
+                static_cast<double>(trk.dimensions_variance.x()),
+                static_cast<double>(trk.dimensions_variance.y()),
+                static_cast<double>(trk.dimensions_variance.z())};
+            obj.last_seen.sec = static_cast<int32_t>(trk.last_seen_time_s);
+            obj.last_seen.nanosec = static_cast<uint32_t>(
+                (trk.last_seen_time_s - std::floor(trk.last_seen_time_s)) * 1e9);
+            switch (trk.state) {
+                case TrackState::TENTATIVE: obj.lifecycle_state = triago_perception_msgs::msg::PerceivedObject::STATE_TENTATIVE; break;
+                case TrackState::CONFIRMED: obj.lifecycle_state = triago_perception_msgs::msg::PerceivedObject::STATE_CONFIRMED; break;
+                case TrackState::OCCLUDED:  obj.lifecycle_state = triago_perception_msgs::msg::PerceivedObject::STATE_OCCLUDED; break;
+                case TrackState::STALE:     obj.lifecycle_state = triago_perception_msgs::msg::PerceivedObject::STATE_STALE; break;
+                default: break;
+            }
+            scene.objects.push_back(obj);
+        }
+        return scene;
+    }
+
+    // Evaluate convergence criteria (Section 13 of the brief).
+    bool evaluateConvergence(double now_s)
+    {
+        if (!convergence_enabled_) return false;
+        if (!received_any_cloud_) return false;
+
+        // Cloud must be current.
+        double cloud_age = now_s - prev_cloud_time_s_;
+        if (cloud_age > convergence_max_cloud_age_s_) {
+            convergence_stable_frame_count_ = 0;
+            return false;
+        }
+
+        // All confirmed tracks must meet confidence threshold.
+        bool all_confident = true;
+        for (const auto& trk : tracked_objects_) {
+            if (trk.state != TrackState::CONFIRMED) continue;
+            if (trk.confidence < convergence_min_confidence_) {
+                all_confident = false;
+                break;
+            }
+        }
+        if (!all_confident) {
+            convergence_stable_frame_count_ = 0;
+            return false;
+        }
+
+        // Check position and dimension drift against previous frame.
+        bool stable = true;
+        for (const auto& trk : tracked_objects_) {
+            if (trk.state != TrackState::CONFIRMED) continue;
+            // Find this track in previous state
+            for (const auto& pp : prev_positions_) {
+                if (pp.first == trk.id) {
+                    float pos_drift = (trk.position - pp.second).norm();
+                    if (pos_drift > convergence_max_position_drift_m_) {
+                        stable = false;
+                        break;
+                    }
+                }
+            }
+            if (!stable) break;
+            for (const auto& pd : prev_dimensions_) {
+                if (pd.first == trk.id) {
+                    float dim_drift = (trk.dimensions - pd.second).norm();
+                    if (dim_drift > convergence_max_dimension_drift_m_) {
+                        stable = false;
+                        break;
+                    }
+                }
+            }
+            if (!stable) break;
+        }
+
+        if (stable) {
+            convergence_stable_frame_count_++;
+        } else {
+            convergence_stable_frame_count_ = 0;
+        }
+
+        // Save current state for next frame's drift check.
+        prev_positions_.clear();
+        prev_dimensions_.clear();
+        for (const auto& trk : tracked_objects_) {
+            if (trk.state == TrackState::CONFIRMED) {
+                prev_positions_.push_back({trk.id, trk.position});
+                prev_dimensions_.push_back({trk.id, trk.dimensions});
+            }
+        }
+
+        return convergence_stable_frame_count_ >= convergence_stable_frames_required_;
     }
 
     // ============================================================
@@ -1182,6 +1384,35 @@ private:
         table_publisher_->publish(table_msg);
         objects_publisher_->publish(objects_msg);
         bbox_publisher_->publish(marker_array);
+
+        // --- Phase 4: publish PerceivedScene and evaluate convergence. ------
+        bool is_stale = was_stale_;
+        bool converged = evaluateConvergence(now_s);
+        if (converged && !scene_converged_) {
+            scene_version_++;
+            RCLCPP_INFO(this->get_logger(), "Scene CONVERGED (version=%lu, %d stable frames).",
+                        scene_version_, convergence_stable_frames_required_);
+        }
+        scene_converged_ = converged;
+
+        auto scene_msg = buildPerceivedScene(
+            transformed_msg.header, scene_converged_, is_stale, table_surface_z, accepted);
+
+        // Always publish the continuous tracked scene (all tracks, all states).
+        tracked_scene_publisher_->publish(scene_msg);
+
+        // Publish the reliable world_snapshot only when converged.
+        if (scene_converged_) {
+            // Filter to confirmed tracks only for the snapshot.
+            triago_perception_msgs::msg::PerceivedScene snapshot = scene_msg;
+            snapshot.objects.erase(
+                std::remove_if(snapshot.objects.begin(), snapshot.objects.end(),
+                    [](const triago_perception_msgs::msg::PerceivedObject& obj) {
+                        return obj.lifecycle_state != triago_perception_msgs::msg::PerceivedObject::STATE_CONFIRMED;
+                    }),
+                snapshot.objects.end());
+            world_snapshot_publisher_->publish(snapshot);
+        }
     }
 
     // Oriented-rectangle marker (thin box) for the table footprint, built
@@ -1272,6 +1503,9 @@ private:
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pose_publisher_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr table_pose_publisher_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr scene_stale_publisher_;
+    rclcpp::Publisher<triago_perception_msgs::msg::PerceivedScene>::SharedPtr tracked_scene_publisher_;
+    rclcpp::Publisher<triago_perception_msgs::msg::PerceivedScene>::SharedPtr world_snapshot_publisher_;
+    rclcpp::Service<triago_perception_msgs::srv::RequestSnapshot>::SharedPtr request_snapshot_service_;
     rclcpp::TimerBase::SharedPtr watchdog_timer_;
     rclcpp::TimerBase::SharedPtr multi_source_check_timer_;
 

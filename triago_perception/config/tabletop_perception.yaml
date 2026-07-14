@@ -129,3 +129,23 @@ tabletop_perception_node:
     watchdog:
       max_cloud_timeout_s: 3.0
       check_rate_hz: 2.0
+
+    # ------------------------------------------------------------------
+    # Phase 4, Section 13: convergence criteria for trusted world snapshots.
+    # A scene is considered converged only when ALL of the following hold
+    # for stable_frames_required consecutive frames:
+    #   - All confirmed tracks have confidence >= min_object_confidence
+    #   - Position drift (frame-to-frame) < max_position_drift_m
+    #   - Dimension drift (frame-to-frame) < max_dimension_drift_m
+    #   - Cloud data is current (age < max_cloud_age_s)
+    # When converged, the node publishes /perception/world_snapshot
+    # (reliable, transient-local QoS). Call /perception/request_snapshot
+    # service to reset convergence and re-acquire.
+    # ------------------------------------------------------------------
+    convergence:
+      enabled: true
+      min_object_confidence: 0.80
+      max_position_drift_m: 0.005
+      max_dimension_drift_m: 0.005
+      stable_frames_required: 15
+      max_cloud_age_s: 3.0
