@@ -160,7 +160,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `include/haption_force_manager/components/sync_feedback_component.hpp` | done | canonical `W_sync`. Mirror-tested in `test/test_sync_feedback_component_pbt.cpp`, incl. numerical-equivalence check vs. legacy `PoseErrorStrategy` formula |
 | `include/haption_force_manager/components/guidance_feedback_component.hpp` | done | canonical `W_guide`. Mirror-tested in `test/test_guidance_feedback_component_pbt.cpp` |
 | `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_ros_wrench`/`from_qp_target`/`from_qp_pose_twist`/`from_qp_pose` — thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review against the pre-existing per-strategy helpers it replaces) |
-| `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | pending | new composite strategy |
+| `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | done | new composite strategy: `W_sync + (guidance_enabled && fresh ? W_guide : 0)`, no `blending_enabled` branch, freshness-based fail-safe (Point 15), debug wrenches (Point 23). Invariant-tested in `test/test_clutch_shared_autonomy_pbt.cpp`, including the CORE INVARIANT `W_guide^CF == W_guide^CFB` |
 | `include/haption_force_manager/strategies/pose_error_strategy.hpp` | done | refactored to a thin wrapper over `SyncFeedbackComponent`; topics/params/behavior unchanged, regression-anchored by `test/test_sync_feedback_component_pbt.cpp` |
 | `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | done | refactored to a thin wrapper over `GuidanceFeedbackComponent`; topics/params/behavior unchanged INCLUDING the pre-existing dead `gain_lin_`/`gain_ang_` subscriptions and the linear-vs-angular covariance-scale default asymmetry (1.0 vs 0.0). Regression-tested in `test/test_trajectory_guidance_regression_pbt.cpp` |
 | `include/haption_force_manager/strategies/blended_guidance_strategy.hpp` | done | annotated as legacy/non-canonical (comment only); math/subscriptions untouched |
@@ -169,7 +169,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `src/force_router_node.cpp` | unchanged | sole owner of `virtuose/force_cmd` |
 | `config/haption_feedback.yaml` | pending | add `feedback.clutch_shared_autonomy.*` namespace |
 | `launch/haption_feedback.launch.py` | pending | list new strategy name |
-| `test/test_*_pbt.cpp` | pending additions | new standalone mirror tests, following existing convention |
+| `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_trajectory_guidance_regression_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp` added this refactor, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
 | `README.md` | pending rewrite | composable-component architecture, C/CF/CB/CFB table |
 
 ## Commit sequence being followed (mirrors handoff Section 9)
@@ -177,7 +177,7 @@ either — `dnf` cannot reach package mirrors here). This means:
 1. Bootstrap docs (this commit). **Done.**
 2. Haptic types + LPF + `W_sync` + `W_guide` components, pure unit tests. Low risk. **Done.**
 3. Refactor `pose_error` / `trajectory_guidance` to use the components. Medium risk (regression-sensitive) — verified against legacy formulas. **Done.**
-4. Add `ClutchSharedAutonomyStrategy` with guidance disabled by default. Low/medium risk.
+4. Add `ClutchSharedAutonomyStrategy` with guidance disabled by default. Low/medium risk. **Done** (debug topics/config/launch/registration wiring, i.e. commit sequence item 5, still pending).
 5. Debug topics, freshness watchdogs, config/launch wiring. Low risk.
 6. (Out of scope for this session — requires `shared_autonomy_arbitrator` to actually publish the guidance topics, which it does not yet) Wire arbitrator guidance publishers and validate CF/CFB end-to-end on real hardware/ROS.
 
