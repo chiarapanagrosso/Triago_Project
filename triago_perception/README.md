@@ -147,6 +147,14 @@ Build order: `triago_perception_msgs` must be built before `triago_perception`.
 - `/perception/world_snapshot` (reliable, transient-local, converged only)
 - Convergence monitor (position/dimension drift, confidence threshold, stable-frame count)
 - `/perception/request_snapshot` service
+- **Bugfix:** the per-object confidence formula originally assumed a 5Hz
+  input rate (inherited from Phase-1 code comments); at the actual ~1Hz
+  `/filtered_cloud` rate this capped confidence at ~0.2 forever, so the
+  scene could never converge. Fixed to be rate-independent
+  (`consecutive_hits / (2 * confirmation_hits)`).
+- Convergence defaults relaxed for ~1Hz operation: `min_object_confidence`
+  0.60, `max_position_drift_m`/`max_dimension_drift_m` 0.01, `stable_frames_required` 5.
+- New plotter: `perception_convergence_plotter.py` (see Diagnostics below).
 
 ### Phase 5: generalization (planned)
 - Shape-estimator plugin interface (cylinder, box, sphere, unknown/conservative)
@@ -162,6 +170,17 @@ Build order: `triago_perception_msgs` must be built before `triago_perception`.
 - Grasp module consumes PerceivedScene
 - Remove real-operation dependence on Gazebo /model_states
 - Shared object IDs across perception, CBF, and grasp state
+
+## Diagnostics / plotters
+
+| Script | Purpose |
+|--------|---------|
+| `perception_diagnostics_plotter.py` | Pipeline health: throughput (Hz), segmentation point counts, tracked object/obstacle counts + DELETE churn, end-to-end latency. |
+| `perception_groundtruth_plotter.py` | Accuracy vs hard-coded ground truth (position error, dimensions, table height, object counts, yaw). |
+| `target_pose_stability_plotter.py` | Attractor pose stability: position/yaw jitter, PCA flip detection. |
+| `perception_convergence_plotter.py` | **(Phase 4)** Debugging `/perception/world_snapshot` not publishing: scene-level `converged` flag over time, per-object `confidence` over time (with the 0.60 threshold line), per-object `lifecycle_state` over time, and a live text summary identifying the lowest-confidence object and why it's blocking convergence. Subscribes only to `/perception/tracked_scene`. |
+
+`confidence` and `lifecycle_state` are NOT separate topics — they are per-object fields inside `PerceivedObject`, itself nested inside `PerceivedScene.objects[]` on `/perception/tracked_scene` (continuous) or `/perception/world_snapshot` (converged only). To inspect them without a plotter: `ros2 topic echo /perception/tracked_scene --field objects`. `lifecycle_state` is a `uint8`: 0=TENTATIVE, 1=CONFIRMED, 2=OCCLUDED, 3=STALE.
 
 ## Known limitations (current state)
 

@@ -1296,11 +1296,21 @@ private:
         // --- Compute confidence (Section 12). ------------------------------
         for (auto& trk : tracked_objects_) {
             if (trk.state == TrackState::DELETED) continue;
-            // Temporal quality: fraction of frames observed since creation
-            float track_age_s = static_cast<float>(now_s - trk.creation_time_s);
-            float temporal_q = (track_age_s > 0.1f)
-                ? std::clamp(static_cast<float>(trk.consecutive_hits) / (track_age_s * 5.0f), 0.0f, 1.0f)
-                : 0.5f;
+            // Temporal quality: how many consecutive successful observations
+            // this track has, relative to what's needed for confirmation.
+            // NOTE: this used to be "consecutive_hits / (track_age_s * 5.0)",
+            // which silently assumed a 5Hz input rate (inherited from the
+            // original Phase-1 "MAX_UNSEEN_FRAMES=10 // 2s at 5Hz" comment).
+            // At the actual ~1Hz /filtered_cloud rate observed in practice,
+            // consecutive_hits and track_age_s grow at the same pace, so that
+            // formula was mathematically capped at ~0.2 forever regardless
+            // of how long/well a track was observed -- confidence could
+            // never reach any reasonable convergence threshold. Using a
+            // frame-count ratio instead of a hardcoded rate assumption makes
+            // this correct at any input rate.
+            float temporal_q = std::clamp(
+                static_cast<float>(trk.consecutive_hits) / (2.0f * static_cast<float>(confirmation_hits_)),
+                0.0f, 1.0f);
             // Lifecycle quality
             float lifecycle_q = 0.0f;
             switch (trk.state) {
