@@ -49,8 +49,11 @@ shared_prodmp_params: &shared_params
   # rollout for the left-handover skill overrides arm to "left" explicitly
   # (see prodmp_reference_generator_left in prodmp_reference.launch.py, and
   # run the offline extractor with -p arm:=left -p demo_dir:=<left demos> once
-  # real left-handover demonstrations have been recorded -- see
-  # data_recorder_node.py's record_held_object mode). allow_synthetic_fallback
+  # real left-handover demonstrations have been recorded with the standard
+  # data_recorder_node.py, -p arm:=left -- the held object should be
+  # stationary during each demonstrated approach; the moving-anchor behavior
+  # at deployment time is handled entirely by the held_object goal source
+  # below, not by anything in the training data). allow_synthetic_fallback
   # below controls whether an under-populated demo set for the CONFIGURED arm
   # silently trains a fake model or fails loudly; see its own comment.
   arm: "right"
@@ -185,8 +188,9 @@ prodmp_offline_extractor_left:
     arm: "left"
     solver: "lwr"
     num_mc_samples: 100
-    # Point this at the recorded left-handover demonstrations (see
-    # data_recorder_node.py's record_held_object mode), NOT the right-arm-only
+    # Point this at the recorded left-handover demonstrations (standard
+    # data_recorder_node.py schema, -p arm:=left; the held object should be
+    # stationary during each demonstrated approach), NOT the right-arm-only
     # default of "<data_dir>/bimanual_demos".
     demo_dir: ""
     n_jobs: 1
@@ -254,20 +258,9 @@ prodmp_data_recorder:
     auto_stop_duration: 0.0   # > 0 auto-stops a take after N seconds (0 = manual)
     start_immediately: false
 
-# Left-handover demonstration recording (handoff Section 8): record
-# synchronized left EE and held-object pose (see data_recorder_node.py's
-# record_held_object mode), starting only after the giver's HOLD/HOLDING
-# event and stopping at left APPROACHING.
-prodmp_data_recorder_left_handover:
-  ros__parameters:
-    arm: "left"
-    output_dir: "/tmp/prodmp_demos"
-    state_topic: "/qp_debug/ee_real"
-    auto_stop_duration: 0.0
-    start_immediately: false
-    record_held_object: true
-    held_object_pose_topic: "/handover/held_object_pose"
-    held_object_valid_topic: "/handover/held_object_valid"
-    held_object_id_topic: "/handover/held_object_id"
-    right_state_topic: "/qp_debug/ee_real"
-    grasp_state_topic: "/grasp_module/grasp_state"
+# Left-handover demonstrations: record with the SAME node/schema as any other
+# arm (-p arm:=left -p output_dir:=<left demos>). The left-handover skill
+# assumes the held object is stationary during the demonstrated approach, so
+# no held-object-pose recording mode is needed -- the moving-anchor behavior
+# is handled entirely at RUNTIME by prodmp_reference_generator_left's
+# grasp_goal.source: "held_object" below, not by the training data.

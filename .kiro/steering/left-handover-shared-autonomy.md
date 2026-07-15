@@ -36,8 +36,23 @@ coordination/tracking plumbing around it.
 | `haption_force_manager`'s `ClutchSharedAutonomyStrategy` | Moved stiffness-scale/authority metadata from shared strategy members into the per-arm `ArmData` struct, each fed by its own per-arm topic subscription -- fixes a cross-arm-contamination bug that would otherwise occur once two arbitrator instances run simultaneously. |
 | `prodmp_processing/prodmp_reference_generator_with_arbitrator_phase.py` | Added `grasp_goal.source == 'held_object'` mode: stays uninitialized until an explicit `HandoverSkillActivation` arrives, then composes the world-frame goal as `T_base_object_live * T_object_pregrasp` every tick the object moves beyond a configurable threshold, republishing the generalization with `preserve_state=True` and **without** resetting the DMP's own phase/position/velocity state. |
 | `prodmp_processing/extractor_node.py` | Added `allow_synthetic_fallback` / `minimum_real_demonstrations`: with the flag off, an under-populated demo set raises instead of silently training on synthetic data. |
-| `prodmp_processing/data_recorder_node.py` | Added `record_held_object` mode: records the extended left-handover CSV schema (left + right EE pose, held-object pose, object id, both grasp phases), starting on held-object validity instead of the first QP target. |
+| `prodmp_processing/data_recorder_node.py` | Unchanged. Left-handover demonstrations are recorded with the SAME standard schema/tool as any other arm (`-p arm:=left`) -- see "Training assumption" below for why. |
 | `triago_teleop_arms/launch/teleop_arms_sim.launch.py` | Added `left_handover:=true` to launch the second arbitrator/generator instances plus `held_object_tracker` and `handover_task_coordinator` alongside the existing right-arm pipeline. |
+
+## Training assumption: object is stationary during the demonstrated approach
+
+The left-handover ProDMP is trained the same way as any other single-arm
+skill: record the left EE trajectory with the standard
+`prodmp_processing/data_recorder_node.py` (`-p arm:=left`), assuming the held
+object does not move during the demonstrated approach. This is a deliberate
+simplification -- it does **not** require synchronized object-pose columns
+in the training data, because the moving-anchor behavior is handled entirely
+at **runtime**, not train-time: `prodmp_reference_generator_with_arbitrator_
+phase.py`'s `held_object` goal source retargets the learned trajectory's
+*goal* from the live held-object pose every tick (Section 7's fallback), it
+does not need the object's pose to have been recorded during training. Only
+record with the object already being held and stationary; start the take
+once the right arm is holding the object, before moving it again.
 
 ## How to try it (once a left-arm model exists)
 
@@ -65,8 +80,9 @@ Sections 6-9 in full before starting:
    defaults to `true` at the shared-params level; the documented
    `prodmp_offline_extractor_left` reference block in
    `prodmp_processing/config/prodmp_params.yaml` sets it to `false`, but it
-   still needs an actual recorded demo set (see `data_recorder_node.py`'s
-   `record_held_object` mode) before extraction will succeed.
+   still needs an actual recorded demo set (standard `data_recorder_node.py`,
+   `-p arm:=left`, object stationary during each take -- see "Training
+   assumption" above) before extraction will succeed.
 2. **The learned trajectory is NOT object-relative.** This implementation
    retargets the world-frame ProDMP *goal* from the live object pose
    (Section 7's fallback), but the learned trajectory *shape* itself is
