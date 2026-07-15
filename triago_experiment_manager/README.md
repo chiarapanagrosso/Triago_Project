@@ -25,22 +25,27 @@ the exact order is written to `trial_schedule.yaml` before the first trial.
 
 The GUI uses a strict recording lifecycle:
 
-1. **Start Trial** creates the trial directory, captures the software/ROS
-   snapshot, and starts `ros2 bag record`.
+1. **Start Trial** creates a unique recording-attempt directory, captures the
+   software/ROS snapshot, and starts `ros2 bag record`.
 2. **Finish: Success** or **Finish: Failure** publishes the final in-bag events,
-   stops rosbag cleanly with `SIGINT`, and saves the completed trial.
-3. The rating sliders and **Add Post-Trial Note** become editable only after the
-   trial has finished. Changes are persisted back into `trial.yaml` and update
-   the existing row in `trials.csv`.
+   stops rosbag cleanly with `SIGINT`, and marks the randomized schedule slot as
+   completed.
+3. The rating sliders and **Add Post-Trial Note** become editable only after a
+   successful or failed completed trial. Changes are persisted back into
+   `trial.yaml` and update the existing attempt row in `trials.csv`.
 4. Starting the next trial freezes the previous trial's post-trial feedback.
    Slider positions are intentionally not reset between trials.
-5. **Abort Trial** stops rosbag and deletes the whole trial attempt directory.
-   No trial CSV row is kept, and the same randomized condition remains pending
-   so it can be retried.
-6. After each completed trial, the participant may update a provisional
+5. **Abort Trial** stops rosbag, keeps the attempt directory and bag, saves
+   `trial.yaml` with `status: aborted`, and writes one aborted-attempt row to
+   `trials.csv`. The randomized schedule slot remains pending so the same
+   condition can be retried.
+6. Every physical recording attempt gets a unique ID such as
+   `trial_003_attempt_01`, while `schedule_trial_id: trial_003` remains stable
+   across aborted retries and the eventual completed attempt.
+7. After each completed trial, the participant may update a provisional
    best-to-worst modality ranking using **Move Up** / **Move Down**. Ranking
    editing is disabled while a trial is actively recording.
-7. **Save Session Ranking** remains disabled until the final scheduled trial has
+8. **Save Session Ranking** remains disabled until the final scheduled trial has
    been completed. The participant can then make final adjustments and save the
    overall ranking.
 
@@ -94,12 +99,15 @@ Typical workflow:
 3. Copy the displayed teleop launch command with the **Copy** button and launch
    the requested condition.
 4. Click **Start Trial** immediately before the participant begins the task.
-5. Click **Finish: Success** or **Finish: Failure** as soon as the task ends.
-6. Collect the participant's 1–100 ratings and optional post-trial notes.
+5. Click **Finish: Success** or **Finish: Failure** as soon as the task ends, or
+   **Abort Trial** if the attempt must be preserved but repeated.
+6. For a completed Success/Failure trial, collect the participant's 1–100
+   ratings and optional post-trial notes.
 7. Optionally update the provisional modality ranking.
-8. Start the next randomized condition.
-9. After the last trial, make any final ranking adjustments and click
-   **Save Session Ranking**.
+8. Start the next randomized condition, or retry the same condition after an
+   aborted attempt.
+9. After the last scheduled condition is completed, make any final ranking
+   adjustments and click **Save Session Ranking**.
 
 ## Dataset layout
 
@@ -112,19 +120,36 @@ Typical workflow:
       trial_schedule.yaml
       session_ranking.yaml
       trials.csv
-      trial_001_CF-vector_field/
-        trial.yaml
+      trial_003_attempt_01_CF-vector_field/
+        trial.yaml              # status: aborted
         recorded_topics.txt
         events.jsonl
         recorder.log
         system_snapshot.yaml
-        uncommitted_changes.diff      # only when the configured repo is dirty
+        parameters/
+        ros_graph/
+        bag/
+      trial_003_attempt_02_CF-vector_field/
+        trial.yaml              # status: complete
+        recorded_topics.txt
+        events.jsonl
+        recorder.log
+        system_snapshot.yaml
         parameters/
         ros_graph/
         bag/
 ```
 
-Aborted attempts are removed instead of appearing in this dataset structure.
+The corresponding `trials.csv` rows contain both:
+
+- `schedule_trial_id` — stable randomized schedule slot, e.g. `trial_003`;
+- `trial_id` — unique physical recording attempt, e.g.
+  `trial_003_attempt_01` and `trial_003_attempt_02`;
+- `attempt_number` — `1`, `2`, and so on.
+
+This preserves aborted data for later analysis while keeping the randomized
+experimental schedule unchanged until one attempt completes with Success or
+Failure.
 
 ## Recording profiles
 
@@ -140,7 +165,7 @@ than editing the GUI code.
 
 ## Reproducibility snapshots
 
-Before each successful recording start, the manager captures best-effort:
+Before each recording start, the manager captures best-effort:
 
 - current Git branch, commit, dirty state, and uncommitted diff;
 - ROS distribution/domain/RMW and host information;
