@@ -7,6 +7,8 @@ for analysis, but do not consume the scheduled condition.
 
 from __future__ import annotations
 
+import csv
+from pathlib import Path
 import threading
 import time
 import tkinter as tk
@@ -22,6 +24,15 @@ from triago_experiment_manager.experiment_manager_refactored import (
 )
 from triago_experiment_manager.metadata_manager import now_iso
 from triago_experiment_manager.system_snapshot import capture_snapshot
+
+
+TRIAL_CSV_FIELDS = [
+    'participant_id', 'session_id', 'schedule_trial_id', 'trial_id',
+    'attempt_number', 'trial_number', 'repetition_block', 'condition',
+    'renderer', 'label', 'started_at', 'ended_at', 'duration_s', 'status',
+    'outcome', 'guidance_helpfulness_1_100', 'predictability_1_100',
+    'comfort_1_100', 'physical_effort_1_100', 'notes',
+]
 
 
 class ExperimentApp(RefactoredExperimentApp):
@@ -74,6 +85,45 @@ class ExperimentApp(RefactoredExperimentApp):
             'Provisional modality ranking updated. Continue adjusting it between '
             'trials; final Save unlocks after the last scheduled trial.'
         )
+
+    @staticmethod
+    def _row_from_trial(trial: dict[str, Any]) -> dict[str, Any]:
+        subjective = trial.get('subjective', {})
+        row = {field: trial.get(field) for field in TRIAL_CSV_FIELDS}
+        row.update({
+            'guidance_helpfulness_1_100': subjective.get(
+                'guidance_helpfulness_1_100'
+            ),
+            'predictability_1_100': subjective.get('predictability_1_100'),
+            'comfort_1_100': subjective.get('comfort_1_100'),
+            'physical_effort_1_100': subjective.get('physical_effort_1_100'),
+        })
+        return row
+
+    def _upsert_trial_csv(self, trial: dict[str, Any]) -> None:
+        """Write one row per unique recorded attempt, including aborted attempts."""
+        if self.metadata is None or self.metadata.session_dir is None:
+            return
+        path = self.metadata.session_dir / 'trials.csv'
+        replacement = self._row_from_trial(trial)
+        rows: list[dict[str, Any]] = []
+        replaced = False
+        if path.exists():
+            with path.open('r', newline='', encoding='utf-8') as stream:
+                for row in csv.DictReader(stream):
+                    if row.get('trial_id') == str(trial.get('trial_id')):
+                        rows.append(replacement)
+                        replaced = True
+                    else:
+                        rows.append({field: row.get(field) for field in TRIAL_CSV_FIELDS})
+        if not replaced:
+            rows.append(replacement)
+        temporary = path.with_suffix('.csv.tmp')
+        with temporary.open('w', newline='', encoding='utf-8') as stream:
+            writer = csv.DictWriter(stream, fieldnames=TRIAL_CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        temporary.replace(path)
 
     def _start_trial(self) -> None:
         """Start one uniquely identified recording attempt for the pending schedule slot."""
@@ -133,7 +183,7 @@ class ExperimentApp(RefactoredExperimentApp):
                 repository_path=(
                     None
                     if not self.repository_path.get().strip()
-                    else __import__('pathlib').Path(self.repository_path.get())
+                    else Path(self.repository_path.get())
                 ),
                 parameter_nodes=list(self.study_config['snapshot']['parameter_nodes']),
                 package_names=list(self.study_config['snapshot']['package_names']),
