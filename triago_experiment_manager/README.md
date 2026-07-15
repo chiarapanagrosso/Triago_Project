@@ -1,71 +1,95 @@
 # TRIAGo Experiment Session Manager
 
-`triago_experiment_manager` is the experimenter's control panel for the C/CF/CB/CFB shared-autonomy user study. It manages participant/session/trial metadata, reproducible randomized condition order, rosbag recording, experiment events, post-trial ratings, and a final per-session ranking of the tested modalities.
+`triago_experiment_manager` is the experimenter's control panel for the
+C/CF/CB/CFB shared-autonomy user study. It keeps robot/simulation launch
+processes independent from the recorder, while managing participant metadata,
+reproducible randomized trial order, rosbag recording, post-trial feedback,
+session ranking, and software/ROS snapshots.
 
-It intentionally does **not** start or stop the robot controller. Robot/simulation launch processes remain independent from the recorder for safety.
+## Experimental modalities
+
+The default study configuration randomizes these six meaningful modalities:
+
+- `C`
+- `CF-impedance`
+- `CF-vector_field`
+- `CB`
+- `CFB-impedance`
+- `CFB-vector_field`
+
+`C` and `CB` have no renderer because explicit guidance F is disabled. Each
+repetition block is independently shuffled using a persisted random seed, and
+the exact order is written to `trial_schedule.yaml` before the first trial.
+
+## Trial lifecycle
+
+The GUI uses a strict recording lifecycle:
+
+1. **Start Trial** creates the trial directory, captures the software/ROS
+   snapshot, and starts `ros2 bag record`.
+2. **Finish: Success** or **Finish: Failure** publishes the final in-bag events,
+   stops rosbag cleanly with `SIGINT`, and saves the completed trial.
+3. The rating sliders and **Add Post-Trial Note** become editable only after the
+   trial has finished. Changes are persisted back into `trial.yaml` and update
+   the existing row in `trials.csv`.
+4. Starting the next trial freezes the previous trial's post-trial feedback.
+   Slider positions are intentionally not reset between trials.
+5. **Abort Trial** stops rosbag and deletes the whole trial attempt directory.
+   No trial CSV row is kept, and the same randomized condition remains pending
+   so it can be retried.
+6. The session modality ranking controls remain disabled until all scheduled
+   trials have been completed. The participant then builds and saves the final
+   best-to-worst ranking.
+
+## Participant data
+
+A new pseudonymous matriculus is generated automatically from the dataset
+folder, for example `P0001`, `P0002`, and so on. The teleoperation-arm field is
+limited to `left` or `right`. Robotics and haptics experience use the broader
+configured eight-level spectrum in `config/study_config.yaml`.
+
+## Post-trial feedback
+
+The default 1–100 sliders are:
+
+- guidance / assistance helpfulness;
+- predictability;
+- comfort;
+- physical effort.
+
+They are disabled while a trial is recording and enabled after Finish. Slider
+changes are saved live for the most recently completed trial. Post-trial notes
+are stored in `trial.yaml`, mirrored into the session `trials.csv` notes field,
+and appended to the trial's `events.jsonl` as `POST_TRIAL_NOTE` events.
+
+## Session ranking
+
+After all trials are complete, the participant can rank the six modalities from
+best / most preferred to worst. This ranking is separate from the randomized
+presentation order and is saved to:
+
+- `session_ranking.yaml`;
+- `session.yaml` under `modality_ranking`.
 
 ## Run
 
 ```bash
 colcon build --symlink-install --packages-up-to triago_experiment_manager
 source install/setup.bash
-colcon test --packages-select triago_experiment_manager --event-handlers console_direct+
-colcon test-result --verbose
 ros2 run triago_experiment_manager experiment_manager
 ```
 
-## Participant matriculus
-
-The participant ID is generated automatically from the dataset directory as `P0001`, `P0002`, `P0003`, and so on. The prefix and width are configured in `config/study_config.yaml`. Existing participant folders are scanned and the next numeric ID is selected automatically. The matriculus field is read-only in the GUI.
-
-The participant form records age, teleoperation arm (`right` or `left`), robotics experience, haptics experience, and optional notes. Both experience fields use an eight-level spectrum from none to professional/researcher.
-
-Use the generated matriculus as the pseudonymous participant identifier. Keep any mapping to real identities outside the recorded dataset.
-
-## Randomized conditions
-
-The default session contains six modalities: `C`, `CF-impedance`, `CF-vector_field`, `CB`, `CFB-impedance`, and `CFB-vector_field`.
-
-Each repetition block contains every modality exactly once and is independently shuffled using a persisted random seed. A fixed seed reproduces the exact same schedule. `C` and `CB` never carry a renderer because explicit haptic guidance F is disabled in those conditions.
-
-The randomized presentation order is stored in `trial_schedule.yaml` before data collection starts.
-
-## Session modality ranking
-
-The bottom section of the GUI contains a best-to-worst ranking editor for the six tested modalities. Select a modality and use **Move Up** / **Move Down**. Save the result with **Save Session Ranking**. The ranking is stored in `session_ranking.yaml` and mirrored into `session.yaml`. It is independent from the randomized presentation order.
-
-## Post-trial ratings
-
-Every trial has integer sliders from `1` to `100` for guidance/assistance helpfulness, predictability, comfort, and physical effort. Values are saved in both `trial.yaml` and the session-level `trials.csv` index.
-
-## Launch command copy
-
-For the next randomized condition, the GUI displays the expected teleoperation launch command. The **Copy** button places the full command on the system clipboard.
-
-## Recording profiles
-
-`config/experiment_topics.yaml` is the single source of truth for rosbag topic selection. The default `full` profile preserves the existing QP performance topics and adds raw human target commands, shared-autonomy confidence/authority state, ProDMP context, Haption device state, the complete haptic force chain, task/safety events, experiment events, TF, clock, parameter events, and diagnostics when available.
-
-The optional `full_with_logs` profile additionally records `/rosout`.
-
-Add new task/perception topics to the YAML rather than hard-coding them in the GUI.
-
-## Trial lifecycle
+Typical workflow:
 
 1. Start the robot or simulation stack separately.
-2. Start the experiment manager.
-3. Verify the automatically generated matriculus and enter participant data.
-4. Set repetitions and optionally a fixed random seed.
-5. Click **Create Session + Randomize Order**.
-6. Copy and launch the displayed teleoperation command for the next condition.
-7. Check ROS preflight status.
-8. Click **Start Trial**.
-9. Finish with Success, Failure, or Abort.
-10. Adjust the 1–100 post-trial ratings.
-11. Continue through the randomized order.
-12. Build and save the final best-to-worst modality ranking.
-
-`ros2 bag record` runs in a separate process group. Trial completion sends `SIGINT` so rosbag can finalize its metadata cleanly.
+2. Create a participant session and inspect the randomized schedule.
+3. Copy the displayed teleop launch command with the **Copy** button and launch
+   the requested condition.
+4. Click **Start Trial** immediately before the participant begins the task.
+5. Click **Finish: Success** or **Finish: Failure** as soon as the task ends.
+6. Collect the participant's 1–100 ratings and optional post-trial notes.
+7. Start the next randomized condition.
+8. After the last trial, build and save the session modality ranking.
 
 ## Dataset layout
 
@@ -80,18 +104,43 @@ Add new task/perception topics to the YAML rather than hard-coding them in the G
       trials.csv
       trial_001_CF-vector_field/
         trial.yaml
-        system_snapshot.yaml
-        uncommitted_changes.diff
         recorded_topics.txt
         events.jsonl
         recorder.log
+        system_snapshot.yaml
+        uncommitted_changes.diff      # only when the configured repo is dirty
         parameters/
         ros_graph/
         bag/
 ```
 
-Before each trial, the manager captures best-effort Git state, ROS graph information, package prefixes, and parameter dumps for the main arbitration, haptic, teleoperation, and QP nodes.
+Aborted attempts are removed instead of appearing in this dataset structure.
 
-## Experiment events
+## Recording profiles
 
-The manager publishes JSON on `/experiment/events`. Trial events are also mirrored to `events.jsonl`. Automatic events include `TRIAL_START`, `TASK_SUCCESS`, `TASK_FAILURE`, `TRIAL_ABORT`, `TRIAL_END`, and `SESSION_RANKING_UPDATED`. The **Add Event / Note** button publishes `EXPERIMENTER_NOTE` during an active trial.
+`config/experiment_topics.yaml` is the single source of truth for topic
+selection. The default `full` profile records the same schema for every
+condition, including the original QP/controller metrics plus raw human input,
+shared-autonomy state, ProDMP context, Haption device state, the complete
+haptic-force chain, task/safety events, experiment events, TF, clock, and
+parameter events.
+
+Add newly introduced task/perception topics to a topic group in the YAML rather
+than editing the GUI code.
+
+## Reproducibility snapshots
+
+Before each successful recording start, the manager captures best-effort:
+
+- current Git branch, commit, dirty state, and uncommitted diff;
+- ROS distribution/domain/RMW and host information;
+- ROS node/topic/service graph;
+- package installation prefixes;
+- parameter dumps for the arbitrator, force manager/router, target manager,
+  and QP controller when those nodes are available.
+
+## Privacy
+
+Use only the generated pseudonymous matriculus in the dataset. Keep consent
+forms and any mapping from real identity to matriculus outside the recorded
+experiment data.
