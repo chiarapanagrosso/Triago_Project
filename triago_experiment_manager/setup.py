@@ -22,7 +22,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'experiment_manager = triago_experiment_manager.experiment_manager:main',
+            'experiment_manager = triago_experiment_manager.experiment_manager_refactored:main',
         ],
     },
 )
