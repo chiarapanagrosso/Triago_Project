@@ -126,115 +126,179 @@ def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: f
     return padded_dataset, padded_taus
 
 
+def _detect_motion_onset_details(t: np.ndarray, y: np.ndarray,
+                                 speed_threshold: float = 0.005,
+                                 min_hold: float = 0.15,
+                                 max_onset_fraction: float = 0.9,
+                                 speed_window: float = 0.10,
+                                 min_active_fraction: float = 0.80):
+    """Detect sustained motion using a fixed physical-time displacement window.
+
+    The previous detector differentiated adjacent raw samples. That made its
+    behaviour depend strongly on recorder frequency: a 10 Hz trajectory needed
+    only about two consecutive above-threshold differences for a 0.15 s hold,
+    while a 100 Hz sample-and-hold trajectory needed about fifteen. Repeated
+    identical high-rate position samples therefore reset the hold timer even
+    while the arm was clearly moving.
+
+    Here, speed at sample ``i`` is estimated over a trailing physical-time
+    window instead of one adjacent sample::
+
+        v_i = ||y_i - y_j|| / (t_i - t_j),  t_j ~= t_i - speed_window
+
+    The onset candidate must then be active for ``min_hold`` seconds. A small
+    amount of below-threshold time is allowed inside that hold interval through
+    ``min_active_fraction`` so sample-and-hold updates and timestamp jitter do
+    not break a real motion segment.
+
+    Returns:
+        ``(onset_index, details)``. ``onset_index`` remains 0 on detection
+        failure for backward compatibility, while ``details['detected']``
+        disambiguates failure from a genuine onset at the first sample.
+    """
+    t = np.asarray(t, dtype=float).reshape(-1)
+    y = np.asarray(y, dtype=float)
+    n = len(t)
+    details = {
+        "detected": False,
+        "reason": "too_short",
+        "median_dt": float("nan"),
+        "sampling_hz": float("nan"),
+        "speed_window": float(speed_window),
+        "peak_window_speed": 0.0,
+        "active_fraction": 0.0,
+    }
+
+    if n < 3 or y.ndim != 2 or y.shape[0] != n:
+        return 0, details
+
+    dt = np.diff(t)
+    positive = dt[dt > 0.0]
+    if positive.size == 0 or np.any(dt <= 0.0):
+        details["reason"] = "non_increasing_time"
+        return 0, details
+
+    median_dt = float(np.median(positive))
+    window_s = max(float(speed_window), median_dt)
+    min_active_fraction = float(np.clip(min_active_fraction, 0.0, 1.0))
+    details["median_dt"] = median_dt
+    details["sampling_hz"] = 1.0 / median_dt
+    details["speed_window"] = window_s
+
+    # Windowed speed is evaluated on the original timestamps. This keeps the
+    # original trajectory untouched while making the detector insensitive to
+    # whether the recorder emitted at ~10 Hz, ~100 Hz, or an irregular rate.
+    speed = np.zeros(n, dtype=float)
+    window_start_idx = np.zeros(n, dtype=int)
+    for i in range(1, n):
+        target_time = t[i] - window_s
+        j = int(np.searchsorted(t, target_time, side="left"))
+        if j >= i:
+            j = i - 1
+        elapsed = float(t[i] - t[j])
+        if elapsed > 0.0:
+            speed[i] = float(np.linalg.norm(y[i] - y[j]) / elapsed)
+            window_start_idx[i] = j
+
+    details["peak_window_speed"] = float(np.max(speed))
+    above = speed > float(speed_threshold)
+
+    # Treat the boolean activity signal as time-weighted, not sample-counted.
+    # This is what makes the hold criterion comparable across sampling rates.
+    interval_dt = np.empty(n, dtype=float)
+    interval_dt[:-1] = dt
+    interval_dt[-1] = median_dt
+
+    for i in np.flatnonzero(above):
+        end_time = t[i] + float(min_hold)
+        j = int(np.searchsorted(t, end_time, side="left"))
+        if j >= n:
+            break
+
+        segment_dt = interval_dt[i:j]
+        if segment_dt.size == 0:
+            continue
+        span = float(np.sum(segment_dt))
+        active_time = float(np.sum(segment_dt * above[i:j]))
+        active_fraction = active_time / max(span, 1e-12)
+        if active_fraction < min_active_fraction:
+            continue
+
+        # The first above-threshold window ends after motion has already begun.
+        # Returning that window's start is conservative: it preserves all real
+        # motion and may leave at most speed_window seconds of residual dwell.
+        onset_idx = int(window_start_idx[i])
+        max_onset_time = float(t[0] + max_onset_fraction * (t[-1] - t[0]))
+        if t[onset_idx] > max_onset_time:
+            details["reason"] = "implausibly_late"
+            return 0, details
+
+        details.update({
+            "detected": True,
+            "reason": "detected",
+            "active_fraction": active_fraction,
+            "onset_signal_index": int(i),
+        })
+        return onset_idx, details
+
+    details["reason"] = "no_sustained_motion"
+    return 0, details
+
+
 def detect_motion_onset(t: np.ndarray, y: np.ndarray,
                         speed_threshold: float = 0.005,
                         min_hold: float = 0.15,
-                        max_onset_fraction: float = 0.9) -> int:
-    """Return the index of the first sample where sustained motion begins.
+                        max_onset_fraction: float = 0.9,
+                        speed_window: float = 0.10,
+                        min_active_fraction: float = 0.80) -> int:
+    """Return the first sustained-motion sample using a time-windowed speed.
 
-    Speed is estimated with a simple finite difference on the raw (pre-Savgol)
-    position, independently of the spline/Butterworth derivative pipeline used
-    later for inverse dynamics. This keeps onset detection decoupled from the
-    per-demo tau/derivative machinery it exists to protect.
+    Unlike adjacent-sample finite differences, this detector is designed to
+    produce comparable onset decisions for low-rate recordings and high-rate
+    sample-and-hold recordings of the same physical motion.
 
-    A single-sample speed spike (sensor jitter) does not trigger onset; the
-    speed must stay above ``speed_threshold`` for at least ``min_hold``
-    seconds. If no such sustained motion is found, or the detected onset is
-    implausibly late (beyond ``max_onset_fraction`` of the recording), this
-    falls back to index 0 (no trim) rather than risk discarding real motion.
-
-    Args:
-        t: (N,) strictly-increasing timestamps in seconds.
-        y: (N, D) positions.
-        speed_threshold: minimum Cartesian speed [m/s] considered "moving".
-            Recorded dwell noise is O(1e-5) m/s in the collected demos, and
-            human reach speeds are O(0.1-1) m/s, so the default has ample
-            margin on both sides.
-        min_hold: seconds the speed must remain above threshold to count as
-            the real onset, filtering out single-sample jitter spikes.
-        max_onset_fraction: safety cap; an onset detected past this fraction
-            of the trajectory is treated as a detection failure.
-
-    Returns:
-        Index into ``t``/``y`` of the first sample belonging to the sustained
-        motion (0 if no reliable onset is found).
+    Returns 0 when no reliable onset is found for backward compatibility.
+    ``trim_leading_dwell`` uses the internal diagnostics to distinguish that
+    failure from a genuine onset at sample 0.
     """
-    n = len(t)
-    if n < 3:
-        return 0
-
-    dt = np.diff(t)
-    positive = dt[dt > 0]
-    fallback_dt = float(np.median(positive)) if positive.size > 0 else 1.0
-    dt = np.where(dt > 0, dt, fallback_dt)
-
-    disp = np.diff(y, axis=0)
-    speed = np.linalg.norm(disp, axis=1) / dt  # speed[i] covers [t[i], t[i+1]]
-    above = speed > speed_threshold
-
-    i = 0
-    n_speed = len(above)
-    while i < n_speed:
-        if not above[i]:
-            i += 1
-            continue
-        j = i
-        hold = 0.0
-        while j < n_speed and above[j]:
-            hold += dt[j]
-            j += 1
-            if hold >= min_hold:
-                if i > int(max_onset_fraction * n):
-                    return 0
-                return i
-        i = j
-    return 0
+    onset_idx, _ = _detect_motion_onset_details(
+        t, y,
+        speed_threshold=speed_threshold,
+        min_hold=min_hold,
+        max_onset_fraction=max_onset_fraction,
+        speed_window=speed_window,
+        min_active_fraction=min_active_fraction,
+    )
+    return onset_idx
 
 
 def trim_leading_dwell(dataset: List[Tuple[np.ndarray, np.ndarray]],
                        taus: List[float],
                        speed_threshold: float = 0.005,
                        min_hold: float = 0.15,
-                       verbose: bool = True) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float], List[dict]]:
-    """Remove the variable-length static "dwell" segment at the start of each demo.
+                       verbose: bool = True,
+                       speed_window: float = 0.10,
+                       min_active_fraction: float = 0.80) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[float], List[dict]]:
+    """Remove the variable-length static dwell segment from each demo.
 
-    Recorded demonstrations typically start with the hand held still (e.g.
-    holding the tool before reaching) for a duration that varies substantially
-    across takes. Left untrimmed, this dwell:
-      * makes DTW alignment near-degenerate over the static region (any dwell
-        sample matches any other dwell sample equally well), which smears the
-        dwell-to-reach transition across inconsistent aligned-phase indices
-        across demos;
-      * inflates the population-mean duration used everywhere downstream as a
-        single shared clock, so the assumed timing diverges most from each
-        demo's real timing right at the dwell/reach boundary.
+    Onset detection uses a fixed physical-time speed window and a time-weighted
+    hold criterion, so the same motion can be trimmed consistently when one
+    recorder emits at ~10 Hz and another emits at ~100 Hz with repeated
+    sample-and-hold positions.
 
-    This function must run BEFORE preprocess_dataset/run_dba/derivative
-    computation, on a per-demo basis, using each demo's own timestamps only
-    (no pooling across demos), so the correction it provides is not itself
-    contaminated by the pooled-tau issue it is meant to prevent.
-
-    Timestamps are re-based to start at 0 after trimming, so the returned
-    ``taus[i]`` is the trimmed demo's own true reach duration.
-
-    Args:
-        dataset: list of (t, y) raw per-demo arrays, one per demonstration.
-        taus: original per-demo durations (t[-1] for each demo), same order
-            and length as ``dataset``. Only used for the diagnostic report.
-        speed_threshold: forwarded to detect_motion_onset.
-        min_hold: forwarded to detect_motion_onset.
-        verbose: print a per-demo before/after summary (dwell duration
-            removed, resulting trimmed duration) so the effect of trimming is
-            directly visible.
-
-    Returns:
-        (trimmed_dataset, trimmed_taus, report) where report is a list of
-        per-demo dicts with keys: onset_index, dwell_s, original_tau,
-        trimmed_tau.
+    Timestamps are re-based to start at 0 after trimming. If no reliable onset
+    is found, the demo is deliberately left untrimmed and the diagnostic report
+    records ``onset_detected=False``.
     """
     trimmed_dataset, trimmed_taus, report = [], [], []
     for k, (t, y) in enumerate(dataset):
-        onset_idx = detect_motion_onset(t, y, speed_threshold=speed_threshold, min_hold=min_hold)
+        onset_idx, onset_details = _detect_motion_onset_details(
+            t, y,
+            speed_threshold=speed_threshold,
+            min_hold=min_hold,
+            speed_window=speed_window,
+            min_active_fraction=min_active_fraction,
+        )
         t_trim = t[onset_idx:] - t[onset_idx]
         y_trim = y[onset_idx:]
         original_tau = float(taus[k]) if k < len(taus) else float(t[-1])
@@ -244,17 +308,39 @@ def trim_leading_dwell(dataset: List[Tuple[np.ndarray, np.ndarray]],
         trimmed_taus.append(trimmed_tau)
         report.append({
             "onset_index": onset_idx,
+            "onset_detected": bool(onset_details["detected"]),
+            "onset_reason": onset_details["reason"],
             "dwell_s": dwell_s,
             "original_tau": original_tau,
             "trimmed_tau": trimmed_tau,
+            "sampling_hz": onset_details["sampling_hz"],
+            "speed_window": onset_details["speed_window"],
+            "peak_window_speed": onset_details["peak_window_speed"],
+            "active_fraction": onset_details["active_fraction"],
         })
         if verbose:
-            print(f"[TRIM] demo {k}: dwell={dwell_s:.3f}s removed "
-                  f"(onset_idx={onset_idx}), tau {original_tau:.3f}s -> {trimmed_tau:.3f}s")
+            sampling_hz = onset_details["sampling_hz"]
+            hz_text = f"{sampling_hz:.1f} Hz" if np.isfinite(sampling_hz) else "unknown rate"
+            if onset_details["detected"]:
+                print(
+                    f"[TRIM] demo {k}: dwell={dwell_s:.3f}s removed "
+                    f"(onset_idx={onset_idx}), tau {original_tau:.3f}s -> {trimmed_tau:.3f}s "
+                    f"[window={onset_details['speed_window']:.3f}s, input~{hz_text}]"
+                )
+            else:
+                print(
+                    f"[TRIM] demo {k}: WARNING no reliable motion onset "
+                    f"({onset_details['reason']}); leaving untrimmed. "
+                    f"tau={original_tau:.3f}s, peak_window_speed="
+                    f"{onset_details['peak_window_speed']:.4f}m/s "
+                    f"[window={onset_details['speed_window']:.3f}s, input~{hz_text}]"
+                )
     if verbose and report:
         dwells = [r["dwell_s"] for r in report]
         taus_before = [r["original_tau"] for r in report]
         taus_after = [r["trimmed_tau"] for r in report]
+        detected_count = sum(1 for r in report if r["onset_detected"])
+        print(f"[TRIM] detected reliable onset in {detected_count}/{len(report)} demonstrations")
         print(f"[TRIM] dwell range: {min(dwells):.3f}s - {max(dwells):.3f}s "
               f"(spread {max(dwells) - min(dwells):.3f}s)")
         print(f"[TRIM] tau spread before: {max(taus_before) - min(taus_before):.3f}s "
