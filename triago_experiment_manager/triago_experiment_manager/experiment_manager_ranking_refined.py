@@ -1,36 +1,37 @@
-"""Ranking workflow refinement for the TRIAGo experiment manager.
+"""Final experiment workflow for TRIAGo shared-autonomy user studies.
 
-Participants may update a provisional best-to-worst modality ranking between
-completed trials. The ranking cannot be saved as final until the randomized
-session is complete.
+The randomized schedule keeps one stable schedule trial ID per condition position,
+while every recorded attempt gets its own attempt ID. Aborted attempts are kept
+for analysis, but do not consume the scheduled condition.
 """
 
 from __future__ import annotations
 
+import threading
+import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox
+from typing import Any
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
-import threading
 
 from triago_experiment_manager.experiment_manager import ExperimentEventNode
 from triago_experiment_manager.experiment_manager_refactored import (
     ExperimentApp as RefactoredExperimentApp,
 )
+from triago_experiment_manager.metadata_manager import now_iso
+from triago_experiment_manager.system_snapshot import capture_snapshot
 
 
 class ExperimentApp(RefactoredExperimentApp):
-    """Allow provisional ranking edits between trials, but final save only at end."""
+    """Experiment workflow with preserved aborted attempts and provisional ranking."""
+
+    def _has_completed_trial(self) -> bool:
+        return any(trial.get('status') == 'complete' for trial in self.schedule)
 
     def _set_ranking_controls(self, enabled: bool) -> None:
-        """Set ranking controls according to the current experiment phase.
-
-        ``enabled=True`` is used after the final trial and enables both ranking
-        edits and final save. ``enabled=False`` may still allow provisional
-        Move Up/Move Down edits when at least one trial has completed and no
-        trial is currently recording; Save remains disabled in that phase.
-        """
+        """Allow provisional ranking edits between trials; save only at the end."""
         session_complete = (
             self.metadata is not None
             and self.current_trial is None
@@ -39,21 +40,23 @@ class ExperimentApp(RefactoredExperimentApp):
         provisional_editing = (
             self.metadata is not None
             and self.current_trial is None
-            and self.last_completed_trial is not None
+            and self._has_completed_trial()
             and not session_complete
         )
 
         for button in self._ranking_buttons:
             text = str(button.cget('text'))
             if text == 'Save Session Ranking':
-                button.configure(state='normal' if session_complete and enabled else 'disabled')
+                button.configure(
+                    state='normal' if session_complete and enabled else 'disabled'
+                )
             else:
                 allow_edit = (session_complete and enabled) or provisional_editing
                 button.configure(state='normal' if allow_edit else 'disabled')
 
     def _move_ranking(self, delta: int) -> None:
         """Allow ranking edits after any completed trial, but never during recording."""
-        if self.current_trial is not None or self.last_completed_trial is None:
+        if self.current_trial is not None or not self._has_completed_trial():
             return
         selection = self.ranking_list.curselection()
         if not selection:
@@ -72,7 +75,114 @@ class ExperimentApp(RefactoredExperimentApp):
             'trials; final Save unlocks after the last scheduled trial.'
         )
 
+    def _start_trial(self) -> None:
+        """Start one uniquely identified recording attempt for the pending schedule slot."""
+        if self.metadata is None or self.session is None or self.bag_manager.running:
+            return
+        schedule_trial = self._current_pending_trial()
+        if schedule_trial is None:
+            messagebox.showinfo('Session complete', 'No pending trials remain.')
+            return
+
+        missing = self._missing_topics_for(schedule_trial)
+        missing_all = missing['core'] + missing['F'] + missing['B']
+        if missing_all:
+            warning = (
+                'The following expected topics are not currently visible:\n\n'
+                + '\n'.join(missing_all)
+                + '\n\nSome guidance topics appear only after the active arm and '
+                'ProDMP generalization are ready. Continue only if this is expected.'
+            )
+            if not messagebox.askyesno('Preflight warning', warning):
+                return
+
+        attempt_number = int(schedule_trial.get('attempt_count', 0)) + 1
+        schedule_trial['attempt_count'] = attempt_number
+        schedule_trial_id = str(schedule_trial['trial_id'])
+        attempt_id = f'{schedule_trial_id}_attempt_{attempt_number:02d}'
+
+        trial_data = dict(schedule_trial)
+        trial_data.update({
+            'trial_id': attempt_id,
+            'schedule_trial_id': schedule_trial_id,
+            'attempt_number': attempt_number,
+            'participant_id': self.session['participant_id'],
+            'session_id': self.session['session_id'],
+            'environment': self.environment.get(),
+            'world': self.world.get().strip(),
+            'task': self.task.get().strip(),
+            'recording_profile': self.recording_profile.get(),
+            'status': 'starting',
+            'started_at': now_iso(),
+            'expected_launch_command': self.launch_command.get(),
+            'preflight_missing_topics': missing,
+            'subjective': {},
+        })
+
+        try:
+            trial_dir = self.metadata.create_trial_dir(trial_data)
+            topics = self._profile_topics()
+            (trial_dir / 'recorded_topics.txt').write_text(
+                '\n'.join(topics) + '\n', encoding='utf-8'
+            )
+            self.metadata.write_yaml(trial_dir / 'trial.yaml', trial_data)
+            self.status_text.set('Capturing system and parameter snapshot...')
+            self.root.update_idletasks()
+            capture_snapshot(
+                trial_dir=trial_dir,
+                repository_path=(
+                    None
+                    if not self.repository_path.get().strip()
+                    else __import__('pathlib').Path(self.repository_path.get())
+                ),
+                parameter_nodes=list(self.study_config['snapshot']['parameter_nodes']),
+                package_names=list(self.study_config['snapshot']['package_names']),
+            )
+            bag_command = self.bag_manager.start(
+                output_path=trial_dir / 'bag',
+                topics=topics,
+                log_path=trial_dir / 'recorder.log',
+                storage_id=str(self.study_config['rosbag'].get('storage_id', '')),
+                compression_mode=str(
+                    self.study_config['rosbag'].get('compression_mode', '')
+                ),
+                compression_format=str(
+                    self.study_config['rosbag'].get('compression_format', '')
+                ),
+            )
+        except Exception as exc:
+            messagebox.showerror('Failed to start trial', str(exc))
+            self.status_text.set(f'Failed to start trial: {exc}')
+            return
+
+        trial_data['bag_command'] = bag_command
+        trial_data['bag_pid'] = self.bag_manager.pid
+        trial_data['status'] = 'recording'
+        self.current_trial = trial_data
+        self.current_trial_dir = trial_dir
+        self.events_path = trial_dir / 'events.jsonl'
+        self.started_monotonic = time.monotonic()
+        self.metadata.write_yaml(trial_dir / 'trial.yaml', trial_data)
+        self._emit_event('TRIAL_START')
+
+        schedule_trial['status'] = 'recording'
+        self._refresh_schedule_row(schedule_trial)
+        self.start_button.configure(state='disabled')
+        for button in (self.success_button, self.failure_button, self.abort_button):
+            button.configure(state='normal')
+        self._set_post_trial_controls(False)
+        self._set_ranking_controls(False)
+        self.status_text.set(
+            f'Recording {attempt_id} to {trial_dir / "bag"}. '
+            f'Schedule condition {schedule_trial_id} is on attempt {attempt_number}.'
+        )
+        self._update_trial_preview()
+
     def _finish_trial(self, outcome: str) -> None:
+        if outcome == 'aborted':
+            self._abort_trial_preserving_data()
+            return
+
         super()._finish_trial(outcome)
         if outcome in ('success', 'failure') and self.last_completed_trial is not None:
             if self._current_pending_trial() is not None:
@@ -85,6 +195,76 @@ class ExperimentApp(RefactoredExperimentApp):
                 )
             else:
                 self._set_ranking_controls(True)
+
+    def _abort_trial_preserving_data(self) -> None:
+        """Save an aborted recording attempt and leave the schedule slot pending."""
+        if (
+            self.current_trial is None
+            or self.current_trial_dir is None
+            or self.metadata is None
+        ):
+            return
+        if not messagebox.askyesno(
+            'Abort and preserve attempt',
+            'Abort this attempt? The rosbag and trial files will be kept with '
+            'status=aborted, and the same randomized condition will remain pending '
+            'for another attempt.',
+        ):
+            return
+
+        self._emit_event('TRIAL_ABORT', {'outcome': 'aborted'})
+        self._emit_event('TRIAL_END', {'outcome': 'aborted'})
+        time.sleep(0.25)
+        bag_code = self.bag_manager.stop()
+        duration = (
+            0.0
+            if self.started_monotonic is None
+            else time.monotonic() - self.started_monotonic
+        )
+
+        self.current_trial.update({
+            'ended_at': now_iso(),
+            'duration_s': round(duration, 3),
+            'status': 'aborted',
+            'outcome': 'aborted',
+            'rosbag_returncode': bag_code,
+            'subjective': {},
+            'post_trial_notes': [],
+            'notes': '',
+        })
+        self.metadata.write_yaml(
+            self.current_trial_dir / 'trial.yaml', self.current_trial
+        )
+        self._upsert_trial_csv(self.current_trial)
+
+        schedule_trial = self.schedule[self.current_index]
+        schedule_trial['status'] = 'pending'
+        schedule_trial['last_attempt_outcome'] = 'aborted'
+        schedule_trial['last_attempt_id'] = self.current_trial['trial_id']
+        self._refresh_schedule_row(schedule_trial)
+        if self.metadata.session_dir is not None:
+            self.metadata.write_yaml(
+                self.metadata.session_dir / 'trial_schedule.yaml',
+                {'trials': self.schedule},
+            )
+
+        aborted_attempt_id = self.current_trial['trial_id']
+        self.current_trial = None
+        self.current_trial_dir = None
+        self.events_path = None
+        self.started_monotonic = None
+        self.elapsed_text.set('00:00.0')
+        for button in (self.success_button, self.failure_button, self.abort_button):
+            button.configure(state='disabled')
+        self._set_post_trial_controls(False)
+        self.start_button.configure(state='normal')
+        self._set_ranking_controls(False)
+        self.status_text.set(
+            f'{aborted_attempt_id} was saved with status=aborted. Its bag and '
+            'metadata were preserved. The same randomized condition remains '
+            'pending and is ready for the next attempt.'
+        )
+        self._update_trial_preview()
 
 
 def main(args=None) -> None:
