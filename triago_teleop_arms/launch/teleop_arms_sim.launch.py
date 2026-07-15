@@ -321,6 +321,31 @@ def generate_launch_description():
                               description="Arm driven by the ProDMP reference generator + "
                                           "arbitrator in mode:=shared (only right has a trained "
                                           "model by default)."),
+        # --- Bimanual handover: left-arm shared-autonomy extension. ---------
+        # Only takes effect when mode:=shared. Starts a SECOND ProDMP
+        # reference generator + arbitrator instance (arm=left), the
+        # held-object tracker, and the handover task coordinator, alongside
+        # the existing right-arm pick/lift instance (arbitrator_arm:=right).
+        # See triago_teleop_arms/handover_task_coordinator.py and
+        # prodmp_reference_generator_with_arbitrator_phase.py's held_object
+        # goal source for the runtime behavior this wires together.
+        DeclareLaunchArgument('left_handover', default_value='false',
+                              description="If true (and mode:=shared), also launch the "
+                                          "left-arm handover-approach shared-autonomy "
+                                          "skill: a second ProDMP reference generator "
+                                          "(arm=left, grasp_goal.source=held_object) and "
+                                          "arbitrator instance, plus "
+                                          "held_object_tracker and "
+                                          "handover_task_coordinator. Requires a trained "
+                                          "left-arm ProDMP model (see prodmp_processing's "
+                                          "extractor_node.py) and arbitrator_arm left at "
+                                          "its default 'right' (the giver)."),
+        DeclareLaunchArgument('left_handover_object_id', default_value='',
+                              description="Restrict left-handover activation to this "
+                                          "object_id (empty = activate for ANY object the "
+                                          "giver arm holds). Passed to "
+                                          "handover_task_coordinator's target_object_id "
+                                          "parameter."),
         DeclareLaunchArgument('guidance_mode', default_value='haptic_only',
                               description="Arbitrator guidance mode (only used when mode:=shared): "
                                           "'haptic_only' (QP follows human target, blend only "
@@ -357,6 +382,11 @@ def generate_launch_description():
                     "'blended_reference' if '",
                     LaunchConfiguration('guidance_mode'),
                     "' == 'haptic_and_blending' else 'prodmp_rollout'"]),
+                # Start the LEFT reference generator too (grasp_goal.source
+                # defaults to 'held_object' -- the handover-approach skill;
+                # it stays uninitialized until handover_task_coordinator
+                # publishes a HandoverSkillActivation).
+                'both_arms': LaunchConfiguration('left_handover'),
             }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
         ),
@@ -366,10 +396,38 @@ def generate_launch_description():
                     get_package_share_directory('shared_autonomy_arbitrator'),
                     'launch', 'arbitrator.launch.py'])]),
             launch_arguments={
+                'arm': LaunchConfiguration('arbitrator_arm'),
                 'guidance_mode': LaunchConfiguration('guidance_mode'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
+                # Start a SECOND arbitrator instance (named
+                # shared_autonomy_arbitrator_left) for the handover-approach
+                # skill, alongside the primary arbitrator_arm instance.
+                'both_arms': LaunchConfiguration('left_handover'),
             }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
+        ),
+        # --- Bimanual handover coordination nodes. ---------------------------
+        # Independent of mode:=shared/pure at the launch-description level
+        # (they only gate the LEFT skill, which is itself inert without
+        # mode:=shared's arbitrator/generator pair above), but gated on
+        # left_handover:=true so they are not started for ordinary single-arm
+        # runs.
+        Node(
+            package='triago_teleop_arms', executable='held_object_tracker',
+            name='held_object_tracker', output='screen', emulate_tty=True,
+            parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time')}],
+            condition=IfCondition(LaunchConfiguration('left_handover')),
+        ),
+        Node(
+            package='triago_teleop_arms', executable='handover_task_coordinator',
+            name='handover_task_coordinator', output='screen', emulate_tty=True,
+            parameters=[{
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
+                'giver_arm': LaunchConfiguration('arbitrator_arm'),
+                'receiver_arm': 'left',
+                'target_object_id': LaunchConfiguration('left_handover_object_id'),
+            }],
+            condition=IfCondition(LaunchConfiguration('left_handover')),
         ),
         Node(
             package='haption_force_manager', executable='haption_force_router',

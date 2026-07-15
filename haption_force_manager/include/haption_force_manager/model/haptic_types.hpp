@@ -58,13 +58,17 @@ struct GuidanceInput {
     // The operator's RAW commanded state, i.e. /teleop/target_state/<arm>.
     // Never the (possibly blended) executed QP reference.
     CartesianState operator_state;
-    // Per-axis covariance-derived stiffness scale in [0,1], from
-    // /arbitrator/guidance_stiffness_scale_lin / _ang.
+    // Per-axis covariance-derived stiffness scale in [0,1], from the CURRENT
+    // ACTIVE arm's /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang
+    // (namespaced per arm so two simultaneous arbitrator instances -- left
+    // and right -- cannot clobber each other's value; see
+    // ClutchSharedAutonomyStrategy::ArmData).
     Eigen::Vector3d stiffness_scale_linear{Eigen::Vector3d::Ones()};
     Eigen::Vector3d stiffness_scale_angular{Eigen::Vector3d::Ones()};
-    // Optional authority scaling in [0,1], from /arbitrator/alpha_lin / _ang.
-    // Off by default (see GuidanceFeedbackConfig::use_authority_scaling);
-    // when the config disables it, these values are simply ignored.
+    // Optional authority scaling in [0,1], from the current active arm's
+    // /arbitrator/<arm>/alpha_lin / _ang. Off by default (see
+    // GuidanceFeedbackConfig::use_authority_scaling); when the config
+    // disables it, these values are simply ignored.
     double authority_linear{1.0};
     double authority_angular{1.0};
 };

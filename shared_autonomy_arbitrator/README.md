@@ -113,8 +113,8 @@ no second ProDMP policy is computed anywhere:
 | Topic | Type | Contents |
 | --- | --- | --- |
 | `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | `pose` = the look-ahead attractor `mu_t[j_target]` (position) + look-ahead orientation; `twist` = `assist_lin`/`assist_ang`, the SAME assistive velocity used for `v_blend`; `duration` = the current generalized trajectory's `tau`. |
-| `/arbitrator/guidance_stiffness_scale_lin` | `geometry_msgs/Vector3` | Per-axis linear stiffness scale in `[0, 1]`, from the covariance at `j_target`. |
-| `/arbitrator/guidance_stiffness_scale_ang` | `geometry_msgs/Vector3` | Per-axis angular stiffness scale in `[0, 1]`. Zero when no orientation model is loaded. |
+| `/arbitrator/<arm>/guidance_stiffness_scale_lin` | `geometry_msgs/Vector3` | Per-axis linear stiffness scale in `[0, 1]`, from the covariance at `j_target`. Namespaced per arm so two simultaneous instances (left + right) cannot clobber each other's value (see `haption_force_manager`'s `ClutchSharedAutonomyStrategy::ArmData`, which now subscribes to both arms' topics separately). |
+| `/arbitrator/<arm>/guidance_stiffness_scale_ang` | `geometry_msgs/Vector3` | Per-axis angular stiffness scale in `[0, 1]`. Zero when no orientation model is loaded. Same per-arm namespacing as above. |
 
 The covariance-to-stiffness mapping is:
 

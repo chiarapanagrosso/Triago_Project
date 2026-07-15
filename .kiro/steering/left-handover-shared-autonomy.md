@@ -1,0 +1,116 @@
+---
+inclusion: manual
+---
+
+# Left-arm handover shared-autonomy extension
+
+Status: implemented on `feature/haption-force-manager`, at the **intermediate
+online-retargeting fallback** level described in the implementation handoff
+(Section 7), not yet the fully object-relative ProDMP design (Section 6).
+This note is the map for anyone continuing the work: what exists, how it is
+wired, and what is explicitly deferred.
+
+## What this extension does
+
+Bimanual handover: the right arm picks and lifts a target object; once LIFT
+has genuinely completed (not merely on ATTACHED), the left arm's
+shared-autonomy skill arms and guides the left end-effector toward a locked
+lateral pregrasp candidate that is continuously recomputed from the **live**
+held-object pose, so translating/rotating the right arm after LIFT moves the
+left goal coherently. The existing grasp state machine
+(`grasp_module_manager.py`) still owns the final approach/close/transfer --
+this extension only adds a second learned approach skill and the
+coordination/tracking plumbing around it.
+
+## New/changed components
+
+| Component | Role |
+| --- | --- |
+| `triago_cbf_msgs/msg/GraspStateUpdate.msg` | Added `HOLDING=4` phase: published once LIFT truly completes (distinct from `ATTACHED`, which only means the gripper closed). The CBF (`cbf_optimizer.cpp`) treats it as a no-op coordination signal, not a collision-pair change. |
+| `triago_cbf_msgs/msg/HandoverSkillActivation.msg` (new) | Explicit activate/deactivate contract with an immutable skill context (locked candidate transform, giver/receiver arm, object id). |
+| `grasp_module_manager.py` | Captures the rigid EE&lt;-&gt;object transform once at attach (`_capture_attach_transform`), reconstructs the live object pose from it every tick (`_attached_object_pose`) instead of approximating the object as coincident with the EE origin. Publishes `HOLDING` at every HOLD-entry site via `_enter_hold`. |
+| `triago_teleop_arms/held_object_tracker.py` (new node) | Republishes the live held-object pose/twist/valid/id/owner on `/handover/held_object_*` topics, derived purely from the `GraspStateUpdate` stream (ownership follows whichever arm most recently reported ATTACHED for an object -- a handover transfer switches ownership automatically). |
+| `triago_teleop_arms/handover_task_coordinator.py` (new node) | Owns the task/skill-lifecycle state machine (`RESET -> ... -> LEFT_HOLDING_OBJECT`). Gates left-skill activation on the giver's `HOLDING` event **and** `held_object_tracker` validity for the same object id. Locks one lateral grasp candidate via the same `DiscreteBoxGraspSolver` the grasp manager uses, and publishes `HandoverSkillActivation`. Does **not** publish QP targets or touch grasp transfer logic. |
+| `shared_autonomy_arbitrator/arbitrator_node.py` | Fixed pass-through-before-ready ordering (an arm with no active skill yet must still get a QP command path). Added `preserve_state` to the goal-generalization broadcast so a live retarget of a moving anchor does not reset `x_ref`/`j*`/alpha every update. Namespaced the guidance-stiffness and alpha diagnostics per arm (`/arbitrator/<arm>/...`) so two simultaneous instances (left + right) cannot clobber each other. |
+| `shared_autonomy_arbitrator/launch/arbitrator.launch.py` | Added `arm`/`node_name`/`both_arms` args (mirrors `prodmp_reference.launch.py`'s existing pattern) to run a second instance (`shared_autonomy_arbitrator_left`). |
+| `haption_force_manager`'s `ClutchSharedAutonomyStrategy` | Moved stiffness-scale/authority metadata from shared strategy members into the per-arm `ArmData` struct, each fed by its own per-arm topic subscription -- fixes a cross-arm-contamination bug that would otherwise occur once two arbitrator instances run simultaneously. |
+| `prodmp_processing/prodmp_reference_generator_with_arbitrator_phase.py` | Added `grasp_goal.source == 'held_object'` mode: stays uninitialized until an explicit `HandoverSkillActivation` arrives, then composes the world-frame goal as `T_base_object_live * T_object_pregrasp` every tick the object moves beyond a configurable threshold, republishing the generalization with `preserve_state=True` and **without** resetting the DMP's own phase/position/velocity state. |
+| `prodmp_processing/extractor_node.py` | Added `allow_synthetic_fallback` / `minimum_real_demonstrations`: with the flag off, an under-populated demo set raises instead of silently training on synthetic data. |
+| `prodmp_processing/data_recorder_node.py` | Added `record_held_object` mode: records the extended left-handover CSV schema (left + right EE pose, held-object pose, object id, both grasp phases), starting on held-object validity instead of the first QP target. |
+| `triago_teleop_arms/launch/teleop_arms_sim.launch.py` | Added `left_handover:=true` to launch the second arbitrator/generator instances plus `held_object_tracker` and `handover_task_coordinator` alongside the existing right-arm pipeline. |
+
+## How to try it (once a left-arm model exists)
+
+```
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+    strategy:=haption_clutch mode:=shared world_name:=handover \
+    arbitrator_arm:=right left_handover:=true
+```
+
+Right arm performs its existing pick/lift skill as before. Once it reports
+`HOLDING`, `handover_task_coordinator` arms the left skill; once
+`held_object_tracker` confirms a valid pose for the same object, the left
+`prodmp_reference_generator_left` initializes and the left
+`shared_autonomy_arbitrator_left` starts blending guidance. Moving the right
+arm afterward should move the left goal with it.
+
+## Explicitly NOT implemented yet (follow-up work)
+
+These are called out in the handoff as the **preferred, target architecture**
+(Section 6) versus the intermediate fallback (Section 7) that is actually
+implemented here. Anyone picking this up next should read the handoff's
+Sections 6-9 in full before starting:
+
+1. **No real left-handover demonstrations exist.** `allow_synthetic_fallback`
+   defaults to `true` at the shared-params level; the documented
+   `prodmp_offline_extractor_left` reference block in
+   `prodmp_processing/config/prodmp_params.yaml` sets it to `false`, but it
+   still needs an actual recorded demo set (see `data_recorder_node.py`'s
+   `record_held_object` mode) before extraction will succeed.
+2. **The learned trajectory is NOT object-relative.** This implementation
+   retargets the world-frame ProDMP *goal* from the live object pose
+   (Section 7's fallback), but the learned trajectory *shape* itself is
+   still trained/rolled out in the world frame via the existing
+   `spatial_scaling`/`rollout` machinery. The preferred design (Section 6)
+   trains `T_obj_left(t)` directly and evaluates phase in the object frame,
+   which is invariant to the giver's motion in a way a goal-only retarget is
+   not for large motions. `extractor_node.py` and `prodmp_core.py` were not
+   changed to support object-relative training.
+3. **No anchor-motion feedforward in the arbitrator's velocity law.** Section
+   6.5's `v_ref_base = v_anchor_base + R_base_obj * v_relative_obj` bounded
+   feedforward term is not implemented; `held_object_tracker.py` already
+   publishes a filtered `held_object_twist`, but nothing consumes it yet for
+   blending. Without it, the left assistive spring only ever chases the
+   *current* retargeted goal position -- it does not anticipate/track the
+   giver's ongoing velocity, so it will lag a continuously-moving anchor more
+   than the preferred design would.
+4. **No explicit candidate-invalidation/reselection policy.** The locked
+   lateral candidate never changes once `handover_task_coordinator` selects
+   it at activation (matching the handoff's stability requirement), but there
+   is also no logic to detect when a candidate has become geometrically
+   infeasible (e.g. the object rotated far enough that the locked lateral
+   face now points away from the receiver) and deliberately reselect. This
+   is called out in the handoff (Section 9.1) as something to add "only when
+   the candidate becomes invalid according to an explicit safety/reachability
+   policy" -- that policy does not exist yet.
+5. **Phase estimation is not object-relative.** The arbitrator's
+   nearest-point search (`_find_nearest_point`) still operates in the base
+   frame. Section 6.2's object-relative phase estimation
+   (`T_obj_left_actual = inverse(T_base_obj_live) * T_base_left_actual`) would
+   prevent apparent phase jumps caused purely by the right arm translating
+   the target; this has not been implemented, so a large/fast retarget could
+   still perturb `j*` in the current implementation (mitigated only by the
+   configurable retarget thresholds and `preserve_state`, not eliminated).
+6. **No dedicated left-placement skill.** Per the handoff's non-goals, this
+   was intentionally not attempted.
+
+## Key tunables to revisit once real data exists
+
+- `prodmp_reference_generator_left`'s `grasp_goal.retarget_translation_threshold_m`
+  / `retarget_rotation_threshold_rad` / `retarget_max_rate_hz`
+  (`prodmp_processing/config/prodmp_params.yaml`) -- explicitly called out in
+  the handoff as needing empirical tuning, not final control constants.
+- `handover_task_coordinator`'s `object_half_extents_m` -- currently a
+  configured constant rather than a live registry lookup (by design, to avoid
+  a Gazebo/SDF dependency in the coordinator -- see its module docstring).
+- `held_object_tracker`'s `held_object_timeout_s` and `twist_filter_cutoff_hz`.

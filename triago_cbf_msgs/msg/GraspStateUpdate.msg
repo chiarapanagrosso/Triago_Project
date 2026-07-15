@@ -21,6 +21,17 @@
 # RELEASED: The object has been detached and placed.
 #   -> Restore all original collision pairs for that object.
 #   -> The object is again a world obstacle for both arms.
+#
+# HOLDING: The internal grasp transaction has completed LIFT and entered a
+#   stable held state (the grasp module's HOLD state). This is a STRICTLY
+#   LATER, more detailed event than ATTACHED: ATTACHED only proves the object
+#   has just been rigidly linked to the gripper (the transaction may still be
+#   mid-LIFT). HOLDING is the correct signal for anything that must wait for
+#   the lift to fully complete before acting (e.g. arming a second arm's
+#   handover-approach skill) -- see triago_teleop_arms/handover_task_coordinator.py.
+#   -> No CBF collision-pair change: the pairs configured at ATTACHED remain
+#      valid; this phase exists purely as a coordination signal for
+#      consumers outside the CBF (the CBF ignores it, see cbf_optimizer.cpp).
 
 std_msgs/Header header
 
@@ -32,6 +43,7 @@ uint8 IDLE=0
 uint8 APPROACHING=1
 uint8 ATTACHED=2
 uint8 RELEASED=3
+uint8 HOLDING=4
 
 # Current grasp phase
 uint8 grasp_phase

@@ -24,9 +24,14 @@
 //                              NEVER the executed/blended reference -- see
 //                              CONTEXT.md invariant 4)
 //   W_guide target input    : /arbitrator/guidance_target/<arm>
-//   W_guide covariance scale: /arbitrator/guidance_stiffness_scale_lin, _ang
-//   W_guide authority scale : /arbitrator/alpha_lin, _ang (optional, off by
-//                              default -- see feedback.clutch_shared_autonomy
+//   W_guide covariance scale: /arbitrator/<arm>/guidance_stiffness_scale_lin, _ang
+//                              (per-arm topics -- see the constructor comment
+//                              above the stiffness-scale subscriptions for
+//                              why these are namespaced per arm rather than
+//                              shared)
+//   W_guide authority scale : /arbitrator/<arm>/alpha_lin, _ang (optional,
+//                              off by default -- see
+//                              feedback.clutch_shared_autonomy
 //                              .guidance.use_authority_scaling)
 //
 // Fail-safe behavior (handoff Point 15):
@@ -223,33 +228,84 @@ public:
                 right_.guidance_target_stamp = now();
             });
 
-        // --- Per-axis covariance stiffness scale (shared across both arms,
-        // matching TrajectoryGuidanceStrategy's existing convention) ---
-        stiffness_scale_lin_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
+        // --- Per-axis covariance stiffness scale AND authority scaling,
+        // PER ARM (handoff Section 11 "Haptic metadata isolation"). ---
+        //
+        // These were previously two SHARED (non-arm-namespaced) topics and
+        // member variables. With two shared_autonomy_arbitrator instances
+        // running simultaneously (left + right, one per arm), both would
+        // publish onto the same unqualified topic and clobber each other's
+        // value -- so whichever arm's arbitrator last published would silently
+        // supply BOTH arms' stiffness scale / authority, and switching the
+        // active arm could render force using the WRONG arm's stale
+        // covariance-derived metadata. Each arbitrator instance now publishes
+        // on an arm-namespaced topic (/arbitrator/<arm>/guidance_stiffness_
+        // scale_lin/_ang, /arbitrator/<arm>/alpha_lin/_ang); this strategy
+        // subscribes to BOTH arms' topics into their own ArmData slot, and
+        // compute_feedback_force() below reads ONLY the currently active
+        // arm's slot, exactly mirroring how guidance_target/operator_state
+        // are already isolated per arm.
+        left_stiffness_scale_lin_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
             declare_parameter<std::string>(
-                "feedback.topics.guidance_stiffness_scale_lin",
-                "/arbitrator/guidance_stiffness_scale_lin"),
+                "feedback.topics.guidance_stiffness_scale_lin_left",
+                "/arbitrator/left/guidance_stiffness_scale_lin"),
             10, [this](const geometry_msgs::msg::Vector3::SharedPtr m) {
-                stiffness_scale_linear_ = {clamp01(m->x), clamp01(m->y), clamp01(m->z)};
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                left_.stiffness_scale_linear = {clamp01(m->x), clamp01(m->y), clamp01(m->z)};
             });
-        stiffness_scale_ang_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
+        right_stiffness_scale_lin_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
             declare_parameter<std::string>(
-                "feedback.topics.guidance_stiffness_scale_ang",
-                "/arbitrator/guidance_stiffness_scale_ang"),
+                "feedback.topics.guidance_stiffness_scale_lin_right",
+                "/arbitrator/right/guidance_stiffness_scale_lin"),
             10, [this](const geometry_msgs::msg::Vector3::SharedPtr m) {
-                stiffness_scale_angular_ = {clamp01(m->x), clamp01(m->y), clamp01(m->z)};
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                right_.stiffness_scale_linear = {clamp01(m->x), clamp01(m->y), clamp01(m->z)};
+            });
+        left_stiffness_scale_ang_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
+            declare_parameter<std::string>(
+                "feedback.topics.guidance_stiffness_scale_ang_left",
+                "/arbitrator/left/guidance_stiffness_scale_ang"),
+            10, [this](const geometry_msgs::msg::Vector3::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                left_.stiffness_scale_angular = {clamp01(m->x), clamp01(m->y), clamp01(m->z)};
+            });
+        right_stiffness_scale_ang_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
+            declare_parameter<std::string>(
+                "feedback.topics.guidance_stiffness_scale_ang_right",
+                "/arbitrator/right/guidance_stiffness_scale_ang"),
+            10, [this](const geometry_msgs::msg::Vector3::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                right_.stiffness_scale_angular = {clamp01(m->x), clamp01(m->y), clamp01(m->z)};
             });
 
         // --- Optional authority scaling (off by default -- handoff Point 14) ---
-        alpha_lin_sub_ = create_subscription<std_msgs::msg::Float64>(
-            "/arbitrator/alpha_lin", 10,
-            [this](const std_msgs::msg::Float64::SharedPtr m) {
-                authority_linear_.store(clamp01(m->data));
+        left_alpha_lin_sub_ = create_subscription<std_msgs::msg::Float64>(
+            declare_parameter<std::string>(
+                "feedback.topics.alpha_lin_left", "/arbitrator/left/alpha_lin"),
+            10, [this](const std_msgs::msg::Float64::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                left_.authority_linear = clamp01(m->data);
             });
-        alpha_ang_sub_ = create_subscription<std_msgs::msg::Float64>(
-            "/arbitrator/alpha_ang", 10,
-            [this](const std_msgs::msg::Float64::SharedPtr m) {
-                authority_angular_.store(clamp01(m->data));
+        right_alpha_lin_sub_ = create_subscription<std_msgs::msg::Float64>(
+            declare_parameter<std::string>(
+                "feedback.topics.alpha_lin_right", "/arbitrator/right/alpha_lin"),
+            10, [this](const std_msgs::msg::Float64::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                right_.authority_linear = clamp01(m->data);
+            });
+        left_alpha_ang_sub_ = create_subscription<std_msgs::msg::Float64>(
+            declare_parameter<std::string>(
+                "feedback.topics.alpha_ang_left", "/arbitrator/left/alpha_ang"),
+            10, [this](const std_msgs::msg::Float64::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                left_.authority_angular = clamp01(m->data);
+            });
+        right_alpha_ang_sub_ = create_subscription<std_msgs::msg::Float64>(
+            declare_parameter<std::string>(
+                "feedback.topics.alpha_ang_right", "/arbitrator/right/alpha_ang"),
+            10, [this](const std_msgs::msg::Float64::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                right_.authority_angular = clamp01(m->data);
             });
 
         // --- Debug publishers (handoff Point 23): robot-frame,
@@ -300,20 +356,20 @@ protected:
                 GuidanceInput input;
                 input.target = arm.guidance_target;
                 input.operator_state = arm.operator_state;
-                input.stiffness_scale_linear = stiffness_scale_linear_;
-                input.stiffness_scale_angular = stiffness_scale_angular_;
-                input.authority_linear = authority_linear_.load();
-                input.authority_angular = authority_angular_.load();
+                input.stiffness_scale_linear = arm.stiffness_scale_linear;
+                input.stiffness_scale_angular = arm.stiffness_scale_angular;
+                input.authority_linear = arm.authority_linear;
+                input.authority_angular = arm.authority_angular;
                 guidance = guidance_component_.compute(input);
                 policy_field_guidance_component_.reset();
             } else {  // "vector_field"
                 PolicyFieldGuidanceInput input;
                 input.linear_field = arm.guidance_target.linear_velocity;
                 input.angular_field = arm.guidance_target.angular_velocity;
-                input.stiffness_scale_linear = stiffness_scale_linear_;
-                input.stiffness_scale_angular = stiffness_scale_angular_;
-                input.authority_linear = authority_linear_.load();
-                input.authority_angular = authority_angular_.load();
+                input.stiffness_scale_linear = arm.stiffness_scale_linear;
+                input.stiffness_scale_angular = arm.stiffness_scale_angular;
+                input.authority_linear = arm.authority_linear;
+                input.authority_angular = arm.authority_angular;
                 guidance = policy_field_guidance_component_.compute(input);
                 guidance_component_.reset();
             }
@@ -340,6 +396,15 @@ private:
         rclcpp::Time operator_stamp;
         CartesianState guidance_target;
         rclcpp::Time guidance_target_stamp;
+        // Per-arm guidance metadata (handoff Section 11): previously shared,
+        // non-arm-namespaced member variables on the strategy itself -- see
+        // the constructor comment above the stiffness-scale/alpha
+        // subscriptions for why that was a cross-arm contamination bug with
+        // two simultaneous arbitrator instances.
+        Eigen::Vector3d stiffness_scale_linear{Eigen::Vector3d::Ones()};
+        Eigen::Vector3d stiffness_scale_angular{Eigen::Vector3d::Ones()};
+        double authority_linear{1.0};
+        double authority_angular{1.0};
     };
 
     static double clamp01(double v) { return std::max(0.0, std::min(1.0, v)); }
@@ -377,11 +442,6 @@ private:
     double input_timeout_s_{0.25};
     double guidance_timeout_s_{0.25};
 
-    Eigen::Vector3d stiffness_scale_linear_{Eigen::Vector3d::Ones()};
-    Eigen::Vector3d stiffness_scale_angular_{Eigen::Vector3d::Ones()};
-    std::atomic<double> authority_linear_{1.0};
-    std::atomic<double> authority_angular_{1.0};
-
     ArmData left_, right_;
 
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr
@@ -391,9 +451,14 @@ private:
         left_operator_sub_, right_operator_sub_;
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr
         left_guidance_target_sub_, right_guidance_target_sub_;
+    // Per-arm guidance metadata subscriptions (handoff Section 11) -- see the
+    // constructor comment above where these are created.
     rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr
-        stiffness_scale_lin_sub_, stiffness_scale_ang_sub_;
-    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr alpha_lin_sub_, alpha_ang_sub_;
+        left_stiffness_scale_lin_sub_, right_stiffness_scale_lin_sub_,
+        left_stiffness_scale_ang_sub_, right_stiffness_scale_ang_sub_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr
+        left_alpha_lin_sub_, right_alpha_lin_sub_,
+        left_alpha_ang_sub_, right_alpha_ang_sub_;
 
     rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr
         debug_sync_pub_, debug_guidance_pub_, debug_composed_pub_;

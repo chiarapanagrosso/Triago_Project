@@ -30,14 +30,42 @@ shared_prodmp_params: &shared_params
   dt: 0.1
   # Root data directory. Extraction writes to <data_dir>/<arm>/<output_filename>_<arm>.npz
   # and the reference generator loads from that SAME per-arm subfolder layout.
-  data_dir: "/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"
+  #
+  # NOTE (environment-independent path, handoff Section 14): this was
+  # previously a hard-coded absolute developer-machine path
+  # ("/home/user/exchange/ros2_ws_sim_shared_branch/src/prodmp_processing/data"),
+  # which does not exist on any other machine/CI. This file is loaded with a
+  # plain yaml.safe_load() by extractor_node.py/prodmp_reference_generator.py
+  # (NOT through ROS 2 launch substitution), so a "$(find-pkg-share ...)"
+  # launch-substitution string would NOT be resolved here and would break
+  # os.path.exists()/os.makedirs() with a literal, invalid path. Use a
+  # portable default instead and override with -p data_dir:=/your/path (or
+  # this same key in a copy of this file) to point at wherever trained models
+  # actually live for your checkout/robot.
+  data_dir: "/tmp/prodmp_data"
   output_filename: "prodmp_extracted_data"
-  # Only the right arm has recorded demonstrations right now. Left is intentionally
-  # NOT run: extractor_node.py falls back to a SYNTHETIC dataset if fewer than 3
-  # demo_<arm>_*.csv files are found for the configured arm, so extracting/launching
-  # with arm: left here (with no left demos present) would silently train and
-  # deploy a fake, non-recorded trajectory instead of failing loudly.
+  # Only the right arm has recorded demonstrations right now. Left is
+  # intentionally NOT run with this shared "arm: right" default: extraction/
+  # rollout for the left-handover skill overrides arm to "left" explicitly
+  # (see prodmp_reference_generator_left in prodmp_reference.launch.py, and
+  # run the offline extractor with -p arm:=left -p demo_dir:=<left demos> once
+  # real left-handover demonstrations have been recorded -- see
+  # data_recorder_node.py's record_held_object mode). allow_synthetic_fallback
+  # below controls whether an under-populated demo set for the CONFIGURED arm
+  # silently trains a fake model or fails loudly; see its own comment.
   arm: "right"
+  # Silent synthetic-data fallback control (handoff Section 8.5). Set false
+  # for ANY production left-handover extraction run so a missing/incomplete
+  # left demo set fails loudly (RuntimeError, no .npz written) instead of
+  # silently deploying a fake, non-recorded trajectory. Kept true here (the
+  # shared default) only for backward compatibility with existing bring-up/
+  # testing workflows that relied on the synthetic fallback; override to
+  # false explicitly when extracting the left-handover model, e.g.:
+  #   ros2 run prodmp_processing extractor_node --ros-args \
+  #       -p arm:=left -p allow_synthetic_fallback:=false \
+  #       -p demo_dir:=/path/to/left_handover_demos
+  allow_synthetic_fallback: true
+  minimum_real_demonstrations: 3
 
 prodmp_offline_extractor:
   ros__parameters:
@@ -132,6 +160,89 @@ prodmp_reference_generator:
     grasp_goal.use_orientation: true
     grasp_goal.fallback_world_equals_base: true
 
+# --- Left-arm handover extractor/reference-generator overrides -------------
+# DOCUMENTED REFERENCE VALUES, not auto-loaded: extractor_node.py and
+# prodmp_reference_generator.py hardcode reading the 'prodmp_offline_extractor'
+# / 'prodmp_reference_generator' top-level keys as their YAML DEFAULTS
+# baseline regardless of the actual ROS node name (see their
+# load_yaml_parameters()/__init__ methods) -- they do NOT look up a
+# left-specific section by name. The values below are what
+# prodmp_reference.launch.py's prodmp_reference_generator_left Node instance
+# and a left-arm extractor invocation actually use, passed as explicit
+# parameter overrides (see that launch file's arm/grasp_goal.source/
+# top_down_pregrasp_distance_m overrides, and the CLI example below for the
+# extractor) that take priority over the YAML-sourced declare_parameter
+# defaults. This section exists so the left-arm configuration is reviewable
+# and version-controlled in ONE place (handoff Section 14.1: "Keep
+# right-pick and left-handover model configuration separate") even though it
+# is not mechanically loaded by node-name matching.
+#   ros2 run prodmp_processing extractor_node --ros-args \
+#       -p arm:=left -p allow_synthetic_fallback:=false \
+#       -p demo_dir:=/path/to/left_handover_demos
+prodmp_offline_extractor_left:
+  ros__parameters:
+    <<: *shared_params
+    arm: "left"
+    solver: "lwr"
+    num_mc_samples: 100
+    # Point this at the recorded left-handover demonstrations (see
+    # data_recorder_node.py's record_held_object mode), NOT the right-arm-only
+    # default of "<data_dir>/bimanual_demos".
+    demo_dir: ""
+    n_jobs: 1
+    dtw_window: 0
+    trim_dwell: true
+    dwell_speed_threshold: 0.005
+    dwell_min_hold: 0.15
+    # Fail loudly rather than silently deploying a synthetic left-handover
+    # model (handoff Section 8.5). Override to true only for bring-up/testing
+    # where a fake model is explicitly acceptable.
+    allow_synthetic_fallback: false
+    minimum_real_demonstrations: 3
+
+prodmp_reference_generator_left:
+  ros__parameters:
+    <<: *shared_params
+    arm: "left"
+    target_topic: ""
+    use_nominal_goal: false
+    goal_position: [0.0, 0.0, 0.0]
+    goal_orientation: [0.0, 0.0, 0.0, 0.0]
+    temporal_scaling_with_gamma: false
+    settle_time: -1.0
+    s_floor: 1.0e-4
+    publish_rviz: true
+    rviz_rate_hz: 20.0
+    rviz_tube_samples: 30
+    rviz_sigma_scale: 2.0
+    rviz_show_orientation_arrows: false
+    rviz_show_arbitrator_phase_gripper: true
+    arbitrator_phase_topic: "/arbitrator/j_star"
+    rviz_phase_gripper_color_rgba: [0.0, 0.75, 1.0, 0.85]
+    rviz_gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
+                         -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
+                         -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
+    # --- Held-object goal source (handoff Section 7) ------------------------
+    # See prodmp_reference_generator_with_arbitrator_phase.py's
+    # _setup_held_object_goal_source and triago_teleop_arms/
+    # handover_task_coordinator.py for the runtime behavior this configures.
+    # grasp_goal.enabled is intentionally left at its inherited/default value
+    # and is NOT consulted in this mode (grasp_goal.source governs which
+    # branch runs).
+    grasp_goal.source: "held_object"
+    grasp_goal.skill_command_topic: "handover/left_skill_command"
+    grasp_goal.held_object_pose_topic: "/handover/held_object_pose"
+    grasp_goal.held_object_valid_topic: "/handover/held_object_valid"
+    grasp_goal.use_orientation: true
+    # Retarget thresholds (handoff Section 7.2): TUNE THESE EMPIRICALLY, do
+    # not treat as final control constants. Reasonable initial simulation
+    # defaults given in the handoff: a few millimeters of translation or
+    # roughly one degree of rotation before rebuilding the world-frame goal,
+    # with an update-rate cap.
+    grasp_goal.retarget_translation_threshold_m: 0.003
+    grasp_goal.retarget_rotation_threshold_rad: 0.0175  # ~1 deg
+    grasp_goal.retarget_max_rate_hz: 20.0
+
 prodmp_data_recorder:
   ros__parameters:
     # Record ONE arm at a time (run a separate instance for left and right).
@@ -142,3 +253,21 @@ prodmp_data_recorder:
     state_topic: "/qp_debug/ee_real"
     auto_stop_duration: 0.0   # > 0 auto-stops a take after N seconds (0 = manual)
     start_immediately: false
+
+# Left-handover demonstration recording (handoff Section 8): record
+# synchronized left EE and held-object pose (see data_recorder_node.py's
+# record_held_object mode), starting only after the giver's HOLD/HOLDING
+# event and stopping at left APPROACHING.
+prodmp_data_recorder_left_handover:
+  ros__parameters:
+    arm: "left"
+    output_dir: "/tmp/prodmp_demos"
+    state_topic: "/qp_debug/ee_real"
+    auto_stop_duration: 0.0
+    start_immediately: false
+    record_held_object: true
+    held_object_pose_topic: "/handover/held_object_pose"
+    held_object_valid_topic: "/handover/held_object_valid"
+    held_object_id_topic: "/handover/held_object_id"
+    right_state_topic: "/qp_debug/ee_real"
+    grasp_state_topic: "/grasp_module/grasp_state"

@@ -27,10 +27,24 @@ topic_groups:
   shared_autonomy:
     - /arbitrator/guidance_target/right
     - /arbitrator/guidance_target/left
-    - /arbitrator/guidance_stiffness_scale_lin
-    - /arbitrator/guidance_stiffness_scale_ang
+    # Legacy unqualified alpha topics (single-arm arbitrator deployments only
+    # -- with two simultaneous instances, whichever arm published last
+    # "wins" here; kept for backward compatibility with existing bag-analysis
+    # tooling / live_plotter_*.py). guidance_stiffness_scale_lin/_ang have NO
+    # unqualified equivalent (per-arm topics only, see below) since nothing
+    # in this repo consumed the unqualified form before this change.
     - /arbitrator/alpha_lin
     - /arbitrator/alpha_ang
+    # Per-arm topics (handoff Section 11): the authoritative source once two
+    # arbitrator instances (left + right) run simultaneously.
+    - /arbitrator/right/guidance_stiffness_scale_lin
+    - /arbitrator/right/guidance_stiffness_scale_ang
+    - /arbitrator/right/alpha_lin
+    - /arbitrator/right/alpha_ang
+    - /arbitrator/left/guidance_stiffness_scale_lin
+    - /arbitrator/left/guidance_stiffness_scale_ang
+    - /arbitrator/left/alpha_lin
+    - /arbitrator/left/alpha_ang
     - /arbitrator/C_R_lin
     - /arbitrator/C_H_lin
     - /arbitrator/C_R_ang

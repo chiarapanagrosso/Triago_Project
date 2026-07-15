@@ -30,8 +30,18 @@ integrates the learned ProDMP and publishes:
 Arguments:
     arm:=left|right     which arm to drive (default: right, the only arm with
                         recorded demonstrations right now)
-    both_arms:=true     launch a second generator for the left arm too (only
-                        useful once left-arm demonstrations/model exist)
+    both_arms:=true     launch a second generator for the left arm too. For the
+                        left-handover shared-autonomy skill (see the repo's
+                        left-handover implementation notes), the second
+                        instance defaults to grasp_goal.source:=held_object
+                        (left_grasp_goal_source:=), which waits for an
+                        explicit HandoverSkillActivation from
+                        triago_teleop_arms/handover_task_coordinator.py
+                        instead of resolving a goal at startup.
+    left_grasp_goal_source:=held_object|sdf_object  goal source for the LEFT
+                        instance started by both_arms:=true (default
+                        held_object; see prodmp_reference_generator_with_
+                        arbitrator_phase.py).
 """
 
 from launch import LaunchDescription
@@ -46,6 +56,7 @@ def generate_launch_description():
     both_arms = LaunchConfiguration("both_arms")
     rviz_phase_gripper_source = LaunchConfiguration("rviz_phase_gripper_source")
     use_sim_time = LaunchConfiguration("use_sim_time")
+    left_grasp_goal_source = LaunchConfiguration("left_grasp_goal_source")
 
     return LaunchDescription([
         DeclareLaunchArgument("arm", default_value="right",
@@ -57,7 +68,24 @@ def generate_launch_description():
         DeclareLaunchArgument("both_arms", default_value="false",
                               description="Also start a second generator for the LEFT "
                                           "arm (only useful once left-arm demos/model "
-                                          "exist; do not enable this otherwise)."),
+                                          "exist; do not enable this otherwise). For "
+                                          "the left-handover shared-autonomy skill, "
+                                          "leave left_grasp_goal_source at its default "
+                                          "'held_object' so this second instance waits "
+                                          "for an explicit HandoverSkillActivation "
+                                          "instead of initializing at startup."),
+        DeclareLaunchArgument("left_grasp_goal_source", default_value="held_object",
+                              description="grasp_goal.source override for the LEFT "
+                                          "instance started by both_arms:=true: "
+                                          "'held_object' (default -- the left-handover "
+                                          "skill; waits for an explicit "
+                                          "HandoverSkillActivation and tracks the live "
+                                          "held-object pose, see "
+                                          "prodmp_reference_generator_with_arbitrator_"
+                                          "phase.py) or 'sdf_object' (a static "
+                                          "SDF-registry goal, only useful for a "
+                                          "standalone left-arm pick skill, not the "
+                                          "handover)."),
         DeclareLaunchArgument("rviz_phase_gripper_source", default_value="prodmp_rollout",
                               description="What the RViz phase gripper marker shows: "
                                           "'prodmp_rollout' (the generalized ProDMP "
@@ -104,6 +132,7 @@ def generate_launch_description():
             parameters=[{"arm": "left",
                          "rviz_phase_gripper_source": rviz_phase_gripper_source,
                          "use_sim_time": use_sim_time,
+                         "grasp_goal.source": left_grasp_goal_source,
                          "grasp_goal.top_down_pregrasp_distance_m":
                              LaunchConfiguration("top_down_pregrasp_distance_m")}],
             condition=IfCondition(both_arms),

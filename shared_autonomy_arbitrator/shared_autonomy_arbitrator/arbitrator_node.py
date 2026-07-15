@@ -94,10 +94,13 @@ renderer and the blending logic are driven from one source of truth.
         twist = assist_lin (linear) / assist_ang (angular), the SAME
                 assistive velocity used internally for v_blend.
         duration = gen_tau (current generalized trajectory duration).
-  * /arbitrator/guidance_stiffness_scale_lin     (Vector3, per-axis, [0,1])
-  * /arbitrator/guidance_stiffness_scale_ang     (Vector3, per-axis, [0,1])
+  * /arbitrator/<arm>/guidance_stiffness_scale_lin  (Vector3, per-axis, [0,1])
+  * /arbitrator/<arm>/guidance_stiffness_scale_ang  (Vector3, per-axis, [0,1])
         Per-axis covariance-derived stiffness scale at j_target:
             scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
+        Namespaced per arm (handoff Section 11 "Haptic metadata isolation")
+        so two simultaneous arbitrator instances (left + right) cannot
+        clobber each other's published value.
         (sigma_ref set by guidance_stiffness_sigma_ref_m/_rad parameters).
         Small variance (demos agreed) -> scale near 1 (firm guidance);
         large variance (demos varied) -> scale near 0 (compliant).
@@ -269,8 +272,21 @@ class SharedAutonomyArbitrator(Node):
 
         # Diagnostics (for the live plotters / validation). No haptic-feedback
         # publishers yet -- that layer is intentionally out of scope for now.
+        # alpha_lin/alpha_ang are ALSO consumed by haption_force_manager's
+        # ClutchSharedAutonomyStrategy as the optional authority-scaling input
+        # (see handoff Section 11) -- namespaced per arm for the same reason
+        # as guidance_stiffness_scale_lin/_ang above (two simultaneous
+        # arbitrator instances must not clobber a shared topic). The
+        # unqualified /arbitrator/alpha_lin/_ang topics are kept alive too
+        # (published unchanged, for existing single-arm live_plotter_*.py
+        # tooling) but MUST NOT be relied on by any new per-arm-aware
+        # consumer.
         self.pub_alpha_lin = self.create_publisher(Float64, '/arbitrator/alpha_lin', 10)
         self.pub_alpha_ang = self.create_publisher(Float64, '/arbitrator/alpha_ang', 10)
+        self.pub_alpha_lin_per_arm = self.create_publisher(
+            Float64, f'/arbitrator/{self.arm}/alpha_lin', 10)
+        self.pub_alpha_ang_per_arm = self.create_publisher(
+            Float64, f'/arbitrator/{self.arm}/alpha_ang', 10)
         self.pub_C_R_lin = self.create_publisher(Float64, '/arbitrator/C_R_lin', 10)
         self.pub_C_H_lin = self.create_publisher(Float64, '/arbitrator/C_H_lin', 10)
         self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
@@ -298,10 +314,17 @@ class SharedAutonomyArbitrator(Node):
         # ProDMP policy is computed here).
         self.pub_guidance_target = self.create_publisher(
             QpTarget, f'/arbitrator/guidance_target/{self.arm}', 10)
+        # Per-arm stiffness-scale topics (handoff Section 11 "Haptic metadata
+        # isolation"): with two arbitrator instances running simultaneously
+        # (left + right), a SHARED, non-arm-namespaced topic here would let
+        # either instance's per-tick publish clobber the other's, so
+        # haption_force_manager could end up rendering one arm's guidance
+        # stiffness using the OTHER arm's covariance. Namespaced per arm so
+        # each instance owns its own topic exclusively.
         self.pub_guidance_scale_lin = self.create_publisher(
-            Vector3, '/arbitrator/guidance_stiffness_scale_lin', 10)
+            Vector3, f'/arbitrator/{self.arm}/guidance_stiffness_scale_lin', 10)
         self.pub_guidance_scale_ang = self.create_publisher(
-            Vector3, '/arbitrator/guidance_stiffness_scale_ang', 10)
+            Vector3, f'/arbitrator/{self.arm}/guidance_stiffness_scale_ang', 10)
 
         # RViz debug markers: the reference the QP actually tracks (x_ref) and
         # the nearest point on the learned path (x_near = mu_t[j*], the target
@@ -626,8 +649,23 @@ class SharedAutonomyArbitrator(Node):
     def _generalization_callback(self, msg: Float64MultiArray):
         """Rebuild the generalized trajectory tables from the reference
         generator's broadcast. Layout (>=10 floats): start_pos(3), goal(3),
-        g_ori_rotvec(3), tau(1), [has_orientation(1)]. Identical consecutive
-        broadcasts are ignored so a latched re-delivery does not reset x_ref."""
+        g_ori_rotvec(3), tau(1), [has_orientation(1)], [preserve_state(1)].
+        Identical consecutive broadcasts (comparing only the first 10 floats)
+        are ignored so a latched re-delivery does not reset x_ref.
+
+        preserve_state (12th float, optional, defaults to 0.0/False when
+        absent for backward compatibility with senders that only publish the
+        original 10/11-float layout): when 1.0, this broadcast is a LIVE
+        RETARGET of a goal that is continuously tracking a moving anchor (the
+        handoff's Section 7 "minimum viable online-retargeting fallback" /
+        Section 6's object-relative design's world-frame projection for
+        haptic publishing) rather than a fresh skill (re)initialization.
+        _rebuild_tables must NOT reset x_ref/q_ref/j_prev/alpha/M_Da in that
+        case -- doing so on every tracked-object pose update would repeatedly
+        restart arbitration state for a continuously-moving goal, which is
+        explicitly called out as undesirable (see the handoff's discussion of
+        the one-shot latched broadcast design not being suited to a
+        continuously-updating goal without this preservation)."""
         data = list(msg.data)
         if len(data) < 10:
             self.get_logger().warn(
@@ -640,11 +678,14 @@ class SharedAutonomyArbitrator(Node):
                 "[j* DEBUG] Generalization re-delivery IGNORED (dedup passed).")
             return
 
-        self.get_logger().error(
+        preserve_state = bool(len(data) > 11 and data[11] > 0.5)
+
+        self.get_logger().log(
+            20 if preserve_state else 40,  # INFO for retargets, ERROR (as before) for fresh inits
             f"[j* DEBUG] Generalization callback ACCEPTED (new data). "
-            f"data[:10]={np.round(data[:10], 4)}. "
+            f"data[:10]={np.round(data[:10], 4)}. preserve_state={preserve_state}. "
             f"Previous={'None' if self._last_generalization is None else np.round(self._last_generalization[:10], 4)}. "
-            f"This will reset x_ref and _j_prev!")
+            f"{'x_ref/_j_prev PRESERVED (live retarget).' if preserve_state else 'This will reset x_ref and _j_prev!'}")
 
         start_pos = np.array(data[0:3], dtype=float)
         goal_pos = np.array(data[3:6], dtype=float)
@@ -652,12 +693,22 @@ class SharedAutonomyArbitrator(Node):
         tau = float(data[9]) if data[9] > 1e-6 else float(self.tau_avg)
 
         self._last_generalization = data
-        self._rebuild_tables(start_pos, goal_pos, g_ori, tau)
+        self._rebuild_tables(start_pos, goal_pos, g_ori, tau, preserve_state=preserve_state)
 
-    def _rebuild_tables(self, start_pos, goal_pos, g_ori, tau):
+    def _rebuild_tables(self, start_pos, goal_pos, g_ori, tau, preserve_state: bool = False):
         """(Re)build mu_t / Sigma_t (and orientation equivalents) for the
         GENERALIZED trajectory, matching the reference generator's rollout so
-        arbitration tracks the same path drawn in RViz."""
+        arbitration tracks the same path drawn in RViz.
+
+        preserve_state=True skips resetting x_ref/q_ref/_j_prev/alpha/M_Da
+        (see _generalization_callback's docstring): the trajectory TABLES are
+        still rebuilt (the mean path itself has moved with the object), but
+        arbitration continuity across the update is preserved -- the operator
+        keeps their current authority state and j* keeps tracking locally
+        instead of forcing the next tick's nearest-point search to run
+        globally from x_ref's last position (which, immediately after a
+        moving-anchor retarget, is a perfectly valid thing to do a windowed
+        search from -- no discontinuity is introduced by keeping _j_prev)."""
         settle = required_settle_time(self.alpha_s, tau, 1e-4)
         n_steps = int((tau + settle) / self.dt) + 1
 
@@ -697,20 +748,22 @@ class SharedAutonomyArbitrator(Node):
         self._n_active = int(moving[-1]) + 2 if moving.size else self._n_traj
         self._n_active = max(2, min(self._n_traj, self._n_active))
 
-        # A new path to track -> reset arbitration state and reseed x_ref.
-        self.M_Da_lin = 0.0
-        self.M_Da_ang = 0.0
-        self.alpha_lin = 0.0
-        self.alpha_ang = 0.0
-        self._x_ref = None
-        self._q_ref = None
-        self._j_prev = None
+        if preserve_state:
+            # Clamp any now-out-of-range _j_prev (the active window may have
+            # shrunk/grown) instead of resetting it to None -- keeps the
+            # windowed search local on the next tick.
+            if self._j_prev is not None:
+                self._j_prev = max(0, min(self._n_active - 1, self._j_prev))
+        else:
+            # A new path to track -> reset arbitration state and reseed x_ref.
+            self.M_Da_lin = 0.0
+            self.M_Da_ang = 0.0
+            self.alpha_lin = 0.0
+            self.alpha_ang = 0.0
+            self._x_ref = None
+            self._q_ref = None
+            self._j_prev = None
         self._tables_ready = True
-        import traceback
-        self.get_logger().warn(
-            f"[j* DEBUG] _rebuild_tables called -> _j_prev reset to None. "
-            f"This triggers a global search on the next tick. "
-            f"Caller stack: {traceback.format_stack()[-3].strip()}")
 
         # Online (re)calibration of the C_R scaling bounds to this trajectory's
         # real robot-confidence range, before reporting, so the report reflects
@@ -722,8 +775,9 @@ class SharedAutonomyArbitrator(Node):
             f"Rebuilt GENERALIZED trajectory: {self._n_traj} points "
             f"(active={self._n_active}, settle tail={self._n_traj - self._n_active} "
             f"excluded from search), tau={tau:.2f}s, "
-            f"start={np.round(start_pos, 3)}, goal={np.round(goal_pos, 3)}. "
-            f"Arbitration now tracks the goal-generalized path.")
+            f"start={np.round(start_pos, 3)}, goal={np.round(goal_pos, 3)}, "
+            f"preserve_state={preserve_state}. Arbitration now tracks the "
+            f"goal-generalized path.")
         self._report_confidence_range()
 
     # ------------------------------------------------------------------
@@ -1034,14 +1088,31 @@ class SharedAutonomyArbitrator(Node):
         # Need the EE pose at least once to seed x_ref.
         if self.ee_position is None:
             return
-        # No generalized path yet -> nothing to guide toward. Warn once.
+        # No generalized path yet (skill not active / reference not ready) ->
+        # nothing to guide toward. THIS CHECK MUST PASS THROUGH THE HUMAN
+        # TARGET RATHER THAN SILENTLY RETURNING (handoff Section 10.1: "the
+        # pass-through check must occur before the current 'trajectory
+        # tables ready' early return"). Silently returning here would leave
+        # this arm with NO publisher on /qp/target_state/<arm> at all for as
+        # long as the skill is inactive/not-yet-armed (e.g. the left arm
+        # waiting for the right arm's post-lift HOLDING activation gate),
+        # which is exactly the "left arm can lose its QP command path while
+        # waiting for post-lift activation" failure the handoff calls out.
+        # Once tables_ready, this arm's dedicated arbitrator instance is the
+        # sole publisher on this topic in shared mode, so the pass-through
+        # here is required to keep that contract honored at ALL times, not
+        # only once a skill happens to be active.
         if not self._tables_ready:
             if not getattr(self, '_warned_no_tables', False):
                 self.get_logger().warn(
                     f"Waiting for goal-generalization broadcast on "
                     f"{self.generalization_topic} before arbitrating "
-                    f"(is prodmp_reference_generator running?).")
+                    f"(is prodmp_reference_generator running?). Passing the "
+                    f"operator's target straight through to the QP in the "
+                    f"meantime.")
                 self._warned_no_tables = True
+            if self.human_target is not None:
+                self.pub_blended.publish(self.human_target)
             return
         # Dual-arm: if this is not the active arm, pass the operator's target
         # through. Do NOT reset x_ref: a brief glitch on the active_arm topic
@@ -1172,6 +1243,8 @@ class SharedAutonomyArbitrator(Node):
         # ---- diagnostics ----------------------------------------------------
         self._publish_float(self.pub_alpha_lin, self.alpha_lin)
         self._publish_float(self.pub_alpha_ang, self.alpha_ang)
+        self._publish_float(self.pub_alpha_lin_per_arm, self.alpha_lin)
+        self._publish_float(self.pub_alpha_ang_per_arm, self.alpha_ang)
         self._publish_float(self.pub_C_R_lin, C_R_lin)
         self._publish_float(self.pub_C_H_lin, C_H_lin)
         self._publish_float(self.pub_C_R_ang, C_R_ang)

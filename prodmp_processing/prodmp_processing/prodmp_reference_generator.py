@@ -355,13 +355,25 @@ class ProDMPReferenceGenerator(Node):
             f"goal_ori_rv_norm={np.linalg.norm(self.current_g_ori)*180.0/np.pi:.1f} deg, "
             f"tau={self.tau:.2f}s, settle_time={self.settle_time:.2f}s. Starting ProDMP execution.")
 
-    def _publish_generalization(self):
+    def _publish_generalization(self, preserve_state: bool = False):
         """Publish the goal-generalization parameters on the latched topic.
 
         These fully determine the generalized trajectory (together with the
         y0_nom/g_nom the arbitrator loads from the SAME .npz), so the arbitrator
         reconstructs an identical mu(s)/mu_dot(s)/Sigma(s) instead of the
         nominal offline trajectory.
+
+        preserve_state (12th float): False (0.0) for a fresh skill
+        (re)initialization -- the default, unchanged behavior, which resets
+        the arbitrator's x_ref/q_ref/j_prev/alpha/M_Da. True (1.0) marks this
+        broadcast as a LIVE RETARGET of a goal that is continuously tracking
+        a moving anchor (see
+        prodmp_reference_generator_with_arbitrator_phase.py's held_object
+        goal source): the arbitrator rebuilds the trajectory TABLES (the mean
+        path has moved) but preserves its arbitration state across the
+        update instead of restarting it on every tracked-object pose change.
+        See shared_autonomy_arbitrator/arbitrator_node.py's
+        _generalization_callback/_rebuild_tables for the consuming side.
         """
         msg = Float64MultiArray()
         g_ori = self.current_g_ori if self.has_orientation else np.zeros(3)
@@ -371,6 +383,7 @@ class ProDMPReferenceGenerator(Node):
             float(g_ori[0]), float(g_ori[1]), float(g_ori[2]),
             float(self.tau),
             1.0 if self.has_orientation else 0.0,
+            1.0 if preserve_state else 0.0,
         ]
         self.generalization_pub.publish(msg)
 

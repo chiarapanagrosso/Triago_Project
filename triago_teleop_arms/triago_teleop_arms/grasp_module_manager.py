@@ -569,6 +569,16 @@ class GraspModuleManager:
         self.state = {'left': self.IDLE, 'right': self.IDLE}
         self.context: dict[str, GraspCandidate | None] = {'left': None, 'right': None}
         self.attached: dict[str, GraspCandidate | None] = {'left': None, 'right': None}
+        # Rigid EE<->object transform captured ONCE at the instant of a
+        # successful attach (see _capture_attach_transform), stored as
+        # (relative_position, relative_orientation_quat_xyzw) expressed in the
+        # holding arm's EE frame. Reapplied to the LIVE measured EE pose every
+        # tick (see _attached_object_pose) so the object pose published to the
+        # CBF -- and consumable by triago_teleop_arms/held_object_tracker.py --
+        # tracks any subsequent arm motion rigidly, instead of approximating
+        # the object as exactly coincident with the EE origin.
+        self.attach_transform: dict[str, tuple[np.ndarray, np.ndarray] | None] = {
+            'left': None, 'right': None}
         self.deadline = {'left': 0.0, 'right': 0.0}
         self.close_ready_time = {'left': 0.0, 'right': 0.0}
 
@@ -1267,7 +1277,7 @@ class GraspModuleManager:
                     # release would) is wrong, and we must NOT forget we are
                     # holding it. Treat a partial lift as success and enter HOLD.
                     held = self.attached[arm]
-                    self.state[arm] = self.HOLD
+                    self._enter_hold(arm, held)
                     self.manager.release_motion(arm, 'grasp_module')
                     self.manager.get_logger().warn(
                         f'{arm} LIFT incomplete ({self._target_error_summary(arm)}) but '
@@ -1307,7 +1317,7 @@ class GraspModuleManager:
             elif state == self.CLOSE and self.manager.now_seconds() >= self.close_ready_time[arm]:
                 self._attach(arm, candidate)
             elif state == self.LIFT and self._pose_reached(arm, getattr(self.manager, f'p_goal_{arm}'), candidate.grasp_orientation):
-                self.state[arm] = self.HOLD
+                self._enter_hold(arm, candidate)
                 self.manager.release_motion(arm, 'grasp_module')
                 self.manager.get_logger().info(f'{arm} is holding {candidate.object_id}.')
 
@@ -1449,6 +1459,82 @@ class GraspModuleManager:
         self.manager.get_logger().info(
             f'{arm} contact for {candidate.object_id} ({reason}); freezing arm and '
             f'closing fingers to width={width_txt}.')
+
+    def _capture_attach_transform(self, arm: str, candidate: GraspCandidate) -> None:
+        """Capture the rigid EE<->object transform at the instant of attach.
+
+        Computed as T_ee_object = inverse(T_base_ee) * T_base_object, using the
+        arm's measured EE pose and the object's actual pose from
+        /model_states (via _world_to_base_pose), falling back to the grasp
+        candidate's planned grasp pose/orientation when the live object pose
+        is unavailable (e.g. object not yet seen in /model_states this tick).
+        This is the "attachment transform" the handoff's held-object tracker
+        composes with the live EE pose every tick, instead of approximating
+        the object as exactly coincident with the EE origin (see
+        _attached_object_pose).
+        """
+        ee_position = getattr(self.manager, f'p_real_{arm}')
+        ee_orientation = getattr(self.manager, f'q_real_{arm}')
+        if ee_position is None or ee_orientation is None:
+            self.attach_transform[arm] = None
+            return
+        state = self.model_states.get(candidate.model)
+        pose = self._world_to_base_pose(*state) if state is not None else None
+        if pose is not None:
+            object_position, object_orientation = pose
+        else:
+            # Fall back to the planned grasp pose/orientation (still a
+            # physically reasonable estimate of where the object sits
+            # relative to the gripper at the moment of contact) when the
+            # object has not yet been seen in /model_states this tick.
+            object_position = np.asarray(candidate.grasp_position, dtype=float)
+            object_orientation = np.asarray(candidate.grasp_orientation, dtype=float)
+
+        R_ee = Rotation.from_quat(ee_orientation)
+        relative_position = R_ee.inv().apply(object_position - ee_position)
+        relative_orientation = (R_ee.inv() * Rotation.from_quat(object_orientation)).as_quat()
+        self.attach_transform[arm] = (relative_position, relative_orientation)
+
+    def _attached_object_pose(self, arm: str):
+        """Reconstruct the live held-object pose from the current EE pose and
+        the transform captured at attach time (see _capture_attach_transform):
+
+            T_base_object(t) = T_base_ee(t) * T_ee_object
+
+        Falls back to treating the object as coincident with the EE (the
+        previous approximation) when no attach transform was captured (e.g.
+        loaded from an older session / attach happened before this feature
+        existed). Returns (position, orientation_xyzw) or (None, None) if the
+        EE pose itself is unavailable.
+        """
+        ee_position = getattr(self.manager, f'p_real_{arm}')
+        ee_orientation = getattr(self.manager, f'q_real_{arm}')
+        if ee_position is None or ee_orientation is None:
+            return None, None
+        transform = self.attach_transform.get(arm)
+        if transform is None:
+            return ee_position, ee_orientation
+        relative_position, relative_orientation = transform
+        R_ee = Rotation.from_quat(ee_orientation)
+        object_position = ee_position + R_ee.apply(relative_position)
+        object_orientation = (R_ee * Rotation.from_quat(relative_orientation)).as_quat()
+        return object_position, object_orientation
+
+    def _enter_hold(self, arm: str, candidate: GraspCandidate) -> None:
+        """Transition ``arm`` into HOLD and publish the HOLDING coordination
+        event exactly once per LIFT completion (see GraspStateUpdate.msg).
+
+        HOLDING is a strictly later, more detailed signal than ATTACHED: it
+        marks that the internal LIFT stage has completed and the grasp
+        transaction is now in its stable held state. Consumers that must gate
+        on "lift fully complete" (e.g. handover_task_coordinator.py arming the
+        receiver arm's shared-autonomy approach skill) subscribe to this
+        event instead of inferring completion from ATTACHED or from elapsed
+        time. The CBF ignores HOLDING (see cbf_optimizer.cpp) -- it is a
+        coordination-only signal, not a collision-pair change.
+        """
+        self.state[arm] = self.HOLD
+        self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.HOLDING)
 
     def _object_base_orientation(self, candidate):
         """Return the object's current orientation (xyzw) in the base frame.
@@ -2194,6 +2280,10 @@ class GraspModuleManager:
             return
         candidate = self.context[arm]
         self.attached[arm] = candidate
+        # Capture the rigid EE<->object transform at this exact instant, so the
+        # held-object pose can be reconstructed from live EE feedback for the
+        # rest of the hold (see _capture_attach_transform / _attached_object_pose).
+        self._capture_attach_transform(arm, candidate)
         # Notify CBF: object is now ATTACHED to this arm.
         self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.ATTACHED)
         # Normal pick: lift the object off the surface. (Handovers do not flow
@@ -2216,6 +2306,7 @@ class GraspModuleManager:
         if released_candidate is None:
             # Nothing was actually held; just open and go idle.
             self.attached[arm] = None
+            self.attach_transform[arm] = None
             self.context[arm] = None
             self.state[arm] = self.IDLE
             self.manager._command_gripper_fingers(arm, 'open')
@@ -2285,6 +2376,7 @@ class GraspModuleManager:
             return
         # Giver no longer holds the object.
         self.attached[giver] = None
+        self.attach_transform[giver] = None
 
         if not self.attach_client.service_is_ready():
             # Object is already detached from the giver; we cannot attach it to
@@ -2319,8 +2411,17 @@ class GraspModuleManager:
             return
         # Receiver now holds the object.
         self.attached[receiver] = candidate
+        # Capture the receiver's own EE<->object transform now that the object
+        # is rigidly attached to it (the giver's transform no longer applies).
+        self._capture_attach_transform(receiver, candidate)
         self._publish_grasp_state(receiver, candidate.object_id, GraspStateUpdate.ATTACHED)
-        self.state[receiver] = self.HOLD
+        # No LIFT stage for a handover receiver (the transfer itself IS the
+        # completion event), so go straight to HOLD/HOLDING: this keeps the
+        # receiver's own "is holding" status consistent for any future
+        # chaining (e.g. a second handover) and for held_object_tracker.py's
+        # ownership switch, which is triggered by GraspStateUpdate.ATTACHED
+        # for the receiver, not by this HOLDING event.
+        self._enter_hold(receiver, candidate)
         self.manager.release_motion(receiver, 'grasp_module')
         self.manager.get_logger().info(
             f'{receiver} received {candidate.object_id} via handover; giver {giver} will retreat.')
@@ -2344,8 +2445,13 @@ class GraspModuleManager:
                     ok = False
                 if ok:
                     self.attached[g] = c
+                    # Re-attached to the SAME arm at (approximately) the same
+                    # pose it was at before the failed transfer; recapture the
+                    # transform defensively rather than assuming the previous
+                    # one (from before the detach attempt) is still valid.
+                    self._capture_attach_transform(g, c)
                     self._publish_grasp_state(g, c.object_id, GraspStateUpdate.ATTACHED)
-                    self.state[g] = self.HOLD
+                    self._enter_hold(g, c)
                     self.manager.get_logger().warn(
                         f'Handover aborted: {c.object_id} re-attached to giver {g}.')
                 else:
@@ -2453,6 +2559,7 @@ class GraspModuleManager:
 
         # The object is no longer attached; open the empty gripper as it backs off.
         self.attached[arm] = None
+        self.attach_transform[arm] = None
         self.manager._command_gripper_fingers(arm, 'open')
 
         if current_pos is None or current_quat is None:
@@ -2598,24 +2705,26 @@ class GraspModuleManager:
         While an object is ATTACHED, the CBF needs its pose updated every cycle
         so that the collision geometry (object vs other arm, object vs other
         obstacles) stays correct as the grasping arm moves. The object moves
-        rigidly with the EE, so we approximate its current position as the EE
-        position of the holding arm.
+        rigidly with the EE; its live pose is reconstructed from the current
+        EE pose composed with the rigid transform captured at attach time
+        (see _capture_attach_transform / _attached_object_pose), rather than
+        approximated as exactly coincident with the EE origin.
         """
         for arm in ('left', 'right'):
             candidate = self.attached[arm]
             if candidate is None:
                 continue
-            # The object is rigidly attached to this arm's EE. Use the arm's
-            # current real position as the object's world position.
-            ee_position = getattr(self.manager, f'p_real_{arm}')
-            ee_orientation = getattr(self.manager, f'q_real_{arm}')
-            if ee_position is None or ee_orientation is None:
+            object_position, object_orientation = self._attached_object_pose(arm)
+            if object_position is None or object_orientation is None:
                 continue
-            # Publish an ATTACHED update with the current EE pose so the CBF
-            # moves the object geometry to the correct position.
+            # Publish an ATTACHED update with the reconstructed held-object
+            # pose so the CBF moves the object geometry to the correct
+            # position (and so triago_teleop_arms/held_object_tracker.py has
+            # an independently-verifiable pose source, even though it also
+            # recomputes the same composition itself from the EE feed).
             self._publish_grasp_state(
                 arm, candidate.object_id, GraspStateUpdate.ATTACHED,
-                override_position=ee_position, override_orientation=ee_orientation)
+                override_position=object_position, override_orientation=object_orientation)
 
     def _publish_grasp_state(self, arm: str, object_id: str, phase: int,
                              override_position=None, override_orientation=None) -> None:

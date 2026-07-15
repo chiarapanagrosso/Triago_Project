@@ -2294,14 +2294,19 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
 
     // --- Handover detection. ------------------------------------------------
     // A handover is in progress when THIS arm is APPROACHING an object that
-    // the OTHER arm currently reports as ATTACHED. Detected purely from the
-    // existing per-arm state map -- no new message fields required.
+    // the OTHER arm currently reports as ATTACHED (or its later, more
+    // detailed HOLDING state -- the object is still rigidly held either way;
+    // HOLDING only adds the "LIFT has completed" coordination signal on top
+    // of ATTACHED, it does not change collision-pair ownership). Detected
+    // purely from the existing per-arm state map -- no new message fields
+    // required.
     const std::string other_arm = (arm == "left") ? "right" : "left";
     bool other_arm_holds_object = false;
     {
         auto other_it = arm_grasp_states_.find(other_arm);
         other_arm_holds_object = (other_it != arm_grasp_states_.end()
-            && other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::ATTACHED
+            && (other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::ATTACHED
+                || other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::HOLDING)
             && other_it->second.object_id == object_id);
     }
 
@@ -2341,6 +2346,19 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
             // removes arm<->object pairs for the arm named in the call, so it
             // does not disturb the giver's still-active (relaxed) pairs.
             configureAttachedObjectPairs(arm, object_id);
+            break;
+
+        case triago_cbf_msgs::msg::GraspStateUpdate::HOLDING:
+            // Coordination-only signal (LIFT has completed and the grasp
+            // transaction is in its stable held state): the collision-pair
+            // configuration established at ATTACHED is still correct and
+            // must NOT be touched here. This case exists only so HOLDING does
+            // not fall through to `default` below, which would incorrectly
+            // wipe arm_grasp_states_[arm] and make the CBF forget the arm is
+            // still holding the object. Consumers outside the CBF (e.g.
+            // triago_teleop_arms/handover_task_coordinator.py) use HOLDING to
+            // gate the second arm's handover-approach skill; the CBF itself
+            // has no work to do for this phase.
             break;
 
         case triago_cbf_msgs::msg::GraspStateUpdate::RELEASED:
