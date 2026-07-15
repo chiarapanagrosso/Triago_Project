@@ -1,0 +1,83 @@
+study:
+  name: triago_shared_autonomy
+  default_output_root: ~/triago_experiment_data
+  default_environment: simulation
+  default_world: handover
+  default_task: right_arm_handover
+  default_recording_profile: full
+
+participant:
+  matriculus_prefix: P
+  matriculus_width: 4
+  handedness_options:
+    - right
+    - left
+  experience_options:
+    - "0 - None"
+    - "1 - Very little"
+    - "2 - Beginner"
+    - "3 - Basic practical experience"
+    - "4 - Intermediate"
+    - "5 - Advanced"
+    - "6 - Expert"
+    - "7 - Professional / researcher"
+
+conditions:
+  - label: C
+    condition: C
+  - label: CF-impedance
+    condition: CF
+    renderer: impedance
+  - label: CF-vector_field
+    condition: CF
+    renderer: vector_field
+  - label: CB
+    condition: CB
+  - label: CFB-impedance
+    condition: CFB
+    renderer: impedance
+  - label: CFB-vector_field
+    condition: CFB
+    renderer: vector_field
+
+randomization:
+  default_repetitions: 1
+  fixed_seed: null
+
+post_trial_ratings:
+  minimum: 1
+  maximum: 100
+  default: 50
+  categories:
+    - key: guidance_helpfulness
+      label: Guidance / assistance helpfulness
+    - key: predictability
+      label: Predictability
+    - key: comfort
+      label: Comfort
+    - key: physical_effort
+      label: Physical effort
+
+session_ranking:
+  title: Session modality ranking
+
+rosbag:
+  storage_id: ''
+  compression_mode: ''
+  compression_format: ''
+
+snapshot:
+  parameter_nodes:
+    - /shared_autonomy_arbitrator
+    - /haption_force_manager
+    - /haption_force_router
+    - /target_manager
+    - /qp_controller_node
+  package_names:
+    - triago_experiment_manager
+    - triago_teleop_arms
+    - haption_force_manager
+    - haption_interface
+    - shared_autonomy_arbitrator
+    - prodmp_processing
+    - triago_qp_controller
