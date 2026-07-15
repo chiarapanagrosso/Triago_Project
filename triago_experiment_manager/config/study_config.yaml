@@ -1,6 +1,6 @@
 study:
   name: triago_shared_autonomy
-  default_output_root: ~/triago_experiment_data
+  default_output_root: ~/exchange/triago_experiment_data
   default_environment: simulation
   default_world: handover
   default_task: right_arm_handover
