@@ -7,11 +7,31 @@ ROS 2 node implementing the shared-autonomy arbitration (adaptive authority
 allocation) for the TRIAGo teleoperation stack.
 
 --------------------------------------------------------------------------
-INTENDED ARCHITECTURE (this refactor)
+SINGLE-ARBITRATOR, DUAL-ARM-CONTEXT ARCHITECTURE
 --------------------------------------------------------------------------
-The robot is controlled by a QP that tracks a position reference made of a
-POSE + TWIST. This node maintains that reference, called x_ref, and is the
-single source of truth for it. Per tick, at rate_hz:
+This node owns BOTH the left and right final QP command outputs. It
+maintains independent state and ProDMP data for each arm in an ArmContext
+(see below), but the confidence-weighted shared-autonomy blending law runs
+for AT MOST ONE arm per tick, selected by two independent signals:
+
+  * task_assistance_arm  (owned by triago_teleop_arms/handover_task_
+    coordinator.py, received on assistance_arm_topic, default
+    '/handover/assistance_arm'): which arm the CURRENT TASK PHASE allows to
+    receive assistance -- right, left, or none. This is the task-lifecycle
+    source of truth (e.g. right during pick approach, left only after the
+    right arm's LIFT has completed and the held-object tracker is valid).
+  * active_arm (Haption input strategy, active_arm_topic, default
+    'virtuose/active_arm'): which arm the OPERATOR is currently controlling.
+
+Blending for arm X only runs when task_assistance_arm == active_arm == X.
+Every other combination (including "the operator switched to the
+task-selected arm before the skill is ready", or "the task has not yet
+selected this arm") degrades to PASS-THROUGH: the operator's teleop target
+is republished on /qp/target_state/<arm> unchanged. This is a hard safety
+property: never leave an arm silent, and never blend without BOTH signals
+agreeing.
+
+Per tick, at rate_hz, for the currently blending arm ONLY:
 
   1. user_twist -- the operator, through the teleoperation device, imposes a
      desired pose ON TOP OF the current reference; target_manager (running in
@@ -50,6 +70,14 @@ distribution, then compute their own confidences / alpha / spring / blend.
 If the model has no orientation data, the angular channel degrades to a pure
 pass-through of the operator's angular command (alpha_ang = 0).
 
+Confidence-tuning, spring, nearest-point-search and covariance-mapping
+PARAMETERS are shared across both arm contexts (see arbitrator_params.yaml);
+only the LEARNED MODEL, the live generalized trajectory tables, and the
+runtime arbitration state (x_ref, j_prev, M_Da, alpha, calibrated C_R
+bounds) are per-arm. Per-arm tuning blocks may be added later if the two
+learned skills demonstrably need different confidence/spring tuning -- do
+not add this speculatively.
+
 --------------------------------------------------------------------------
 GUIDANCE MODE (parameter 'guidance_mode', set from the launch file)
 --------------------------------------------------------------------------
@@ -65,53 +93,60 @@ Three ways to run the architecture:
         operator feels the guidance. (Haptic feedback layer to be added.)
 
 Only 'blending_only' and 'haptic_and_blending' forward the blend to the QP.
+Applied identically to both arm contexts (shared parameter).
 
 --------------------------------------------------------------------------
-GENERALIZATION DEPENDENCY (kept)
+GENERALIZATION DEPENDENCY (kept, now per-arm)
 --------------------------------------------------------------------------
 The desired path (mu_t / Sigma_t) is NOT the raw offline nominal. It is the
 trajectory GENERALIZED to the live start and the actual (possibly perception-
-/grasp-derived) goal, broadcast by prodmp_reference_generator on
-/prodmp/generalization/<arm> (latched). The arbitration loop no-ops until that
-one-shot broadcast arrives, then rebuilds mu_t/Sigma_t from it so arbitration
-tracks exactly the path shown in RViz.
+/grasp-derived) goal, broadcast by that arm's prodmp_reference_generator on
+/prodmp/generalization/<arm> (latched). Each arm's context's arbitration
+no-ops until ITS OWN broadcast arrives, then rebuilds that context's
+mu_t/Sigma_t from it so arbitration tracks exactly the path shown in RViz. A
+generalization update for one arm NEVER touches the other arm's context.
 
 --------------------------------------------------------------------------
-HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager)
+HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager), PER ARM
 --------------------------------------------------------------------------
 This node also publishes the explicit-guidance contract that
 haption_force_manager's ClutchSharedAutonomyStrategy subscribes to for its
-optional W_guide term (F axis). This is NOT a second policy: it publishes
-the SAME j_target look-ahead point, mu_t[j_target] / assist_lin / assist_ang,
-that this node already computes for its own blending above -- the haptic
-renderer and the blending logic are driven from one source of truth.
+optional W_guide term (F axis), for EACH arm context. This is NOT a second
+policy: it publishes the SAME j_target look-ahead point, mu_t[j_target] /
+assist_lin / assist_ang, that this node already computes for its own
+blending above -- the haptic renderer and the blending logic are driven
+from one source of truth.
 
   * /arbitrator/guidance_target/<arm>            (QpTarget)
-        pose  = mu_t[j_target] (position) + the look-ahead orientation
-                (rotvec_to_quaternion(mu_t_ori[j_target], q0_nom) when an
-                orientation model is loaded, else the current reference
-                orientation with zero angular assist -- see below).
-        twist = assist_lin (linear) / assist_ang (angular), the SAME
-                assistive velocity used internally for v_blend.
-        duration = gen_tau (current generalized trajectory duration).
   * /arbitrator/<arm>/guidance_stiffness_scale_lin  (Vector3, per-axis, [0,1])
   * /arbitrator/<arm>/guidance_stiffness_scale_ang  (Vector3, per-axis, [0,1])
         Per-axis covariance-derived stiffness scale at j_target:
             scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
-        Namespaced per arm (handoff Section 11 "Haptic metadata isolation")
-        so two simultaneous arbitrator instances (left + right) cannot
-        clobber each other's published value.
         (sigma_ref set by guidance_stiffness_sigma_ref_m/_rad parameters).
         Small variance (demos agreed) -> scale near 1 (firm guidance);
         large variance (demos varied) -> scale near 0 (compliant).
+  * /arbitrator/<arm>/alpha_lin, /arbitrator/<arm>/alpha_ang  (Float64)
+  * /arbitrator/<arm>/j_star                                  (Float64)
+        Per-arm diagnostics (single-arbitrator refactor, Section 6.7/10.6):
+        each arm's phase/authority is published on its OWN topic so a
+        consumer never has to guess which arm a legacy global value came
+        from.
 
-Startup / invalid-state behaviour (all three enforced by _timer_callback's
-existing early-returns, which occur BEFORE _publish_guidance_target is
-called):
-  * Before the trajectory tables are ready (_tables_ready is False): nothing
-    is published at all (function returns before reaching the publisher).
-  * When this arm is not the active arm: nothing is published (no stale
-    nonzero guidance for an inactive arm).
+Legacy UNQUALIFIED topics (/arbitrator/alpha_lin, /arbitrator/alpha_ang,
+/arbitrator/j_star, /arbitrator/C_R_lin, etc.) are retained for backward
+compatibility with existing live_plotter_*.py tooling: they mirror whichever
+arm is CURRENTLY BLENDING this tick (there is always at most one, by the
+task_assistance_arm/active_arm gating above), so they remain well-defined
+without needing to merge two arms' values. New dual-arm-aware tooling must
+use the per-arm topics instead.
+
+Startup / invalid-state behaviour (per arm context, enforced by
+_run_arbitration_for_arm's early-returns, which occur BEFORE
+_publish_guidance_target is called):
+  * Before that arm's trajectory tables are ready: nothing is published for
+    that arm's guidance contract (pass-through still runs on the QP topic).
+  * When this arm is not the effective assisted arm (task/active mismatch):
+    nothing is published (no stale nonzero guidance for an inactive arm).
   * During grasp autonomy on this arm: nothing is published (the guidance
     topic goes stale; haption_force_manager already treats stale guidance
     input safely by degrading to sync-only feedback).
@@ -123,23 +158,28 @@ called):
 --------------------------------------------------------------------------
 TOPIC WIRING
 --------------------------------------------------------------------------
-  * ee_state_topic       (/qp_debug/ee_real, QpState)  -- current EE pose,
-        used ONLY to SEED x_ref the first time (and to reseed on a new
-        generalization). It is NOT used for the nearest-point search or the
-        confidence, which are evaluated on x_ref.
-  * human_target_topic   (/teleop/target_state/<arm>, QpTarget) -- the
-        operator's desired target (pose + twist) from target_manager in
-        teleop.mode='shared'. Only the TWIST is consumed (as user_twist).
+  * ee_state_topic       (/qp_debug/ee_real, QpState)  -- ONE subscription,
+        shared by both contexts; updates ctx.ee_position/ee_quaternion for
+        BOTH arms from the corresponding message fields every callback.
+  * human_target_topic   (/teleop/target_state/<arm>, QpTarget) -- one
+        subscription PER ARM, routed to that arm's context.
   * generalization_topic (/prodmp/generalization/<arm>, Float64MultiArray,
-        LATCHED) -- resolved start/goal/orientation-goal/tau; rebuilds the
+        LATCHED) -- one subscription per arm, rebuilds ONLY that context's
         generalized trajectory tables.
-  * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- the FINAL
-        reference (x_ref + v_ref) the QP controller tracks. This node is the
-        only publisher allowed here while teleop.mode='shared' is active.
+  * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- one publisher
+        per arm; this node is the SOLE publisher on both topics while
+        teleop.mode='shared' is active, for BOTH arms, at all times.
+  * assistance_arm_topic (/handover/assistance_arm, String, TRANSIENT_LOCAL)
+        -- the task-lifecycle assistance selector (see module docstring).
+  * active_arm_topic     (virtuose/active_arm, String) -- the Haption
+        runtime gate (see module docstring). Kept as a single subscription;
+        NOT the task-phase source of truth.
 """
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 import rclpy
@@ -162,28 +202,95 @@ from prodmp_processing.prodmp_extractor import (
 _BLENDING_MODES = ('blending_only', 'haptic_and_blending')
 _ALL_MODES = ('haptic_only',) + _BLENDING_MODES
 
+_VALID_ASSISTANCE_VALUES = ('right', 'left', 'none')
+
+
+@dataclass
+class ArmContext:
+    """All per-arm state for the single-arbitrator dual-arm refactor.
+
+    Model fields are populated once at startup by _load_model_for_arm and
+    never mutated afterward. Generalized-trajectory and arbitration fields
+    are rebuilt/updated exclusively by callbacks/loops that operate on THIS
+    context -- a left-arm generalization update, grasp event, or blending
+    tick must never touch the right context's fields, and vice versa.
+    """
+
+    arm: str
+
+    # --- Model (loaded once, read-only afterward) ------------------------
+    mu_w: np.ndarray
+    sigma_w: np.ndarray
+    tau_avg: float
+    y0_nom: np.ndarray
+    g_nom: np.ndarray
+    has_orientation: bool
+    mu_w_ori: Optional[np.ndarray] = None
+    sigma_w_ori: Optional[np.ndarray] = None
+    q0_nom: Optional[np.ndarray] = None
+    g_ori_nom: Optional[np.ndarray] = None
+
+    # --- Generalized trajectory (rebuilt on this arm's broadcast) --------
+    mu_t: Optional[np.ndarray] = None
+    sigma_t: Optional[np.ndarray] = None
+    mu_t_ori: Optional[np.ndarray] = None
+    sigma_t_ori: Optional[np.ndarray] = None
+    tables_ready: bool = False
+    gen_start: Optional[np.ndarray] = None
+    current_goal: Optional[np.ndarray] = None
+    current_g_ori: Optional[np.ndarray] = None
+    gen_tau: float = 0.0
+    n_traj: int = 0
+    n_active: int = 0        # effective length excluding the settle tail
+    last_generalization: Optional[list] = None  # dedupe latched re-deliveries
+
+    # --- Teleop / robot state --------------------------------------------
+    ee_position: Optional[np.ndarray] = None
+    ee_quaternion: Optional[np.ndarray] = None
+    human_target: Optional[QpTarget] = None
+    human_stamp: Optional[object] = None
+    grasp_active: bool = False
+
+    # --- Arbitration state (x_ref is the QP reference THIS context owns) -
+    x_ref: Optional[np.ndarray] = None
+    q_ref: Optional[np.ndarray] = None
+    j_prev: Optional[int] = None
+    M_Da_lin: float = 0.0
+    M_Da_ang: float = 0.0
+    alpha_lin: float = 0.0
+    alpha_ang: float = 0.0
+
+    # Per-arm calibrated C_R scaling bounds. Seeded from the shared
+    # C_R_*_min/max parameters, then independently recalibrated per rebuild
+    # if auto_calibrate_cr_bounds is set -- a left-arm rebuild must NEVER
+    # overwrite the right arm's calibrated bounds (this was the risk the
+    # handoff's "state contamination" row calls out, generalized to bounds).
+    c_r_lin_min: float = -10.0
+    c_r_lin_max: float = 10.0
+    c_r_ang_min: float = -10.0
+    c_r_ang_max: float = 10.0
+
+    # Bookkeeping (per-arm throttling/dedupe, previously node-level statics).
+    marker_tick: int = 0
+    j_log_counter: int = 0
+    warned_no_tables: bool = False
+
 
 class SharedAutonomyArbitrator(Node):
-    """Blend the ProDMP path-following assistance with the operator's input.
+    """Own both left and right QP command outputs from one process.
 
-    Maintains the QP reference x_ref (pose + twist), pulls it toward the
-    nearest point on the learned path with a confidence-weighted spring, and
-    publishes x_ref + v_blend for the QP. See the module docstring for the
-    full law and the three guidance modes.
+    Maintains one ArmContext per configured arm (see module docstring). Runs
+    the confidence-weighted blending law for at most one arm per tick,
+    selected by task_assistance_arm (task lifecycle) AND active_arm
+    (Haption runtime gate) agreeing; every other arm/combination is
+    pass-through. See the module docstring for the full law and the three
+    guidance modes.
     """
 
     def __init__(self):
         super().__init__('shared_autonomy_arbitrator')
 
         self._declare_and_read_parameters()
-
-        # ------------------------------------------------------------------
-        # Load the ProDMP model and build the trajectory-distribution core.
-        # ------------------------------------------------------------------
-        npz_path = os.path.join(
-            self.data_dir, self.arm,
-            f"{self.output_filename}_{self.arm}.npz")
-        self._load_model(npz_path)
 
         self.core = ProDMP(ProDMPConfig(
             alpha_z=self.alpha_z,
@@ -192,109 +299,91 @@ class SharedAutonomyArbitrator(Node):
             basis_width=self.basis_width,
             dt=self.dt))
 
-        # ------------------------------------------------------------------
-        # Trajectory distribution -- built LAZILY from the reference
-        # generator's goal-generalization broadcast (NOT the offline nominal).
-        # The arbitration loop no-ops until the first broadcast arrives.
-        # ------------------------------------------------------------------
-        self.mu_t = None
-        self.sigma_t = None
-        self.mu_t_ori = None
-        self.sigma_t_ori = None
-        self._n_traj = 0
-        self._n_active = 0    # effective length excluding the settle tail
-        self._tables_ready = False
-        self._last_generalization = None  # dedupe latched re-deliveries
-
-        # Generalized start/goal/tau currently in effect (default to nominal so
-        # anything reading them before the first broadcast is still sane).
-        self.gen_start = np.array(self.y0_nom, dtype=float)
-        self.current_goal = np.array(self.g_nom, dtype=float)
-        self.current_g_ori = (np.array(self.g_ori_nom, dtype=float)
-                              if self.has_orientation else np.zeros(3))
-        self.gen_tau = float(self.tau_avg)
-
-        # ------------------------------------------------------------------
-        # State
-        # ------------------------------------------------------------------
-        self.ee_position = None       # current EE position (3,), for seeding
-        self.ee_quaternion = None     # current EE quaternion xyzw (4,)
-        self.human_target = None      # latest QpTarget from teleop (pose+twist)
-        self.human_stamp = None       # time of last human input
-        self.active_arm = None        # currently active arm from virtuose
-
-        # Grasp state: when the grasp module is active (APPROACHING or ATTACHED)
-        # on this arm, the arbitrator PASSES THROUGH the teleop target unchanged
-        # (no blending). The grasp state machine runs in full autonomy; the
-        # blending must not interfere with its trajectory.
-        self._grasp_active = False
-
-        # The QP reference this node owns and integrates (x_ref).
-        self._x_ref = None            # (3,) or None before seeding
-        self._q_ref = None            # (4,) xyzw or None before seeding
-        # Previous nearest-point index, anchoring the windowed search so j*
-        # cannot teleport to a far part of the path. None -> next search global.
-        self._j_prev = None
-
-        # Running Mahalanobis averages and authority weights per channel.
-        self.M_Da_lin = 0.0
-        self.M_Da_ang = 0.0
-        self.alpha_lin = 0.0
-        self.alpha_ang = 0.0
-
         self._dt_loop = 1.0 / self.rate_hz
 
-        # ------------------------------------------------------------------
-        # ROS interfaces
-        # ------------------------------------------------------------------
-        self.sub_ee = self.create_subscription(
-            QpState, self.ee_state_topic, self._ee_callback, 10)
-        self.sub_human = self.create_subscription(
-            QpTarget, self.human_target_topic, self._human_callback, 10)
-        self.sub_active_arm = self.create_subscription(
-            String, self.active_arm_topic, self._active_arm_callback, 10)
-        # Grasp state: pass through when the grasp module is active on this arm.
-        self.sub_grasp_state = self.create_subscription(
-            GraspStateUpdate, '/grasp_module/grasp_state',
-            self._grasp_state_callback, 10)
-        # Latched (transient_local) so we still receive the last broadcast even
-        # if we subscribe after the reference generator published it.
+        # --- Task-assistance / Haption-active-arm gating ---------------------
+        self.task_assistance_arm = self.initial_assistance_arm
+        self.active_arm: Optional[str] = None
+
+        # --- Build one ArmContext per configured arm, load its model ---------
+        self.contexts: dict[str, ArmContext] = {}
+        for arm in self.arms:
+            self.contexts[arm] = self._load_model_for_arm(arm)
+
+        # --- Per-arm ROS interfaces -------------------------------------------
         gen_qos = QoSProfile(
             depth=1, history=HistoryPolicy.KEEP_LAST,
             durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.sub_generalization = self.create_subscription(
-            Float64MultiArray, self.generalization_topic,
-            self._generalization_callback, gen_qos)
 
-        # Final blended reference for the QP.
-        self.pub_blended = self.create_publisher(
-            QpTarget, self.blended_target_topic, 10)
+        self.pub_blended: dict[str, object] = {}
+        self.pub_guidance_target: dict[str, object] = {}
+        self.pub_guidance_scale_lin: dict[str, object] = {}
+        self.pub_guidance_scale_ang: dict[str, object] = {}
+        self.pub_alpha_lin_per_arm: dict[str, object] = {}
+        self.pub_alpha_ang_per_arm: dict[str, object] = {}
+        self.pub_j_star_per_arm: dict[str, object] = {}
+        self.pub_markers: dict[str, object] = {}
 
-        # Diagnostics (for the live plotters / validation). No haptic-feedback
-        # publishers yet -- that layer is intentionally out of scope for now.
-        # alpha_lin/alpha_ang are ALSO consumed by haption_force_manager's
-        # ClutchSharedAutonomyStrategy as the optional authority-scaling input
-        # (see handoff Section 11) -- namespaced per arm for the same reason
-        # as guidance_stiffness_scale_lin/_ang above (two simultaneous
-        # arbitrator instances must not clobber a shared topic). The
-        # unqualified /arbitrator/alpha_lin/_ang topics are kept alive too
-        # (published unchanged, for existing single-arm live_plotter_*.py
-        # tooling) but MUST NOT be relied on by any new per-arm-aware
-        # consumer.
+        for arm in self.arms:
+            self.create_subscription(
+                QpTarget, f'/teleop/target_state/{arm}',
+                (lambda msg, a=arm: self._human_callback(a, msg)), 10)
+            self.create_subscription(
+                Float64MultiArray, f'/prodmp/generalization/{arm}',
+                (lambda msg, a=arm: self._generalization_callback(a, msg)), gen_qos)
+
+            self.pub_blended[arm] = self.create_publisher(
+                QpTarget, f'/qp/target_state/{arm}', 10)
+            self.pub_guidance_target[arm] = self.create_publisher(
+                QpTarget, f'/arbitrator/guidance_target/{arm}', 10)
+            # Per-arm stiffness-scale/alpha/j_star topics (handoff Section
+            # 6.7/10.6/11): each arm context owns its own topic exclusively,
+            # so two contexts inside this single process cannot clobber each
+            # other -- and neither can a future second arbitrator process if
+            # one is ever run again.
+            self.pub_guidance_scale_lin[arm] = self.create_publisher(
+                Vector3, f'/arbitrator/{arm}/guidance_stiffness_scale_lin', 10)
+            self.pub_guidance_scale_ang[arm] = self.create_publisher(
+                Vector3, f'/arbitrator/{arm}/guidance_stiffness_scale_ang', 10)
+            self.pub_alpha_lin_per_arm[arm] = self.create_publisher(
+                Float64, f'/arbitrator/{arm}/alpha_lin', 10)
+            self.pub_alpha_ang_per_arm[arm] = self.create_publisher(
+                Float64, f'/arbitrator/{arm}/alpha_ang', 10)
+            self.pub_j_star_per_arm[arm] = self.create_publisher(
+                Float64, f'/arbitrator/{arm}/j_star', 10)
+            self.pub_markers[arm] = self.create_publisher(
+                MarkerArray, f'/rviz/arbitrator_{arm}', 1)
+
+        # --- Shared (single) subscriptions ------------------------------------
+        self.sub_ee = self.create_subscription(
+            QpState, self.ee_state_topic, self._ee_callback, 10)
+        self.sub_active_arm = self.create_subscription(
+            String, self.active_arm_topic, self._active_arm_callback, 10)
+        # Task-lifecycle assistance selector (handover_task_coordinator.py).
+        # TRANSIENT_LOCAL so a late-joining arbitrator still receives the
+        # coordinator's last published selection instead of defaulting to
+        # initial_assistance_arm indefinitely.
+        assistance_qos = QoSProfile(
+            depth=1, history=HistoryPolicy.KEEP_LAST,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.sub_assistance_arm = self.create_subscription(
+            String, self.assistance_arm_topic, self._assistance_arm_callback,
+            assistance_qos)
+        # Grasp state: routed to the matching arm's context by msg.arm.
+        self.sub_grasp_state = self.create_subscription(
+            GraspStateUpdate, '/grasp_module/grasp_state',
+            self._grasp_state_callback, 10)
+
+        # --- Legacy unqualified diagnostics (mirror whichever arm is
+        # currently blending -- see module docstring "HAPTIC GUIDANCE
+        # PUBLISHERS"). Kept for existing single-arm live_plotter_*.py
+        # tooling; new dual-arm-aware code must use the per-arm topics above.
         self.pub_alpha_lin = self.create_publisher(Float64, '/arbitrator/alpha_lin', 10)
         self.pub_alpha_ang = self.create_publisher(Float64, '/arbitrator/alpha_ang', 10)
-        self.pub_alpha_lin_per_arm = self.create_publisher(
-            Float64, f'/arbitrator/{self.arm}/alpha_lin', 10)
-        self.pub_alpha_ang_per_arm = self.create_publisher(
-            Float64, f'/arbitrator/{self.arm}/alpha_ang', 10)
         self.pub_C_R_lin = self.create_publisher(Float64, '/arbitrator/C_R_lin', 10)
         self.pub_C_H_lin = self.create_publisher(Float64, '/arbitrator/C_H_lin', 10)
         self.pub_C_R_ang = self.create_publisher(Float64, '/arbitrator/C_R_ang', 10)
         self.pub_C_H_ang = self.create_publisher(Float64, '/arbitrator/C_H_ang', 10)
-        # SCALED confidences actually fed to alpha: C_Rs in [-10, 10], C_Hs in
-        # [0, 0.5]. Published so the plotter can show robot vs human confidence
-        # on their own consistent scales (the raw C_R / C_H above are on very
-        # different scales, which the plotter groups awkwardly).
         self.pub_C_Rs_lin = self.create_publisher(Float64, '/arbitrator/C_Rs_lin', 10)
         self.pub_C_Rs_ang = self.create_publisher(Float64, '/arbitrator/C_Rs_ang', 10)
         self.pub_C_Hs_lin = self.create_publisher(Float64, '/arbitrator/C_Hs_lin', 10)
@@ -305,60 +394,33 @@ class SharedAutonomyArbitrator(Node):
         self.pub_conf_debug_ang = self.create_publisher(
             Float64MultiArray, '/arbitrator/confidence_debug_ang', 10)
 
-        # --- Haptic guidance publishers (consumed by haption_force_manager's
-        # ClutchSharedAutonomyStrategy for the explicit W_guide term -- see
-        # module docstring "HAPTIC GUIDANCE PUBLISHERS" below). These publish
-        # the SAME look-ahead target and assistive twist this node already
-        # uses internally for blending, so the haptic renderer and the
-        # blending logic are driven from one source of truth (no second
-        # ProDMP policy is computed here).
-        self.pub_guidance_target = self.create_publisher(
-            QpTarget, f'/arbitrator/guidance_target/{self.arm}', 10)
-        # Per-arm stiffness-scale topics (handoff Section 11 "Haptic metadata
-        # isolation"): with two arbitrator instances running simultaneously
-        # (left + right), a SHARED, non-arm-namespaced topic here would let
-        # either instance's per-tick publish clobber the other's, so
-        # haption_force_manager could end up rendering one arm's guidance
-        # stiffness using the OTHER arm's covariance. Namespaced per arm so
-        # each instance owns its own topic exclusively.
-        self.pub_guidance_scale_lin = self.create_publisher(
-            Vector3, f'/arbitrator/{self.arm}/guidance_stiffness_scale_lin', 10)
-        self.pub_guidance_scale_ang = self.create_publisher(
-            Vector3, f'/arbitrator/{self.arm}/guidance_stiffness_scale_ang', 10)
-
-        # RViz debug markers: the reference the QP actually tracks (x_ref) and
-        # the nearest point on the learned path (x_near = mu_t[j*], the target
-        # the assistive spring pulls toward), plus an arrow x_ref -> x_near
-        # showing the assist direction/magnitude. Throttled to ~rviz_marker_hz.
-        self.pub_markers = self.create_publisher(
-            MarkerArray, f'/rviz/arbitrator_{self.arm}', 1)
         self._marker_decim = max(1, int(round(self.rate_hz / max(self.rviz_marker_hz, 1e-3))))
-        self._marker_tick = 0
 
         self.timer = self.create_timer(self._dt_loop, self._timer_callback)
 
-        self.get_logger().warn(
-            f"[j* CONFIG] phase_forward_only={self.phase_forward_only}, "
-            f"nearest_search_window={self.nearest_search_window}, "
-            f"lookahead_steps={self.lookahead_steps}. If phase_forward_only is "
-            f"False here, the running config is overriding the default -- that "
-            f"is what allows j* to slide back toward the start.")
-
         self.get_logger().info(
-            f"Shared autonomy arbitrator ready for arm '{self.arm}' at "
+            f"Single shared-autonomy arbitrator ready for arms={self.arms} at "
             f"{self.rate_hz:.0f} Hz. mode='{self.guidance_mode}', "
-            f"spring_gain_lin={self.spring_gain_lin}, "
-            f"spring_gain_ang={self.spring_gain_ang}, q_lin={self.q_lin}, "
-            f"q_ang={self.q_ang}, T_f={self.T_f}, "
-            f"has_orientation={self.has_orientation}. Waiting for the "
-            f"generalization broadcast on {self.generalization_topic}.")
+            f"initial_assistance_arm='{self.initial_assistance_arm}', "
+            f"assistance_arm_topic='{self.assistance_arm_topic}'. Publishing "
+            f"/qp/target_state/<arm> for every configured arm on every tick "
+            f"(pass-through until that arm is task-selected, operator-active, "
+            f"and its trajectory tables are ready).")
 
     # ------------------------------------------------------------------
     # Parameters
     # ------------------------------------------------------------------
     def _declare_and_read_parameters(self):
-        """Declare and read the ROS 2 parameters (see arbitrator_params.yaml)."""
-        # ProDMP model (must match the trained/extracted model for this arm).
+        """Declare and read the ROS 2 parameters (see arbitrator_params.yaml).
+
+        Model-loading and confidence/spring/covariance-mapping parameters
+        are SHARED across both arm contexts (Section 6.3: "remain shared
+        unless per-arm tuning is intentionally added later"). Only the
+        'arms' list and the two task/gating topics are new relative to the
+        single-arm version of this node.
+        """
+        # ProDMP model (must match the trained/extracted model for EACH arm;
+        # arm-specific model FILES are still per-arm via <data_dir>/<arm>/...).
         self.declare_parameter('data_dir', '/tmp/prodmp_data')
         self.declare_parameter('output_filename', 'prodmp_extracted_data')
         self.declare_parameter('alpha_z', 30.0)
@@ -366,14 +428,19 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('num_basis', 700)
         self.declare_parameter('basis_width', 1.0)
         self.declare_parameter('dt', 0.1)
-        self.declare_parameter('arm', 'right')
 
-        # Topics ('' -> derived per-arm default below).
+        # Which arms this single node owns a context for. Order does not
+        # matter; both are processed every tick regardless of order.
+        self.declare_parameter('arms', ['right', 'left'])
+        # Which arm the task coordinator selects at STARTUP, before its
+        # first publish is received (typically 'right': the giver's pick
+        # approach is assisted first in the handover task).
+        self.declare_parameter('initial_assistance_arm', 'right')
+        self.declare_parameter('assistance_arm_topic', '/handover/assistance_arm')
+
+        # Shared topics.
         self.declare_parameter('ee_state_topic', '/qp_debug/ee_real')
-        self.declare_parameter('human_target_topic', '')
         self.declare_parameter('active_arm_topic', 'virtuose/active_arm')
-        self.declare_parameter('blended_target_topic', '')
-        self.declare_parameter('generalization_topic', '')
 
         # Behaviour.
         self.declare_parameter('rate_hz', 200.0)
@@ -383,7 +450,8 @@ class SharedAutonomyArbitrator(Node):
         # x_ref freezes -- if the operator stops, the assistance stops.
         self.declare_parameter('human_velocity_deadband', 0.005)
 
-        # Confidence / arbitration tuning (independent per channel).
+        # Confidence / arbitration tuning (independent per channel, shared
+        # across both arm contexts).
         self.declare_parameter('q_lin', 15.0)
         self.declare_parameter('q_ang', 15.0)
         self.declare_parameter('T_f', 20)
@@ -391,14 +459,10 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('C_R_lin_max', 5.0)
         self.declare_parameter('C_R_ang_min', -5.0)
         self.declare_parameter('C_R_ang_max', 5.0)
-        # If true, IGNORE the C_R_*_min/max above and set them online, every
-        # time the trajectory tables are (re)built, to the actual per-trajectory
-        # min/max of C_R = -log(trace Sigma). This scales the robot confidence
-        # onto the full [-10, 10] sigmoid input across the real covariance range
-        # of the loaded model, so the operator gets low robot authority where
-        # the covariance is high and full guidance where it is tight -- without
-        # having to hand-tune bounds per model. Set false to use the manual
-        # C_R_*_min/max above.
+        # If true, IGNORE the C_R_*_min/max above and set them online, PER
+        # ARM CONTEXT, every time that context's trajectory tables are
+        # (re)built, to the actual per-trajectory min/max of
+        # C_R = -log(trace Sigma). See ArmContext.c_r_lin_min etc.
         self.declare_parameter('auto_calibrate_cr_bounds', True)
         # Weight of the orientation term (radians^2) added to the position term
         # (meters^2) in the nearest-point search: dist = pos_dist_sq +
@@ -470,7 +534,7 @@ class SharedAutonomyArbitrator(Node):
 
         # --- Haptic guidance covariance-to-stiffness mapping ---
         # Per-axis stiffness scale published on
-        # /arbitrator/guidance_stiffness_scale_lin / _ang, consumed by
+        # /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang, consumed by
         # haption_force_manager's GuidanceFeedbackComponent:
         #   scale_i = clamp(sigma_ref_sq / (sigma_ref_sq + variance_i), 0, 1)
         # Small variance_i (tight covariance, demos agreed) -> scale near 1
@@ -492,16 +556,21 @@ class SharedAutonomyArbitrator(Node):
         self.num_basis = gp('num_basis').get_parameter_value().integer_value
         self.basis_width = gp('basis_width').get_parameter_value().double_value
         self.dt = gp('dt').get_parameter_value().double_value
-        self.arm = gp('arm').get_parameter_value().string_value
+
+        arms_value = list(gp('arms').get_parameter_value().string_array_value)
+        self.arms = arms_value if arms_value else ['right', 'left']
+        self.initial_assistance_arm = str(
+            gp('initial_assistance_arm').get_parameter_value().string_value)
+        if self.initial_assistance_arm not in _VALID_ASSISTANCE_VALUES:
+            self.get_logger().warn(
+                f"initial_assistance_arm='{self.initial_assistance_arm}' is not one of "
+                f"{_VALID_ASSISTANCE_VALUES}; defaulting to 'none'.")
+            self.initial_assistance_arm = 'none'
+        self.assistance_arm_topic = str(
+            gp('assistance_arm_topic').get_parameter_value().string_value)
 
         self.ee_state_topic = gp('ee_state_topic').get_parameter_value().string_value
-        human_target_topic = gp('human_target_topic').get_parameter_value().string_value
-        self.human_target_topic = human_target_topic or f'/teleop/target_state/{self.arm}'
         self.active_arm_topic = gp('active_arm_topic').get_parameter_value().string_value
-        blended_target_topic = gp('blended_target_topic').get_parameter_value().string_value
-        self.blended_target_topic = blended_target_topic or f'/qp/target_state/{self.arm}'
-        gen_topic = gp('generalization_topic').get_parameter_value().string_value
-        self.generalization_topic = gen_topic or f'/prodmp/generalization/{self.arm}'
 
         self.rate_hz = gp('rate_hz').get_parameter_value().double_value
         self.human_input_timeout_s = gp('human_input_timeout_s').get_parameter_value().double_value
@@ -510,10 +579,10 @@ class SharedAutonomyArbitrator(Node):
         self.q_lin = gp('q_lin').get_parameter_value().double_value
         self.q_ang = gp('q_ang').get_parameter_value().double_value
         self.T_f = gp('T_f').get_parameter_value().integer_value
-        self.C_R_lin_min = gp('C_R_lin_min').get_parameter_value().double_value
-        self.C_R_lin_max = gp('C_R_lin_max').get_parameter_value().double_value
-        self.C_R_ang_min = gp('C_R_ang_min').get_parameter_value().double_value
-        self.C_R_ang_max = gp('C_R_ang_max').get_parameter_value().double_value
+        self._c_r_lin_min_default = gp('C_R_lin_min').get_parameter_value().double_value
+        self._c_r_lin_max_default = gp('C_R_lin_max').get_parameter_value().double_value
+        self._c_r_ang_min_default = gp('C_R_ang_min').get_parameter_value().double_value
+        self._c_r_ang_max_default = gp('C_R_ang_max').get_parameter_value().double_value
         self.auto_calibrate_cr_bounds = gp('auto_calibrate_cr_bounds').get_parameter_value().bool_value
         self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
         self.sigma_floor_m = float(max(0.0, gp('sigma_floor_m').get_parameter_value().double_value))
@@ -545,41 +614,58 @@ class SharedAutonomyArbitrator(Node):
                 f"{_ALL_MODES}. Falling back to 'blending_only'.")
             self.guidance_mode = 'blending_only'
 
-    def _load_model(self, file_path: str):
-        """Load the ProDMP .npz model (position, plus orientation if present)."""
-        if not os.path.exists(file_path):
-            self.get_logger().error(f"ProDMP model not found at {file_path}.")
-            raise FileNotFoundError(f"Missing ProDMP weights file: {file_path}")
-        data = np.load(file_path)
-        self.mu_w = data['mu_w']
-        self.sigma_w = data['sigma_w'] if 'sigma_w' in data.files else None
-        self.tau_avg = float(data['tau_avg'])
-        self.y0_nom = data['y0_nom']
-        self.g_nom = data['g_nom']
-
-        if self.sigma_w is None:
+    # ------------------------------------------------------------------
+    # Model loading (per arm)
+    # ------------------------------------------------------------------
+    def _load_model_for_arm(self, arm: str) -> ArmContext:
+        """Load <data_dir>/<arm>/<output_filename>_<arm>.npz and return a
+        freshly populated ArmContext for it. Called once per arm at startup."""
+        npz_path = os.path.join(self.data_dir, arm, f"{self.output_filename}_{arm}.npz")
+        if not os.path.exists(npz_path):
+            self.get_logger().error(f"ProDMP model not found at {npz_path}.")
+            raise FileNotFoundError(f"Missing ProDMP weights file: {npz_path}")
+        data = np.load(npz_path)
+        mu_w = data['mu_w']
+        sigma_w = data['sigma_w'] if 'sigma_w' in data.files else None
+        if sigma_w is None:
             self.get_logger().error(
-                "Model does not contain sigma_w. Arbitrator requires covariance.")
-            raise ValueError("sigma_w missing from model - cannot compute arbitration.")
+                f"Model for arm '{arm}' does not contain sigma_w. Arbitrator requires covariance.")
+            raise ValueError(f"sigma_w missing from model for arm '{arm}' - cannot compute arbitration.")
+        tau_avg = float(data['tau_avg'])
+        y0_nom = data['y0_nom']
+        g_nom = data['g_nom']
 
-        self.has_orientation = ('mu_w_ori' in data.files and 'q0_nom' in data.files
-                                and 'g_ori_nom' in data.files)
-        if self.has_orientation:
-            self.mu_w_ori = data['mu_w_ori']
-            self.sigma_w_ori = data['sigma_w_ori'] if 'sigma_w_ori' in data.files else None
-            self.q0_nom = data['q0_nom']
-            self.g_ori_nom = data['g_ori_nom']
-            if self.sigma_w_ori is None:
+        has_orientation = ('mu_w_ori' in data.files and 'q0_nom' in data.files
+                          and 'g_ori_nom' in data.files)
+        mu_w_ori = sigma_w_ori = q0_nom = g_ori_nom = None
+        if has_orientation:
+            mu_w_ori = data['mu_w_ori']
+            sigma_w_ori = data['sigma_w_ori'] if 'sigma_w_ori' in data.files else None
+            q0_nom = data['q0_nom']
+            g_ori_nom = data['g_ori_nom']
+            if sigma_w_ori is None:
                 self.get_logger().warn(
-                    "Model has mu_w_ori but no sigma_w_ori - disabling angular channel.")
-                self.has_orientation = False
-                self.mu_w_ori = self.sigma_w_ori = self.q0_nom = self.g_ori_nom = None
-        else:
-            self.mu_w_ori = self.sigma_w_ori = self.q0_nom = self.g_ori_nom = None
+                    f"Model for arm '{arm}' has mu_w_ori but no sigma_w_ori - "
+                    "disabling angular channel for this arm.")
+                has_orientation = False
+                mu_w_ori = sigma_w_ori = q0_nom = g_ori_nom = None
 
         self.get_logger().info(
-            f"Loaded ProDMP model from {file_path}: tau_avg={self.tau_avg:.2f}s, "
-            f"mu_w shape={self.mu_w.shape}, has_orientation={self.has_orientation}")
+            f"Loaded ProDMP model for arm '{arm}' from {npz_path}: tau_avg={tau_avg:.2f}s, "
+            f"mu_w shape={mu_w.shape}, has_orientation={has_orientation}")
+
+        return ArmContext(
+            arm=arm,
+            mu_w=mu_w, sigma_w=sigma_w, tau_avg=tau_avg, y0_nom=y0_nom, g_nom=g_nom,
+            has_orientation=has_orientation,
+            mu_w_ori=mu_w_ori, sigma_w_ori=sigma_w_ori, q0_nom=q0_nom, g_ori_nom=g_ori_nom,
+            gen_start=np.array(y0_nom, dtype=float),
+            current_goal=np.array(g_nom, dtype=float),
+            current_g_ori=(np.array(g_ori_nom, dtype=float) if has_orientation else np.zeros(3)),
+            gen_tau=tau_avg,
+            c_r_lin_min=self._c_r_lin_min_default, c_r_lin_max=self._c_r_lin_max_default,
+            c_r_ang_min=self._c_r_ang_min_default, c_r_ang_max=self._c_r_ang_max_default,
+        )
 
     @staticmethod
     def _cr_min_max(sigma_t, tau, dt):
@@ -588,7 +674,6 @@ class SharedAutonomyArbitrator(Node):
         has near-zero covariance → extreme C_R → stretches the scale so the
         useful portion is compressed to the bottom. Capping at the tau-boundary
         keeps the range representative of the actual motion."""
-        # Number of samples up to tau (before the settle region).
         n_active = max(1, int(tau / dt))
         n_active = min(n_active, sigma_t.shape[0])
         sigma_active = sigma_t[:n_active]
@@ -599,55 +684,48 @@ class SharedAutonomyArbitrator(Node):
             hi = lo + 1e-6
         return lo, hi
 
-    def _calibrate_cr_bounds(self):
-        """Set the C_R scaling bounds to the ACTUAL robot-confidence range of
-        the current generalized trajectory (active portion only, excluding the
-        settle tail), so C_R is scaled onto the full [-10, 10] sigmoid input
-        across THIS path: the highest-covariance (least confident) point maps
-        to ~0 robot authority (the operator roams freely there) and the tightest
-        to the maximum. Runs every time the tables are (re)built -- i.e. online,
-        on each new generalization -- so the authority always spans the
-        covariance range of whatever model / goal is loaded. Set
-        auto_calibrate_cr_bounds:=false to keep the manually configured
-        C_R_*_min/max instead."""
-        self.C_R_lin_min, self.C_R_lin_max = self._cr_min_max(
-            self.sigma_t, self.gen_tau, self.dt)
-        if self.has_orientation and self.sigma_t_ori is not None:
-            self.C_R_ang_min, self.C_R_ang_max = self._cr_min_max(
-                self.sigma_t_ori, self.gen_tau, self.dt)
+    def _calibrate_cr_bounds(self, ctx: ArmContext):
+        """Set THIS CONTEXT's C_R scaling bounds to its own trajectory's
+        actual robot-confidence range (active portion only). Runs every time
+        this arm's tables are (re)built. Never touches another context's
+        bounds. Set auto_calibrate_cr_bounds:=false to keep the manually
+        configured C_R_*_min/max instead."""
+        ctx.c_r_lin_min, ctx.c_r_lin_max = self._cr_min_max(ctx.sigma_t, ctx.gen_tau, self.dt)
+        if ctx.has_orientation and ctx.sigma_t_ori is not None:
+            ctx.c_r_ang_min, ctx.c_r_ang_max = self._cr_min_max(ctx.sigma_t_ori, ctx.gen_tau, self.dt)
         self.get_logger().info(
-            f"[C_R auto-calibrate] linear bounds set to "
-            f"[{self.C_R_lin_min:.2f}, {self.C_R_lin_max:.2f}], angular "
-            f"[{self.C_R_ang_min:.2f}, {self.C_R_ang_max:.2f}] (active portion "
+            f"[C_R auto-calibrate:{ctx.arm}] linear bounds set to "
+            f"[{ctx.c_r_lin_min:.2f}, {ctx.c_r_lin_max:.2f}], angular "
+            f"[{ctx.c_r_ang_min:.2f}, {ctx.c_r_ang_max:.2f}] (active portion "
             f"only, settle tail excluded).")
 
-    def _report_confidence_range(self):
-        """Log the min/median/max of C_R over the trajectory and flag when the
-        configured C_R_*_min/max bounds fail to bracket it (=> alpha saturated)."""
+    def _report_confidence_range(self, ctx: ArmContext):
+        """Log the min/median/max of C_R over ctx's trajectory and flag when
+        the configured bounds fail to bracket it (=> alpha saturated)."""
         def _range(sigma_t):
             traces = np.clip(np.trace(sigma_t, axis1=1, axis2=2), 1e-20, None)
             cr = -np.log(traces)
             return float(np.min(cr)), float(np.median(cr)), float(np.max(cr))
 
-        lo, med, hi = _range(self.sigma_t)
+        lo, med, hi = _range(ctx.sigma_t)
         self.get_logger().info(
-            f"[C_R range] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
-            f"| configured bounds=[{self.C_R_lin_min}, {self.C_R_lin_max}]")
-        if self.C_R_lin_max <= lo or self.C_R_lin_min >= hi:
+            f"[C_R range:{ctx.arm}] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
+            f"| configured bounds=[{ctx.c_r_lin_min}, {ctx.c_r_lin_max}]")
+        if ctx.c_r_lin_max <= lo or ctx.c_r_lin_min >= hi:
             self.get_logger().warn(
-                "[C_R range] linear bounds do NOT overlap the real C_R range -> "
+                f"[C_R range:{ctx.arm}] linear bounds do NOT overlap the real C_R range -> "
                 f"alpha is pinned. Set C_R_lin_min/max to about [{lo:.1f}, {hi:.1f}].")
-        if self.has_orientation and self.sigma_t_ori is not None:
-            loa, meda, hia = _range(self.sigma_t_ori)
+        if ctx.has_orientation and ctx.sigma_t_ori is not None:
+            loa, meda, hia = _range(ctx.sigma_t_ori)
             self.get_logger().info(
-                f"[C_R range] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
-                f"| configured bounds=[{self.C_R_ang_min}, {self.C_R_ang_max}]")
+                f"[C_R range:{ctx.arm}] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
+                f"| configured bounds=[{ctx.c_r_ang_min}, {ctx.c_r_ang_max}]")
 
     # ------------------------------------------------------------------
-    # Goal-generalization: (re)build the trajectory tables
+    # Goal-generalization: (re)build one arm context's trajectory tables
     # ------------------------------------------------------------------
-    def _generalization_callback(self, msg: Float64MultiArray):
-        """Rebuild the generalized trajectory tables from the reference
+    def _generalization_callback(self, arm: str, msg: Float64MultiArray):
+        """Rebuild arm's generalized trajectory tables from ITS OWN reference
         generator's broadcast. Layout (>=10 floats): start_pos(3), goal(3),
         g_ori_rotvec(3), tau(1), [has_orientation(1)], [preserve_state(1)].
         Identical consecutive broadcasts (comparing only the first 10 floats)
@@ -656,45 +734,31 @@ class SharedAutonomyArbitrator(Node):
         preserve_state (12th float, optional, defaults to 0.0/False when
         absent for backward compatibility with senders that only publish the
         original 10/11-float layout): when 1.0, this broadcast is a LIVE
-        RETARGET of a goal that is continuously tracking a moving anchor (the
-        handoff's Section 7 "minimum viable online-retargeting fallback" /
-        Section 6's object-relative design's world-frame projection for
-        haptic publishing) rather than a fresh skill (re)initialization.
-        _rebuild_tables must NOT reset x_ref/q_ref/j_prev/alpha/M_Da in that
-        case -- doing so on every tracked-object pose update would repeatedly
-        restart arbitration state for a continuously-moving goal, which is
-        explicitly called out as undesirable (see the handoff's discussion of
-        the one-shot latched broadcast design not being suited to a
-        continuously-updating goal without this preservation)."""
+        RETARGET of a goal that is continuously tracking a moving anchor
+        rather than a fresh skill (re)initialization. _rebuild_tables must
+        NOT reset x_ref/q_ref/j_prev/alpha/M_Da in that case -- doing so on
+        every tracked-object pose update would repeatedly restart
+        arbitration state for a continuously-moving goal."""
+        ctx = self.contexts[arm]
         data = list(msg.data)
         if len(data) < 10:
             self.get_logger().warn(
-                f"Ignoring malformed generalization broadcast (len={len(data)}, "
+                f"[{arm}] Ignoring malformed generalization broadcast (len={len(data)}, "
                 f"expected >= 10).")
             return
-        if self._last_generalization is not None and np.allclose(
-                np.array(data[:10]), np.array(self._last_generalization[:10]), atol=1e-9):
-            self.get_logger().debug(
-                "[j* DEBUG] Generalization re-delivery IGNORED (dedup passed).")
+        if ctx.last_generalization is not None and np.allclose(
+                np.array(data[:10]), np.array(ctx.last_generalization[:10]), atol=1e-9):
             return
 
         preserve_state = bool(len(data) > 11 and data[11] > 0.5)
 
-        # self.get_logger().log(
-        #     20 if preserve_state else 40,  # INFO for retargets, ERROR (as before) for fresh inits
-        #     f"[j* DEBUG] Generalization callback ACCEPTED (new data). "
-        #     f"data[:10]={np.round(data[:10], 4)}. preserve_state={preserve_state}. "
-        #     f"Previous={'None' if self._last_generalization is None else np.round(self._last_generalization[:10], 4)}. "
-        #     f"{'x_ref/_j_prev PRESERVED (live retarget).' if preserve_state else 'This will reset x_ref and _j_prev!'}")
-
         log_msg = (
-            f"[j* DEBUG] Generalization callback ACCEPTED (new data). "
+            f"[{arm}][j* DEBUG] Generalization callback ACCEPTED (new data). "
             f"data[:10]={np.round(data[:10], 4)}. "
             f"preserve_state={preserve_state}. "
-            f"Previous={'None' if self._last_generalization is None else np.round(self._last_generalization[:10], 4)}. "
+            f"Previous={'None' if ctx.last_generalization is None else np.round(ctx.last_generalization[:10], 4)}. "
             f"{'x_ref/_j_prev PRESERVED (live retarget).' if preserve_state else 'This will reset x_ref and _j_prev!'}"
         )
-
         if preserve_state:
             self.get_logger().info(log_msg)
         else:
@@ -703,202 +767,186 @@ class SharedAutonomyArbitrator(Node):
         start_pos = np.array(data[0:3], dtype=float)
         goal_pos = np.array(data[3:6], dtype=float)
         g_ori = np.array(data[6:9], dtype=float)
-        tau = float(data[9]) if data[9] > 1e-6 else float(self.tau_avg)
+        tau = float(data[9]) if data[9] > 1e-6 else float(ctx.tau_avg)
 
-        self._last_generalization = data
-        self._rebuild_tables(start_pos, goal_pos, g_ori, tau, preserve_state=preserve_state)
+        ctx.last_generalization = data
+        self._rebuild_tables(ctx, start_pos, goal_pos, g_ori, tau, preserve_state=preserve_state)
 
-    def _rebuild_tables(self, start_pos, goal_pos, g_ori, tau, preserve_state: bool = False):
-        """(Re)build mu_t / Sigma_t (and orientation equivalents) for the
-        GENERALIZED trajectory, matching the reference generator's rollout so
-        arbitration tracks the same path drawn in RViz.
+    def _rebuild_tables(self, ctx: ArmContext, start_pos, goal_pos, g_ori, tau,
+                        preserve_state: bool = False):
+        """(Re)build ctx.mu_t / ctx.sigma_t (and orientation equivalents) for
+        the GENERALIZED trajectory, matching that arm's reference generator's
+        rollout so arbitration tracks the same path drawn in RViz. Operates
+        EXCLUSIVELY on ctx; never touches another arm's context.
 
-        preserve_state=True skips resetting x_ref/q_ref/_j_prev/alpha/M_Da
-        (see _generalization_callback's docstring): the trajectory TABLES are
-        still rebuilt (the mean path itself has moved with the object), but
-        arbitration continuity across the update is preserved -- the operator
-        keeps their current authority state and j* keeps tracking locally
-        instead of forcing the next tick's nearest-point search to run
-        globally from x_ref's last position (which, immediately after a
-        moving-anchor retarget, is a perfectly valid thing to do a windowed
-        search from -- no discontinuity is introduced by keeping _j_prev)."""
+        preserve_state=True skips resetting x_ref/q_ref/j_prev/alpha/M_Da:
+        the trajectory TABLES are still rebuilt (the mean path itself has
+        moved with the object), but arbitration continuity across the
+        update is preserved -- the operator keeps their current authority
+        state and j* keeps tracking locally."""
         settle = required_settle_time(self.alpha_s, tau, 1e-4)
         n_steps = int((tau + settle) / self.dt) + 1
 
-        _, self.mu_t, self.sigma_t = self.core.generalized_trajectory_distribution(
-            self.mu_w, self.sigma_w, start_pos, goal_pos,
-            self.y0_nom, self.g_nom, tau, n_steps=n_steps)
+        _, ctx.mu_t, ctx.sigma_t = self.core.generalized_trajectory_distribution(
+            ctx.mu_w, ctx.sigma_w, start_pos, goal_pos,
+            ctx.y0_nom, ctx.g_nom, tau, n_steps=n_steps)
 
-        if self.has_orientation:
-            # Orientation is re-targeted (goal only, no spatial scaling), exactly
-            # as prodmp_reference_generator integrates it; start is rv=0 vs q0_nom.
-            _, self.mu_t_ori, self.sigma_t_ori = self.core.trajectory_distribution(
-                self.mu_w_ori, self.sigma_w_ori, np.zeros(3), g_ori,
+        if ctx.has_orientation:
+            _, ctx.mu_t_ori, ctx.sigma_t_ori = self.core.trajectory_distribution(
+                ctx.mu_w_ori, ctx.sigma_w_ori, np.zeros(3), g_ori,
                 tau, n_steps=n_steps)
         else:
-            self.mu_t_ori = None
-            self.sigma_t_ori = None
+            ctx.mu_t_ori = None
+            ctx.sigma_t_ori = None
 
-        self.gen_start = start_pos
-        self.current_goal = goal_pos
-        self.current_g_ori = g_ori if self.has_orientation else np.zeros(3)
-        self.gen_tau = tau
-        self._n_traj = self.mu_t.shape[0]
+        ctx.gen_start = start_pos
+        ctx.current_goal = goal_pos
+        ctx.current_g_ori = g_ori if ctx.has_orientation else np.zeros(3)
+        ctx.gen_tau = tau
+        ctx.n_traj = ctx.mu_t.shape[0]
 
-        # Effective (active) trajectory length: EXCLUDE the settle tail. The
-        # table spans tau + settle, and the settle region (typically hundreds of
-        # points) all sit on the goal. Those near-identical points make the
-        # nearest-point search DEGENERATE whenever x_ref is near the goal: many
-        # points are ~equidistant, so argmin ties and j* slides to an extreme
-        # (0 with phase_forward_only=false, or the last index otherwise) at the
-        # full window rate -- the reported "jump". We find the last index where
-        # the path is still meaningfully moving and search/target only within
-        # [0, n_active); beyond it the trajectory has converged to the goal.
-        seg = np.linalg.norm(np.diff(self.mu_t, axis=0), axis=1)  # (N-1,)
+        seg = np.linalg.norm(np.diff(ctx.mu_t, axis=0), axis=1)  # (N-1,)
         moving = np.where(seg > self.settle_motion_tol_m)[0]
-        # +2: include the first settled point (the goal itself) as the last
-        # index, and guard the diff off-by-one.
-        self._n_active = int(moving[-1]) + 2 if moving.size else self._n_traj
-        self._n_active = max(2, min(self._n_traj, self._n_active))
+        ctx.n_active = int(moving[-1]) + 2 if moving.size else ctx.n_traj
+        ctx.n_active = max(2, min(ctx.n_traj, ctx.n_active))
 
         if preserve_state:
-            # Clamp any now-out-of-range _j_prev (the active window may have
-            # shrunk/grown) instead of resetting it to None -- keeps the
-            # windowed search local on the next tick.
-            if self._j_prev is not None:
-                self._j_prev = max(0, min(self._n_active - 1, self._j_prev))
+            if ctx.j_prev is not None:
+                ctx.j_prev = max(0, min(ctx.n_active - 1, ctx.j_prev))
         else:
-            # A new path to track -> reset arbitration state and reseed x_ref.
-            self.M_Da_lin = 0.0
-            self.M_Da_ang = 0.0
-            self.alpha_lin = 0.0
-            self.alpha_ang = 0.0
-            self._x_ref = None
-            self._q_ref = None
-            self._j_prev = None
-        self._tables_ready = True
+            ctx.M_Da_lin = 0.0
+            ctx.M_Da_ang = 0.0
+            ctx.alpha_lin = 0.0
+            ctx.alpha_ang = 0.0
+            ctx.x_ref = None
+            ctx.q_ref = None
+            ctx.j_prev = None
+        ctx.tables_ready = True
 
-        # Online (re)calibration of the C_R scaling bounds to this trajectory's
-        # real robot-confidence range, before reporting, so the report reflects
-        # the bounds actually in use.
         if self.auto_calibrate_cr_bounds:
-            self._calibrate_cr_bounds()
+            self._calibrate_cr_bounds(ctx)
 
         self.get_logger().info(
-            f"Rebuilt GENERALIZED trajectory: {self._n_traj} points "
-            f"(active={self._n_active}, settle tail={self._n_traj - self._n_active} "
+            f"[{ctx.arm}] Rebuilt GENERALIZED trajectory: {ctx.n_traj} points "
+            f"(active={ctx.n_active}, settle tail={ctx.n_traj - ctx.n_active} "
             f"excluded from search), tau={tau:.2f}s, "
             f"start={np.round(start_pos, 3)}, goal={np.round(goal_pos, 3)}, "
             f"preserve_state={preserve_state}. Arbitration now tracks the "
             f"goal-generalized path.")
-        self._report_confidence_range()
+        self._report_confidence_range(ctx)
 
     # ------------------------------------------------------------------
     # Subscriber callbacks
     # ------------------------------------------------------------------
     def _ee_callback(self, msg: QpState):
-        pose = getattr(msg, f"ee_pose_{self.arm}")
-        self.ee_position = np.array([
-            pose.position.x, pose.position.y, pose.position.z])
-        self.ee_quaternion = np.array([
-            pose.orientation.x, pose.orientation.y,
-            pose.orientation.z, pose.orientation.w])
+        """Single subscription; updates BOTH arm contexts' EE pose from the
+        corresponding fields of the SAME message (Section 6.1: 'Continue
+        using the single /qp_debug/ee_real QpState subscription, but update
+        both ArmContext EE poses from the corresponding fields')."""
+        for arm, ctx in self.contexts.items():
+            pose = getattr(msg, f"ee_pose_{arm}", None)
+            if pose is None:
+                continue
+            ctx.ee_position = np.array([pose.position.x, pose.position.y, pose.position.z])
+            ctx.ee_quaternion = np.array([
+                pose.orientation.x, pose.orientation.y,
+                pose.orientation.z, pose.orientation.w])
 
-    def _human_callback(self, msg: QpTarget):
-        self.human_target = msg
-        self.human_stamp = self.get_clock().now()
+    def _human_callback(self, arm: str, msg: QpTarget):
+        ctx = self.contexts[arm]
+        ctx.human_target = msg
+        ctx.human_stamp = self.get_clock().now()
 
     def _active_arm_callback(self, msg: String):
         self.active_arm = msg.data
 
-    def _grasp_state_callback(self, msg: GraspStateUpdate):
-        """Track the grasp module state for this arm. When APPROACHING or
-        ATTACHED the arbitrator passes through the teleop target without
-        blending, since the grasp runs in full autonomy."""
-        if msg.arm != self.arm:
+    def _assistance_arm_callback(self, msg: String):
+        value = str(msg.data).strip().lower()
+        if value not in _VALID_ASSISTANCE_VALUES:
+            self.get_logger().warn(
+                f"Ignoring unknown assistance_arm value '{msg.data}'; expected one of "
+                f"{_VALID_ASSISTANCE_VALUES}.")
             return
-        was_active = self._grasp_active
-        self._grasp_active = msg.grasp_phase in (
-            GraspStateUpdate.APPROACHING, GraspStateUpdate.ATTACHED)
-        if self._grasp_active and not was_active:
+        if value != self.task_assistance_arm:
             self.get_logger().info(
-                f"Grasp active on '{self.arm}' (phase={msg.grasp_phase}): "
-                f"arbitration PAUSED, passing through to QP.")
-        elif not self._grasp_active and was_active:
+                f"Task assistance arm changed: '{self.task_assistance_arm}' -> '{value}'.")
+        self.task_assistance_arm = value
+
+    def _grasp_state_callback(self, msg: GraspStateUpdate):
+        """Track the grasp module state for the matching arm's context ONLY.
+        When APPROACHING or ATTACHED the arbitrator passes through the
+        teleop target without blending for that arm, since the grasp runs in
+        full autonomy. A grasp event for one arm never affects the other."""
+        ctx = self.contexts.get(msg.arm)
+        if ctx is None:
+            return
+        was_active = ctx.grasp_active
+        ctx.grasp_active = msg.grasp_phase in (
+            GraspStateUpdate.APPROACHING, GraspStateUpdate.ATTACHED)
+        if ctx.grasp_active and not was_active:
+            self.get_logger().info(
+                f"Grasp active on '{msg.arm}' (phase={msg.grasp_phase}): "
+                f"arbitration PAUSED for this arm, passing through to QP.")
+        elif not ctx.grasp_active and was_active:
             # Grasp finished/released: reseed x_ref from where the arm ended up
             # so we resume blending from the current position, not from where we
-            # left off before the grasp.
-            self._x_ref = None
-            self._q_ref = None
-            self._j_prev = None
+            # left off before the grasp. Only THIS context is reseeded.
+            ctx.x_ref = None
+            ctx.q_ref = None
+            ctx.j_prev = None
             self.get_logger().info(
-                f"Grasp released on '{self.arm}' (phase={msg.grasp_phase}): "
-                f"arbitration RESUMED, x_ref will reseed from EE.")
+                f"Grasp released on '{msg.arm}' (phase={msg.grasp_phase}): "
+                f"arbitration RESUMED for this arm, x_ref will reseed from EE.")
 
     # ------------------------------------------------------------------
-    # Arbitration helpers
+    # Arbitration helpers (all operate on an explicit ArmContext)
     # ------------------------------------------------------------------
-    def _is_human_input_active(self) -> bool:
-        """True iff the latest human target is recent AND commands non-trivial
-        velocity. target_manager publishes zero-velocity targets at its control
-        rate when the device is idle; those must NOT engage assistance."""
-        if self.human_stamp is None or self.human_target is None:
+    def _is_human_input_active(self, ctx: ArmContext) -> bool:
+        """True iff ctx's latest human target is recent AND commands
+        non-trivial velocity. target_manager publishes zero-velocity targets
+        at its control rate when the device is idle; those must NOT engage
+        assistance."""
+        if ctx.human_stamp is None or ctx.human_target is None:
             return False
-        elapsed = (self.get_clock().now() - self.human_stamp).nanoseconds * 1e-9
+        elapsed = (self.get_clock().now() - ctx.human_stamp).nanoseconds * 1e-9
         if elapsed > self.human_input_timeout_s:
             return False
         v_lin = np.array([
-            self.human_target.twist.linear.x,
-            self.human_target.twist.linear.y,
-            self.human_target.twist.linear.z])
+            ctx.human_target.twist.linear.x,
+            ctx.human_target.twist.linear.y,
+            ctx.human_target.twist.linear.z])
         v_ang = np.array([
-            self.human_target.twist.angular.x,
-            self.human_target.twist.angular.y,
-            self.human_target.twist.angular.z])
+            ctx.human_target.twist.angular.x,
+            ctx.human_target.twist.angular.y,
+            ctx.human_target.twist.angular.z])
         return (float(np.linalg.norm(v_lin)) > self.human_velocity_deadband
                 or float(np.linalg.norm(v_ang)) > self.human_velocity_deadband)
 
-    def _find_nearest_point(self, x_r: np.ndarray, rv_r: np.ndarray = None) -> int:
-        """Windowed nearest-point projection of x_r onto the mean path.
+    def _find_nearest_point(self, ctx: ArmContext, x_r: np.ndarray,
+                            rv_r: np.ndarray = None) -> int:
+        """Windowed nearest-point projection of x_r onto ctx's mean path.
 
         The search is restricted to +/- nearest_search_window indices around the
         PREVIOUS index, so j* tracks the operator LOCALLY and can never teleport
-        to a far part of the path (e.g. the trajectory start). A global argmin
-        can jump to the start whenever x_ref happens to be geometrically closest
-        to it, which then makes the look-ahead spring drag x_ref backward to the
-        start -- the reported jump-back. The first search after a (re)seed
-        (j_prev is None) is global, to acquire the operator's position on the
-        path. With phase_forward_only, j* is additionally clamped
-        non-decreasing. Combines position (m^2) and orientation (rad^2, weighted
-        by orientation_weight)."""
-        if self._j_prev is None:
-            lo, hi = 0, self._n_active
-            self.get_logger().warn(
-                f"[j* DEBUG] Global search triggered (_j_prev is None). "
-                f"x_ref={np.round(x_r, 4)}")
+        to a far part of the path (e.g. the trajectory start). The first search
+        after a (re)seed (ctx.j_prev is None) is global. With
+        phase_forward_only, j* is additionally clamped non-decreasing. Combines
+        position (m^2) and orientation (rad^2, weighted by orientation_weight)."""
+        if ctx.j_prev is None:
+            lo, hi = 0, ctx.n_active
         else:
             w = self.nearest_search_window
-            lo = max(0, self._j_prev - w)
-            hi = min(self._n_active, self._j_prev + w + 1)
-        pos_dist_sq = np.sum((self.mu_t[lo:hi] - x_r[None, :]) ** 2, axis=1)
-        if self.has_orientation and rv_r is not None and self.mu_t_ori is not None:
-            ori_dist_sq = np.sum((self.mu_t_ori[lo:hi] - rv_r[None, :]) ** 2, axis=1)
+            lo = max(0, ctx.j_prev - w)
+            hi = min(ctx.n_active, ctx.j_prev + w + 1)
+        pos_dist_sq = np.sum((ctx.mu_t[lo:hi] - x_r[None, :]) ** 2, axis=1)
+        if ctx.has_orientation and rv_r is not None and ctx.mu_t_ori is not None:
+            ori_dist_sq = np.sum((ctx.mu_t_ori[lo:hi] - rv_r[None, :]) ** 2, axis=1)
             j = lo + int(np.argmin(pos_dist_sq + self.orientation_weight * ori_dist_sq))
         else:
             j = lo + int(np.argmin(pos_dist_sq))
-        if self.phase_forward_only and self._j_prev is not None:
-            j = max(j, self._j_prev)
-        # Debug: log EVERY single-tick j* change of >= 5 immediately (not
-        # throttled), so the exact shape of the transition is captured. A single
-        # big-delta line = a true one-tick teleport; many small-delta lines in a
-        # burst = a fast-but-gradual slide. Also reports lo/hi so we can see the
-        # search window that produced it.
-        if self._j_prev is not None and abs(j - self._j_prev) >= 5:
-            self.get_logger().warn(
-                f"[j* DELTA] {self._j_prev} -> {j} (delta={j - self._j_prev}), "
-                f"window=[{lo},{hi}), fwd_only={self.phase_forward_only}, "
-                f"x_ref={np.round(x_r, 4)}")
-        self._j_prev = j
+        if self.phase_forward_only and ctx.j_prev is not None:
+            j = max(j, ctx.j_prev)
+        ctx.j_prev = j
         return j
 
     @staticmethod
@@ -918,28 +966,22 @@ class SharedAutonomyArbitrator(Node):
         scale = sigma_ref_sq / (sigma_ref_sq + variance)
         return np.clip(scale, 0.0, 1.0)
 
-    def _publish_guidance_target(self, j_target, assist_lin, assist_ang):
+    def _publish_guidance_target(self, ctx: ArmContext, j_target, assist_lin, assist_ang):
         """Publish the SAME look-ahead target and assistive twist this node
-        already uses internally for blending, plus the per-axis covariance
-        stiffness scales, for haption_force_manager's explicit W_guide term.
-        See module docstring "HAPTIC GUIDANCE PUBLISHERS" for the full
-        contract and the startup/invalid-state policy this method
-        implements (Section 5.6 of the completion handoff)."""
-        if self.has_orientation and self.mu_t_ori is not None:
-            q_target = rotvec_to_quaternion(self.mu_t_ori[j_target], self.q0_nom)
+        already uses internally for blending THIS arm, plus the per-axis
+        covariance stiffness scales, for haption_force_manager's explicit
+        W_guide term. See module docstring "HAPTIC GUIDANCE PUBLISHERS"."""
+        if ctx.has_orientation and ctx.mu_t_ori is not None:
+            q_target = rotvec_to_quaternion(ctx.mu_t_ori[j_target], ctx.q0_nom)
         else:
-            # No orientation model: publish the CURRENT reference orientation
-            # (not a fabricated one) with zero angular assist -- see
-            # _timer_callback's has_orientation=False branch, which already
-            # sets assist_ang = zeros(3) for this case.
-            q_target = self._q_ref
+            q_target = ctx.q_ref
 
         msg = QpTarget()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = "base_footprint"
-        msg.pose.position.x = float(self.mu_t[j_target][0])
-        msg.pose.position.y = float(self.mu_t[j_target][1])
-        msg.pose.position.z = float(self.mu_t[j_target][2])
+        msg.pose.position.x = float(ctx.mu_t[j_target][0])
+        msg.pose.position.y = float(ctx.mu_t[j_target][1])
+        msg.pose.position.z = float(ctx.mu_t[j_target][2])
         msg.pose.orientation.x = float(q_target[0])
         msg.pose.orientation.y = float(q_target[1])
         msg.pose.orientation.z = float(q_target[2])
@@ -950,23 +992,19 @@ class SharedAutonomyArbitrator(Node):
         msg.twist.angular.x = float(assist_ang[0])
         msg.twist.angular.y = float(assist_ang[1])
         msg.twist.angular.z = float(assist_ang[2])
-        msg.duration = self.gen_tau
-        self.pub_guidance_target.publish(msg)
+        msg.duration = ctx.gen_tau
+        self.pub_guidance_target[ctx.arm].publish(msg)
 
         scale_lin = self._covariance_to_stiffness_scale(
-            self.sigma_t[j_target], self.guidance_stiffness_sigma_ref_m)
-        self._publish_vector3(self.pub_guidance_scale_lin, scale_lin)
+            ctx.sigma_t[j_target], self.guidance_stiffness_sigma_ref_m)
+        self._publish_vector3(self.pub_guidance_scale_lin[ctx.arm], scale_lin)
 
-        if self.has_orientation and self.sigma_t_ori is not None:
+        if ctx.has_orientation and ctx.sigma_t_ori is not None:
             scale_ang = self._covariance_to_stiffness_scale(
-                self.sigma_t_ori[j_target], self.guidance_stiffness_sigma_ref_rad)
+                ctx.sigma_t_ori[j_target], self.guidance_stiffness_sigma_ref_rad)
         else:
-            # No orientation model -> zero angular stiffness scale, per the
-            # handoff's explicit startup/invalid-state policy (Section 5.6:
-            # "When orientation modeling is unavailable: ... angular
-            # stiffness scales set to zero.").
             scale_ang = np.zeros(3)
-        self._publish_vector3(self.pub_guidance_scale_ang, scale_ang)
+        self._publish_vector3(self.pub_guidance_scale_ang[ctx.arm], scale_ang)
 
     @staticmethod
     def _publish_vector3(publisher, values):
@@ -1036,10 +1074,11 @@ class SharedAutonomyArbitrator(Node):
         n = float(np.linalg.norm(q_new))
         return q_new / n if n > 1e-12 else q_new
 
-    def _ref_rotvec(self) -> np.ndarray:
-        """Rotation vector of the current reference orientation relative to
-        q0_nom (matches the mu_t_ori convention)."""
-        q_rel = _quat_multiply(_quat_conjugate(self.q0_nom), self._q_ref)
+    @staticmethod
+    def _ref_rotvec(ctx: ArmContext) -> np.ndarray:
+        """Rotation vector of ctx's current reference orientation relative to
+        ctx.q0_nom (matches the ctx.mu_t_ori convention)."""
+        q_rel = _quat_multiply(_quat_conjugate(ctx.q0_nom), ctx.q_ref)
         return _quat_to_rotvec(q_rel)
 
     def _run_channel(self, x_r, mu_j, sigma_j, C_R_min, C_R_max, q,
@@ -1062,18 +1101,8 @@ class SharedAutonomyArbitrator(Node):
             C_H = float(np.exp(-M_Da / q))
             C_Hs = self._scale_C_H(C_H)
             alpha = self._compute_alpha(C_Rs, C_Hs)
-            # Cap the robot authority so the operator ALWAYS keeps at least
-            # (1 - alpha_max) authority to move and override. Without this,
-            # low-covariance regions (the start and the goal, where all demos
-            # agree) drive alpha -> 1: C_R is high AND the tight covariance
-            # makes the Mahalanobis distance explode on any small deviation, so
-            # both terms saturate, the operator is locked out and the spring
-            # pins x_ref in place.
             alpha = min(alpha, self.alpha_max)
         else:
-            # Idle: assistance off. alpha=0 hands the (zero) command back to the
-            # operator; M_Da resets so re-engagement starts fresh. C_Hs=0 (human
-            # not contributing); C_Rs still reflects the path point.
             M_D = 0.0
             M_Da = 0.0
             C_H = 0.0
@@ -1098,66 +1127,83 @@ class SharedAutonomyArbitrator(Node):
     # Main loop
     # ------------------------------------------------------------------
     def _timer_callback(self):
-        # Need the EE pose at least once to seed x_ref.
-        if self.ee_position is None:
-            return
-        # No generalized path yet (skill not active / reference not ready) ->
-        # nothing to guide toward. THIS CHECK MUST PASS THROUGH THE HUMAN
-        # TARGET RATHER THAN SILENTLY RETURNING (handoff Section 10.1: "the
-        # pass-through check must occur before the current 'trajectory
-        # tables ready' early return"). Silently returning here would leave
-        # this arm with NO publisher on /qp/target_state/<arm> at all for as
-        # long as the skill is inactive/not-yet-armed (e.g. the left arm
-        # waiting for the right arm's post-lift HOLDING activation gate),
-        # which is exactly the "left arm can lose its QP command path while
-        # waiting for post-lift activation" failure the handoff calls out.
-        # Once tables_ready, this arm's dedicated arbitrator instance is the
-        # sole publisher on this topic in shared mode, so the pass-through
-        # here is required to keep that contract honored at ALL times, not
-        # only once a skill happens to be active.
-        if not self._tables_ready:
-            if not getattr(self, '_warned_no_tables', False):
-                self.get_logger().warn(
-                    f"Waiting for goal-generalization broadcast on "
-                    f"{self.generalization_topic} before arbitrating "
-                    f"(is prodmp_reference_generator running?). Passing the "
-                    f"operator's target straight through to the QP in the "
-                    f"meantime.")
-                self._warned_no_tables = True
-            if self.human_target is not None:
-                self.pub_blended.publish(self.human_target)
-            return
-        # Dual-arm: if this is not the active arm, pass the operator's target
-        # through. Do NOT reset x_ref: a brief glitch on the active_arm topic
-        # should not reseed the reference from the EE (which causes the
-        # reported jump-back to the start). x_ref simply stops being updated
-        # until this arm becomes active again, then resumes from where it was.
-        if self.active_arm is not None and self.active_arm != self.arm:
-            if self.human_target is not None:
-                self.pub_blended.publish(self.human_target)
-            return
+        """Always process every configured arm so every /qp/target_state/<arm>
+        command path remains alive (Section 4.1 'Per-arm command ownership').
+        See the module docstring's decision rule (Section 4.2) for the exact
+        ladder implemented below."""
+        for arm in self.arms:
+            ctx = self.contexts[arm]
 
-        # Grasp module active: pass through the teleop target directly to the QP
-        # without any blending. The grasp state machine runs in full autonomy;
-        # interfering with its trajectory (approach/insert/lift) would break it.
-        if self._grasp_active:
-            if self.human_target is not None:
-                self.pub_blended.publish(self.human_target)
-            return
+            # Nothing safe to publish before the first teleop message for
+            # this arm has arrived (mirrors the original single-arm node's
+            # startup gate, now evaluated per arm).
+            if ctx.human_target is None:
+                continue
 
-        # Seed x_ref from the current EE on the first valid tick.
-        if self._x_ref is None:
-            self._x_ref = self.ee_position.copy()
-            self._q_ref = (self.ee_quaternion.copy()
-                           if self.ee_quaternion is not None
-                           else np.array([0.0, 0.0, 0.0, 1.0]))
-            self.get_logger().info("x_ref seeded from the current EE pose.")
+            # Grasp transaction owns this arm: pass through unconditionally,
+            # regardless of task/active-arm gating (highest priority).
+            if ctx.grasp_active:
+                self._publish_pass_through(ctx)
+                continue
 
-        human_active = self._is_human_input_active()
+            # Task lifecycle does not currently permit assistance on this arm.
+            if self.task_assistance_arm != arm:
+                self._publish_pass_through(ctx)
+                continue
+
+            # Operator is not currently controlling the task-selected arm.
+            # (None => active_arm topic not yet received; do not block.)
+            if self.active_arm is not None and self.active_arm != arm:
+                self._publish_pass_through(ctx)
+                continue
+
+            # This arm's learned skill has not produced a generalized
+            # trajectory yet.
+            if not ctx.tables_ready:
+                if not ctx.warned_no_tables:
+                    self.get_logger().warn(
+                        f"[{arm}] Waiting for goal-generalization broadcast on "
+                        f"/prodmp/generalization/{arm} before arbitrating (is "
+                        f"prodmp_reference_generator running for this arm?). "
+                        f"Passing the operator's target straight through to "
+                        f"the QP in the meantime.")
+                    ctx.warned_no_tables = True
+                self._publish_pass_through(ctx)
+                continue
+
+            # Need at least one EE pose to seed x_ref.
+            if ctx.ee_position is None:
+                self._publish_pass_through(ctx)
+                continue
+
+            self._run_arbitration_for_arm(ctx)
+
+    def _publish_pass_through(self, ctx: ArmContext):
+        """Republish ctx's latest human teleop target UNCHANGED on
+        /qp/target_state/<arm>. Never resets x_ref/j_prev -- a transient
+        gating mismatch (grasp active, task deselected, operator switched
+        arms, tables not ready yet) must not discard arbitration state that
+        may become relevant again moments later."""
+        if ctx.human_target is not None:
+            self.pub_blended[ctx.arm].publish(ctx.human_target)
+
+    def _run_arbitration_for_arm(self, ctx: ArmContext):
+        """Run the full confidence-weighted blending law for ctx and publish
+        the result on /qp/target_state/<ctx.arm>, plus the haptic guidance
+        contract and diagnostics (per-arm AND legacy-unqualified mirrors)."""
+        # Seed x_ref from the current EE on the first valid tick for this arm.
+        if ctx.x_ref is None:
+            ctx.x_ref = ctx.ee_position.copy()
+            ctx.q_ref = (ctx.ee_quaternion.copy()
+                        if ctx.ee_quaternion is not None
+                        else np.array([0.0, 0.0, 0.0, 1.0]))
+            self.get_logger().info(f"[{ctx.arm}] x_ref seeded from the current EE pose.")
+
+        human_active = self._is_human_input_active(ctx)
 
         # ---- user_twist: the operator's velocity on the current reference ---
         if human_active:
-            t = self.human_target.twist
+            t = ctx.human_target.twist
             user_lin = np.array([t.linear.x, t.linear.y, t.linear.z])
             user_ang = np.array([t.angular.x, t.angular.y, t.angular.z])
         else:
@@ -1165,72 +1211,48 @@ class SharedAutonomyArbitrator(Node):
             user_ang = np.zeros(3)
 
         # ---- nearest point x_near on the desired path, from x_ref -----------
-        rv_ref = self._ref_rotvec() if self.has_orientation else None
-        j_star = self._find_nearest_point(self._x_ref, rv_ref)
+        rv_ref = self._ref_rotvec(ctx) if ctx.has_orientation else None
+        j_star = self._find_nearest_point(ctx, ctx.x_ref, rv_ref)
 
-        # Periodic j* log (every ~1 s at 200 Hz = every 200 ticks).
-        if not hasattr(self, '_j_log_counter'):
-            self._j_log_counter = 0
-        self._j_log_counter += 1
-        if self._j_log_counter % 200 == 0:
+        ctx.j_log_counter += 1
+        if ctx.j_log_counter % 200 == 0:
             self.get_logger().info(
-                f"[j* TRACK] j*={j_star}/{self._n_active-1} (active), "
-                f"x_ref={np.round(self._x_ref, 3)}")
+                f"[{ctx.arm}][j* TRACK] j*={j_star}/{ctx.n_active-1} (active), "
+                f"x_ref={np.round(ctx.x_ref, 3)}")
 
-        # ---- look-ahead target: nearest point PLUS a step further along the
-        # path (j* + lookahead_steps, clamped to the end). The spring pulls
-        # x_ref toward THIS point, not the nearest one, so the assist has a
-        # forward (along-path) component and actively helps progress toward the
-        # goal -- pulling toward the nearest point alone (lookahead_steps=0) is
-        # purely cross-track and gives no forward help. The confidence/alpha
-        # below still use the NEAREST point j*, since that is what measures how
-        # well the operator is tracking the learned distribution right now.
-        j_target = min(j_star + self.lookahead_steps, self._n_active - 1)
+        j_target = min(j_star + self.lookahead_steps, ctx.n_active - 1)
 
         # ---- LINEAR channel -------------------------------------------------
-        (alpha_lin, self.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,
+        (alpha_lin, ctx.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,
          diag_lin) = self._run_channel(
-            self._x_ref, self.mu_t[j_star], self.sigma_t[j_star],
-            self.C_R_lin_min, self.C_R_lin_max, self.q_lin,
-            self.M_Da_lin, human_active, self.sigma_floor_m)
-        self.alpha_lin = alpha_lin
-        # assistive_twist = K * (x_lookahead - x_ref)
-        assist_lin = self.spring_gain_lin * (self.mu_t[j_target] - self._x_ref)
+            ctx.x_ref, ctx.mu_t[j_star], ctx.sigma_t[j_star],
+            ctx.c_r_lin_min, ctx.c_r_lin_max, self.q_lin,
+            ctx.M_Da_lin, human_active, self.sigma_floor_m)
+        ctx.alpha_lin = alpha_lin
+        assist_lin = self.spring_gain_lin * (ctx.mu_t[j_target] - ctx.x_ref)
         v_blend_lin = (1.0 - alpha_lin) * user_lin + alpha_lin * assist_lin
 
         # ---- ANGULAR channel ------------------------------------------------
-        if self.has_orientation:
-            (alpha_ang, self.M_Da_ang, C_R_ang, C_H_ang, C_Rs_ang, C_Hs_ang,
+        if ctx.has_orientation:
+            (alpha_ang, ctx.M_Da_ang, C_R_ang, C_H_ang, C_Rs_ang, C_Hs_ang,
              diag_ang) = self._run_channel(
-                rv_ref, self.mu_t_ori[j_star], self.sigma_t_ori[j_star],
-                self.C_R_ang_min, self.C_R_ang_max, self.q_ang,
-                self.M_Da_ang, human_active, self.sigma_floor_rad)
-            self.alpha_ang = alpha_ang
-            # Spring in rotation-vector space -> spatial angular velocity, toward
-            # the look-ahead orientation on the path.
-            rv_dot = self.spring_gain_ang * (self.mu_t_ori[j_target] - rv_ref)
-            assist_ang = rotvec_rate_to_angular_velocity(rv_ref, rv_dot, self.q0_nom)
+                rv_ref, ctx.mu_t_ori[j_star], ctx.sigma_t_ori[j_star],
+                ctx.c_r_ang_min, ctx.c_r_ang_max, self.q_ang,
+                ctx.M_Da_ang, human_active, self.sigma_floor_rad)
+            ctx.alpha_ang = alpha_ang
+            rv_dot = self.spring_gain_ang * (ctx.mu_t_ori[j_target] - rv_ref)
+            assist_ang = rotvec_rate_to_angular_velocity(rv_ref, rv_dot, ctx.q0_nom)
             v_blend_ang = (1.0 - alpha_ang) * user_ang + alpha_ang * assist_ang
         else:
-            # No orientation model: pass the operator's angular command through.
-            self.alpha_ang = 0.0
+            ctx.alpha_ang = 0.0
             C_R_ang = 0.0
             C_H_ang = 0.0
             C_Rs_ang = 0.0
             C_Hs_ang = 0.0
             diag_ang = [0.0] * 11
             v_blend_ang = user_ang
-            # No orientation model: the guidance-target publisher (below) must
-            # advertise zero angular assist and zero angular stiffness scale
-            # (see module docstring "HAPTIC GUIDANCE PUBLISHERS", startup/
-            # invalid-state behaviour: "When orientation modeling is
-            # unavailable: publish the current reference orientation and zero
-            # angular assist, with angular stiffness scales set to zero.").
             assist_ang = np.zeros(3)
 
-        # ---- select the reference velocity per guidance_mode ----------------
-        # blending_only / haptic_and_blending: x_ref integrates the blend.
-        # haptic_only: x_ref integrates the operator's twist only.
         if self.guidance_mode in _BLENDING_MODES:
             v_ref_lin = v_blend_lin
             v_ref_ang = v_blend_ang
@@ -1238,26 +1260,21 @@ class SharedAutonomyArbitrator(Node):
             v_ref_lin = user_lin
             v_ref_ang = user_ang
 
-        # ---- integrate x_ref and publish x_ref + v_ref for the QP -----------
-        self._x_ref = self._x_ref + v_ref_lin * self._dt_loop
-        self._q_ref = self._integrate_quaternion(self._q_ref, v_ref_ang, self._dt_loop)
-        self._publish_reference(v_ref_lin, v_ref_ang)
+        ctx.x_ref = ctx.x_ref + v_ref_lin * self._dt_loop
+        ctx.q_ref = self._integrate_quaternion(ctx.q_ref, v_ref_ang, self._dt_loop)
+        self._publish_reference(ctx, v_ref_lin, v_ref_ang)
 
-        # ---- haptic guidance target for haption_force_manager ---------------
-        # Published every valid tick (i.e. tables ready, this arm active, no
-        # grasp in progress -- all three early-returns above already exit
-        # before reaching here, so nothing is published in those states,
-        # satisfying the handoff's startup/invalid-state policy: "do not
-        # publish arbitrary guidance" / "do not publish stale nonzero
-        # guidance for the inactive arm" / "publish zero assistive twist
-        # and/or allow the guidance topic to go stale" during grasp).
-        self._publish_guidance_target(j_target, assist_lin, assist_ang)
+        self._publish_guidance_target(ctx, j_target, assist_lin, assist_ang)
 
-        # ---- diagnostics ----------------------------------------------------
-        self._publish_float(self.pub_alpha_lin, self.alpha_lin)
-        self._publish_float(self.pub_alpha_ang, self.alpha_ang)
-        self._publish_float(self.pub_alpha_lin_per_arm, self.alpha_lin)
-        self._publish_float(self.pub_alpha_ang_per_arm, self.alpha_ang)
+        # ---- diagnostics: per-arm topics ALWAYS, legacy unqualified topics
+        # mirror whichever arm is CURRENTLY BLENDING (there is at most one,
+        # by construction of the gating in _timer_callback). --------------
+        self._publish_float(self.pub_alpha_lin_per_arm[ctx.arm], ctx.alpha_lin)
+        self._publish_float(self.pub_alpha_ang_per_arm[ctx.arm], ctx.alpha_ang)
+        self._publish_float(self.pub_j_star_per_arm[ctx.arm], float(j_star))
+
+        self._publish_float(self.pub_alpha_lin, ctx.alpha_lin)
+        self._publish_float(self.pub_alpha_ang, ctx.alpha_ang)
         self._publish_float(self.pub_C_R_lin, C_R_lin)
         self._publish_float(self.pub_C_H_lin, C_H_lin)
         self._publish_float(self.pub_C_R_ang, C_R_ang)
@@ -1270,16 +1287,14 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float_array(self.pub_conf_debug_lin, diag_lin)
         self._publish_float_array(self.pub_conf_debug_ang, diag_ang)
 
-        # RViz debug markers (throttled): x_ref (QP-tracked reference) and
-        # x_near (assist target), plus the assist arrow between them.
-        self._marker_tick += 1
-        if self._marker_tick % self._marker_decim == 0:
-            # Orientation at the look-ahead target for the blue gripper marker.
-            if self.has_orientation and self.mu_t_ori is not None:
-                q_target = rotvec_to_quaternion(self.mu_t_ori[j_target], self.q0_nom)
+        # RViz debug markers (throttled per arm).
+        ctx.marker_tick += 1
+        if ctx.marker_tick % self._marker_decim == 0:
+            if ctx.has_orientation and ctx.mu_t_ori is not None:
+                q_target = rotvec_to_quaternion(ctx.mu_t_ori[j_target], ctx.q0_nom)
             else:
-                q_target = self._q_ref
-            self._publish_debug_markers(self.mu_t[j_star], self.mu_t[j_target], q_target)
+                q_target = ctx.q_ref
+            self._publish_debug_markers(ctx, ctx.mu_t[j_star], ctx.mu_t[j_target], q_target)
 
     # Gripper cuboid offsets/sizes matching target_manager's visualization.
     _GRIPPER_PARTS = (
@@ -1288,31 +1303,25 @@ class SharedAutonomyArbitrator(Node):
         ((-0.003, -0.04, 0.0), (0.06, 0.01, 0.02)),
     )
 
-    def _publish_debug_markers(self, x_near, x_target, q_target):
-        """Publish RViz markers for the arbitration state:
+    def _publish_debug_markers(self, ctx: ArmContext, x_near, x_target, q_target):
+        """Publish RViz markers for ctx's arbitration state:
           * Yellow translucent gripper at x_ref (the reference the QP tracks).
           * Blue translucent gripper at x_target (the look-ahead attractor on the
             learned trajectory that the assistive spring pulls toward).
           * Cyan arrow from x_ref to x_target (assist direction + magnitude).
-        No DELETEALL: markers use fixed IDs and are overwritten each frame, which
-        avoids the 'Multiple Markers with same ns/id' RViz warning that occurs
-        when DELETEALL coexists with ADD markers in the same MarkerArray.
         Published on /rviz/arbitrator_<arm>."""
         stamp = self.get_clock().now().to_msg()
         frame_id = "base_footprint"
-        namespace = f"arbitrator_{self.arm}"
+        namespace = f"arbitrator_{ctx.arm}"
         markers = []
 
-        # --- x_ref gripper (yellow, IDs 0-2) ---------------------------------
-        q_ref = np.asarray(self._q_ref, dtype=float)
+        q_ref = np.asarray(ctx.q_ref, dtype=float)
         q_ref /= max(float(np.linalg.norm(q_ref)), 1e-12)
         markers += self._gripper_markers(
-            self._x_ref, q_ref, id_offset=0,
-            # rgba=(1.0, 0.85, 0.0, 0.35),
+            ctx.x_ref, q_ref, id_offset=0,
             rgba=(0.0, 1.0, 0.0, 0.45),
             frame_id=frame_id, namespace=namespace, stamp=stamp)
 
-        # --- x_target gripper (blue, IDs 10-12) ------------------------------
         q_tgt = np.asarray(q_target, dtype=float)
         q_tgt /= max(float(np.linalg.norm(q_tgt)), 1e-12)
         markers += self._gripper_markers(
@@ -1320,7 +1329,6 @@ class SharedAutonomyArbitrator(Node):
             rgba=(0.2, 0.4, 1.0, 0.45),
             frame_id=frame_id, namespace=namespace, stamp=stamp)
 
-        # --- Cyan arrow x_ref -> x_target (ID 20) ----------------------------
         arrow = Marker()
         arrow.header.frame_id = frame_id
         arrow.header.stamp = stamp
@@ -1330,7 +1338,7 @@ class SharedAutonomyArbitrator(Node):
         arrow.action = Marker.ADD
         arrow.pose.orientation.w = 1.0
         arrow.points = [
-            Point(x=float(self._x_ref[0]), y=float(self._x_ref[1]), z=float(self._x_ref[2])),
+            Point(x=float(ctx.x_ref[0]), y=float(ctx.x_ref[1]), z=float(ctx.x_ref[2])),
             Point(x=float(x_target[0]), y=float(x_target[1]), z=float(x_target[2])),
         ]
         arrow.scale.x = 0.008
@@ -1339,7 +1347,7 @@ class SharedAutonomyArbitrator(Node):
         arrow.color = ColorRGBA(r=0.0, g=0.9, b=1.0, a=0.9)
         markers.append(arrow)
 
-        self.pub_markers.publish(MarkerArray(markers=markers))
+        self.pub_markers[ctx.arm].publish(MarkerArray(markers=markers))
 
     def _gripper_markers(self, position, quaternion_xyzw, id_offset, rgba,
                          frame_id, namespace, stamp):
@@ -1377,25 +1385,25 @@ class SharedAutonomyArbitrator(Node):
             markers.append(m)
         return markers
 
-    def _publish_reference(self, v_lin, v_ang):
+    def _publish_reference(self, ctx: ArmContext, v_lin, v_ang):
         msg = QpTarget()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = "base_footprint"
-        msg.pose.position.x = float(self._x_ref[0])
-        msg.pose.position.y = float(self._x_ref[1])
-        msg.pose.position.z = float(self._x_ref[2])
-        msg.pose.orientation.x = float(self._q_ref[0])
-        msg.pose.orientation.y = float(self._q_ref[1])
-        msg.pose.orientation.z = float(self._q_ref[2])
-        msg.pose.orientation.w = float(self._q_ref[3])
+        msg.pose.position.x = float(ctx.x_ref[0])
+        msg.pose.position.y = float(ctx.x_ref[1])
+        msg.pose.position.z = float(ctx.x_ref[2])
+        msg.pose.orientation.x = float(ctx.q_ref[0])
+        msg.pose.orientation.y = float(ctx.q_ref[1])
+        msg.pose.orientation.z = float(ctx.q_ref[2])
+        msg.pose.orientation.w = float(ctx.q_ref[3])
         msg.twist.linear.x = float(v_lin[0])
         msg.twist.linear.y = float(v_lin[1])
         msg.twist.linear.z = float(v_lin[2])
         msg.twist.angular.x = float(v_ang[0])
         msg.twist.angular.y = float(v_ang[1])
         msg.twist.angular.z = float(v_ang[2])
-        msg.duration = self.gen_tau
-        self.pub_blended.publish(msg)
+        msg.duration = ctx.gen_tau
+        self.pub_blended[ctx.arm].publish(msg)
 
     @staticmethod
     def _publish_float(publisher, value: float):

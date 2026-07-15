@@ -63,6 +63,19 @@ PUBLISHED CONTRACT
 --------------------------------------------------------------------------
   * handover/left_skill_command (HandoverSkillActivation, TRANSIENT_LOCAL) --
     the explicit activate/deactivate contract for the left handover skill.
+  * /handover/assistance_arm (std_msgs/String, TRANSIENT_LOCAL) -- the
+    task-lifecycle assistance selector consumed by the single
+    shared_autonomy_arbitrator process (single-arbitrator-dual-arm-shared-
+    autonomy handoff, Sections 1, 4.3, 6.4). Values: "right", "left", "none".
+    This makes task ownership of shared-autonomy assistance OBSERVABLE and
+    removes any hidden coupling between the arbitrator and this
+    coordinator's internal state -- the arbitrator only ever reads this
+    topic (plus the Haption active-arm runtime gate) to decide which arm,
+    if any, may receive blending on a given tick. This coordinator NEVER
+    infers the assistance arm from virtuose/active_arm: the operator may
+    switch to the left arm before the left handover skill is ready, in
+    which case the left target must remain pure pass-through until this
+    coordinator explicitly publishes "left" here.
 """
 
 from __future__ import annotations
@@ -100,6 +113,7 @@ class HandoverTaskCoordinator(Node):
         self.declare_parameter('held_object_id_topic', '/handover/held_object_id')
         self.declare_parameter('held_object_pose_topic', '/handover/held_object_pose')
         self.declare_parameter('skill_command_topic', 'handover/left_skill_command')
+        self.declare_parameter('assistance_arm_topic', '/handover/assistance_arm')
         self.declare_parameter('qp_state_topic', '/qp_debug/ee_real')
         self.declare_parameter('giver_arm', 'right')
         self.declare_parameter('receiver_arm', 'left')
@@ -132,6 +146,7 @@ class HandoverTaskCoordinator(Node):
         self.held_object_id_topic = gp('held_object_id_topic').get_parameter_value().string_value
         self.held_object_pose_topic = gp('held_object_pose_topic').get_parameter_value().string_value
         self.skill_command_topic = gp('skill_command_topic').get_parameter_value().string_value
+        self.assistance_arm_topic = gp('assistance_arm_topic').get_parameter_value().string_value
         self.qp_state_topic = gp('qp_state_topic').get_parameter_value().string_value
         self.giver_arm = gp('giver_arm').get_parameter_value().string_value
         self.receiver_arm = gp('receiver_arm').get_parameter_value().string_value
@@ -192,13 +207,44 @@ class HandoverTaskCoordinator(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.pub_skill_command = self.create_publisher(
             HandoverSkillActivation, self.skill_command_topic, activation_qos)
+        # TRANSIENT_LOCAL so a late-joining (or restarted) arbitrator process
+        # still receives this coordinator's LAST published assistance
+        # selection instead of defaulting to its own initial_assistance_arm
+        # indefinitely.
+        self.pub_assistance_arm = self.create_publisher(
+            String, self.assistance_arm_topic, activation_qos)
 
         self._candidate_counter = 0
+        self._current_assistance_arm: str | None = None
+
+        # Publish the starting assistance selection immediately: the giver's
+        # pick approach is assisted from task startup (handoff Section 4.3,
+        # "Startup / right pick approach" row).
+        self._publish_assistance_arm(self.giver_arm)
 
         self.get_logger().info(
             f"Handover task coordinator ready: giver={self.giver_arm}, "
             f"receiver={self.receiver_arm}, skill='{self.skill_name}', "
-            f"target_object_id={self.target_object_id or '<any>'}.")
+            f"target_object_id={self.target_object_id or '<any>'}, "
+            f"assistance_arm_topic='{self.assistance_arm_topic}'.")
+
+    # ------------------------------------------------------------------
+    def _publish_assistance_arm(self, value: str) -> None:
+        """Publish the task-lifecycle assistance selector (handoff Section
+        4.3/6.4). Deduplicates identical consecutive values so the
+        TRANSIENT_LOCAL latch does not spam redundant re-publishes, but ALWAYS
+        publishes on the first call (self._current_assistance_arm is None)
+        so a fresh/restarted coordinator immediately establishes its
+        starting selection for any already-running arbitrator."""
+        if value not in ('right', 'left', 'none'):
+            self.get_logger().error(
+                f"Refusing to publish invalid assistance_arm value '{value}'.")
+            return
+        if value == self._current_assistance_arm:
+            return
+        self._current_assistance_arm = value
+        self.pub_assistance_arm.publish(String(data=value))
+        self.get_logger().info(f"Published /handover/assistance_arm = '{value}'.")
 
     # ------------------------------------------------------------------
     def _held_object_valid_callback(self, msg: Bool) -> None:
@@ -243,6 +289,10 @@ class HandoverTaskCoordinator(Node):
             if self.state in (self.RESET,):
                 self.state = self.RIGHT_PICK_ASSISTED
             self.state = self.RIGHT_GRASP_TRANSACTION
+            # Handoff Section 4.3 "Right grasp transaction APPROACHING /
+            # ATTACHED / lift" row: pause assistance while the grasp module
+            # owns the giver arm's motion.
+            self._publish_assistance_arm('none')
             return
 
         if msg.grasp_phase == GraspStateUpdate.ATTACHED:
@@ -296,6 +346,9 @@ class HandoverTaskCoordinator(Node):
                     "owns the arm; deactivating shared-autonomy skill.")
                 self._deactivate_left_skill(reason='left grasp transaction started')
             self.state = self.LEFT_GRASP_TRANSACTION
+            # Handoff Section 4.3 "Left grasp transaction begins" row: pause
+            # assistance while the grasp module owns the receiver arm.
+            self._publish_assistance_arm('none')
             return
 
         if msg.grasp_phase == GraspStateUpdate.ATTACHED:
@@ -306,6 +359,11 @@ class HandoverTaskCoordinator(Node):
             if self._left_skill_active:
                 self._deactivate_left_skill(reason='transfer complete')
             self.state = self.LEFT_HOLDING_OBJECT
+            # Handoff Section 4.3 "Transfer complete / left HOLDING" row:
+            # "task dependent" -- no shared-autonomy skill is defined yet for
+            # a post-transfer placement phase, so remain at 'none' until a
+            # later placement skill (non-goal for this refactor) exists.
+            self._publish_assistance_arm('none')
             self.get_logger().info(
                 f"{self.receiver_arm} now holds '{msg.object_id}'. Handover complete.")
             return
@@ -356,6 +414,12 @@ class HandoverTaskCoordinator(Node):
         self.state = self.LEFT_HANDOVER_ASSISTED
         self._pending_object_id = None
         self._pending_stamp = None
+        # Handoff Section 4.3 "Right HOLDING and held-object tracker valid"
+        # row: transfer assistance eligibility to the receiver. The
+        # arbitrator will only actually blend once the operator ALSO
+        # switches virtuose/active_arm to this arm (the runtime gate) --
+        # this publish alone does not move the arm.
+        self._publish_assistance_arm(self.receiver_arm)
         self.get_logger().info(
             f"Left handover skill ACTIVATED for '{object_id}': candidate_id="
             f"{candidate['candidate_id']}, giver={self.giver_arm}, "
@@ -448,9 +512,18 @@ class HandoverTaskCoordinator(Node):
         self._pending_object_id = None
         self._pending_stamp = None
         self.state = self.ABORT
+        # Handoff Section 4.3 "Abort / reset" row + Definition of Done:
+        # "never leave stale assistance active". Deterministically drop to
+        # 'none' rather than leaving whatever arm was selected before the
+        # abort -- the operator must not receive autonomous assistance while
+        # the task is in an unknown/aborted state.
+        self._publish_assistance_arm('none')
 
     def _reset_to_idle(self) -> None:
         self.state = self.RESET
+        # Deterministic restart point: the right (giver) arm's pick approach
+        # is assisted first (mirrors the startup publish in __init__).
+        self._publish_assistance_arm(self.giver_arm)
 
 
 def main(args=None):

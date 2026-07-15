@@ -290,6 +290,12 @@ def generate_launch_description():
                     'launch', 'arbitrator.launch.py'])]),
             launch_arguments={
                 'guidance_mode': LaunchConfiguration('guidance_mode'),
+                # Always launches exactly ONE arbitrator process owning both
+                # arm contexts (single-arbitrator-dual-arm refactor). Seeds
+                # its initial assistance selection from arbitrator_arm until
+                # a task coordinator (not wired up on the real-robot launch
+                # yet) publishes otherwise.
+                'initial_assistance_arm': LaunchConfiguration('arbitrator_arm'),
             }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
         ),

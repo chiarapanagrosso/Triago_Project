@@ -1,41 +1,44 @@
 shared_autonomy_arbitrator:
   ros__parameters:
-    # --- ProDMP model parameters ---
+    # --- ProDMP model parameters (shared across both arm contexts) ---
     # MUST match the alpha_z/alpha_s/num_basis/basis_width/dt used to train
-    # and roll out the model for this arm (see prodmp_processing's
-    # config/prodmp_params.yaml). data_dir/output_filename/arm together locate
-    # <data_dir>/<arm>/<output_filename>_<arm>.npz, the same per-arm layout
-    # written by prodmp_processing's extractor_node.py.
+    # and roll out the model for EACH arm (see prodmp_processing's
+    # config/prodmp_params.yaml). data_dir/output_filename together with
+    # each arm name locate <data_dir>/<arm>/<output_filename>_<arm>.npz, the
+    # same per-arm layout written by prodmp_processing's extractor_node.py.
+    # Because only ONE arbitrator node remains (single-arbitrator refactor),
+    # node-name wildcard YAML scoping is no longer a concern for this
+    # package -- there is exactly one node block to configure.
     data_dir: "/home/user/exchange/ros2_ws_sim_force_manager/src/prodmp_processing/data"
     output_filename: "prodmp_extracted_data"
-    arm: "right"
+
+    # Which arm ArmContexts this node loads/owns at startup. Both models are
+    # loaded once, here, at process start (see arbitrator_node.py's
+    # _load_model_for_arm). Override to a single-element list for a
+    # single-arm-only deployment.
+    arms: ["right", "left"]
+    # Which arm task_assistance_arm defaults to before the task
+    # coordinator's first publish is received (see handover_task_
+    # coordinator.py). The handover task assists the right (giver) arm's
+    # pick approach first.
+    initial_assistance_arm: "right"
+    # Task-lifecycle assistance selector (std_msgs/String, TRANSIENT_LOCAL),
+    # published by triago_teleop_arms/handover_task_coordinator.py. Values:
+    # "right", "left", "none". See arbitrator_node.py's module docstring for
+    # the full task_assistance_arm / active_arm gating rule.
+    assistance_arm_topic: "/handover/assistance_arm"
+    active_arm_topic: "virtuose/active_arm"
+
     alpha_z: 30.0
     alpha_s: 4.0
     num_basis: 700
     basis_width: 1.0
     dt: 0.1
 
-    # --- Topics ---
+    # --- Shared topics ---
     # (see arbitrator_node.py module docstring "TOPIC WIRING" for the full
     # data-flow explanation)
     ee_state_topic: "/qp_debug/ee_real"
-    # Human's full desired target (pose + twist), written by target_manager in
-    # teleop.mode='shared'. Only the TWIST is consumed (as user_twist). Empty
-    # string -> derived as /teleop/target_state/<arm>, matching target_manager's
-    # topics.teleop_target_{left,right} default.
-    human_target_topic: ""
-    active_arm_topic: "virtuose/active_arm"
-    # Final blended reference (x_ref + v_ref) consumed by the QP controller.
-    # Empty string -> derived as /qp/target_state/<arm> (the QP ALWAYS listens
-    # there; this node is the only publisher while teleop.mode='shared').
-    blended_target_topic: ""
-    # Goal-generalization broadcast from prodmp_reference_generator (start,
-    # goal, orientation goal, tau of the actually-generalized trajectory). The
-    # arbitrator rebuilds its trajectory tables from this so arbitration tracks
-    # the SAME generalized path shown in RViz (not the offline nominal). The
-    # arbitration loop no-ops until this arrives. Empty string -> derived as
-    # /prodmp/generalization/<arm>.
-    generalization_topic: ""
 
     # --- Behaviour ---
     # Mid-frequency arbitration rate, decoupled from the high-frequency QP loop.
@@ -49,7 +52,10 @@ shared_autonomy_arbitrator:
     # publishing while the Haption is not being touched.
     human_velocity_deadband: 0.005
 
-    # --- Agreement / confidence tuning (independently tunable per channel) ---
+    # --- Agreement / confidence tuning (independently tunable per channel,
+    # SHARED across both arm contexts unless per-arm tuning is intentionally
+    # added later -- do not add this unless the two learned skills
+    # demonstrably need different tuning) ---
     # q: Mahalanobis-distance scale in C_H = exp(-M_Da / q). Larger q -> the
     # human keeps confidence over a wider range of deviation from the learned
     # trajectory before authority shifts to the robot.
@@ -59,19 +65,22 @@ shared_autonomy_arbitrator:
     T_f: 20
     # C_R_*_min/max: bounds used to scale C_R = -log(trace(Sigma)) into
     # [-10, 10] before the sigmoid. IGNORED when auto_calibrate_cr_bounds is
-    # true (the default), which sets them online from the trajectory's real
-    # range. Only used as manual bounds when auto-calibration is disabled.
+    # true (the default), which sets them online, PER ARM CONTEXT, from that
+    # context's own trajectory's real range. Only used as the manual/shared
+    # seed value when auto-calibration is disabled.
     C_R_lin_min: -10.0
     C_R_lin_max: 10.0
     C_R_ang_min: -10.0
     C_R_ang_max: 10.0
-    # Auto-calibrate the C_R bounds online: every time the trajectory tables are
-    # (re)built, set C_R_*_min/max to the actual per-trajectory min/max of
-    # C_R = -log(trace Sigma), scaling the robot confidence onto the full
-    # [-10, 10] sigmoid range for the loaded model. This is what makes the
-    # operator roam freely where the covariance is high and receive full
-    # guidance where it is tight, without hand-tuning bounds per model. Set
-    # false to use the manual C_R_*_min/max above instead.
+    # Auto-calibrate the C_R bounds online: every time an arm context's
+    # trajectory tables are (re)built, set THAT CONTEXT'S C_R_*_min/max to
+    # the actual per-trajectory min/max of C_R = -log(trace Sigma), scaling
+    # the robot confidence onto the full [-10, 10] sigmoid range for the
+    # loaded model. This is what makes the operator roam freely where the
+    # covariance is high and receive full guidance where it is tight,
+    # without hand-tuning bounds per model. A left-arm rebuild never
+    # overwrites the right arm's calibrated bounds (see ArmContext). Set
+    # false to use the manual C_R_*_min/max above instead (shared value).
     auto_calibrate_cr_bounds: true
     # Weight of the orientation term (rad^2) added to position (m^2) in the
     # nearest-point search. DEFAULT 0.0 = POSITION-ONLY, which is the geometric
@@ -139,8 +148,9 @@ shared_autonomy_arbitrator:
 
     # --- Guidance / arbitration mode ---
     # How the architecture runs (set from the launch file, or automatically by
-    # triago_teleop_arms' condition:=C|CF|CB|CFB selector). Only the two
-    # blending modes forward the blend to the QP:
+    # triago_teleop_arms' condition:=C|CF|CB|CFB selector). Applied identically
+    # to both arm contexts. Only the two blending modes forward the blend to
+    # the QP:
     #   'blending_only'       : the QP follows the BLENDED reference (x_ref
     #                           integrates v_blend). No haptic feedback.
     #   'haptic_only'         : x_ref integrates the operator's twist ONLY (pure
@@ -152,17 +162,22 @@ shared_autonomy_arbitrator:
     #                           operator feels the guidance.
     # See arbitrator_node.py's module docstring, "HAPTIC GUIDANCE PUBLISHERS",
     # for the /arbitrator/guidance_target/<arm> +
-    # /arbitrator/guidance_stiffness_scale_lin/_ang contract published on
-    # every valid tick regardless of guidance_mode (haption_force_manager
+    # /arbitrator/<arm>/guidance_stiffness_scale_lin/_ang contract published
+    # on every valid tick regardless of guidance_mode (haption_force_manager
     # decides whether to consume it via its own guidance_enabled parameter).
     guidance_mode: "blending_only"
 
-    # --- Haptic guidance covariance-to-stiffness mapping ---
+    # --- Haptic guidance covariance-to-stiffness mapping (shared) ---
     # Reference std [m/rad] at which the per-axis guidance stiffness scale
-    # (published on /arbitrator/guidance_stiffness_scale_lin / _ang) crosses
-    # 0.5: scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1).
+    # (published on /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang)
+    # crosses 0.5: scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1).
     # Tune to the covariance range of the loaded model. Smaller sigma_ref ->
     # guidance stiffness falls off faster as covariance grows (more
     # conservative, guidance only firm where demos agreed very tightly).
     guidance_stiffness_sigma_ref_m: 0.02
     guidance_stiffness_sigma_ref_rad: 0.2618  # ~15 deg
+
+    # Optional future extension: support per-arm tuning blocks (e.g.
+    # right.q_lin, left.spring_gain_lin) for q, spring gains, alpha_max,
+    # lookahead, and covariance floors. Do NOT add this unless the two
+    # learned skills demonstrably need different tuning (Section 6.3).

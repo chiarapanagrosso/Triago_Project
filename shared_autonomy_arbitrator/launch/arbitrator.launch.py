@@ -1,20 +1,17 @@
-"""Launch the shared-autonomy arbitration node with its default parameters.
+"""Launch the single-process, dual-arm shared-autonomy arbitrator.
 
-Supports running ONE instance for a single arm (the historical, default
-behavior: arm comes from arbitrator_params.yaml, currently "right") or TWO
-simultaneous instances -- one per arm -- via both_arms:=true, mirroring the
-prodmp_processing/launch/prodmp_reference.launch.py pattern for the same
-left-arm handover extension (handoff Section 10.2 "Instance requirements":
-run shared_autonomy_arbitrator_right and shared_autonomy_arbitrator_left as
-separate node instances with unique names and per-arm topics).
+This launches exactly ONE shared_autonomy_arbitrator node, which owns both
+the left and right ArmContext objects and both final QP command outputs
+(/qp/target_state/right and /qp/target_state/left). See
+shared_autonomy_arbitrator/shared_autonomy_arbitrator/arbitrator_node.py's
+module docstring for the full single-arbitrator, dual-arm-context
+architecture and the task_assistance_arm / active_arm gating rule.
 
-Each instance's topics (human_target_topic, blended_target_topic,
-generalization_topic, and the guidance/alpha publishers) are already
-per-arm-derived inside arbitrator_node.py from its own 'arm' parameter (see
-that file's _declare_and_read_parameters and the Section 11 per-arm haptic
-metadata namespacing), so passing a distinct 'arm' override here is
-sufficient to make two simultaneous instances safe -- no topic remapping is
-required.
+This supersedes the previous two-process design (a second Node named
+shared_autonomy_arbitrator_left, toggled by a both_arms launch argument).
+There is no both_arms argument here any more; use the 'arms' parameter
+(default ['right', 'left']) to control which arm contexts the single node
+loads.
 """
 
 import os
@@ -22,7 +19,6 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -31,50 +27,40 @@ def generate_launch_description() -> LaunchDescription:
     package_share = get_package_share_directory("shared_autonomy_arbitrator")
     default_params = os.path.join(package_share, "config", "arbitrator_params.yaml")
 
-    arm = LaunchConfiguration("arm")
-    both_arms = LaunchConfiguration("both_arms")
-    node_name = LaunchConfiguration("node_name")
-
     params_file_arg = DeclareLaunchArgument(
         "params_file",
         default_value=default_params,
         description="Full path to the arbitrator parameter YAML file.",
     )
 
-    arm_arg = DeclareLaunchArgument(
-        "arm",
+    # NOTE: 'arms' (which ArmContexts this node loads) is intentionally NOT
+    # exposed as a launch argument here: it is a string-array ROS parameter,
+    # and passing a list through a LaunchConfiguration substitution resolves
+    # to a literal string (e.g. "['right', 'left']") rather than a proper
+    # string array, which would silently break declare_parameter('arms',
+    # [...]) at runtime. Set it directly in params_file's YAML (a real list
+    # value there is loaded correctly) if you need to override the default
+    # ['right', 'left'] -- e.g. to run a single-arm-only deployment.
+
+    initial_assistance_arm_arg = DeclareLaunchArgument(
+        "initial_assistance_arm",
         default_value="right",
         description=(
-            "Arm this (primary) instance drives: left or right. Overrides "
-            "the 'arm' key in params_file (default 'right', the only arm "
-            "with a trained model unless a left-arm model has also been "
-            "extracted -- see prodmp_processing's extractor_node.py)."
+            "Which arm task_assistance_arm defaults to before the task "
+            "coordinator's first publish on assistance_arm_topic is "
+            "received. 'right', 'left', or 'none'. For the handover task, "
+            "the right arm's pick approach is assisted first."
         ),
     )
 
-    node_name_arg = DeclareLaunchArgument(
-        "node_name",
-        default_value="shared_autonomy_arbitrator",
+    assistance_arm_topic_arg = DeclareLaunchArgument(
+        "assistance_arm_topic",
+        default_value="/handover/assistance_arm",
         description=(
-            "ROS node name for the primary instance. Give each simultaneous "
-            "instance a unique name; the left instance launched via "
-            "both_arms:=true is automatically named "
-            "'shared_autonomy_arbitrator_left' and does not need this arg."
-        ),
-    )
-
-    both_arms_arg = DeclareLaunchArgument(
-        "both_arms",
-        default_value="false",
-        description=(
-            "Also start a SECOND arbitrator instance for the LEFT arm "
-            "(named 'shared_autonomy_arbitrator_left'), in addition to the "
-            "primary instance configured by arm:=/node_name: above. Use "
-            "this for the bimanual handover architecture where the right "
-            "arm keeps its pick-and-lift skill and the left arm runs the "
-            "handover-approach skill simultaneously. Do not also set "
-            "arm:=left with both_arms:=true (that would run two "
-            "left-driving instances under different names)."
+            "Topic (std_msgs/String, TRANSIENT_LOCAL) on which the task "
+            "coordinator (triago_teleop_arms/handover_task_coordinator.py) "
+            "publishes which arm may currently receive shared-autonomy "
+            "assistance: 'right', 'left', or 'none'."
         ),
     )
 
@@ -89,8 +75,8 @@ def generate_launch_description() -> LaunchDescription:
             "follows pure teleop; reserved for the haptic layer, not wired "
             "yet); "
             "'haptic_and_blending' (QP follows the blend AND the operator feels "
-            "the guidance; haptic layer TBD). Applied identically to BOTH "
-            "instances when both_arms:=true."
+            "the guidance; haptic layer TBD). Applied identically to both "
+            "arm contexts."
         ),
     )
 
@@ -107,31 +93,18 @@ def generate_launch_description() -> LaunchDescription:
     arbitrator_node = Node(
         package="shared_autonomy_arbitrator",
         executable="arbitrator_node",
-        name=node_name,
+        name="shared_autonomy_arbitrator",
         output="screen",
         parameters=[
             LaunchConfiguration("params_file"),
-            {"arm": arm,
+            {"initial_assistance_arm": LaunchConfiguration("initial_assistance_arm"),
+             "assistance_arm_topic": LaunchConfiguration("assistance_arm_topic"),
              "guidance_mode": LaunchConfiguration("guidance_mode"),
              "use_sim_time": LaunchConfiguration("use_sim_time")},
         ],
-    )
-
-    arbitrator_node_left = Node(
-        package="shared_autonomy_arbitrator",
-        executable="arbitrator_node",
-        name="shared_autonomy_arbitrator_left",
-        output="screen",
-        parameters=[
-            LaunchConfiguration("params_file"),
-            {"arm": "left",
-             "guidance_mode": LaunchConfiguration("guidance_mode"),
-             "use_sim_time": LaunchConfiguration("use_sim_time")},
-        ],
-        condition=IfCondition(both_arms),
     )
 
     return LaunchDescription([
-        params_file_arg, arm_arg, node_name_arg, both_arms_arg,
-        guidance_mode_arg, use_sim_time_arg,
-        arbitrator_node, arbitrator_node_left])
+        params_file_arg, initial_assistance_arm_arg,
+        assistance_arm_topic_arg, guidance_mode_arg, use_sim_time_arg,
+        arbitrator_node])

@@ -158,9 +158,14 @@ class TorqueDiagnosticCollector(Node):
         tt = self.teleop_target_topic
         self.create_subscription(QpTarget, gt, self._guidance_cb, 10)
         self.create_subscription(QpTarget, tt, self._teleop_cb, 10)
+        # Per-arm topics (single-arbitrator-dual-arm refactor): this
+        # collector already has self.arm, so it reads THAT arm's stiffness
+        # scale / phase rather than the legacy unqualified topics.
         self.create_subscription(
-            Vector3, '/arbitrator/guidance_stiffness_scale_ang', self._kscale_cb, 10)
-        self.create_subscription(Float64, '/arbitrator/j_star', self._jstar_cb, 10)
+            Vector3, f'/arbitrator/{self.arm}/guidance_stiffness_scale_ang',
+            self._kscale_cb, 10)
+        self.create_subscription(
+            Float64, f'/arbitrator/{self.arm}/j_star', self._jstar_cb, 10)
         self.create_subscription(
             Wrench, self.delivered_wrench_topic, self._delivered_cb, 10)
 

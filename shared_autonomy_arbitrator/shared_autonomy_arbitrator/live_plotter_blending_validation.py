@@ -30,8 +30,8 @@ Topics subscribed:
   /teleop/target_state/<arm>            (QpTarget) - human velocity (twist)
   /arbitrator/guidance_target/<arm>     (QpTarget) - ProDMP velocity (twist)
   /arbitrator/blended_reference/<arm>   (QpTarget) - blended velocity (twist)
-  /arbitrator/alpha_lin                 (Float64)  - linear authority weight
-  /arbitrator/alpha_ang                 (Float64)  - angular authority weight
+  /arbitrator/<arm>/alpha_lin           (Float64)  - linear authority weight
+  /arbitrator/<arm>/alpha_ang           (Float64)  - angular authority weight
 
 Usage:
   ros2 run shared_autonomy_arbitrator live_plotter_blending_validation --ros-args \
@@ -97,10 +97,13 @@ class BlendingValidationCollector(Node):
         self.create_subscription(
             QpTarget, f'/arbitrator/blended_reference/{arm}',
             self._blended_cb, 10)
+        # Per-arm topics (single-arbitrator-dual-arm refactor): this
+        # collector already has 'arm', so it reads THAT arm's authority
+        # rather than the legacy unqualified topics.
         self.create_subscription(
-            Float64, '/arbitrator/alpha_lin', self._alpha_lin_cb, 10)
+            Float64, f'/arbitrator/{arm}/alpha_lin', self._alpha_lin_cb, 10)
         self.create_subscription(
-            Float64, '/arbitrator/alpha_ang', self._alpha_ang_cb, 10)
+            Float64, f'/arbitrator/{arm}/alpha_ang', self._alpha_ang_cb, 10)
 
         self.get_logger().info(
             f"Blending validation plotter collector ready (arm={arm}).")

@@ -318,9 +318,16 @@ def generate_launch_description():
                                           "automatically and publish the blended command on "
                                           "/qp/target_state/<arm>)."),
         DeclareLaunchArgument('arbitrator_arm', default_value='right',
-                              description="Arm driven by the ProDMP reference generator + "
-                                          "arbitrator in mode:=shared (only right has a trained "
-                                          "model by default)."),
+                              description="Arm driven by the RIGHT ProDMP reference generator "
+                                          "(only right has a trained model by default). "
+                                          "Also seeds the single arbitrator's "
+                                          "initial_assistance_arm before "
+                                          "handover_task_coordinator's first publish on "
+                                          "/handover/assistance_arm arrives (single-arbitrator "
+                                          "refactor: this no longer selects which arbitrator "
+                                          "PROCESS is launched -- there is always exactly one, "
+                                          "owning both arm contexts -- only which arm is "
+                                          "assisted before the task coordinator says otherwise)."),
         # --- Bimanual handover: left-arm shared-autonomy extension. ---------
         # Only takes effect when mode:=shared. Starts a SECOND ProDMP
         # reference generator + arbitrator instance (arm=left), the
@@ -396,13 +403,18 @@ def generate_launch_description():
                     get_package_share_directory('shared_autonomy_arbitrator'),
                     'launch', 'arbitrator.launch.py'])]),
             launch_arguments={
-                'arm': LaunchConfiguration('arbitrator_arm'),
                 'guidance_mode': LaunchConfiguration('guidance_mode'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
-                # Start a SECOND arbitrator instance (named
-                # shared_autonomy_arbitrator_left) for the handover-approach
-                # skill, alongside the primary arbitrator_arm instance.
-                'both_arms': LaunchConfiguration('left_handover'),
+                # Always launches exactly ONE arbitrator process (owning
+                # both left and right ArmContexts -- see arbitrator_node.py's
+                # module docstring for the single-arbitrator, dual-arm-
+                # context architecture). Which arm may actually receive
+                # blending is controlled at runtime by
+                # handover_task_coordinator's /handover/assistance_arm
+                # publish (started below when left_handover:=true) combined
+                # with the Haption active-arm gate; it is NOT determined by
+                # which nodes are launched here.
+                'initial_assistance_arm': LaunchConfiguration('arbitrator_arm'),
             }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
         ),

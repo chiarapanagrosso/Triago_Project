@@ -11,6 +11,42 @@ It depends on `prodmp_processing` for the ProDMP trajectory-distribution math
 `prodmp_reference_generator`. It does **not** duplicate that math; it imports
 it as a library.
 
+## Single process, two arm contexts
+
+**Exactly ONE `shared_autonomy_arbitrator` process runs**, regardless of
+whether one or two arms are in use. It owns an independent `ArmContext` per
+configured arm (model, generalized trajectory tables, and arbitration state
+`x_ref`/`j*`/`alpha`/`M_Da`), and is the SOLE publisher on both
+`/qp/target_state/right` and `/qp/target_state/left` at all times. A left-arm
+generalization update, grasp event, or blending tick never touches the right
+arm's context, and vice versa.
+
+The confidence-weighted blending law described below runs for **at most one
+arm per tick**, selected by two independent signals agreeing:
+
+- **`task_assistance_arm`** (published by
+  `triago_teleop_arms/handover_task_coordinator.py` on
+  `/handover/assistance_arm`, `std_msgs/String`, values `right`/`left`/`none`)
+  -- which arm the CURRENT TASK PHASE allows to receive assistance. This is
+  the task-lifecycle source of truth (e.g. the right arm during pick
+  approach; the left arm only after the right arm's LIFT has completed and
+  the held-object tracker reports a valid pose).
+- **`active_arm`** (`virtuose/active_arm`, Haption input strategy) -- which
+  arm the OPERATOR is currently controlling.
+
+Every arm/tick that does NOT have both signals equal to that arm degrades to
+**pass-through**: the operator's teleop target is republished on
+`/qp/target_state/<arm>` unchanged, with no state reset. This means the
+operator switching to the task-selected arm too early, or the task not yet
+having selected an arm, never produces autonomous motion -- see "Per-arm
+command ownership and gating" below for the exact decision ladder.
+
+This design replaces an earlier two-process approach (a second
+`shared_autonomy_arbitrator_left` node toggled by a `both_arms` launch
+argument), which duplicated model loading/arbitration state across
+processes and left some diagnostics (a single global `/arbitrator/j_star`)
+ambiguous between the two instances.
+
 ## Where it sits in the pipeline
 
 ```
@@ -18,26 +54,59 @@ Haption / joypad / keyboard / RViz device
         |
         v
 target_manager (triago_teleop_arms, teleop.mode='shared')
-        |  publishes pose+twist on /teleop/target_state/<arm>
+        |  publishes pose+twist on /teleop/target_state/right and /left
         v
-shared_autonomy_arbitrator  <-- this package
-        |  reads the generalized path from prodmp_reference_generator
-        |  (prodmp_processing) via /prodmp/generalization/<arm>
-        |  publishes the blended reference on /qp/target_state/<arm>
+shared_autonomy_arbitrator  <-- this package (ONE process, two ArmContexts)
+        |  reads each arm's generalized path from its OWN
+        |  prodmp_reference_generator (prodmp_processing) via
+        |  /prodmp/generalization/<arm>
+        |  reads /handover/assistance_arm (task selector) and
+        |  virtuose/active_arm (operator gate)
+        |  publishes the blended (or pass-through) reference on
+        |  /qp/target_state/right AND /qp/target_state/left, every tick
         v
 triago_qp_controller
 ```
 
 `target_manager` must be running with `teleop.mode='shared'` (see
-`triago_teleop_arms`'s README) and `prodmp_reference_generator`
-(`prodmp_processing`) must be running for the same arm, since the arbitrator's
-trajectory tables are only built once the goal-generalization broadcast
-arrives.
+`triago_teleop_arms`'s README) and each arm's `prodmp_reference_generator`
+(`prodmp_processing`) must be running for that arm's trajectory tables to be
+built (that arm otherwise stays in pass-through indefinitely -- it is never
+left without a command path).
+
+## Per-arm command ownership and gating
+
+For every timer tick, and for EVERY configured arm (not just the one
+currently receiving assistance), the node runs this decision ladder and
+always ends up publishing on `/qp/target_state/<arm>`:
+
+```
+for each arm in ["right", "left"]:
+    if no human target yet for this arm:
+        skip (nothing safe to publish yet)
+    elif grasp transaction owns this arm:
+        pass through the teleop target unchanged
+    elif arm != task_assistance_arm:
+        pass through the teleop target unchanged
+    elif active_arm is not None and arm != active_arm:
+        pass through the teleop target unchanged
+    elif this arm's generalized ProDMP tables are not ready:
+        pass through the teleop target unchanged
+    else:
+        seed x_ref if needed, compute j*/confidence/alpha, publish the
+        blended reference
+```
+
+Pass-through NEVER resets `x_ref`/`j_prev`/authority state for that arm --
+a transient mismatch (grasp active, task deselected, operator briefly on
+the other arm, tables not ready yet) must not discard arbitration progress
+that may become relevant again moments later.
 
 ## The arbitration law
 
-Per tick, at `rate_hz`, the node maintains a single reference `x_ref`
-(pose + twist) that is the only thing published to the QP:
+Per tick, at `rate_hz`, for the ONE arm context currently satisfying the
+gating above, the node maintains that context's reference `x_ref`
+(pose + twist), which is the only thing published to the QP for that arm:
 
 1. **`user_twist`** — the operator's twist, read directly from
    `/teleop/target_state/<arm>`. Because `target_manager` re-anchors its
@@ -184,28 +253,32 @@ in full autonomy: it claims an arm from `target_manager` and drives its own
 approach/insert/lift trajectory. The arbitrator must not blend that
 trajectory with the spring. It subscribes to
 `/grasp_module/grasp_state` (`triago_cbf_msgs/GraspStateUpdate`) and, while
-the phase for its arm is `APPROACHING` or `ATTACHED`, passes the teleop
-target straight through to the QP with no blending at all. When the grasp
-finishes or releases, `x_ref` is reseeded from the current end-effector pose
-and arbitration resumes.
+the phase for an arm is `APPROACHING` or `ATTACHED`, passes that arm's teleop
+target straight through to the QP with no blending at all -- a grasp event
+for one arm never affects the other arm's context. When the grasp finishes
+or releases, that arm's `x_ref` is reseeded from the current end-effector
+pose and arbitration resumes for it.
 
-The same pass-through applies when this arm is not the `active_arm`
-reported on `virtuose/active_arm` (dual-arm Haption switching).
+The same per-arm pass-through applies when an arm is not currently selected
+by BOTH `task_assistance_arm` and `active_arm` (see "Per-arm command
+ownership and gating" above).
 
 ## Topics
 
 | Topic | Type | Direction | Notes |
 | --- | --- | --- | --- |
-| `ee_state_topic` (`/qp_debug/ee_real`) | `triago_qp_msgs/QpState` | in | Used only to seed `x_ref` (and to reseed after a grasp or a new generalization); not used by the search or confidence. |
-| `human_target_topic` (`/teleop/target_state/<arm>`) | `triago_qp_msgs/QpTarget` | in | Only the twist is consumed, as `user_twist`. |
-| `active_arm_topic` (`virtuose/active_arm`) | `std_msgs/String` | in | Dual-arm Haption switching; pass-through when this arm is inactive. |
-| `/grasp_module/grasp_state` | `triago_cbf_msgs/GraspStateUpdate` | in | Pauses arbitration during `APPROACHING`/`ATTACHED`. |
-| `generalization_topic` (`/prodmp/generalization/<arm>`) | `std_msgs/Float64MultiArray`, latched | in | Resolved start/goal/orientation-goal/tau from `prodmp_reference_generator`; the arbitration loop no-ops until this arrives. |
-| `blended_target_topic` (`/qp/target_state/<arm>`) | `triago_qp_msgs/QpTarget` | out | The only publisher on this topic while `teleop.mode='shared'` is active. |
-| `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | out | Explicit haptic guidance contract for `haption_force_manager` -- see "Haptic guidance publishers" below. |
-| `/arbitrator/guidance_stiffness_scale_{lin,ang}` | `geometry_msgs/Vector3` | out | Per-axis covariance-derived guidance stiffness scale in `[0,1]`. |
-| `/rviz/arbitrator_<arm>` | `visualization_msgs/MarkerArray` | out | Debug view — see below. |
-| `/arbitrator/alpha_{lin,ang}`, `/arbitrator/C_{R,H}{,s}_{lin,ang}`, `/arbitrator/j_star`, `/arbitrator/confidence_debug_{lin,ang}` | `std_msgs/Float64`, `Float64MultiArray` | out | Diagnostics, consumed by the live plotters below. |
+| `ee_state_topic` (`/qp_debug/ee_real`) | `triago_qp_msgs/QpState` | in | ONE subscription, shared by both contexts; updates BOTH arms' EE pose every callback from the corresponding message fields. |
+| `/teleop/target_state/right`, `/teleop/target_state/left` | `triago_qp_msgs/QpTarget` | in | One subscription per arm; only the twist is consumed, as `user_twist`. |
+| `assistance_arm_topic` (`/handover/assistance_arm`) | `std_msgs/String`, latched | in | Task-lifecycle assistance selector (`right`/`left`/`none`) -- see "Single process, two arm contexts" above. |
+| `active_arm_topic` (`virtuose/active_arm`) | `std_msgs/String` | in | Haption runtime gate; pass-through when an arm is not the active arm. |
+| `/grasp_module/grasp_state` | `triago_cbf_msgs/GraspStateUpdate` | in | Routed by `msg.arm` to the matching context; pauses arbitration for that arm during `APPROACHING`/`ATTACHED`. |
+| `/prodmp/generalization/right`, `/prodmp/generalization/left` | `std_msgs/Float64MultiArray`, latched | in | One subscription per arm; resolved start/goal/orientation-goal/tau from THAT arm's `prodmp_reference_generator`. Each arm's arbitration no-ops until its OWN broadcast arrives. |
+| `/qp/target_state/right`, `/qp/target_state/left` | `triago_qp_msgs/QpTarget` | out | The sole publisher on BOTH topics while `teleop.mode='shared'` is active, at all times, for both arms. |
+| `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | out | Explicit haptic guidance contract for `haption_force_manager`, per arm -- see "Haptic guidance publishers" below. |
+| `/arbitrator/<arm>/guidance_stiffness_scale_{lin,ang}` | `geometry_msgs/Vector3` | out | Per-axis covariance-derived guidance stiffness scale in `[0,1]`, namespaced per arm. |
+| `/arbitrator/<arm>/alpha_{lin,ang}`, `/arbitrator/<arm>/j_star` | `std_msgs/Float64` | out | Per-arm authority/phase diagnostics -- the authoritative source for dual-arm-aware tooling. |
+| `/rviz/arbitrator_<arm>` | `visualization_msgs/MarkerArray` | out | Debug view, per arm — see below. |
+| `/arbitrator/alpha_{lin,ang}`, `/arbitrator/C_{R,H}{,s}_{lin,ang}`, `/arbitrator/j_star`, `/arbitrator/confidence_debug_{lin,ang}` | `std_msgs/Float64`, `Float64MultiArray` | out | LEGACY unqualified diagnostics, kept for existing single-arm `live_plotter_*.py` tooling: mirror whichever arm is CURRENTLY BLENDING this tick (there is at most one, by the gating above). New dual-arm-aware code must use the per-arm topics instead. |
 
 ## RViz debug view (`/rviz/arbitrator_<arm>`)
 
@@ -244,14 +317,26 @@ Key launch arguments:
 | Argument | Default | Purpose |
 | --- | --- | --- |
 | `params_file` | `config/arbitrator_params.yaml` | Full parameter file. |
-| `guidance_mode` | `blending_only` | See table above. |
-| `use_sim_time` | `true` | Must match the QP controller and `target_manager`; all four timer-driven nodes in the pipeline need the same clock or they desynchronize at simulation RTF != 1. |
+| `initial_assistance_arm` | `right` | Seeds `task_assistance_arm` before the task coordinator's first publish on `assistance_arm_topic` is received. |
+| `assistance_arm_topic` | `/handover/assistance_arm` | Where the task-lifecycle assistance selector is read from. |
+| `guidance_mode` | `blending_only` | See table above. Applied identically to both arm contexts. |
+| `use_sim_time` | `true` | Must match the QP controller and `target_manager`; all timer-driven nodes in the pipeline need the same clock or they desynchronize at simulation RTF != 1. |
+
+There is no `arm`/`both_arms`/`node_name` launch argument any more: this
+launch file always starts exactly one process. Which arm ArmContexts it
+loads is controlled by the `arms` YAML parameter (default
+`["right", "left"]`), set in `params_file`, not on the command line (a
+launch-argument string substitution cannot express a proper string-array
+ROS parameter -- see the launch file's inline comment).
 
 ## Key parameters (`config/arbitrator_params.yaml`)
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `data_dir`, `output_filename`, `arm` | — | Locate `<data_dir>/<arm>/<output_filename>_<arm>.npz`, the model written by `prodmp_processing`'s extractor. `alpha_z`/`alpha_s`/`num_basis`/`basis_width`/`dt` must match the values used to train it. |
+| `data_dir`, `output_filename` | — | Locate `<data_dir>/<arm>/<output_filename>_<arm>.npz` for EACH configured arm, the model written by `prodmp_processing`'s extractor. `alpha_z`/`alpha_s`/`num_basis`/`basis_width`/`dt` must match the values used to train it, and are shared across both arm contexts. |
+| `arms` | `["right", "left"]` | Which arm `ArmContext`s this single process loads/owns at startup. |
+| `initial_assistance_arm` | `"right"` | See launch-arguments table above. |
+| `assistance_arm_topic` | `"/handover/assistance_arm"` | See launch-arguments table above. |
 | `rate_hz` | `200.0` | Arbitration loop rate. |
 | `human_velocity_deadband` | `0.005` | Below this speed [m/s or rad/s] the operator counts as idle. |
 | `human_input_timeout_s` | `0.2` | Stale teleop input is treated as idle. |
@@ -296,9 +381,17 @@ scale; and the `alpha_lin`/`alpha_ang` authority bars.
   broadcast; the model is trained and the path is generalized entirely in
   `prodmp_processing`. Keep it that way — do not duplicate the ProDMP math
   here.
-- The node is written for one arm per process (`arm` parameter); for two
-  arms, launch two instances (as `teleop_arms_sim.launch.py` does when
-  `both_arms:=true` is set on the reference-generator side).
+- The node owns one `ArmContext` per configured arm within a SINGLE process
+  (see "Single process, two arm contexts" above); it does not launch a
+  second process for the second arm. Confidence/spring/covariance-mapping
+  parameters remain shared across contexts unless per-arm tuning is
+  intentionally added later -- do not add per-arm tuning blocks unless the
+  two learned skills demonstrably need different tuning.
+- The task coordinator (`triago_teleop_arms/handover_task_coordinator.py`)
+  owns WHICH arm may be assisted (`task_assistance_arm`); this package never
+  infers that from grasp messages or from `virtuose/active_arm` alone -- it
+  only reads the explicit `/handover/assistance_arm` selector plus the
+  Haption runtime gate.
 - All grasp-specific parameters (pregrasp distances, etc.) live in
   `triago_teleop_arms`'s config and are passed down through the launch
   chain to `prodmp_processing`; this package should never hold its own copy

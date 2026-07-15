@@ -7,8 +7,12 @@ inclusion: manual
 Status: implemented on `feature/haption-force-manager`, at the **intermediate
 online-retargeting fallback** level described in the implementation handoff
 (Section 7), not yet the fully object-relative ProDMP design (Section 6).
-This note is the map for anyone continuing the work: what exists, how it is
-wired, and what is explicitly deferred.
+The runtime architecture has since been consolidated per the
+single-arbitrator-dual-arm-shared-autonomy handoff: ONE
+`shared_autonomy_arbitrator` process now owns both arm contexts (see the
+table below), instead of the earlier two-process design. This note is the
+map for anyone continuing the work: what exists, how it is wired, and what
+is explicitly deferred.
 
 ## What this extension does
 
@@ -31,9 +35,10 @@ coordination/tracking plumbing around it.
 | `grasp_module_manager.py` | Captures the rigid EE&lt;-&gt;object transform once at attach (`_capture_attach_transform`), reconstructs the live object pose from it every tick (`_attached_object_pose`) instead of approximating the object as coincident with the EE origin. Publishes `HOLDING` at every HOLD-entry site via `_enter_hold`. |
 | `triago_teleop_arms/held_object_tracker.py` (new node) | Republishes the live held-object pose/twist/valid/id/owner on `/handover/held_object_*` topics, derived purely from the `GraspStateUpdate` stream (ownership follows whichever arm most recently reported ATTACHED for an object -- a handover transfer switches ownership automatically). |
 | `triago_teleop_arms/handover_task_coordinator.py` (new node) | Owns the task/skill-lifecycle state machine (`RESET -> ... -> LEFT_HOLDING_OBJECT`). Gates left-skill activation on the giver's `HOLDING` event **and** `held_object_tracker` validity for the same object id. Locks one lateral grasp candidate via the same `DiscreteBoxGraspSolver` the grasp manager uses, and publishes `HandoverSkillActivation`. Does **not** publish QP targets or touch grasp transfer logic. |
-| `shared_autonomy_arbitrator/arbitrator_node.py` | Fixed pass-through-before-ready ordering (an arm with no active skill yet must still get a QP command path). Added `preserve_state` to the goal-generalization broadcast so a live retarget of a moving anchor does not reset `x_ref`/`j*`/alpha every update. Namespaced the guidance-stiffness and alpha diagnostics per arm (`/arbitrator/<arm>/...`) so two simultaneous instances (left + right) cannot clobber each other. |
-| `shared_autonomy_arbitrator/launch/arbitrator.launch.py` | Added `arm`/`node_name`/`both_arms` args (mirrors `prodmp_reference.launch.py`'s existing pattern) to run a second instance (`shared_autonomy_arbitrator_left`). |
-| `haption_force_manager`'s `ClutchSharedAutonomyStrategy` | Moved stiffness-scale/authority metadata from shared strategy members into the per-arm `ArmData` struct, each fed by its own per-arm topic subscription -- fixes a cross-arm-contamination bug that would otherwise occur once two arbitrator instances run simultaneously. |
+| `shared_autonomy_arbitrator/arbitrator_node.py` | **Refactored (single-arbitrator-dual-arm-shared-autonomy handoff) into ONE process owning two `ArmContext` objects** (model, generalized trajectory tables, arbitration state), replacing the earlier two-process design. Fixed pass-through-before-ready ordering (an arm with no active skill yet must still get a QP command path). Added `preserve_state` to the goal-generalization broadcast so a live retarget of a moving anchor does not reset `x_ref`/`j*`/alpha every update. Publishes per-arm guidance-stiffness/alpha/j_star diagnostics (`/arbitrator/<arm>/...`) plus legacy unqualified mirrors of whichever arm is currently blending. Blending for an arm runs only when `task_assistance_arm` (from `/handover/assistance_arm`) AND `virtuose/active_arm` both equal that arm; every other arm/tick is pass-through. |
+| `shared_autonomy_arbitrator/launch/arbitrator.launch.py` | Launches exactly ONE node (no `arm`/`both_arms`/`node_name` args any more); which arms it owns is controlled by the `arms` YAML parameter. Exposes `initial_assistance_arm` and `assistance_arm_topic`. |
+| `triago_teleop_arms/handover_task_coordinator.py` | Also publishes `/handover/assistance_arm` (`std_msgs/String`, TRANSIENT_LOCAL, values `right`/`left`/`none`) at every relevant state transition -- the task-lifecycle source of truth the single arbitrator reads to decide which arm may receive blending. |
+| `haption_force_manager`'s `ClutchSharedAutonomyStrategy` | Moved stiffness-scale/authority metadata from shared strategy members into the per-arm `ArmData` struct, each fed by its own per-arm topic subscription -- fixes a cross-arm-contamination bug that would otherwise occur with two contexts (or two processes) publishing concurrently. |
 | `prodmp_processing/prodmp_reference_generator_with_arbitrator_phase.py` | Added `grasp_goal.source == 'held_object'` mode: stays uninitialized until an explicit `HandoverSkillActivation` arrives, then composes the world-frame goal as `T_base_object_live * T_object_pregrasp` every tick the object moves beyond a configurable threshold, republishing the generalization with `preserve_state=True` and **without** resetting the DMP's own phase/position/velocity state. |
 | `prodmp_processing/extractor_node.py` | Added `allow_synthetic_fallback` / `minimum_real_demonstrations`: with the flag off, an under-populated demo set raises instead of silently training on synthetic data. |
 | `prodmp_processing/data_recorder_node.py` | Unchanged. Left-handover demonstrations are recorded with the SAME standard schema/tool as any other arm (`-p arm:=left`) -- see "Training assumption" below for why. |
@@ -62,12 +67,17 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
     arbitrator_arm:=right left_handover:=true
 ```
 
-Right arm performs its existing pick/lift skill as before. Once it reports
-`HOLDING`, `handover_task_coordinator` arms the left skill; once
-`held_object_tracker` confirms a valid pose for the same object, the left
-`prodmp_reference_generator_left` initializes and the left
-`shared_autonomy_arbitrator_left` starts blending guidance. Moving the right
-arm afterward should move the left goal with it.
+This starts exactly ONE `shared_autonomy_arbitrator` process (owning both
+arm contexts) plus the right and left `prodmp_reference_generator`
+instances, `held_object_tracker`, and `handover_task_coordinator`. The right
+arm performs its existing pick/lift skill as before (assisted from startup,
+since `handover_task_coordinator` publishes `/handover/assistance_arm =
+"right"` immediately). Once it reports `HOLDING` and `held_object_tracker`
+confirms a valid pose for the same object, the coordinator activates the
+left `prodmp_reference_generator_left` skill AND republishes
+`/handover/assistance_arm = "left"`; the single arbitrator then blends the
+LEFT context only once the operator ALSO switches `virtuose/active_arm` to
+left. Moving the right arm afterward should move the left goal with it.
 
 ## Explicitly NOT implemented yet (follow-up work)
 

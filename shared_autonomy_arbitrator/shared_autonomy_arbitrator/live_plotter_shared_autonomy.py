@@ -179,9 +179,17 @@ class SharedAutonomyDataCollector(Node):
             Float64MultiArray, f'/prodmp/generalization/{arm}',
             self._generalization_cb, gen_qos)
 
-        self.create_subscription(Float64, '/arbitrator/j_star', self._j_star_cb, 10)
-        self.create_subscription(Float64, '/arbitrator/alpha_lin', self._alpha_lin_cb, 10)
-        self.create_subscription(Float64, '/arbitrator/alpha_ang', self._alpha_ang_cb, 10)
+        # Per-arm topics (single-arbitrator-dual-arm refactor): this plotter
+        # already has its own 'arm' parameter, so it subscribes to THAT
+        # arm's j_star/alpha instead of the legacy unqualified topics (which
+        # mirror whichever arm is currently blending and could silently be
+        # the OTHER arm if this plotter's target arm is not the assisted one).
+        self.create_subscription(
+            Float64, f'/arbitrator/{arm}/j_star', self._j_star_cb, 10)
+        self.create_subscription(
+            Float64, f'/arbitrator/{arm}/alpha_lin', self._alpha_lin_cb, 10)
+        self.create_subscription(
+            Float64, f'/arbitrator/{arm}/alpha_ang', self._alpha_ang_cb, 10)
         self.create_subscription(Float64, '/arbitrator/C_Rs_lin', self._c_rs_lin_cb, 10)
         self.create_subscription(Float64, '/arbitrator/C_Rs_ang', self._c_rs_ang_cb, 10)
         self.create_subscription(Float64, '/arbitrator/C_Hs_lin', self._c_hs_lin_cb, 10)

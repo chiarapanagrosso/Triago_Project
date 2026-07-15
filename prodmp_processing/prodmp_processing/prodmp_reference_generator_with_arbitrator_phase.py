@@ -81,9 +81,16 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.declare_parameter(
             'rviz_show_arbitrator_phase_gripper',
             bool(defaults.get('rviz_show_arbitrator_phase_gripper', True)))
+        # Per-arm j_star topic (single-arbitrator-dual-arm refactor, Section
+        # 6.7/10.6): the arbitrator now publishes /arbitrator/<arm>/j_star
+        # for EACH arm context, so each generator instance subscribes to its
+        # OWN arm's phase rather than a shared/global value. Defaults to the
+        # per-arm topic for this instance's arm; the legacy unqualified
+        # '/arbitrator/j_star' mirrors whichever arm is currently blending
+        # and may still be set explicitly for single-arm back-compat.
         self.declare_parameter(
             'arbitrator_phase_topic',
-            defaults.get('arbitrator_phase_topic', '/arbitrator/j_star'))
+            defaults.get('arbitrator_phase_topic', f'/arbitrator/{self.arm}/j_star'))
         self.declare_parameter(
             'rviz_phase_gripper_color_rgba',
             defaults.get('rviz_phase_gripper_color_rgba', [0.0, 0.75, 1.0, 0.85]))
