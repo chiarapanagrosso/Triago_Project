@@ -19,90 +19,6 @@
     feedback.topics.workspace_wrench_left: qp/cbf_haptic_wrench/left
     feedback.topics.workspace_wrench_right: qp/cbf_haptic_wrench/right
 
-    feedback.qp_residual.linear_damping_gain: 20.0
-    feedback.qp_residual.angular_damping_gain: 0.2
-    feedback.qp_residual.lpf_alpha: 0.4
-
-    # Stronger virtual spring makes position tracking error more perceptible.
-    feedback.pose_error.linear_stiffness_n_per_m: 30.0
-    feedback.pose_error.angular_stiffness_nm_per_rad: 1.0
-
-    # Trajectory guidance (feedback:=trajectory_guidance): virtual spring-damper
-    # pulling the handle toward the phase-locked ProDMP point mu(s) published by
-    # the shared_autonomy_arbitrator. The stiffness is scaled per-tick by the
-    # arbitrator's confidence gain in [0,1] (/arbitrator/guidance_gain_lin,
-    # _ang), so the values below are the MAXIMUM (full-confidence) stiffness.
-    # Kept at the same safe level as pose_error since both feed the same
-    # max_force_n / router.max_force_n clamps.
-    feedback.trajectory_guidance.linear_stiffness_n_per_m: 50.0
-    # Lowered from 1.0: a uniformly-stiff orientation spring oscillated when a
-    # small twist was applied near a high-confidence pose. Per-axis covariance
-    # scaling + angular damping keep it stable.
-    feedback.trajectory_guidance.angular_stiffness_nm_per_rad: 0.5
-    # Damping toward the trajectory velocity mu_dot(s): the "mimic" term that
-    # carries the handle along the learned motion (not just to a static point).
-    feedback.trajectory_guidance.linear_damping_ns_per_m: 0.1
-    # Angular damping REQUIRED for a stable orientation spring (kills oscillation).
-    feedback.trajectory_guidance.angular_damping_nms_per_rad: 0.0
-    # Saturate the position-error norm [m] before applying stiffness, so a large
-    # handle-to-path offset cannot produce a violent yank (|F| <= K * this).
-    feedback.trajectory_guidance.max_position_error_m: 0.05
-    # Saturate the orientation-error angle [rad] so a small twist near a
-    # high-confidence pose cannot command a huge restoring torque.
-    feedback.trajectory_guidance.max_orientation_error_rad: 0.2
-    # Force direction: +1 attractive (pull TOWARD the path); set -1 only if the
-    # hardware/frame convention inverts it (device pushes away from the path).
-    feedback.trajectory_guidance.force_sign: 1.0
-    # Torque (orientation) feedback is DISABLED for now: it caused instability.
-    # Zero torque is commanded regardless of the angular stiffness/gain until
-    # this is set true (re-enable once orientation guidance is stabilised).
-    feedback.trajectory_guidance.enable_torque: true
-    # Spring anchor: 'teleop_target' (operator's commanded handle pose, so the
-    # pull resists the operator's deviation and is felt even when the robot
-    # tracks the path) or 'robot_ee' (robot's achieved pose from qp_debug).
-    feedback.trajectory_guidance.error_source: teleop_target
-
-    # Guidance target (mu(s)/mu_dot(s)) + confidence gains from the arbitrator.
-    feedback.topics.guidance_target_left: /arbitrator/guidance_target/left
-    feedback.topics.guidance_target_right: /arbitrator/guidance_target/right
-    feedback.topics.guidance_gain_lin: /arbitrator/guidance_gain_lin
-    feedback.topics.guidance_gain_ang: /arbitrator/guidance_gain_ang
-    # Operator's commanded pose (handle), used as the spring anchor when
-    # error_source == teleop_target.
-    feedback.topics.teleop_target_left: /teleop/target_state/left
-    feedback.topics.teleop_target_right: /teleop/target_state/right
-    # Per-axis covariance stiffness scale [0,1] from the arbitrator (lin + ang).
-    feedback.topics.guidance_stiffness_scale_lin: /arbitrator/guidance_stiffness_scale_lin
-    feedback.topics.guidance_stiffness_scale_ang: /arbitrator/guidance_stiffness_scale_ang
-
-    # Blended guidance (feedback:=blended_guidance): a SIMPLE proportional
-    # spring-damper pulling the handle toward the arbitrator's BLENDED reference
-    # (v_cmd = alpha*v_prodmp + (1-alpha)*v_human, integrated to a pose and
-    # published on /arbitrator/blended_reference/<arm>). Unlike
-    # trajectory_guidance (which springs toward the raw ProDMP mean mu(s) with
-    # covariance-scaled stiffness), this springs toward the SAME command the
-    # arbitrator forwards to the QP in guidance_mode:=haptic_and_blending, so
-    # the operator FEELS their hand carried toward the input the robot executes
-    # -- the haptic support for the input blending. Stiffness is CONSTANT (a
-    # plain spring): the authority-driven divergence between blend and handle
-    # already grows the force as the robot takes more authority (alpha -> 1).
-    # Intended run: mode:=shared + arbitrator guidance_mode:=haptic_and_blending
-    # + feedback:=blended_guidance.
-    feedback.blended_guidance.linear_stiffness_n_per_m: 40.0
-    feedback.blended_guidance.angular_stiffness_nm_per_rad: 3.0
-    feedback.blended_guidance.linear_damping_ns_per_m: 3.0
-    feedback.blended_guidance.angular_damping_nms_per_rad: 0.0
-    feedback.blended_guidance.max_position_error_m: 0.2
-    feedback.blended_guidance.max_orientation_error_rad: 0.2
-    feedback.blended_guidance.force_sign: 1.0
-    feedback.blended_guidance.enable_torque: true
-    feedback.blended_guidance.error_source: teleop_target
-
-    # Blended reference (integrated blended pose + blended twist) from the
-    # arbitrator, sprung TOWARD by the blended_guidance strategy.
-    feedback.topics.blended_reference_left: /arbitrator/blended_reference/left
-    feedback.topics.blended_reference_right: /arbitrator/blended_reference/right
-
     feedback.workspace_boundaries.force_gain: 5.0
     feedback.workspace_boundaries.torque_gain: 1.0
     feedback.workspace_boundaries.lpf_alpha: 0.4
@@ -142,7 +58,7 @@
     feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 0.0
     feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 1.0
     feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
-    feedback.clutch_shared_autonomy.sync.enable_torque: false
+    feedback.clutch_shared_autonomy.sync.enable_torque: true
 
     # W_guide renderer selector: which physical law renders the explicit
     # ProDMP guidance signal when guidance_enabled is true. "impedance" and
@@ -165,7 +81,7 @@
     feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 4.0
     feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm: 0.15
     feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha: 0.15
-    feedback.clutch_shared_autonomy.guidance.impedance.enable_torque: false
+    feedback.clutch_shared_autonomy.guidance.impedance.enable_torque: true
     feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling: true
     # Off by default: start with covariance scaling only (handoff Point 14).
     # Multiplying several confidence gates can make guidance disappear and
@@ -185,7 +101,7 @@
     feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 4.2
     feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 0.10
     feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.09
-    feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: false
+    feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: true
     # Recommended first implementation: both scalings OFF so the renderer can
     # be characterized in isolation (handoff Section 6.6). Enable one at a
     # time after the raw field rendering is validated.

@@ -93,7 +93,7 @@ public:
         sync_config.angular_damping = declare_parameter<double>(
             "feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad", 0.0);
         sync_config.enable_torque = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.sync.enable_torque", false);
+            "feedback.clutch_shared_autonomy.sync.enable_torque", true);
         sync_component_ = SyncFeedbackComponent(sync_config);
 
         // --- W_guide renderer selector (handoff Section 7.3) ---
@@ -127,7 +127,7 @@ public:
         impedance_config.lpf_alpha = declare_parameter<double>(
             "feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha", 0.15);
         impedance_config.enable_torque = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.guidance.impedance.enable_torque", false);
+            "feedback.clutch_shared_autonomy.guidance.impedance.enable_torque", true);
         impedance_config.use_covariance_scaling = declare_parameter<bool>(
             "feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling", true);
         impedance_config.use_authority_scaling = declare_parameter<bool>(
@@ -148,7 +148,7 @@ public:
         field_config.lpf_alpha = declare_parameter<double>(
             "feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha", 0.09);
         field_config.enable_torque = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque", false);
+            "feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque", true);
         field_config.use_covariance_scaling = declare_parameter<bool>(
             "feedback.clutch_shared_autonomy.guidance.vector_field.use_covariance_scaling", false);
         field_config.use_authority_scaling = declare_parameter<bool>(

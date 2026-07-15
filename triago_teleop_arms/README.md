@@ -220,22 +220,15 @@ one feedback type with the `feedback` launch argument:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
-  strategy:=haption_clutch feedback:=pose_error
+  strategy:=haption_clutch feedback:=clutch_shared_autonomy
 ```
 
-Available types are `pose_error`, `qp_residual`, `workspace_boundaries`,
-`pulse_only`, and `clutch_shared_autonomy` (see the "C/CF/CB/CFB experiment"
-section below). They are implemented by `haption_force_manager`; its single
-configuration file is `haption_force_manager/config/haption_feedback.yaml`.
+Available types are `clutch_shared_autonomy` (canonical, composable W_sync +
+optional W_guide for the C/CF/CB/CFB experiment) and `workspace_boundaries`
+(kept for future use, forwards CBF wrenches from the QP stack). They are
+implemented by `haption_force_manager`; its single configuration file is
+`haption_force_manager/config/haption_feedback.yaml`.
 `feedback:=none` sends no force feedback.
-
-`trajectory_guidance` (spring toward the ProDMP mean `mu(s)`) and
-`blended_guidance` (spring toward `shared_autonomy_arbitrator`'s blended
-command) also exist in `haption_force_manager`, but `clutch_shared_autonomy`
-is the canonical strategy for shared-autonomy experiments -- see
-`haption_force_manager`'s README for why (it composes one common
-synchronization spring with an optional, independently-selectable explicit
-guidance term, rather than mixing both concerns into a single force law).
 In `haption_clutch` mode, holding the clutch button disables external feedback
 until the button is released, so repositioning the device feels unresisted.
 Feedback can also be selected with `haption_joystick`; its internal centering

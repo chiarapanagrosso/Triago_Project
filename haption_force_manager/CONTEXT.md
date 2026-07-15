@@ -53,17 +53,15 @@ experiment. Hence the refactor.
 
 Component-oriented, not strategy-oriented:
 
-- **`W_sync`** (`SyncFeedbackComponent`) — the common clutch synchronization
+- **`W_sync`** (`SyncFeedbackComponent`) -- the common clutch synchronization
   spring-damper: `actual robot EE` vs. `executed QP reference`
   (`/qp/target_state/<arm>`). This is what the operator feels in *every*
-  condition (C, CF, CB, CFB). This is exactly what `PoseErrorStrategy`
-  already computes — it becomes the regression anchor.
-- **`W_guide`** (`GuidanceFeedbackComponent`) — the single canonical explicit
+  condition (C, CF, CB, CFB).
+- **`W_guide`** (`GuidanceFeedbackComponent`) -- the single canonical explicit
   ProDMP guidance spring-damper: `operator's raw teleop target`
   (`/teleop/target_state/<arm>`) vs. `ProDMP guidance target`
   (`/arbitrator/guidance_target/<arm>`), with per-axis covariance-derived
-  stiffness scaling. This is what `TrajectoryGuidanceStrategy` already
-  computes — it becomes the second regression anchor.
+  stiffness scaling.
 - **`ClutchSharedAutonomyStrategy`** — the new composite strategy:
   `W_external = W_sync + (guidance_enabled ? W_guide : 0)`. **No
   `blending_enabled` branch anywhere in this equation.** B is *automatically*
@@ -108,10 +106,10 @@ Component-oriented, not strategy-oriented:
    silence). Missing/stale *actual state or executed reference* degrades to
    zero external feedback (matches existing "invalid strategy state ⇒ zero"
    behavior in every existing strategy).
-10. Legacy strategies (`qp_residual`, `pose_error`, `workspace_boundaries`,
-    `pulse_only`, `trajectory_guidance`, `blended_guidance`) must keep
-    working exactly as before. `blended_guidance` is retained as a
-    documented legacy/alternative experiment, not deleted.
+10. *(Superseded)* Legacy strategies (`qp_residual`, `pose_error`,
+    `workspace_boundaries`, `pulse_only`, `trajectory_guidance`,
+    `blended_guidance`) were removed during the package cleanup. Only
+    `clutch_shared_autonomy` and `workspace_boundaries` remain.
 
 ## Anti-patterns explicitly called out by the handoff (do not do these)
 
@@ -163,18 +161,16 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `include/haption_force_manager/components/first_order_filter.hpp` | done | `FirstOrderVectorFilter`. Mirror-tested in `test/test_first_order_filter_pbt.cpp` |
 | `include/haption_force_manager/components/sync_feedback_component.hpp` | done | canonical `W_sync`. Mirror-tested in `test/test_sync_feedback_component_pbt.cpp`, incl. numerical-equivalence check vs. legacy `PoseErrorStrategy` formula |
 | `include/haption_force_manager/components/guidance_feedback_component.hpp` | done | canonical `W_guide`. Mirror-tested in `test/test_guidance_feedback_component_pbt.cpp` |
-| `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_ros_wrench`/`from_qp_target`/`from_qp_pose_twist`/`from_qp_pose` — thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review against the pre-existing per-strategy helpers it replaces) |
+| `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_qp_target`/`from_qp_pose_twist` -- thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review) |
 | `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | done | new composite strategy: `W_sync + (guidance_enabled && fresh ? W_guide : 0)`, no `blending_enabled` branch, freshness-based fail-safe (Point 15), debug wrenches (Point 23). Invariant-tested in `test/test_clutch_shared_autonomy_pbt.cpp`, including the CORE INVARIANT `W_guide^CF == W_guide^CFB` |
-| `include/haption_force_manager/strategies/pose_error_strategy.hpp` | done | refactored to a thin wrapper over `SyncFeedbackComponent`; topics/params/behavior unchanged, regression-anchored by `test/test_sync_feedback_component_pbt.cpp` |
-| `include/haption_force_manager/strategies/trajectory_guidance_strategy.hpp` | done | refactored to a thin wrapper over `GuidanceFeedbackComponent`; topics/params/behavior unchanged INCLUDING the pre-existing dead `gain_lin_`/`gain_ang_` subscriptions and the linear-vs-angular covariance-scale default asymmetry (1.0 vs 0.0). Regression-tested in `test/test_trajectory_guidance_regression_pbt.cpp` |
-| `include/haption_force_manager/strategies/blended_guidance_strategy.hpp` | done | annotated as legacy/non-canonical (comment only); math/subscriptions untouched |
+| `include/haption_force_manager/strategies/workspace_boundaries_strategy.hpp` | kept (future use, not yet wired into ClutchSharedAutonomyStrategy) | forwards/scales per-arm workspace/CBF wrenches from the QP stack |
 | `include/haption_force_manager/haption_strategy_base.hpp` | unchanged | publication/safety boundary — do not move logic out of here |
 | `src/feedback_node.cpp` | done | registered `clutch_shared_autonomy`, updated error message |
 | `src/force_router_node.cpp` | unchanged | sole owner of `virtuose/force_cmd` |
 | `config/haption_feedback.yaml` | done | added `feedback.clutch_shared_autonomy.*` namespace with handoff Point 20 defaults; all legacy params untouched |
 | `launch/haption_feedback.launch.py` | done | strategy argument description now lists `clutch_shared_autonomy` (and `blended_guidance`, which was missing from the description even before this refactor) |
 | `include/haption_force_manager/components/policy_field_guidance_component.hpp` | done | canonical `W_guide` "vector_field" renderer (Objective C, second handoff). gtest-tested in `test/test_policy_field_guidance_component.cpp`; mirror-tested in `test/test_policy_field_guidance_component_pbt.cpp` |
-| `test/test_*_pbt.cpp` | done (9 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_trajectory_guidance_regression_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp`, `test_policy_field_guidance_component_pbt.cpp` added across both handoffs, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
+| `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp`, `test_policy_field_guidance_component_pbt.cpp` added across both handoffs, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
 | `test/test_first_order_filter.cpp`, `test_sync_feedback_component.cpp`, `test_guidance_feedback_component.cpp`, `test_guidance_renderer_invariants.cpp`, `test_policy_field_guidance_component.cpp` | done (5 files, Objective A + C) | real `ament_cmake_gtest` tests against the actual production headers (not mirrors); wired into `CMakeLists.txt`/`package.xml`. Compiled+run in this sandbox against a local, non-committed Eigen3+gtest shim (see "Additional sandbox constraint" below) -- ALL PASS. |
 | `README.md` | done | rewritten with composable-component architecture, C/CF/CB/CFB table + condition-to-parameter mapping, guidance-renderer selector, debug topics, strategy catalog, legacy annotation, testing instructions |
 
@@ -377,29 +373,41 @@ renderer-invariant tests). **A real `colcon build` on a ROS 2 workstation is
 required to confirm this header actually compiles** before merging to a
 robot-facing branch -- flagged again below.
 
-## Field-testing note: torque reads zero on `debug/guidance_wrench` by default
+## Field-testing note: torque is enabled by default
 
-Observed during manual sim testing of `condition:=CF` with both
-`guidance_renderer:=impedance` and `guidance_renderer:=vector_field`: the
-`torque` field of `/haption_force_manager/debug/guidance_wrench` is always
-`{0, 0, 0}`. **This is expected, not a bug.** Both
-`GuidanceFeedbackConfig::enable_torque` and
-`PolicyFieldGuidanceConfig::enable_torque` default to `false` in
-`config/haption_feedback.yaml`, matching the pre-existing
-`trajectory_guidance`/`blended_guidance` strategies' own `enable_torque`
-defaults (also `false`) -- an unvalidated stiff orientation term was a known
-source of oscillation in those legacy strategies, so both new renderers
-follow the handoff's explicit safety guidance to validate the linear channel
-first (see "Safety and tuning constraints" in the second handoff:
-"Start with translational guidance only; keep torque guidance disabled until
-separately validated."). When `enable_torque` is false, `compute()` in both
-components explicitly zeroes the torque and resets the angular LPF every
-tick -- it is not merely "small", it is bit-exact zero by construction. To
-observe non-zero torque, override
-`feedback.clutch_shared_autonomy.guidance.<renderer>.enable_torque:=true`
-explicitly at launch (see README.md, "Why the torque field on
-`guidance_wrench` reads zero by default", for the exact command). Documented
-in README.md so this doesn't get re-reported as a defect.
+All three `enable_torque` parameters (`sync`, `guidance.impedance`,
+`guidance.vector_field`) now default to `true` in both the C++ header
+defaults and `config/haption_feedback.yaml`. The
+`/haption_force_manager/debug/guidance_wrench` and `debug/sync_wrench`
+topics will show non-zero torque components when the corresponding inputs
+are active. To disable torque for stability debugging, override
+`enable_torque: false` for the relevant channel via a parameter override at
+launch.
+
+## Package cleanup
+
+The legacy/unused strategy files were removed from the package:
+
+- `pose_error_strategy.hpp` (was a thin wrapper over SyncFeedbackComponent)
+- `trajectory_guidance_strategy.hpp` (was a thin wrapper over GuidanceFeedbackComponent)
+- `blended_guidance_strategy.hpp` (legacy alternative experiment)
+- `qp_residual_strategy.hpp`
+- `pulse_only_strategy.hpp`
+
+Only two strategies remain:
+- `clutch_shared_autonomy` -- the canonical composite strategy for all
+  C/CF/CB/CFB conditions.
+- `workspace_boundaries` -- kept for future integration as a component but
+  not yet wired into ClutchSharedAutonomyStrategy.
+
+The corresponding parameter blocks (`feedback.qp_residual.*`,
+`feedback.pose_error.*`, `feedback.trajectory_guidance.*`,
+`feedback.blended_guidance.*`) were removed from
+`config/haption_feedback.yaml`. `feedback_node.cpp` now only registers the
+two remaining strategies. `test/test_trajectory_guidance_regression_pbt.cpp`
+was deleted (tested the now-removed strategy). `ros_conversions.hpp` was
+cleaned to remove `from_ros_wrench()` and `from_qp_pose()` (only used by
+deleted strategies).
 
 ## Known gaps / follow-up work (deliberately out of scope here)
 

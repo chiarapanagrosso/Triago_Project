@@ -8,13 +8,13 @@ for the Virtuose bridge. It is normally started by `triago_teleop_arms`
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
-  strategy:=haption_clutch feedback:=pose_error
+  strategy:=haption_clutch feedback:=clutch_shared_autonomy
 ```
 
 It can also run independently:
 
 ```bash
-ros2 launch haption_force_manager haption_feedback.launch.py strategy:=pose_error
+ros2 launch haption_force_manager haption_feedback.launch.py strategy:=clutch_shared_autonomy
 ```
 
 Feedback is off by default (`feedback.strategy: none`). All endpoints, rates,
@@ -51,13 +51,8 @@ include/haption_force_manager/
 ├── ros_conversions.hpp              # ROS message <-> haptic_types.hpp helpers
 ├── haption_strategy_base.hpp        # frame conversion, limits, pulse overlay, publication
 └── strategies/
-    ├── pose_error_strategy.hpp            # thin wrapper over W_sync
-    ├── trajectory_guidance_strategy.hpp   # thin wrapper over W_guide (impedance)
     ├── clutch_shared_autonomy_strategy.hpp  # W_sync + optional W_guide, either renderer
-    ├── blended_guidance_strategy.hpp      # legacy/alternative, see below
-    ├── qp_residual_strategy.hpp
-    ├── workspace_boundaries_strategy.hpp
-    └── pulse_only_strategy.hpp
+    └── workspace_boundaries_strategy.hpp    # workspace/CBF wrench forwarding (future use)
 ```
 
 `W_sync` has one canonical implementation. `W_guide` has **two** canonical,
@@ -202,41 +197,24 @@ mapping -- like `impedance`, its output stays in the robot frame, and
 `HapticStrategyBase` performs that rotation once, centrally, for the
 composed wrench.
 
-### Why the torque field on `guidance_wrench` reads zero by default
+### Torque enabled by default
 
-**Both renderers ship with `enable_torque: false` by default**
-(`feedback.clutch_shared_autonomy.guidance.impedance.enable_torque` and
+**Both renderers ship with `enable_torque: true` by default**
+(`feedback.clutch_shared_autonomy.sync.enable_torque`,
+`feedback.clutch_shared_autonomy.guidance.impedance.enable_torque`, and
 `...guidance.vector_field.enable_torque`, see `config/haption_feedback.yaml`).
-This is intentional, not a bug: the completion handoff explicitly calls for
-starting with **translational guidance only** and validating that in
-isolation before enabling angular guidance (a stiff/naively-tuned
-orientation term was a known source of oscillation in the legacy
-`trajectory_guidance`/`blended_guidance` strategies -- see their own
-`enable_torque` defaults, also `false`).
+Torque feedback is active in all channels (sync and guidance) out of the box.
 
-So when you `ros2 topic echo /haption_force_manager/debug/guidance_wrench`
-with the stock config, seeing `torque: {x: 0.0, y: 0.0, z: 0.0}` on every
-message while `force` is non-zero is the **expected** result for both
-`condition:=CF guidance_renderer:=impedance` and
-`guidance_renderer:=vector_field` -- the component's `compute()` explicitly
-returns an exactly-zeroed torque via `angular_filter_.reset()` +
-`result.torque.setZero()` whenever `enable_torque` is false (see
-`components/guidance_feedback_component.hpp` /
-`components/policy_field_guidance_component.hpp`).
-
-To exercise the torque channel, override it explicitly for whichever
-renderer you're testing, e.g.:
+If you need to disable torque for stability debugging, override the parameter
+explicitly at launch:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-  strategy:=haption_clutch condition:=CF guidance_renderer:=vector_field \
-  --ros-args -p feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque:=true
+  strategy:=haption_clutch condition:=CF guidance_renderer:=impedance \
+  --ros-args \
+  -p feedback.clutch_shared_autonomy.sync.enable_torque:=false \
+  -p feedback.clutch_shared_autonomy.guidance.impedance.enable_torque:=false
 ```
-
-(or the `.impedance.enable_torque` path for the impedance renderer). Per the
-handoff's safety guidance, do this only after the linear channel has been
-validated, and start with low `angular_stiffness`/`angular_field_gain`
-before increasing.
 
 ## Debug topics
 
@@ -257,42 +235,20 @@ base_footprint`) so tuning and sign errors are directly observable:
 
 Choose exactly one `feedback.strategy`:
 
-- **`clutch_shared_autonomy`** (new, canonical): composable `W_sync`
+- **`clutch_shared_autonomy`** (canonical): composable `W_sync`
   (+ optional `W_guide`) strategy for the C/CF/CB/CFB experiment above. Use
   this for any new shared-autonomy clutch experiment.
-- `pose_error`: virtual spring feedback from the difference between real and
-  target end-effector pose. Internally a thin wrapper over the same
-  `SyncFeedbackComponent` (`W_sync`) that `clutch_shared_autonomy` uses; this
-  is the pre-refactor regression anchor for `W_sync`.
-- `trajectory_guidance`: spring toward the ProDMP mean `mu(s)` published by
-  `prodmp_processing`'s reference generator, with a covariance-derived
-  stiffness scale. Internally a thin wrapper over the same
-  `GuidanceFeedbackComponent` (`W_guide`) that `clutch_shared_autonomy` uses;
-  this is the pre-refactor regression anchor for `W_guide`.
-- `qp_residual`: damping feedback from the difference between QP output twist
-  and requested target twist.
 - `workspace_boundaries`: forwards and scales per-arm workspace/CBF wrenches
-  supplied by the QP stack.
-- `pulse_only`: one-shot vibration pulse on a workspace-boundary hit event
-  (`teleop/workspace_boundary_event`); no continuous force.
-- `blended_guidance` **(legacy/alternative experiment — not part of the
-  canonical C/CF/CB/CFB design)**: springs the handle directly toward
-  `shared_autonomy_arbitrator`'s blended reference (pair with
-  `mode:=shared guidance_mode:=haptic_and_blending`). Do **not** use this for
-  CFB in a clean C/CF/CB/CFB comparison: it defines its own force law that is
-  different from the canonical `W_guide`, which would confound both the F
-  and B axes in the same comparison. It remains fully supported as a
-  standalone experiment outside that factorial design.
+  supplied by the QP stack. Kept for future use (not yet wired into
+  `ClutchSharedAutonomyStrategy` as a component).
 
-`trajectory_guidance`, `clutch_shared_autonomy` (when `guidance_enabled:=true`,
-either renderer), and `blended_guidance` (when paired with
-`guidance_mode:=haptic_and_blending`) read arbitrator topics
-(`/arbitrator/guidance_target/<arm>`, `/arbitrator/blended_reference/<arm>`,
-and the associated stiffness-scale topics). `shared_autonomy_arbitrator` now
-publishes `/arbitrator/guidance_target/<arm>` and the stiffness-scale topics
--- see that package's README for the publisher contract and startup/
-invalid-state semantics. `clutch_shared_autonomy` always degrades safely to
-sync-only feedback (both renderers) when this input is missing or stale.
+`clutch_shared_autonomy` (when `guidance_enabled:=true`, either renderer)
+reads arbitrator topics (`/arbitrator/guidance_target/<arm>` and the
+associated stiffness-scale topics). `shared_autonomy_arbitrator` now
+publishes these -- see that package's README for the publisher contract and
+startup/invalid-state semantics. `clutch_shared_autonomy` always degrades
+safely to sync-only feedback (both renderers) when this input is missing or
+stale.
 
 ## Build order
 

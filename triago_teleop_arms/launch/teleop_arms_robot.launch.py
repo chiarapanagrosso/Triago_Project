@@ -125,8 +125,7 @@ def _create_haption_manager_node(context, *args, **kwargs):
     return [Node(
         package='haption_force_manager', executable='haption_manager_node',
         name='haption_force_manager', output='screen', emulate_tty=True,
-        # feedback.strategy accepts 'pulse_only' too; this OpaqueFunction runs
-        # the node for any feedback != 'none' (including pulse_only).
+        # This OpaqueFunction runs the node for any feedback != 'none'.
         # NOTE: the event topic must match on both sides -- workspace.event.topic
         # (teleop config) and feedback.pulse.event_topic (feedback config) both
         # default to 'teleop/workspace_boundary_event', so no remap is needed.
@@ -187,17 +186,11 @@ def generate_launch_description():
                                           "use mode/guidance_mode/feedback directly instead."),
         DeclareLaunchArgument('feedback', default_value='none',
                               description='Haption feedback STRATEGY selector (this starts the '
-                                          'haption_force_manager node): none, qp_residual, '
-                                          'pose_error, workspace_boundaries, pulse_only, '
-                                          'trajectory_guidance, blended_guidance, or '
-                                          'clutch_shared_autonomy. Use feedback:=trajectory_guidance '
-                                          'to spring toward the ProDMP mean mu(s), or '
-                                          'feedback:=blended_guidance to spring toward the '
-                                          'arbitrator blended command (pair with '
-                                          'guidance_mode:=haptic_and_blending). Prefer condition:= '
-                                          'over setting this directly for the canonical C/CF/CB/CFB '
-                                          'experiment. Do NOT confuse with feedback_config (the '
-                                          'YAML file path).'),
+                                          'haption_force_manager node): none, '
+                                          'clutch_shared_autonomy, or workspace_boundaries. '
+                                          'Prefer condition:= over setting this directly for the '
+                                          'canonical C/CF/CB/CFB experiment. Do NOT confuse with '
+                                          'feedback_config (the YAML file path).'),
         # F on/off for feedback:=clutch_shared_autonomy specifically. Empty
         # string (default) means "don't override; use the YAML value of
         # feedback.clutch_shared_autonomy.guidance_enabled". Set automatically
