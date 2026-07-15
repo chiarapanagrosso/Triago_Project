@@ -7,8 +7,8 @@
     feedback.active_arm_topic: virtuose/active_arm
     feedback.enabled_topic: virtuose/feedback_enabled
     feedback.require_enable_signal: true
-    feedback.max_force_n: 10.0
-    feedback.max_torque_nm: 1.0
+    feedback.max_force_n: 15.0
+    feedback.max_torque_nm: 2.0
     feedback.log_wrench: false
     # TRIAGo base to Haption base: 180 degree rotation about Z.
     feedback.robot_to_haption_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
@@ -55,9 +55,9 @@
     feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
     # W_sync (clutch synchronization feedback, felt in EVERY condition).
     feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m: 30.0
-    feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 0.0
+    feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 0.8
     feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 1.0
-    feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
+    feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.03
     feedback.clutch_shared_autonomy.sync.enable_torque: true
 
     # W_guide renderer selector: which physical law renders the explicit
@@ -74,8 +74,8 @@
     # experimental invariant in CONTEXT.md.
     feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 30.0
     feedback.clutch_shared_autonomy.guidance.impedance.linear_damping_ns_per_m: 3.0
-    feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.3
-    feedback.clutch_shared_autonomy.guidance.impedance.angular_damping_nms_per_rad: 0.1
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.5
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_damping_nms_per_rad: 0.0
     feedback.clutch_shared_autonomy.guidance.impedance.max_position_error_m: 0.05
     feedback.clutch_shared_autonomy.guidance.impedance.max_orientation_error_rad: 0.20
     feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 4.0

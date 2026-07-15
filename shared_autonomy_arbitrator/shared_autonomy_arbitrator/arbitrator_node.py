@@ -680,12 +680,25 @@ class SharedAutonomyArbitrator(Node):
 
         preserve_state = bool(len(data) > 11 and data[11] > 0.5)
 
-        self.get_logger().log(
-            20 if preserve_state else 40,  # INFO for retargets, ERROR (as before) for fresh inits
+        # self.get_logger().log(
+        #     20 if preserve_state else 40,  # INFO for retargets, ERROR (as before) for fresh inits
+        #     f"[j* DEBUG] Generalization callback ACCEPTED (new data). "
+        #     f"data[:10]={np.round(data[:10], 4)}. preserve_state={preserve_state}. "
+        #     f"Previous={'None' if self._last_generalization is None else np.round(self._last_generalization[:10], 4)}. "
+        #     f"{'x_ref/_j_prev PRESERVED (live retarget).' if preserve_state else 'This will reset x_ref and _j_prev!'}")
+
+        log_msg = (
             f"[j* DEBUG] Generalization callback ACCEPTED (new data). "
-            f"data[:10]={np.round(data[:10], 4)}. preserve_state={preserve_state}. "
+            f"data[:10]={np.round(data[:10], 4)}. "
+            f"preserve_state={preserve_state}. "
             f"Previous={'None' if self._last_generalization is None else np.round(self._last_generalization[:10], 4)}. "
-            f"{'x_ref/_j_prev PRESERVED (live retarget).' if preserve_state else 'This will reset x_ref and _j_prev!'}")
+            f"{'x_ref/_j_prev PRESERVED (live retarget).' if preserve_state else 'This will reset x_ref and _j_prev!'}"
+        )
+
+        if preserve_state:
+            self.get_logger().info(log_msg)
+        else:
+            self.get_logger().error(log_msg)
 
         start_pos = np.array(data[0:3], dtype=float)
         goal_pos = np.array(data[3:6], dtype=float)
