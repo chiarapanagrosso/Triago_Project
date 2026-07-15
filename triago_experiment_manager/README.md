@@ -4,7 +4,7 @@
 C/CF/CB/CFB shared-autonomy user study. It keeps robot/simulation launch
 processes independent from the recorder, while managing participant metadata,
 reproducible randomized trial order, rosbag recording, post-trial feedback,
-session ranking, and software/ROS snapshots.
+session ranking, automatic participant reports, and software/ROS snapshots.
 
 ## Experimental modalities
 
@@ -33,8 +33,9 @@ The GUI uses a strict recording lifecycle:
 3. The rating sliders and **Add Post-Trial Note** become editable only after a
    successful or failed completed trial. Changes are persisted back into
    `trial.yaml` and update the existing attempt row in `trials.csv`.
-4. Starting the next trial freezes the previous trial's post-trial feedback.
-   Slider positions are intentionally not reset between trials.
+4. Starting the next trial freezes the previous trial's post-trial feedback and
+   resets all 1–100 sliders to the configured default value, currently `50`,
+   without modifying the previous trial's saved ratings.
 5. **Abort Trial** stops rosbag, keeps the attempt directory and bag, saves
    `trial.yaml` with `status: aborted`, and writes one aborted-attempt row to
    `trials.csv`. The randomized schedule slot remains pending so the same
@@ -84,6 +85,35 @@ presentation order and is written to:
 - `session_ranking.yaml`;
 - `session.yaml` under `modality_ranking`.
 
+## Automatic participant report
+
+Each participant directory contains a self-contained HTML report:
+
+```text
+P0001/participant_report.html
+```
+
+The report is regenerated automatically when a session is created, after every
+Success/Failure/Abort attempt, when post-trial ratings or notes change, and when
+the final ranking is saved. The GUI also provides **Open Participant Report** to
+open the current report in the default browser.
+
+The report contains:
+
+- participant data: matriculus, age, teleoperation arm, robotics experience,
+  haptics experience, and participant notes;
+- total number of recorded attempts;
+- counts labelled **Finished (success)**, **Finished (failure)**, and **Abort**;
+- a full attempt table including the stable scheduled-trial ID and retry number;
+- mean 1–100 ratings for each condition;
+- the individual rated attempts used to form those condition summaries;
+- the saved final modality ranking.
+
+Aborted attempts remain visible in the attempt table. When an aborted attempt
+has no post-trial ratings, it does not contribute to the condition rating mean.
+The HTML file is self-contained and can be copied or opened without a web
+server.
+
 ## Run
 
 ```bash
@@ -103,7 +133,8 @@ Typical workflow:
    **Abort Trial** if the attempt must be preserved but repeated.
 6. For a completed Success/Failure trial, collect the participant's 1–100
    ratings and optional post-trial notes.
-7. Optionally update the provisional modality ranking.
+7. Optionally update the provisional modality ranking and open the participant
+   report to inspect progress.
 8. Start the next randomized condition, or retry the same condition after an
    aborted attempt.
 9. After the last scheduled condition is completed, make any final ranking
@@ -115,6 +146,7 @@ Typical workflow:
 <output_root>/triago_shared_autonomy/
   P0001/
     participant.yaml
+    participant_report.html
     session_YYYYMMDD_HHMMSS/
       session.yaml
       trial_schedule.yaml
@@ -140,7 +172,7 @@ Typical workflow:
         bag/
 ```
 
-The corresponding `trials.csv` rows contain both:
+The corresponding `trials.csv` rows contain:
 
 - `schedule_trial_id` — stable randomized schedule slot, e.g. `trial_003`;
 - `trial_id` — unique physical recording attempt, e.g.
