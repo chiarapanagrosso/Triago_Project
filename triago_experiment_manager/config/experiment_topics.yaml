@@ -1,0 +1,101 @@
+# Keep the same schema across C/CF/CB/CFB whenever possible. Topics that are
+# not published in a given condition simply remain absent from that bag.
+topic_groups:
+  qp_performance:
+    - /qp/target_state/right
+    - /qp/target_state/left
+    - /qp_debug/slack
+    - /qp_debug/slack_scalar
+    - /qp_debug/lagrange_cbf_multipliers
+    - /qp_debug/lagrange_joints_multipliers
+    - /qp_debug/ee_real
+    - /triago/cbf_val
+    - /arm_left_joint_space_controller_vel/joint_velocity_cmd
+    - /arm_right_joint_space_controller_vel/joint_velocity_cmd
+    - /joint_states
+    - /qp_debug/freq_qp
+    - /triago/freq_cbf
+    - /qp_debug/clf_lambdas
+    - /qp_debug/clf_gamma
+    - /qp_debug/manip_info
+    - /qp/cbf_vision_constraint
+    - /qp_debug/slack_vision
+    - /qp_debug/lagrange_vision_multipliers
+  human_input:
+    - /teleop/target_state/right
+    - /teleop/target_state/left
+  shared_autonomy:
+    - /arbitrator/guidance_target/right
+    - /arbitrator/guidance_target/left
+    - /arbitrator/guidance_stiffness_scale_lin
+    - /arbitrator/guidance_stiffness_scale_ang
+    - /arbitrator/alpha_lin
+    - /arbitrator/alpha_ang
+    - /arbitrator/C_R_lin
+    - /arbitrator/C_H_lin
+    - /arbitrator/C_R_ang
+    - /arbitrator/C_H_ang
+    - /arbitrator/C_Rs_lin
+    - /arbitrator/C_Rs_ang
+    - /arbitrator/C_Hs_lin
+    - /arbitrator/C_Hs_ang
+    - /arbitrator/j_star
+    - /arbitrator/confidence_debug_lin
+    - /arbitrator/confidence_debug_ang
+  prodmp:
+    - /prodmp/generalization/right
+    - /prodmp/generalization/left
+    - /prodmp/target_state/right
+    - /prodmp/target_state/left
+  haption_device:
+    - /virtuose/pose
+    - /virtuose/velocity
+    - /virtuose/buttons
+    - /virtuose/deadman
+    - /virtuose/active_arm
+    - /virtuose/feedback_enabled
+    - /virtuose/joystick_mode_active
+  haptic_feedback:
+    - /haption_force_manager/debug/sync_wrench
+    - /haption_force_manager/debug/guidance_wrench
+    - /haption_force_manager/debug/composed_wrench
+    - /virtuose/external_force_cmd
+    - /virtuose/joystick_force_cmd
+    - /virtuose/force_cmd
+  task_and_safety:
+    - /grasp_module/grasp_state
+    - /teleop/workspace_boundary_event
+  experiment:
+    - /experiment/events
+  transforms:
+    - /tf
+    - /tf_static
+  simulation_clock:
+    - /clock
+  system_diagnostics:
+    - /parameter_events
+    - /diagnostics
+  system_logs:
+    - /rosout
+profiles:
+  full:
+    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, experiment, transforms, simulation_clock, system_diagnostics]
+  full_with_logs:
+    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, experiment, transforms, simulation_clock, system_diagnostics, system_logs]
+  lightweight:
+    groups: [human_input, shared_autonomy, haption_device, haptic_feedback, task_and_safety, experiment]
+preflight:
+  core_topics:
+    - /qp_debug/ee_real
+    - /qp/target_state/right
+    - /teleop/target_state/right
+    - /joint_states
+    - /virtuose/pose
+    - /virtuose/force_cmd
+  f_condition_topics:
+    - /arbitrator/guidance_target/right
+    - /haption_force_manager/debug/guidance_wrench
+    - /haption_force_manager/debug/composed_wrench
+  b_condition_topics:
+    - /arbitrator/alpha_lin
+    - /qp/target_state/right
