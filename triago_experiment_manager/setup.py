@@ -6,7 +6,7 @@ package_name = 'triago_experiment_manager'
 
 setup(
     name=package_name,
-    version='0.2.1',
+    version='0.3.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
@@ -22,7 +22,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'experiment_manager = triago_experiment_manager.experiment_manager_rating_reset:main',
+            'experiment_manager = triago_experiment_manager.experiment_manager_report:main',
         ],
     },
 )
