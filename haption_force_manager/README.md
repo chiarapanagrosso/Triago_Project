@@ -202,6 +202,42 @@ mapping -- like `impedance`, its output stays in the robot frame, and
 `HapticStrategyBase` performs that rotation once, centrally, for the
 composed wrench.
 
+### Why the torque field on `guidance_wrench` reads zero by default
+
+**Both renderers ship with `enable_torque: false` by default**
+(`feedback.clutch_shared_autonomy.guidance.impedance.enable_torque` and
+`...guidance.vector_field.enable_torque`, see `config/haption_feedback.yaml`).
+This is intentional, not a bug: the completion handoff explicitly calls for
+starting with **translational guidance only** and validating that in
+isolation before enabling angular guidance (a stiff/naively-tuned
+orientation term was a known source of oscillation in the legacy
+`trajectory_guidance`/`blended_guidance` strategies -- see their own
+`enable_torque` defaults, also `false`).
+
+So when you `ros2 topic echo /haption_force_manager/debug/guidance_wrench`
+with the stock config, seeing `torque: {x: 0.0, y: 0.0, z: 0.0}` on every
+message while `force` is non-zero is the **expected** result for both
+`condition:=CF guidance_renderer:=impedance` and
+`guidance_renderer:=vector_field` -- the component's `compute()` explicitly
+returns an exactly-zeroed torque via `angular_filter_.reset()` +
+`result.torque.setZero()` whenever `enable_torque` is false (see
+`components/guidance_feedback_component.hpp` /
+`components/policy_field_guidance_component.hpp`).
+
+To exercise the torque channel, override it explicitly for whichever
+renderer you're testing, e.g.:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  strategy:=haption_clutch condition:=CF guidance_renderer:=vector_field \
+  --ros-args -p feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque:=true
+```
+
+(or the `.impedance.enable_torque` path for the impedance renderer). Per the
+handoff's safety guidance, do this only after the linear channel has been
+validated, and start with low `angular_stiffness`/`angular_field_gain`
+before increasing.
+
 ## Debug topics
 
 `clutch_shared_autonomy` publishes robot-frame, pre-Haption-transform
@@ -210,7 +246,10 @@ base_footprint`) so tuning and sign errors are directly observable:
 
 - `/haption_force_manager/debug/sync_wrench` — `W_sync` alone.
 - `/haption_force_manager/debug/guidance_wrench` — `W_guide` alone (zero when
-  disabled or degraded to sync-only).
+  disabled or degraded to sync-only). **The `torque` field on this topic
+  reads exactly zero by default for BOTH renderers** (`enable_torque: false`
+  is the shipped default) -- see "Why the torque field on `guidance_wrench`
+  reads zero by default" above before assuming this is a bug.
 - `/haption_force_manager/debug/composed_wrench` — the exact sum returned to
   `HapticStrategyBase`, before the robot→Haption rotation and global limits.
 

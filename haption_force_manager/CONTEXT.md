@@ -377,6 +377,30 @@ renderer-invariant tests). **A real `colcon build` on a ROS 2 workstation is
 required to confirm this header actually compiles** before merging to a
 robot-facing branch -- flagged again below.
 
+## Field-testing note: torque reads zero on `debug/guidance_wrench` by default
+
+Observed during manual sim testing of `condition:=CF` with both
+`guidance_renderer:=impedance` and `guidance_renderer:=vector_field`: the
+`torque` field of `/haption_force_manager/debug/guidance_wrench` is always
+`{0, 0, 0}`. **This is expected, not a bug.** Both
+`GuidanceFeedbackConfig::enable_torque` and
+`PolicyFieldGuidanceConfig::enable_torque` default to `false` in
+`config/haption_feedback.yaml`, matching the pre-existing
+`trajectory_guidance`/`blended_guidance` strategies' own `enable_torque`
+defaults (also `false`) -- an unvalidated stiff orientation term was a known
+source of oscillation in those legacy strategies, so both new renderers
+follow the handoff's explicit safety guidance to validate the linear channel
+first (see "Safety and tuning constraints" in the second handoff:
+"Start with translational guidance only; keep torque guidance disabled until
+separately validated."). When `enable_torque` is false, `compute()` in both
+components explicitly zeroes the torque and resets the angular LPF every
+tick -- it is not merely "small", it is bit-exact zero by construction. To
+observe non-zero torque, override
+`feedback.clutch_shared_autonomy.guidance.<renderer>.enable_torque:=true`
+explicitly at launch (see README.md, "Why the torque field on
+`guidance_wrench` reads zero by default", for the exact command). Documented
+in README.md so this doesn't get re-reported as a defect.
+
 ## Known gaps / follow-up work (deliberately out of scope here)
 
 - **The full `ClutchSharedAutonomyStrategy` header has never been compiled**
