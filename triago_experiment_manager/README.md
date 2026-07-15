@@ -37,9 +37,12 @@ The GUI uses a strict recording lifecycle:
 5. **Abort Trial** stops rosbag and deletes the whole trial attempt directory.
    No trial CSV row is kept, and the same randomized condition remains pending
    so it can be retried.
-6. The session modality ranking controls remain disabled until all scheduled
-   trials have been completed. The participant then builds and saves the final
-   best-to-worst ranking.
+6. After each completed trial, the participant may update a provisional
+   best-to-worst modality ranking using **Move Up** / **Move Down**. Ranking
+   editing is disabled while a trial is actively recording.
+7. **Save Session Ranking** remains disabled until the final scheduled trial has
+   been completed. The participant can then make final adjustments and save the
+   overall ranking.
 
 ## Participant data
 
@@ -64,9 +67,14 @@ and appended to the trial's `events.jsonl` as `POST_TRIAL_NOTE` events.
 
 ## Session ranking
 
-After all trials are complete, the participant can rank the six modalities from
-best / most preferred to worst. This ranking is separate from the randomized
-presentation order and is saved to:
+The participant may update a provisional ranking of the six modalities between
+completed trials. This allows the preference order to evolve as more modalities
+are experienced. **Move Up** and **Move Down** are available during the
+post-trial phase and disabled while recording.
+
+The ranking can be saved as the final session ranking only after all scheduled
+trials are complete. The saved ranking is separate from the randomized
+presentation order and is written to:
 
 - `session_ranking.yaml`;
 - `session.yaml` under `modality_ranking`.
@@ -88,8 +96,10 @@ Typical workflow:
 4. Click **Start Trial** immediately before the participant begins the task.
 5. Click **Finish: Success** or **Finish: Failure** as soon as the task ends.
 6. Collect the participant's 1–100 ratings and optional post-trial notes.
-7. Start the next randomized condition.
-8. After the last trial, build and save the session modality ranking.
+7. Optionally update the provisional modality ranking.
+8. Start the next randomized condition.
+9. After the last trial, make any final ranking adjustments and click
+   **Save Session Ranking**.
 
 ## Dataset layout
 
