@@ -481,6 +481,7 @@ ROS parameter -- see the launch file's inline comment).
 | `T_f` | `20` | Running-average window (ticks) for `M_Da`. |
 | `sigma_floor_m`, `sigma_floor_rad` | `0.01`, `0.175` | Minimum trusted covariance tube width, applied before the Mahalanobis distance. |
 | `auto_calibrate_cr_bounds` | `true` | Rebuild `C_R_{lin,ang}_{min,max}` from the actual per-trajectory range of `C_R` on every generalization; disable to use the manual `C_R_*_min/max` values instead. |
+| `cr_calibration_percentile` | `5.0` | Percentile used to clip the auto-calibration bounds instead of the strict min/max (`0.0` = strict min/max). Prevents a single extreme (but transient) sample from setting the ceiling/floor for the whole trajectory. Must be in `[0, 49]`. |
 | `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
 | `guidance_mode` | `blending_only` | See table above. |
 | `guidance_stiffness_sigma_ref_m`, `_rad` | `0.02`, `0.2618` | Reference std [m/rad] at which the guidance stiffness scale crosses 0.5 -- see "Haptic guidance publishers" above. |

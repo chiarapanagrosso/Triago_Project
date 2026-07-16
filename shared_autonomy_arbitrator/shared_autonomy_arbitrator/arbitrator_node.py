@@ -715,6 +715,27 @@ class SharedAutonomyArbitrator(Node):
         # (re)built, to the actual per-trajectory min/max of
         # C_R = -log(trace Sigma). See ArmContext.c_r_lin_min etc.
         self.declare_parameter('auto_calibrate_cr_bounds', True)
+        # Percentile used to clip the C_R auto-calibration bounds (see
+        # _cr_calibration_bounds), instead of the strict min/max, within the
+        # runtime-reachable range (ctx.n_active).
+        # DEFAULT 5.0: use the 5th/95th percentile as (lo, hi). Verified on
+        #   the trained right-arm model: C_R is NOT monotonic along the
+        #   trajectory -- it peaks right after the start (all demos agree
+        #   there), t=1 sample C_R=14.30, dips through the middle of the
+        #   motion (min C_R=5.40), then climbs again toward the goal but
+        #   only recovers to C_R=11.63 -- never back up to the post-start
+        #   peak. Under strict min/max (percentile=0.0), that single
+        #   post-start sample sets c_r_lin_max=14.30, so even the goal
+        #   region (a genuinely high-confidence point) only reaches
+        #   C_Rs~=4, not +10. With percentile=5.0, lo/hi become the
+        #   5th/95th percentiles ([5.49, 11.22] on that model): the
+        #   post-start transient spike now simply CLAMPS to C_Rs=+10
+        #   (correct: "at least as confident as the bulk of the trajectory
+        #   gets") instead of stretching the scale, and the goal region
+        #   reaches C_Rs=+10 as well. Set to 0.0 to restore strict min/max.
+        #   p must be in [0, 49]; tune per model if the 5%/95% tails feel
+        #   too aggressive or too lax.
+        self.declare_parameter('cr_calibration_percentile', 5.0)
         # Weight of the orientation term (radians^2) added to the position term
         # (meters^2) in the nearest-point search: dist = pos_dist_sq +
         # orientation_weight * ori_dist_sq.
@@ -888,6 +909,8 @@ class SharedAutonomyArbitrator(Node):
         self._c_r_ang_min_default = gp('C_R_ang_min').get_parameter_value().double_value
         self._c_r_ang_max_default = gp('C_R_ang_max').get_parameter_value().double_value
         self.auto_calibrate_cr_bounds = gp('auto_calibrate_cr_bounds').get_parameter_value().bool_value
+        self.cr_calibration_percentile = float(max(0.0, min(49.0,
+            gp('cr_calibration_percentile').get_parameter_value().double_value)))
         self.orientation_weight = gp('orientation_weight').get_parameter_value().double_value
         self.sigma_floor_m = float(max(0.0, gp('sigma_floor_m').get_parameter_value().double_value))
         self.sigma_floor_rad = float(max(0.0, gp('sigma_floor_rad').get_parameter_value().double_value))
@@ -976,76 +999,133 @@ class SharedAutonomyArbitrator(Node):
         )
 
     @staticmethod
-    def _cr_active_range_indices(n_traj, tau, dt):
+    def _cr_active_range_indices(n_active, n_traj):
         """Return (start, end) slicing sigma_t/cr down to the trajectory
-        portion that is representative of real robot confidence, for both
-        calibration and diagnostics:
-          * end = the ACTIVE portion (excludes the settle tail beyond tau).
-            The settle tail has near-zero covariance -> extreme C_R ->
-            stretches the scale so the useful portion is compressed to the
-            bottom. Capping at the tau-boundary keeps the range representative
-            of the actual motion.
-          * start = 1 (skips sample index 0), when more than one active sample
-            exists. position_basis() integrates the forcing-response basis
-            P(t) from the exact zero initial condition (P[0] = 0 by
+        portion that is representative of real robot confidence AND actually
+        reachable by the runtime j* search, for both calibration and
+        diagnostics:
+          * end = ctx.n_active, i.e. THE SAME settle-tail-excluded bound the
+            runtime nearest-point search/lookahead are hard-capped at (see
+            _rebuild_tables/_build_object_relative_tables, which compute it
+            from where the trajectory's per-sample motion drops below
+            settle_motion_tol_m -- NOT from tau/dt). Calibrating from a
+            DIFFERENT, larger window (this method previously recomputed
+            end = int(tau/dt), independent of ctx.n_active) sets
+            c_r_lin/ang_max from C_R values at indices j* can NEVER reach at
+            runtime. Verified on the trained right-arm model: tau/dt gives
+            n_active=317 vs. the real runtime-reachable ctx.n_active=246;
+            C_R keeps climbing all the way to the tau boundary, so the
+            unreachable tail [246, 317) supplied the single highest C_R
+            used for c_r_lin_max. Even at j* = ctx.n_active - 1 (the best
+            case reachable at runtime) C_Rs then never gets anywhere near
+            +10 -- the reported "C_Rs never passes ~5" symptom. This is a
+            DIFFERENT defect from the settle-tail-vs-t=0 asymmetry described
+            below; both happened to push C_Rs in the same (deflated)
+            direction, which is why the first fix alone did not resolve it.
+          * start = 1 (skips sample index 0), when more than one active
+            sample exists. position_basis() integrates the forcing-response
+            basis P(t) from the exact zero initial condition (P[0] = 0 by
             construction, for EVERY model), so Sigma_t[0] = P[0] @ Sigma_w @
             P[0]^T is EXACTLY zero (floored to the 1e-20 clip), giving
             C_R[0] = -log(1e-20) ~= 46 -- a numerical artifact of t=0, not a
             genuinely "confident" point. Left in, it inflates the calibrated
-            range far beyond the trajectory's real C_R spread (observed
-            ~4-5x wider on the trained right-arm model), which crushes every
-            real in-motion sample toward the bottom of [-10, 10] and pins
-            C_Rs near -10 for almost the entire trajectory -- the reported
-            "C_R always at -10" symptom. Symmetric to the settle-tail
-            exclusion above (same fix, opposite end of the trajectory)."""
-        n_active = max(1, int(tau / dt))
-        n_active = min(n_active, n_traj)
-        start = 1 if n_active > 1 else 0
-        return start, n_active
+            range far beyond the trajectory's real C_R spread, which crushes
+            every real in-motion sample toward the bottom of [-10, 10] and
+            pins C_Rs near -10 for almost the entire trajectory -- the
+            originally reported "C_R always at -10" symptom."""
+        end = max(1, min(int(n_active), int(n_traj)))
+        start = 1 if end > 1 else 0
+        return start, end
 
     @classmethod
-    def _cr_stats(cls, sigma_t, tau, dt):
-        """(lo, median, hi) of C_R = -log(trace Sigma) over the active,
-        artifact-excluded range (see _cr_active_range_indices)."""
-        start, end = cls._cr_active_range_indices(sigma_t.shape[0], tau, dt)
+    def _cr_raw_values(cls, sigma_t, n_active):
+        """1-D array of every C_R = -log(trace Sigma) sample over the active,
+        runtime-reachable, artifact-excluded range (see
+        _cr_active_range_indices). Shared helper for both the raw min/median/
+        max diagnostic and the percentile-based calibration bounds below, so
+        they are always computed over the IDENTICAL sample set."""
+        start, end = cls._cr_active_range_indices(n_active, sigma_t.shape[0])
         sigma_active = sigma_t[start:end]
         traces = np.clip(np.trace(sigma_active, axis1=1, axis2=2), 1e-20, None)
-        cr = -np.log(traces)
+        return -np.log(traces)
+
+    @classmethod
+    def _cr_stats(cls, sigma_t, n_active):
+        """(lo, median, hi) -- the RAW min/median/max of C_R over the active,
+        runtime-reachable, artifact-excluded range. Used only for the
+        diagnostic [C_R range] log (_report_confidence_range); calibration
+        itself uses _cr_calibration_bounds below, which may clip these same
+        raw extremes via percentiles."""
+        cr = cls._cr_raw_values(sigma_t, n_active)
         return float(np.min(cr)), float(np.median(cr)), float(np.max(cr))
 
     @classmethod
-    def _cr_min_max(cls, sigma_t, tau, dt):
-        """Return (lo, hi) of C_R over the active, artifact-excluded range
-        (see _cr_active_range_indices for what is excluded and why)."""
-        lo, _med, hi = cls._cr_stats(sigma_t, tau, dt)
+    def _cr_calibration_bounds(cls, sigma_t, n_active, percentile: float = 0.0):
+        """Return (lo, hi) calibration bounds for scaling C_R into [-10, 10].
+
+        percentile == 0.0 (default): strict min/max over the active,
+            runtime-reachable range -- every sample maps to a distinct point
+            in [-10, 10], but a SINGLE extreme sample (e.g. a genuine but
+            transient tight-covariance point right after the start) sets the
+            ceiling/floor for the entire trajectory, compressing everything
+            else toward the middle/bottom of the scale.
+        percentile == p in (0, 50): use the p-th and (100-p)-th percentiles
+            of the C_R distribution instead of the strict min/max. The most
+            extreme p% of samples on EACH side no longer stretch the scale --
+            they simply CLAMP to +-10 in _scale_C_R (correct semantically:
+            "at least as confident/unconfident as the bulk of the trajectory
+            gets"), while the middle (100 - 2p)% of samples -- the bulk of
+            the motion -- get spread across the FULL [-10, 10] range instead
+            of a compressed sliver of it. See cr_calibration_percentile's
+            parameter doc for the concrete right-arm-model numbers that
+            motivated this (median C_Rs was stuck around +4 near the goal
+            under strict min/max, because one early-trajectory sample right
+            after the start set a ceiling the goal region could never reach).
+        Values outside [0, 49] are clamped defensively (50 would collapse
+        lo/hi to the same point)."""
+        cr = cls._cr_raw_values(sigma_t, n_active)
+        p = float(np.clip(percentile, 0.0, 49.0))
+        if p <= 0.0:
+            lo, hi = float(np.min(cr)), float(np.max(cr))
+        else:
+            lo, hi = float(np.percentile(cr, p)), float(np.percentile(cr, 100.0 - p))
         if hi - lo < 1e-6:
             hi = lo + 1e-6
         return lo, hi
 
     def _calibrate_cr_bounds(self, ctx: ArmContext):
         """Set THIS CONTEXT's C_R scaling bounds to its own trajectory's
-        actual robot-confidence range (active portion only). Runs every time
-        this arm's tables are (re)built. Never touches another context's
-        bounds. Set auto_calibrate_cr_bounds:=false to keep the manually
-        configured C_R_*_min/max instead."""
-        ctx.c_r_lin_min, ctx.c_r_lin_max = self._cr_min_max(ctx.sigma_t, ctx.gen_tau, self.dt)
+        robot-confidence range, restricted to ctx.n_active -- the SAME bound
+        the runtime j* search/lookahead can actually reach (see
+        _cr_active_range_indices) -- and, if cr_calibration_percentile > 0,
+        clipped via percentiles so a single extreme sample cannot set the
+        bound for the whole trajectory (see _cr_calibration_bounds). Runs
+        every time this arm's tables are (re)built, AFTER ctx.n_active has
+        already been computed by the caller. Never touches another
+        context's bounds. Set auto_calibrate_cr_bounds:=false to keep the
+        manually configured C_R_*_min/max instead."""
+        ctx.c_r_lin_min, ctx.c_r_lin_max = self._cr_calibration_bounds(
+            ctx.sigma_t, ctx.n_active, self.cr_calibration_percentile)
         if ctx.has_orientation and ctx.sigma_t_ori is not None:
-            ctx.c_r_ang_min, ctx.c_r_ang_max = self._cr_min_max(ctx.sigma_t_ori, ctx.gen_tau, self.dt)
+            ctx.c_r_ang_min, ctx.c_r_ang_max = self._cr_calibration_bounds(
+                ctx.sigma_t_ori, ctx.n_active, self.cr_calibration_percentile)
         self.get_logger().info(
             f"[C_R auto-calibrate:{ctx.arm}] linear bounds set to "
             f"[{ctx.c_r_lin_min:.2f}, {ctx.c_r_lin_max:.2f}], angular "
-            f"[{ctx.c_r_ang_min:.2f}, {ctx.c_r_ang_max:.2f}] (active portion "
-            f"only, settle tail excluded).")
+            f"[{ctx.c_r_ang_min:.2f}, {ctx.c_r_ang_max:.2f}] (n_active={ctx.n_active}, "
+            f"percentile={self.cr_calibration_percentile:.1f} -- 0.0 means strict "
+            f"min/max; the same runtime-reachable bound j*/lookahead are capped at).")
 
     def _report_confidence_range(self, ctx: ArmContext):
         """Log the min/median/max of C_R over the SAME active,
-        artifact-excluded range used by _calibrate_cr_bounds (see
-        _cr_active_range_indices), and flag when the configured bounds fail
-        to bracket it (=> alpha saturated). Sharing that range with
-        calibration (rather than scanning the full raw trajectory here)
-        avoids this diagnostic reporting a misleading min/max (e.g. the t=0
-        zero-covariance artifact) that calibration itself no longer uses."""
-        lo, med, hi = self._cr_stats(ctx.sigma_t, ctx.gen_tau, self.dt)
+        runtime-reachable, artifact-excluded range used by
+        _calibrate_cr_bounds (see _cr_active_range_indices), and flag when
+        the configured bounds fail to bracket it (=> alpha saturated).
+        Sharing that range with calibration (rather than scanning the raw
+        trajectory, or a tau/dt-derived window that may exceed ctx.n_active,
+        here) avoids this diagnostic reporting a misleading min/max that
+        calibration itself no longer uses."""
+        lo, med, hi = self._cr_stats(ctx.sigma_t, ctx.n_active)
         self.get_logger().info(
             f"[C_R range:{ctx.arm}] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
             f"| configured bounds=[{ctx.c_r_lin_min}, {ctx.c_r_lin_max}]")
@@ -1054,7 +1134,7 @@ class SharedAutonomyArbitrator(Node):
                 f"[C_R range:{ctx.arm}] linear bounds do NOT overlap the real C_R range -> "
                 f"alpha is pinned. Set C_R_lin_min/max to about [{lo:.1f}, {hi:.1f}].")
         if ctx.has_orientation and ctx.sigma_t_ori is not None:
-            loa, meda, hia = self._cr_stats(ctx.sigma_t_ori, ctx.gen_tau, self.dt)
+            loa, meda, hia = self._cr_stats(ctx.sigma_t_ori, ctx.n_active)
             self.get_logger().info(
                 f"[C_R range:{ctx.arm}] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
                 f"| configured bounds=[{ctx.c_r_ang_min}, {ctx.c_r_ang_max}]")
