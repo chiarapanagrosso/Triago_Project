@@ -122,12 +122,14 @@ tabletop_perception_node:
       # result). See Section 9 of the brief.
       orientation_degeneracy_threshold: 0.15
 
-    # Cloud watchdog (Phase 1): publishes perception/scene_stale=
-    # true when no input cloud has been received within max_cloud_timeout_s.
-    # Default set to 3.0s to accommodate the ~1Hz (with jitter up to ~2s)
-    # rate of /filtered_cloud after topic_tools throttle in simulation.
+    # Cloud watchdog: publishes perception/scene_stale=true when no input
+    # cloud has arrived within max_cloud_timeout_s, measured in the node's
+    # ROS clock. In simulation the node uses /clock, so this timeout is in
+    # simulated seconds and is independent of Gazebo's wall-clock RTF.
+    # A 4.5s threshold covers the measured occasional ~3.2s simulated gap
+    # while still declaring the scene stale after several missed 1Hz frames.
     watchdog:
-      max_cloud_timeout_s: 3.0
+      max_cloud_timeout_s: 4.5
       check_rate_hz: 2.0
 
     # ------------------------------------------------------------------
