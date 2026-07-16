@@ -28,9 +28,8 @@ uint8 shape_type
 # have an ambiguous primitive and therefore shape_type=SHAPE_UNKNOWN.
 float64 shape_confidence
 
-# RMS geometric residual of the selected primitive model in metres. A negative
-# value means that no valid primitive residual is available (for example UNKNOWN
-# fallback caused by sparse or unsynchronized evidence).
+# RMS geometric residual of the selected primitive model in metres. UNKNOWN
+# uses +inf when no valid primitive residual is available.
 float64 shape_fit_rms
 
 # Fraction [0.0, 1.0] of evaluated boundary points accepted as inliers by the
