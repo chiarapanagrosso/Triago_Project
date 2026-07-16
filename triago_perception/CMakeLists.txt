@@ -68,8 +68,9 @@ install(DIRECTORY config
   DESTINATION share/${PROJECT_NAME}
 )
 
-# 7. Install Python modules. scene_contract.py and table_footprint.py contain
-# pure policies/geometry so runtime adapters and unit tests share one source.
+# 7. Install Python modules. scene_contract.py, table_footprint.py and
+# table_components.py contain pure policies/geometry so runtime adapters and
+# unit tests share one implementation.
 ament_python_install_package(${PROJECT_NAME})
 
 # 8. Install Python scripts (executable nodes)
@@ -85,7 +86,7 @@ install(PROGRAMS
 )
 
 # 9. Unit tests for shared perception types, geometry conversions, canonical
-# scene convergence and support-surface footprint fitting.
+# scene convergence, support-surface fitting and disconnected component choice.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
@@ -108,6 +109,11 @@ if(BUILD_TESTING)
 
   ament_add_pytest_test(test_table_footprint
     test/test_table_footprint.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  ament_add_pytest_test(test_table_components
+    test/test_table_components.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
 endif()
