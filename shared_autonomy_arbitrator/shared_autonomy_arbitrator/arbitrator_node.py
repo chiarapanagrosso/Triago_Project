@@ -914,18 +914,48 @@ class SharedAutonomyArbitrator(Node):
         )
 
     @staticmethod
-    def _cr_min_max(sigma_t, tau, dt):
-        """Return (lo, hi) of C_R = -log(trace Sigma) over the ACTIVE portion
-        of the trajectory (excludes the settle tail beyond tau). The settle tail
-        has near-zero covariance → extreme C_R → stretches the scale so the
-        useful portion is compressed to the bottom. Capping at the tau-boundary
-        keeps the range representative of the actual motion."""
+    def _cr_active_range_indices(n_traj, tau, dt):
+        """Return (start, end) slicing sigma_t/cr down to the trajectory
+        portion that is representative of real robot confidence, for both
+        calibration and diagnostics:
+          * end = the ACTIVE portion (excludes the settle tail beyond tau).
+            The settle tail has near-zero covariance -> extreme C_R ->
+            stretches the scale so the useful portion is compressed to the
+            bottom. Capping at the tau-boundary keeps the range representative
+            of the actual motion.
+          * start = 1 (skips sample index 0), when more than one active sample
+            exists. position_basis() integrates the forcing-response basis
+            P(t) from the exact zero initial condition (P[0] = 0 by
+            construction, for EVERY model), so Sigma_t[0] = P[0] @ Sigma_w @
+            P[0]^T is EXACTLY zero (floored to the 1e-20 clip), giving
+            C_R[0] = -log(1e-20) ~= 46 -- a numerical artifact of t=0, not a
+            genuinely "confident" point. Left in, it inflates the calibrated
+            range far beyond the trajectory's real C_R spread (observed
+            ~4-5x wider on the trained right-arm model), which crushes every
+            real in-motion sample toward the bottom of [-10, 10] and pins
+            C_Rs near -10 for almost the entire trajectory -- the reported
+            "C_R always at -10" symptom. Symmetric to the settle-tail
+            exclusion above (same fix, opposite end of the trajectory)."""
         n_active = max(1, int(tau / dt))
-        n_active = min(n_active, sigma_t.shape[0])
-        sigma_active = sigma_t[:n_active]
+        n_active = min(n_active, n_traj)
+        start = 1 if n_active > 1 else 0
+        return start, n_active
+
+    @classmethod
+    def _cr_stats(cls, sigma_t, tau, dt):
+        """(lo, median, hi) of C_R = -log(trace Sigma) over the active,
+        artifact-excluded range (see _cr_active_range_indices)."""
+        start, end = cls._cr_active_range_indices(sigma_t.shape[0], tau, dt)
+        sigma_active = sigma_t[start:end]
         traces = np.clip(np.trace(sigma_active, axis1=1, axis2=2), 1e-20, None)
         cr = -np.log(traces)
-        lo, hi = float(np.min(cr)), float(np.max(cr))
+        return float(np.min(cr)), float(np.median(cr)), float(np.max(cr))
+
+    @classmethod
+    def _cr_min_max(cls, sigma_t, tau, dt):
+        """Return (lo, hi) of C_R over the active, artifact-excluded range
+        (see _cr_active_range_indices for what is excluded and why)."""
+        lo, _med, hi = cls._cr_stats(sigma_t, tau, dt)
         if hi - lo < 1e-6:
             hi = lo + 1e-6
         return lo, hi
@@ -946,14 +976,14 @@ class SharedAutonomyArbitrator(Node):
             f"only, settle tail excluded).")
 
     def _report_confidence_range(self, ctx: ArmContext):
-        """Log the min/median/max of C_R over ctx's trajectory and flag when
-        the configured bounds fail to bracket it (=> alpha saturated)."""
-        def _range(sigma_t):
-            traces = np.clip(np.trace(sigma_t, axis1=1, axis2=2), 1e-20, None)
-            cr = -np.log(traces)
-            return float(np.min(cr)), float(np.median(cr)), float(np.max(cr))
-
-        lo, med, hi = _range(ctx.sigma_t)
+        """Log the min/median/max of C_R over the SAME active,
+        artifact-excluded range used by _calibrate_cr_bounds (see
+        _cr_active_range_indices), and flag when the configured bounds fail
+        to bracket it (=> alpha saturated). Sharing that range with
+        calibration (rather than scanning the full raw trajectory here)
+        avoids this diagnostic reporting a misleading min/max (e.g. the t=0
+        zero-covariance artifact) that calibration itself no longer uses."""
+        lo, med, hi = self._cr_stats(ctx.sigma_t, ctx.gen_tau, self.dt)
         self.get_logger().info(
             f"[C_R range:{ctx.arm}] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
             f"| configured bounds=[{ctx.c_r_lin_min}, {ctx.c_r_lin_max}]")
@@ -962,7 +992,7 @@ class SharedAutonomyArbitrator(Node):
                 f"[C_R range:{ctx.arm}] linear bounds do NOT overlap the real C_R range -> "
                 f"alpha is pinned. Set C_R_lin_min/max to about [{lo:.1f}, {hi:.1f}].")
         if ctx.has_orientation and ctx.sigma_t_ori is not None:
-            loa, meda, hia = _range(ctx.sigma_t_ori)
+            loa, meda, hia = self._cr_stats(ctx.sigma_t_ori, ctx.gen_tau, self.dt)
             self.get_logger().info(
                 f"[C_R range:{ctx.arm}] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
                 f"| configured bounds=[{ctx.c_r_ang_min}, {ctx.c_r_ang_max}]")
