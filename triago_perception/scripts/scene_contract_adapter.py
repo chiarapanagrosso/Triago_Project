@@ -2,12 +2,13 @@
 """Normalize RGB-D perception output before exposing canonical scene topics.
 
 The existing tabletop perception node remains responsible for point-cloud
-processing, table segmentation, clustering and tracking. In RGB-D mode its
-scene and MarkerArray outputs are remapped to internal topics. This adapter then
-publishes the canonical contract consumed by CBF, grasp and diagnostics:
+processing, table segmentation, clustering and tracking. RGB-D table geometry
+first passes through ``table_footprint_adapter``; this node then publishes the
+canonical contract consumed by CBF, grasp and diagnostics:
 
 * role-independent object IDs: ``object_<track_id>``;
-* support-surface orientation, extents and measured confidence;
+* support-surface orientation, center, extents and measured confidence;
+* removal of graspable objects outside the selected connected tabletop;
 * convergence that cannot succeed with an empty confirmed-object set;
 * a transient-local world snapshot generated from the normalized scene.
 
@@ -19,6 +20,7 @@ from __future__ import annotations
 import copy
 from typing import Optional, Tuple
 
+import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -33,18 +35,19 @@ from triago_perception.scene_contract import (
     stable_object_id,
     support_surface_confidence,
 )
+from triago_perception.table_components import point_inside_footprint
+from triago_perception.table_footprint import quaternion_to_rotation_matrix
 from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
 
 
 class SceneContractAdapter(Node):
-    """Publish a stable, downstream-facing scene contract for RGB-D mode."""
+    """Publish a stable, selected-surface scene contract for RGB-D mode."""
 
     def __init__(self) -> None:
         super().__init__("scene_contract_adapter")
 
-        # Internal topics are intentionally separate from canonical output.
-        # This prevents the legacy scene publisher and the adapter from becoming
-        # simultaneous publishers on the CBF-facing topic.
+        # Internal topics are intentionally separate from canonical output. This
+        # prevents legacy and normalized publishers from competing downstream.
         self.declare_parameter(
             "internal.tracked_scene_topic",
             "/perception/internal/tracked_scene",
@@ -58,8 +61,21 @@ class SceneContractAdapter(Node):
         self.declare_parameter("world_snapshot_topic", "/perception/world_snapshot")
         self.declare_parameter("bounding_boxes_topic", "/perception/bounding_boxes")
 
-        # Convergence settings mirror the existing node defaults, with one
-        # important addition: at least one confirmed object is required.
+        # Graspable objects are associated with the selected connected support
+        # surface. Obstacles remain available regardless of the table footprint.
+        self._filter_graspables_outside_surface = bool(
+            self.declare_parameter(
+                "association.filter_graspables_outside_surface", True
+            ).value
+        )
+        self._association_margin_m = float(
+            self.declare_parameter("association.footprint_margin_m", 0.03).value
+        )
+        if self._association_margin_m < 0.0:
+            raise ValueError("association.footprint_margin_m must be non-negative")
+
+        # Convergence settings mirror the established defaults, with the explicit
+        # requirement that at least one confirmed object exists.
         min_confirmed_objects = int(
             self.declare_parameter(
                 "convergence.min_confirmed_objects", 1
@@ -97,14 +113,12 @@ class SceneContractAdapter(Node):
             )
         )
 
-        # Latest watchdog state. Start stale until the watchdog explicitly
-        # reports a healthy stream; this is conservative during startup.
+        # Start stale until the watchdog explicitly reports a healthy stream.
         self._scene_stale = True
         self._last_published_scene: Optional[PerceivedScene] = None
 
-        # The table footprint is currently observable in the table Marker but
-        # not populated in SupportSurface. Cache the last two table signatures
-        # so scene messages can be completed and assigned temporal confidence.
+        # The corrected table marker is the authoritative selected-surface frame.
+        # Cache two consecutive signatures for surface confidence estimation.
         self._latest_table_marker: Optional[Marker] = None
         self._previous_table_center: Optional[Tuple[float, float, float]] = None
         self._previous_table_extents: Optional[Tuple[float, float]] = None
@@ -124,8 +138,6 @@ class SceneContractAdapter(Node):
             PerceivedScene, tracked_scene_topic, 10
         )
 
-        # Match the original world-snapshot contract: reliable and
-        # transient-local, so a late subscriber receives the latest snapshot.
         snapshot_qos = QoSProfile(depth=1)
         snapshot_qos.reliability = ReliabilityPolicy.RELIABLE
         snapshot_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
@@ -152,11 +164,13 @@ class SceneContractAdapter(Node):
 
         self.get_logger().info(
             "RGB-D scene contract adapter active: internal scene='%s', "
-            "canonical scene='%s', min_confirmed_objects=%d"
+            "canonical scene='%s', min_confirmed_objects=%d, "
+            "filter_graspables_outside_surface=%s"
             % (
                 internal_scene_topic,
                 tracked_scene_topic,
                 min_confirmed_objects,
+                self._filter_graspables_outside_surface,
             )
         )
 
@@ -167,7 +181,7 @@ class SceneContractAdapter(Node):
         return namespace.startswith("target_") or namespace.startswith("obstacle_")
 
     def _boxes_callback(self, incoming: MarkerArray) -> None:
-        """Rewrite object marker namespaces and cache the table footprint."""
+        """Rewrite object marker namespaces and cache selected table geometry."""
 
         output = copy.deepcopy(incoming)
 
@@ -176,8 +190,6 @@ class SceneContractAdapter(Node):
                 continue
 
             if marker.ns == "table_bbox" and marker.action == Marker.ADD:
-                # Cache the table Marker before publishing. Its scale is the full
-                # U/V footprint and its quaternion carries the surface basis.
                 if self._latest_table_marker is not None:
                     previous = self._latest_table_marker
                     self._previous_table_center = (
@@ -194,8 +206,6 @@ class SceneContractAdapter(Node):
 
             if self._is_legacy_object_namespace(marker.ns):
                 # Marker.id is the numeric track ID in the current C++ node.
-                # Using it here keeps ADD and DELETE actions on one stable name,
-                # even if an object's semantic role changes later.
                 marker.ns = stable_object_id(int(marker.id))
 
         self._boxes_publisher.publish(output)
@@ -209,9 +219,6 @@ class SceneContractAdapter(Node):
         if self._scene_stale:
             self._gate.reset()
 
-            # Do not leave a previously converged scene visible as current while
-            # the input stream is stale. Republish the last scene with explicit
-            # stale/non-converged metadata as soon as the watchdog changes.
             if self._last_published_scene is not None:
                 invalidated = copy.deepcopy(self._last_published_scene)
                 invalidated.stale = True
@@ -225,8 +232,89 @@ class SceneContractAdapter(Node):
                 % self._scene_stale
             )
 
+    def _table_geometry(self):
+        """Return selected table center, axes and half-extents, or ``None``."""
+
+        marker = self._latest_table_marker
+        if marker is None:
+            return None
+
+        quaternion = np.asarray(
+            [
+                marker.pose.orientation.x,
+                marker.pose.orientation.y,
+                marker.pose.orientation.z,
+                marker.pose.orientation.w,
+            ],
+            dtype=float,
+        )
+        try:
+            rotation = quaternion_to_rotation_matrix(quaternion)
+        except ValueError:
+            return None
+
+        center = np.asarray(
+            [
+                marker.pose.position.x,
+                marker.pose.position.y,
+                marker.pose.position.z,
+            ],
+            dtype=float,
+        )
+        return (
+            center,
+            rotation[:, 0],
+            rotation[:, 1],
+            max(0.0, 0.5 * float(marker.scale.x)),
+            max(0.0, 0.5 * float(marker.scale.y)),
+        )
+
+    def _filter_objects_for_selected_surface(self, scene: PerceivedScene) -> None:
+        """Remove graspable tracks whose centers belong to another tabletop."""
+
+        if not self._filter_graspables_outside_surface:
+            return
+        geometry = self._table_geometry()
+        if geometry is None:
+            # During startup, preserve the legacy scene rather than dropping all
+            # objects before the first corrected table marker arrives.
+            return
+
+        center, axis_u, axis_v, half_u, half_v = geometry
+        retained = []
+        removed = 0
+        for obj in scene.objects:
+            if obj.role != PerceivedObject.ROLE_GRASPABLE:
+                retained.append(obj)
+                continue
+
+            inside = point_inside_footprint(
+                point_xyz=(
+                    obj.pose.position.x,
+                    obj.pose.position.y,
+                    obj.pose.position.z,
+                ),
+                center_xyz=center,
+                axis_u=axis_u,
+                axis_v=axis_v,
+                half_extent_u=half_u,
+                half_extent_v=half_v,
+                margin_m=self._association_margin_m,
+            )
+            if inside:
+                retained.append(obj)
+            else:
+                removed += 1
+
+        scene.objects = retained
+        if removed:
+            self.get_logger().debug(
+                "Excluded %d graspable track(s) outside selected table footprint"
+                % removed
+            )
+
     def _complete_support_surface(self, scene: PerceivedScene) -> None:
-        """Populate support orientation, half-extents and confidence."""
+        """Populate selected support center, orientation, extents and confidence."""
 
         if not scene.surfaces or self._latest_table_marker is None:
             return
@@ -242,6 +330,12 @@ class SceneContractAdapter(Node):
         extents = (half_extent_u, half_extent_v)
 
         for surface in scene.surfaces:
+            # The corrected marker represents the selected connected component,
+            # so its center replaces the old centroid spanning multiple tables.
+            surface.centroid.x = center[0]
+            surface.centroid.y = center[1]
+            surface.centroid.z = center[2]
+            surface.surface_height_m = center[2]
             surface.half_extent_u = half_extent_u
             surface.half_extent_v = half_extent_v
             surface.orientation = copy.deepcopy(marker.pose.orientation)
@@ -279,19 +373,19 @@ class SceneContractAdapter(Node):
         ]
 
     def _scene_callback(self, incoming: PerceivedScene) -> None:
-        """Normalize IDs and publish canonical tracked scene/snapshot output."""
+        """Normalize IDs, surface association and canonical convergence output."""
 
         scene = copy.deepcopy(incoming)
 
-        # Object identity is permanent and role-independent. Role remains in
-        # PerceivedObject.role and may change without renaming the object.
+        # Apply support-surface association before convergence so neighbouring
+        # table objects cannot satisfy min_confirmed_objects or enter snapshots.
+        self._filter_objects_for_selected_surface(scene)
+
         for obj in scene.objects:
             obj.object_id = stable_object_id(int(obj.track_id))
 
         self._complete_support_surface(scene)
 
-        # The dedicated watchdog is the authoritative input-freshness signal.
-        # The legacy scene.stale flag is ORed in defensively during transition.
         effective_stale = self._scene_stale or bool(scene.stale)
         result = self._gate.update(
             self._tracked_samples(scene),
