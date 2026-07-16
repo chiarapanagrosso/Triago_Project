@@ -2,7 +2,7 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -20,6 +20,18 @@ def _setup_launch(context, *args, **kwargs):
     if environment not in ('simulation', 'real'):
         raise RuntimeError("environment must be either 'simulation' or 'real'")
 
+    # --- Single-source guard (engineering brief, Section 1.4). -------------
+    # Exactly one node may be the authoritative publisher on
+    # /perception/bounding_boxes at a time: either this package's real
+    # point-cloud pipeline ('rgbd'), the Gazebo ground-truth stand-in
+    # ('gazebo_groundtruth', started separately by
+    # triago_qp_controller/launch/simulation.launch.py), or neither ('none').
+    # This launch file only ever controls the 'rgbd' node; it is documented
+    # here so the same enum/convention is used on both sides.
+    perception_source = LaunchConfiguration('perception_source').perform(context)
+    if perception_source not in ('rgbd', 'gazebo_groundtruth', 'none'):
+        raise RuntimeError("perception_source must be one of: rgbd, gazebo_groundtruth, none")
+
     qp_controller_params = _load_qp_params(environment)
     camera_name = qp_controller_params['camera_name_prefix'].strip('/')
     use_sim_time = environment == 'simulation'
@@ -27,6 +39,15 @@ def _setup_launch(context, *args, **kwargs):
     publish_camera_tf = LaunchConfiguration('publish_camera_tf').perform(context).lower() in ('true', '1', 'yes')
 
     actions = []
+
+    if perception_source != 'rgbd':
+        actions.append(LogInfo(msg=(
+            f"perception_source='{perception_source}': tabletop_perception_node "
+            "will NOT be started by this launch file. Ensure the intended "
+            "source (e.g. gazebo_groundtruth_obstacles.py) is the only node "
+            "publishing on /perception/bounding_boxes."
+        )))
+        return actions
 
     if use_sim_time:
         actions.append(Node(
@@ -92,12 +113,16 @@ def _setup_launch(context, *args, **kwargs):
         ]
     )
 
+    perception_share = get_package_share_directory('triago_perception')
+    tabletop_perception_config_path = os.path.join(
+        perception_share, 'config', 'tabletop_perception.yaml')
+
     actions.append(Node(
         package='triago_perception',
         executable='tabletop_perception_node',
         name='tabletop_perception_node',
         output='screen',
-        parameters=[sim_time_param],
+        parameters=[tabletop_perception_config_path, sim_time_param],
     ))
 
     # Keep the OctoMap node defined but disabled, matching the previous launch behaviour.
@@ -133,10 +158,28 @@ def generate_launch_description():
         description='Publish the real camera mount and optical static TFs required by tabletop perception.'
     )
 
+    perception_source_arg = DeclareLaunchArgument(
+        'perception_source',
+        default_value='rgbd',
+        choices=['rgbd', 'gazebo_groundtruth', 'none'],
+        description=(
+            'Selects which node is authoritative on /perception/bounding_boxes. '
+            "'rgbd' starts tabletop_perception_node (this launch file's own "
+            "pipeline). 'gazebo_groundtruth' and 'none' both SKIP starting "
+            "tabletop_perception_node here -- 'gazebo_groundtruth' assumes "
+            'triago_qp_controller/launch/simulation.launch.py (or another '
+            'launch file) is running gazebo_groundtruth_obstacles.py instead. '
+            'Only one source should ever be active at a time; running two '
+            'nodes that publish on /perception/bounding_boxes simultaneously '
+            'produces interleaved/conflicting obstacles in the CBF.'
+        )
+    )
+
     return LaunchDescription([
         environment_arg,
         throttle_rate_arg,
         start_octomap_arg,
         publish_camera_tf_arg,
+        perception_source_arg,
         OpaqueFunction(function=_setup_launch),
     ])

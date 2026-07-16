@@ -17,9 +17,11 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_sensor_msgs REQUIRED)
+find_package(triago_perception_msgs REQUIRED)
 
 # 2. Find Point Cloud Library (System-level dependency)
 find_package(PCL REQUIRED)
@@ -38,9 +40,11 @@ ament_target_dependencies(tabletop_perception_node
   sensor_msgs
   visualization_msgs
   geometry_msgs
+  std_msgs
   pcl_conversions
   tf2_ros
   tf2_sensor_msgs
+  triago_perception_msgs
 )
 
 # 5. Link PCL compiled libraries
@@ -68,6 +72,7 @@ install(PROGRAMS
   scripts/perception_diagnostics_plotter.py
   scripts/target_pose_stability_plotter.py
   scripts/perception_groundtruth_plotter.py
+  scripts/perception_convergence_plotter.py
   scripts/gazebo_groundtruth_obstacles.py
   DESTINATION lib/${PROJECT_NAME}
 )
