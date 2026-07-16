@@ -1,17 +1,16 @@
 """Conservative upright object-OBB correction from RGB-D points.
 
 The legacy tracker estimates horizontal orientation with PCA and smooths dimensions
-independently.  For near-square objects those two states can become inconsistent:
+independently. For near-square objects those two states can become inconsistent:
 the retained orientation may describe one local frame while the dimensions were
-measured in another.  This module provides ROS-independent helpers used by the
-runtime adapter to repair that contract before primitive classification.
+measured in another.
 
 Safety policy:
 
 * points are assigned by nearest tracked center, not by a potentially wrong OBB;
-* the fitted upright rectangle encloses the visible cloud and the previous OBB;
-* no correction may shrink away previously published collision volume;
-* equivalent rectangle-axis representations are aligned with temporal history.
+* orientation is estimated from the visible cloud, never from the bad prior box;
+* final extents enclose both the visible cloud and the previous OBB;
+* equivalent rectangle-axis representations follow temporal history.
 """
 
 from __future__ import annotations
@@ -45,11 +44,11 @@ def assign_points_to_nearest_centers(
     centers_world: Mapping[int, Sequence[float]],
     max_distance_m: float,
 ) -> dict[int, np.ndarray]:
-    """Assign each point to at most one nearest tracked center.
+    """Assign every point to at most one nearest tracked center.
 
-    This association deliberately does not depend on the incoming OBB orientation or
-    dimensions, because those are exactly the quantities being debugged.  The radius
-    prevents distant under-table/environment points from being attached to a target.
+    Association deliberately ignores OBB orientation and dimensions because those
+    are the quantities being repaired. A finite radius rejects distant clutter and
+    below-table structures.
     """
 
     points = _finite_points(points_world)
@@ -83,7 +82,7 @@ def oriented_box_corners(
     rotation_world_from_local: Iterable[Sequence[float]],
     full_dimensions: Sequence[float],
 ) -> np.ndarray:
-    """Return the eight world-frame corners of one OBB."""
+    """Return all eight world-frame OBB corners."""
 
     center = np.asarray(center_world, dtype=float)
     rotation = np.asarray(rotation_world_from_local, dtype=float)
@@ -105,8 +104,7 @@ def oriented_box_corners(
         ],
         dtype=float,
     )
-    local = signs * half
-    return local @ rotation.T + center
+    return (signs * half) @ rotation.T + center
 
 
 def _convex_hull(points_xy: np.ndarray) -> np.ndarray:
@@ -156,16 +154,13 @@ def _align_equivalent_axes(
         (-axis_v, axis_u, extent_v, extent_u),
     ]
     if previous_rotation is None:
-        # Deterministic sign in the first frame.
-        selected = max(variants[:2], key=lambda item: (item[0][0], item[0][1]))
-        return selected
+        return max(variants[:2], key=lambda item: (item[0][0], item[0][1]))
 
     previous = np.asarray(previous_rotation, dtype=float)
     if previous.shape != (3, 3) or not np.all(np.isfinite(previous)):
         raise ValueError("previous_rotation must be a finite 3 x 3 matrix")
     previous_u = previous[:2, 0]
     previous_v = previous[:2, 1]
-
     return max(
         variants,
         key=lambda item: float(np.dot(item[0], previous_u) + np.dot(item[1], previous_v)),
@@ -179,11 +174,13 @@ def fit_conservative_upright_obb(
     previous_rotation_world_from_local: Iterable[Sequence[float]] | None = None,
     outward_margin_m: float = 0.002,
 ) -> UprightObb:
-    """Fit a minimum-area upright OBB enclosing visible points and prior corners.
+    """Fit an upright OBB with cloud-derived orientation and safe extents.
 
-    No percentile trimming is performed here: the upstream cloud has already passed
-    voxel and statistical-outlier filtering, and this correction exists specifically
-    to prevent underfitting.  A small configurable margin is added on every side.
+    The minimum-area orientation is estimated from visible cloud points only. Once
+    the axes are selected, both the visible cloud and the eight previous OBB corners
+    are projected onto those axes to compute final extents. This prevents a wrong
+    prior orientation from biasing the correction while still guaranteeing that the
+    previous collision volume is retained.
     """
 
     visible = _finite_points(visible_points_world)
@@ -195,9 +192,8 @@ def fit_conservative_upright_obb(
     if outward_margin_m < 0.0:
         raise ValueError("outward_margin_m must be non-negative")
 
-    combined = np.vstack((visible, previous_corners))
-    hull = _convex_hull(combined[:, :2])
-
+    # Crucial: estimate orientation from the cloud, not from cloud+old box.
+    hull = _convex_hull(visible[:, :2])
     best = None
     for index in range(hull.shape[0]):
         edge = hull[(index + 1) % hull.shape[0]] - hull[index]
@@ -206,27 +202,27 @@ def fit_conservative_upright_obb(
             continue
         axis_u = edge / norm
         axis_v = np.asarray([-axis_u[1], axis_u[0]], dtype=float)
-        projected_u = combined[:, :2] @ axis_u
-        projected_v = combined[:, :2] @ axis_v
-        min_u, max_u = float(np.min(projected_u)), float(np.max(projected_u))
-        min_v, max_v = float(np.min(projected_v)), float(np.max(projected_v))
-        area = (max_u - min_u) * (max_v - min_v)
-        candidate = (area, axis_u, axis_v, min_u, max_u, min_v, max_v)
+        visible_u = visible[:, :2] @ axis_u
+        visible_v = visible[:, :2] @ axis_v
+        area = float(np.ptp(visible_u) * np.ptp(visible_v))
+        candidate = (area, axis_u, axis_v)
         if best is None or candidate[0] < best[0]:
             best = candidate
 
     if best is None:
         raise ValueError("could not fit an upright rectangle")
 
-    _, axis_u, axis_v, min_u, max_u, min_v, max_v = best
-    extent_u = max_u - min_u
-    extent_v = max_v - min_v
+    _, axis_u, axis_v = best
+    visible_u = visible[:, :2] @ axis_u
+    visible_v = visible[:, :2] @ axis_v
+    extent_u = float(np.ptp(visible_u))
+    extent_v = float(np.ptp(visible_v))
     previous_rotation = (
         None
         if previous_rotation_world_from_local is None
         else np.asarray(previous_rotation_world_from_local, dtype=float)
     )
-    axis_u, axis_v, extent_u, extent_v = _align_equivalent_axes(
+    axis_u, axis_v, _, _ = _align_equivalent_axes(
         axis_u,
         axis_v,
         extent_u,
@@ -234,7 +230,8 @@ def fit_conservative_upright_obb(
         previous_rotation,
     )
 
-    # Reproject after a possible U/V swap so center coordinates match the selected axes.
+    # Extents include both current evidence and old collision volume.
+    combined = np.vstack((visible, previous_corners))
     projected_u = combined[:, :2] @ axis_u
     projected_v = combined[:, :2] @ axis_v
     min_u, max_u = float(np.min(projected_u)), float(np.max(projected_u))
