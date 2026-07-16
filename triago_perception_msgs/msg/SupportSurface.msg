@@ -12,7 +12,12 @@ geometry_msgs/Point centroid
 # Upward-pointing normal (sign-oriented to agree with gravity).
 geometry_msgs/Vector3 normal
 
-# Footprint half-extents along the plane's own (u, v) basis axes.
+# Orientation of the support-surface frame. Local X is the table U axis,
+# local Y is the V axis, and local Z is the upward normal. This makes the
+# footprint half-extents below unambiguous to external consumers.
+geometry_msgs/Quaternion orientation
+
+# Footprint half-extents along the oriented surface-frame U and V axes.
 float64 half_extent_u
 float64 half_extent_v
 
