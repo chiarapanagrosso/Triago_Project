@@ -28,8 +28,9 @@ uint8 shape_type
 # have an ambiguous primitive and therefore shape_type=SHAPE_UNKNOWN.
 float64 shape_confidence
 
-# RMS geometric residual of the selected primitive model in metres. UNKNOWN
-# uses +inf when no valid primitive residual is available.
+# RMS geometric residual of the selected primitive model in metres.
+# SHAPE_UNKNOWN uses -1.0 when no valid primitive residual is available. The
+# finite sentinel is safe for DDS, rosbag, CSV export and plotting tools.
 float64 shape_fit_rms
 
 # Fraction [0.0, 1.0] of evaluated boundary points accepted as inliers by the
