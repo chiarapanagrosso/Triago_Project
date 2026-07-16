@@ -95,51 +95,33 @@ tabletop_perception_node:
       max_points: 100000
 
     # ------------------------------------------------------------------
-    # Tracking (Phase 3: one-to-one assignment, EMA dimensions,
-    # orientation stabilization, lifecycle, confidence).
+    # Tracking. The generated C++ source keeps orientation and dimensions in
+    # one coherent local frame and uses full denoised-cluster extents.
     # ------------------------------------------------------------------
     tracking:
-      # One-to-one greedy assignment: max distance between an observation
-      # and a track's predicted position for them to be candidates for
-      # matching. Tighter than Phase 1's 0.15m, per the brief's Section 10.
       assignment_position_gate_m: 0.12
-      # Track lifecycle: a track is CONFIRMED after this many consecutive
-      # observations. Until confirmed, it is TENTATIVE and NOT published
-      # as safety geometry to the CBF.
       confirmation_hits: 3
-      # Expiration: a track goes OCCLUDED -> STALE -> DELETED after either
-      # max_missed_frames OR max_missed_seconds, whichever comes first.
       max_missed_frames: 10
       max_missed_seconds: 1.0
-      # EMA smoothing factor for dimensions (0 = never update, 1 = instant).
-      # Replaces the Phase-1/2 "grow-only" policy that permanently enlarged
-      # objects from a single noisy frame.
+      # Shrinkage is EMA filtered. Growth is immediate in the corrected source,
+      # so the single published OBB cannot remain smaller than the observation.
       dimension_ema_alpha: 0.3
-      # EMA smoothing factor for velocity estimation.
       velocity_ema_alpha: 0.2
-      # Orientation degeneracy threshold: when |length-width|/max(l,w) is
-      # below this value, the footprint is considered near-square/near-
-      # circular and the PCA yaw is treated as unobservable (previous
-      # orientation is preserved instead of updating from the noisy PCA
-      # result). See Section 9 of the brief.
-      orientation_degeneracy_threshold: 0.15
+      # Only truly indistinguishable footprints freeze yaw. Track 15 has about
+      # 6-7% XY anisotropy, so it must be allowed to update from its observation.
+      orientation_degeneracy_threshold: 0.02
 
     # Cloud watchdog: publishes perception/scene_stale=true when no input
     # cloud has arrived within max_cloud_timeout_s, measured in the node's
     # ROS clock. In simulation the node uses /clock, so this timeout is in
     # simulated seconds and is independent of Gazebo's wall-clock RTF.
-    # A 4.5s threshold covers the measured occasional ~3.2s simulated gap
-    # while still declaring the scene stale after several missed 1Hz frames.
     watchdog:
       max_cloud_timeout_s: 4.5
       check_rate_hz: 2.0
 
-    # ------------------------------------------------------------------
     # Legacy internal convergence. In RGB-D mode the launch file remaps the
-    # legacy scene to /perception/internal/*; object_shape_adapter and
-    # scene_contract_adapter below become authoritative for canonical geometry,
+    # legacy scene to /perception/internal/*; downstream adapters own canonical
     # convergence and snapshots.
-    # ------------------------------------------------------------------
     convergence:
       enabled: true
       min_object_confidence: 0.60
@@ -148,12 +130,7 @@ tabletop_perception_node:
       stable_frames_required: 5
       max_cloud_age_s: 3.0
 
-# ----------------------------------------------------------------------
-# Batch 3 correction: select one connected RGB-D support-surface patch before
-# fitting the edge-aligned rectangle. RANSAC can legitimately return multiple
-# disconnected tables when they share one mathematical plane; the component
-# selector prevents the hull and rectangle from bridging the empty gap.
-# ----------------------------------------------------------------------
+# Select one connected RGB-D support-surface patch before fitting the table.
 table_footprint_adapter:
   ros__parameters:
     input:
@@ -163,57 +140,33 @@ table_footprint_adapter:
 
     output:
       table_pose_topic: /perception/table_pose
-      # Batch 4 consumes the corrected/filter-associated geometry before the
-      # canonical scene adapter sees it.
       bounding_boxes_topic: /perception/internal/geometry_bounding_boxes
-      # Diagnostic cloud containing only the selected physical tabletop.
       selected_table_cloud_topic: /perception/selected_table_cloud
 
     component_selection:
       enabled: true
-      # Must be larger than the downsampled point spacing but much smaller than
-      # the physical gap between the main table and the neighbouring table.
       cluster_tolerance_m: 0.05
-      # Reject small coplanar patches caused by noise or unrelated surfaces.
       min_points: 100
       min_area_m2: 0.08
-      # First frame: largest valid component. Later frames: nearest component
-      # within this radius, preventing switches between adjacent tables.
       max_center_jump_m: 0.35
 
     association:
-      # Remove only graspable target markers outside the selected table.
-      # Below-table obstacle markers are retained for CBF safety.
       filter_graspable_markers: true
       footprint_margin_m: 0.03
 
     fit:
       enabled: true
-      # Require enough selected-component points for a stable convex hull.
       min_points: 100
-      # Bound CPU use while preserving deterministic behavior.
       max_points: 12000
-      # First fit a minimum-area rectangle, trim in that fitted basis, then
-      # refit. This is less rotation-sensitive than world-axis percentile trim.
       trim_percentile: 1.0
-      # Applied only after fitting. Full length/width therefore grow by 2 cm.
       outward_margin_m: 0.01
 
     synchronization:
-      # Pose and table cloud carry the same sensor stamp. Raw legacy markers do
-      # not, so the adapter uses the newest common pose/cloud pair on arrival.
       cache_size: 8
       max_sync_age_wall_s: 1.0
-      # Never suppress collision output if synchronization fails: after this
-      # short delay safe fallback geometry is forwarded.
       fallback_delay_wall_s: 0.25
 
-# ----------------------------------------------------------------------
-# Batch 4 debug correction: classify upright graspables without changing their
-# persistent tracked geometry. Points are assigned to exactly one target OBB;
-# side-boundary evidence is combined with top-hull circularity/rectangularity;
-# weak evidence resets to UNKNOWN instead of preserving a wrong type forever.
-# ----------------------------------------------------------------------
+# Classify upright graspables without replacing the C++ geometry.
 object_shape_adapter:
   ros__parameters:
     input:
@@ -226,54 +179,38 @@ object_shape_adapter:
       tracked_scene_topic: /perception/internal/shaped_tracked_scene
 
     fit:
-      # Small association margin. Overlapping crops use disjoint nearest-OBB
-      # ownership, so one point can never influence two object classifications.
       crop_padding_m: 0.006
       min_points: 50
       trim_percentile: 1.0
-      # Middle-height points provide rectangle-face/circular-side residuals.
       side_band_fraction: 0.15
-      # Upper visible band provides hull circularity and rectangularity.
       top_band_fraction: 0.12
-      # A clearly elongated horizontal OBB cannot be an upright cylinder.
       max_cylinder_xy_aspect: 1.35
 
     selection:
-      # Weak or nearly tied evidence remains SHAPE_UNKNOWN with CUBE fallback.
       min_confidence: 0.55
       min_score_margin: 0.12
-      # Initial classification requires two consecutive observations; switching
-      # a committed type requires three consecutive observations.
       confirmation_frames: 2
       switch_frames: 3
-      # Three weak/UNKNOWN frames clear a stale wrong committed type.
       unknown_reset_frames: 3
 
     marker:
-      # C++ target markers already contain collision padding. Keep this at zero
-      # unless a deliberate second safety margin is required.
       additional_padding_m: 0.0
+
+    # Explicitly disable the previous downstream OBB repair. The corrected C++
+    # tracker now provides the one and only authoritative pose/dimension box.
+    geometry_correction:
+      enabled: false
 
     diagnostics:
       enabled: true
-      # Compact JSON, one message per processed scene frame.
       topic: /perception/shape_debug
 
     synchronization:
-      # Keep enough exact-timestamp groups for the slow simulation pipeline. Cache
-      # size is a memory bound only; complete triples are processed immediately.
       cache_size: 24
-      # This timeout applies only while one or more streams are missing. A complete
-      # cloud+markers+scene triple is always classified regardless of wall latency.
       incomplete_frame_timeout_wall_s: 10.0
-      # Periodic maintenance expires abandoned incomplete groups after the timeout.
       maintenance_period_wall_s: 0.5
 
-# ----------------------------------------------------------------------
 # Canonical RGB-D scene contract.
-# This node runs only when perception_source:=rgbd. Gazebo ground-truth mode
-# skips all RGB-D adapters, so none of these settings affect the GT publisher.
-# ----------------------------------------------------------------------
 scene_contract_adapter:
   ros__parameters:
     internal:
@@ -286,15 +223,10 @@ scene_contract_adapter:
     bounding_boxes_topic: /perception/bounding_boxes
 
     association:
-      # Keep the structured scene consistent with filtered target markers.
-      # Graspable objects on disconnected neighbouring tables are excluded from
-      # canonical convergence and snapshots; obstacles are always retained.
       filter_graspables_outside_surface: true
       footprint_margin_m: 0.03
 
     convergence:
-      # Prevent empty scenes from converging. Set this to 5 when the selected
-      # handover table must contain all three boxes and both cylinders.
       min_confirmed_objects: 1
       min_object_confidence: 0.60
       max_position_drift_m: 0.01
