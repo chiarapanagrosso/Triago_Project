@@ -136,8 +136,9 @@ tabletop_perception_node:
 
     # ------------------------------------------------------------------
     # Legacy internal convergence. In RGB-D mode the launch file remaps the
-    # legacy scene to /perception/internal/* and scene_contract_adapter below
-    # becomes authoritative for canonical convergence and snapshots.
+    # legacy scene to /perception/internal/*; object_shape_adapter and
+    # scene_contract_adapter below become authoritative for canonical geometry,
+    # convergence and snapshots.
     # ------------------------------------------------------------------
     convergence:
       enabled: true
@@ -162,7 +163,9 @@ table_footprint_adapter:
 
     output:
       table_pose_topic: /perception/table_pose
-      bounding_boxes_topic: /perception/internal/bounding_boxes
+      # Batch 4 consumes the corrected/filter-associated geometry before the
+      # canonical scene adapter sees it.
+      bounding_boxes_topic: /perception/internal/geometry_bounding_boxes
       # Diagnostic cloud containing only the selected physical tabletop.
       selected_table_cloud_topic: /perception/selected_table_cloud
 
@@ -206,6 +209,54 @@ table_footprint_adapter:
       fallback_delay_wall_s: 0.25
 
 # ----------------------------------------------------------------------
+# Batch 4: recognize upright graspable objects as BOX or CYLINDER. The adapter
+# crops /perception/objects_cloud with each conservative target OBB, scores both
+# primitive models, applies temporal hysteresis and retains UNKNOWN OBB geometry
+# whenever the evidence is weak. Under-table obstacles are intentionally left
+# as conservative boxes for a later dedicated cleanup.
+# ----------------------------------------------------------------------
+object_shape_adapter:
+  ros__parameters:
+    input:
+      objects_cloud_topic: /perception/objects_cloud
+      bounding_boxes_topic: /perception/internal/geometry_bounding_boxes
+      tracked_scene_topic: /perception/internal/tracked_scene
+
+    output:
+      bounding_boxes_topic: /perception/internal/bounding_boxes
+      tracked_scene_topic: /perception/internal/shaped_tracked_scene
+
+    fit:
+      # OBB expansion used only to associate points with one persistent track.
+      crop_padding_m: 0.012
+      min_points: 50
+      trim_percentile: 1.0
+      # Exclude top/bottom bands when evaluating vertical faces/circular sides.
+      side_band_fraction: 0.15
+      # A clearly elongated horizontal OBB cannot be an upright cylinder.
+      max_cylinder_xy_aspect: 1.35
+
+    selection:
+      # Weak or nearly tied evidence remains SHAPE_UNKNOWN with CUBE fallback.
+      min_confidence: 0.50
+      min_score_margin: 0.08
+      # Initial classification requires two consecutive observations; switching
+      # a committed type requires three consecutive observations.
+      confirmation_frames: 2
+      switch_frames: 3
+
+    marker:
+      # Collision inflation applied after measuring primitive dimensions.
+      padding_m: 0.005
+
+    synchronization:
+      cache_size: 8
+      max_sync_age_wall_s: 1.5
+      # A missing cloud never suppresses markers/scenes: UNKNOWN OBB fallback is
+      # published after this short wall-clock delay.
+      fallback_delay_wall_s: 0.35
+
+# ----------------------------------------------------------------------
 # Canonical RGB-D scene contract.
 # This node runs only when perception_source:=rgbd. Gazebo ground-truth mode
 # skips all RGB-D adapters, so none of these settings affect the GT publisher.
@@ -213,7 +264,7 @@ table_footprint_adapter:
 scene_contract_adapter:
   ros__parameters:
     internal:
-      tracked_scene_topic: /perception/internal/tracked_scene
+      tracked_scene_topic: /perception/internal/shaped_tracked_scene
       bounding_boxes_topic: /perception/internal/bounding_boxes
 
     scene_stale_topic: /perception/scene_stale
