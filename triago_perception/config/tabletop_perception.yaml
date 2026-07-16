@@ -62,9 +62,10 @@ tabletop_perception_node:
       # How many successive planes to search for (via iterative inlier
       # removal) before picking the best-scoring gate-passing candidate.
       max_candidates: 4
-      # Legacy internal footprint used by the C++ object-association stage.
-      # Batch 3 adds an independent edge-aligned canonical footprint below,
-      # but does not yet replace this internal association gate.
+      # Legacy raw footprint used inside the monolithic C++ extraction stage.
+      # Canonical RGB-D output is corrected below by connected-component
+      # selection, so neighbouring coplanar tables cannot enter the downstream
+      # MarkerArray, PerceivedScene convergence set or world snapshot.
       footprint_trim_percentile: 2.0
       footprint_outward_margin_m: 0.02
       # Candidate-scoring weights (Section 5 "Candidate scoring").
@@ -147,9 +148,10 @@ tabletop_perception_node:
       max_cloud_age_s: 3.0
 
 # ----------------------------------------------------------------------
-# Batch 3: edge-aligned RGB-D support-surface footprint.
-# This adapter receives the already-segmented table cloud. It does not modify
-# /filtered_cloud, support-plane RANSAC, clustering or Gazebo ground truth.
+# Batch 3 correction: select one connected RGB-D support-surface patch before
+# fitting the edge-aligned rectangle. RANSAC can legitimately return multiple
+# disconnected tables when they share one mathematical plane; the component
+# selector prevents the hull and rectangle from bridging the empty gap.
 # ----------------------------------------------------------------------
 table_footprint_adapter:
   ros__parameters:
@@ -161,10 +163,30 @@ table_footprint_adapter:
     output:
       table_pose_topic: /perception/table_pose
       bounding_boxes_topic: /perception/internal/bounding_boxes
+      # Diagnostic cloud containing only the selected physical tabletop.
+      selected_table_cloud_topic: /perception/selected_table_cloud
+
+    component_selection:
+      enabled: true
+      # Must be larger than the downsampled point spacing but much smaller than
+      # the physical gap between the main table and the neighbouring table.
+      cluster_tolerance_m: 0.05
+      # Reject small coplanar patches caused by noise or unrelated surfaces.
+      min_points: 100
+      min_area_m2: 0.08
+      # First frame: largest valid component. Later frames: nearest component
+      # within this radius, preventing switches between adjacent tables.
+      max_center_jump_m: 0.35
+
+    association:
+      # Remove only graspable target markers outside the selected table.
+      # Below-table obstacle markers are retained for CBF safety.
+      filter_graspable_markers: true
+      footprint_margin_m: 0.03
 
     fit:
       enabled: true
-      # Require enough plane inliers for a stable convex hull.
+      # Require enough selected-component points for a stable convex hull.
       min_points: 100
       # Bound CPU use while preserving deterministic behavior.
       max_points: 12000
@@ -180,7 +202,7 @@ table_footprint_adapter:
       cache_size: 8
       max_sync_age_wall_s: 1.0
       # Never suppress collision output if synchronization fails: after this
-      # short delay the original table marker is forwarded unchanged.
+      # short delay safe fallback geometry is forwarded.
       fallback_delay_wall_s: 0.25
 
 # ----------------------------------------------------------------------
@@ -199,9 +221,16 @@ scene_contract_adapter:
     world_snapshot_topic: /perception/world_snapshot
     bounding_boxes_topic: /perception/bounding_boxes
 
+    association:
+      # Keep the structured scene consistent with filtered target markers.
+      # Graspable objects on disconnected neighbouring tables are excluded from
+      # canonical convergence and snapshots; obstacles are always retained.
+      filter_graspables_outside_surface: true
+      footprint_margin_m: 0.03
+
     convergence:
-      # Prevent empty scenes from converging. Set this to 5 when the handover
-      # world must contain all three boxes and both cylinders before snapshot.
+      # Prevent empty scenes from converging. Set this to 5 when the selected
+      # handover table must contain all three boxes and both cylinders.
       min_confirmed_objects: 1
       min_object_confidence: 0.60
       max_position_drift_m: 0.01
