@@ -260,11 +260,14 @@ object_shape_adapter:
       topic: /perception/shape_debug
 
     synchronization:
-      cache_size: 8
-      max_sync_age_wall_s: 1.5
-      # A missing cloud never suppresses markers/scenes: UNKNOWN OBB fallback is
-      # published after this short wall-clock delay.
-      fallback_delay_wall_s: 0.35
+      # Keep enough exact-timestamp groups for the slow simulation pipeline. Cache
+      # size is a memory bound only; complete triples are processed immediately.
+      cache_size: 24
+      # This timeout applies only while one or more streams are missing. A complete
+      # cloud+markers+scene triple is always classified regardless of wall latency.
+      incomplete_frame_timeout_wall_s: 10.0
+      # Periodic maintenance expires abandoned incomplete groups after the timeout.
+      maintenance_period_wall_s: 0.5
 
 # ----------------------------------------------------------------------
 # Canonical RGB-D scene contract.
