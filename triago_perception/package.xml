@@ -22,7 +22,7 @@
 
   <depend>libpcl-all-dev</depend>
 
-  <!-- Runtime deps for the Python diagnostic plotters -->
+  <!-- Runtime deps for Python diagnostic and scene-contract nodes. -->
   <exec_depend>rclpy</exec_depend>
   <exec_depend>python3-matplotlib</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
@@ -33,6 +33,7 @@
   <exec_depend>python3-yaml</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
 
