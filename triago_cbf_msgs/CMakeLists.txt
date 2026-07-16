@@ -16,7 +16,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CBFVision.msg"
   "msg/GraspStateUpdate.msg"
   "msg/HandoverSkillActivation.msg"
-  "msg/ObjectRelativeProDMPInit.msg"
   "msg/HandoverSkillReady.msg"
   DEPENDENCIES std_msgs geometry_msgs
 )

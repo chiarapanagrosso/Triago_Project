@@ -42,13 +42,14 @@ def generate_launch_description() -> LaunchDescription:
     # value there is loaded correctly) if you need to override the default
     # ['right', 'left'] -- e.g. to run a single-arm-only deployment.
     #
-    # NOTE: the Option A hybrid-frame per-arm trajectory_frame selection
-    # (right_trajectory_frame/left_trajectory_frame), the object-relative
-    # init/readiness topics, and the object-tracking safety parameters
-    # (object_pose_timeout_s, max_object_pose_jump_m, etc. -- see
-    # arbitrator_node.py's module docstring "GENERALIZATION DEPENDENCY:
-    # HYBRID-FRAME PER ARM" and arbitrator_params.yaml's "Option A
-    # hybrid-frame" section) are likewise YAML-only for the same reason:
+    # NOTE: the per-arm expected trajectory_frame selection
+    # (right_trajectory_frame/left_trajectory_frame -- the frame each arm's
+    # ProDMPGeneralization messages are expected to declare on
+    # /prodmp/generalization/<arm>), the HandoverSkillReady readiness topic,
+    # and the object-tracking safety parameters (object_pose_timeout_s,
+    # max_object_pose_jump_m, etc. -- see arbitrator_node.py's module
+    # docstring "GENERALIZATION DEPENDENCY" section and arbitrator_params.yaml's
+    # trajectory-frame section) are likewise YAML-only for the same reason:
     # they are either non-scalar or intentionally not meant to be casually
     # overridden per-launch. Edit params_file's YAML to change them.
 

@@ -149,6 +149,11 @@ prodmp_reference_generator:
     rviz_gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
                          -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                          -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
+    # Explicit frame/skill metadata (informational -- logging/validation
+    # only; see the matching comment in prodmp_reference_generator_left
+    # below). Right always publishes trajectory_frame=BASE.
+    generalization.trajectory_frame: "base"
+    generalization.skill_name: "right_pick_top_down"
     # --- Startup grasp-derived ProDMP goal -----------------------------------
     # Compute one top-down pre-grasp for the black box at startup and use that as
     # the ProDMP final target. This reuses the grasp manager's box solver but
@@ -233,42 +238,40 @@ prodmp_reference_generator_left:
     rviz_gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
                          -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                          -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
-    # --- Held-object goal source: Option A hybrid-frame shared autonomy -----
+    # --- Held-object goal source: Option A hybrid-frame shared autonomy,
+    # unified ProDMP generalization interface (triago-unified-prodmp-
+    # generalization-migration-handoff, Section 8.2) ------------------------
     # See prodmp_reference_generator_with_arbitrator_phase.py's
-    # _setup_held_object_goal_source/_publish_object_relative_init and
+    # _setup_held_object_goal_source/_generalization_runtime_context and
     # shared_autonomy_arbitrator/arbitrator_node.py's
-    # _object_relative_init_callback/_build_object_relative_tables for the
-    # runtime behavior this configures. grasp_goal.enabled is intentionally
-    # left at its inherited/default value and is NOT consulted in this mode
+    # _generalization_callback/_install_object_frame_tables for the runtime
+    # behavior this configures. grasp_goal.enabled is intentionally left at
+    # its inherited/default value and is NOT consulted in this mode
     # (grasp_goal.source governs which branch runs).
     grasp_goal.source: "held_object"
     grasp_goal.skill_command_topic: "handover/left_skill_command"
     grasp_goal.held_object_pose_topic: "/handover/held_object_pose"
     grasp_goal.held_object_valid_topic: "/handover/held_object_valid"
     grasp_goal.use_orientation: true
-    # Typed, ONE-SHOT initialization topic (Option A hybrid-frame brief,
-    # Section 3): published exactly once per skill activation. Must match
-    # shared_autonomy_arbitrator's left_object_relative_init_topic parameter
-    # (arbitrator_params.yaml).
-    grasp_goal.object_relative_init_topic: "/prodmp/object_relative_init/left"
-    # Explicit mode flags (brief Section 13). trajectory_runtime_frame is
-    # informational/logging only from THIS node's side -- the arbitrator is
-    # the one that actually branches on ArmContext.trajectory_frame (its own
-    # left_trajectory_frame parameter, arbitrator_params.yaml). Must stay
-    # "object" and publish_live_regeneralization must stay false for the
-    # Option A control path; setting the latter true has no effect (this
-    # node's held_object goal source no longer implements a live-retarget
-    # control path at all -- see the module docstring's "SUPERSEDES the
-    # earlier ... fallback" note).
-    grasp_goal.trajectory_runtime_frame: "object"
-    grasp_goal.publish_live_regeneralization: false
-    # DEPRECATED / OBSOLETE for the Option A hybrid-frame control path (no
-    # live-regeneralization control path exists any more to rate-limit).
-    # Retained only so an existing override does not fail to load; do not
-    # rely on these mattering.
-    grasp_goal.retarget_translation_threshold_m: 0.003
-    grasp_goal.retarget_rotation_threshold_rad: 0.0175  # ~1 deg
-    grasp_goal.retarget_max_rate_hz: 20.0
+    # Explicit frame/skill metadata (informational -- logging/validation
+    # only from THIS node's side; the actual per-generalization
+    # trajectory_frame value is set in code by
+    # _generalization_runtime_context, and the arbitrator is the one that
+    # actually branches on ArmContext.trajectory_frame, from its own
+    # left_trajectory_frame parameter in arbitrator_params.yaml). Must stay
+    # "object" for the held_object goal source under Option A.
+    generalization.trajectory_frame: "object"
+    generalization.skill_name: "left_handover_lateral_approach"
+    # NOTE: grasp_goal.object_relative_init_topic REMOVED (unified ProDMP
+    # generalization migration): initialization is now published on the SAME
+    # /prodmp/generalization/left topic as every other generator.
+    # NOTE: the retarget_translation_threshold_m/retarget_rotation_threshold_
+    # rad/retarget_max_rate_hz/publish_live_regeneralization parameters were
+    # REMOVED from this file (they governed the live-regeneralization
+    # control path that Option A removed for the held_object goal source;
+    # the code still declares them -- with the SAME defaults -- purely so an
+    # older override elsewhere does not fail to load, but no live-retarget
+    # control path exists any more for them to rate-limit).
 
 prodmp_data_recorder:
   ros__parameters:

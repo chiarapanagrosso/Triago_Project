@@ -29,21 +29,34 @@ shared_autonomy_arbitrator:
     assistance_arm_topic: "/handover/assistance_arm"
     active_arm_topic: "virtuose/active_arm"
 
-    # --- Option A hybrid-frame: per-arm trajectory-frame mode -------------
-    # "base": rebuild this arm's trajectory tables on every
-    #         /prodmp/generalization/<arm> broadcast (unchanged single-
-    #         arbitrator-refactor behavior).
+    # --- Option A hybrid-frame: per-arm trajectory-frame mode, unified
+    # ProDMP generalization interface (triago-unified-prodmp-generalization-
+    # migration-handoff, Section 8.1) -------------------------------------
+    # Both arms' reference generators publish the SAME typed message
+    # (triago_shared_autonomy_msgs/ProDMPGeneralization) on
+    # /prodmp/generalization/<arm>; the fields below are this DEPLOYMENT's
+    # EXPECTED trajectory_frame for each arm -- the message itself declares
+    # the REQUESTED frame, and a mismatch against these expectations is
+    # rejected (logged as an error, not installed) rather than silently
+    # reinterpreted. See arbitrator_node.py's
+    # self.expected_trajectory_frame_by_arm and _generalization_callback.
+    # "base": rebuild this arm's trajectory tables on every new
+    #         generation_id received on /prodmp/generalization/<arm>
+    #         (unchanged single-arbitrator-refactor behavior).
     # "object": build this arm's trajectory tables ONCE per skill
-    #         activation, from a typed ObjectRelativeProDMPInit message, and
-    #         cache them in the held-object frame -- ordinary held-object
-    #         motion afterward NEVER triggers another ProDMP generalization
-    #         or trajectory-table rebuild. See arbitrator_node.py's module
-    #         docstring, "GENERALIZATION DEPENDENCY: HYBRID-FRAME PER ARM".
+    #         activation (one generation_id), from a
+    #         ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_OBJECT)
+    #         message, and cache them in the held-object frame -- ordinary
+    #         held-object motion afterward NEVER triggers another ProDMP
+    #         generalization or trajectory-table rebuild. See
+    #         arbitrator_node.py's module docstring, "GENERALIZATION
+    #         DEPENDENCY: HYBRID-FRAME PER ARM".
     right_trajectory_frame: "base"
     left_trajectory_frame: "object"
-    # Typed, one-shot left initialization topic (supersedes the untyped
-    # Float64MultiArray generalization broadcast for the left arm only).
-    left_object_relative_init_topic: "/prodmp/object_relative_init/left"
+    # NOTE: left_object_relative_init_topic REMOVED (unified ProDMP
+    # generalization migration): both arms now use the SAME
+    # /prodmp/generalization/<arm> topic and message type; there is no
+    # separate one-shot left-only init topic any more.
     # Readiness handshake published once the left ArmContext's object-
     # relative tables are built/invalidated; consumed by
     # handover_task_coordinator to gate LEFT_HANDOVER_PREPARING ->
@@ -67,8 +80,8 @@ shared_autonomy_arbitrator:
     object_twist_timeout_s: 0.3
     # Large single-tick discontinuity guards: a jump beyond these bounds
     # invalidates the left skill package (requires a NEW
-    # HandoverSkillActivation/ObjectRelativeProDMPInit) rather than
-    # attempting to regenerate the trajectory in response.
+    # HandoverSkillActivation + a fresh ProDMPGeneralization generation_id)
+    # rather than attempting to regenerate the trajectory in response.
     max_object_pose_jump_m: 0.15
     max_object_rotation_jump_rad: 0.7854   # ~45 deg
     # Tracking-speed guard: above this speed the anchor is considered too

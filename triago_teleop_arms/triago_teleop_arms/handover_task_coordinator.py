@@ -29,7 +29,9 @@ unavailable -- but the task-lifecycle state would claim "assisted" before
 the arbitrator's object-relative context was actually ready. Now:
   activation published -> state = LEFT_HANDOVER_PREPARING, assistance_arm
       stays 'none'
-  -> the left ProDMP reference generator publishes ObjectRelativeProDMPInit
+  -> the left ProDMP reference generator publishes a triago_shared_autonomy_msgs/
+     ProDMPGeneralization (trajectory_frame=TRAJECTORY_FRAME_OBJECT) on
+     /prodmp/generalization/left
   -> the arbitrator builds/caches its object-relative tables and publishes
      HandoverSkillReady(ready=true) for the matching object_id/candidate_id
   -> ONLY THEN: state = LEFT_HANDOVER_ASSISTED, assistance_arm = receiver_arm
@@ -520,8 +522,9 @@ class HandoverTaskCoordinator(Node):
             return
         if not msg.ready:
             # The arbitrator explicitly reported NOT ready for this exact
-            # activation (e.g. it rejected the ObjectRelativeProDMPInit).
-            # Abandon this activation deterministically rather than wait out
+            # activation (e.g. it rejected the object-frame
+            # ProDMPGeneralization message). Abandon this activation
+            # deterministically rather than wait out
             # the full preparation_timeout_s.
             self.get_logger().error(
                 f"Arbitrator reported ready=false for '{msg.object_id}' "

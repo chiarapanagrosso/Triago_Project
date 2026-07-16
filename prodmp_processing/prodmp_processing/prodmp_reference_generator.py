@@ -40,9 +40,10 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 
-from geometry_msgs.msg import Point
-from std_msgs.msg import ColorRGBA, Float64MultiArray
+from geometry_msgs.msg import Point, Pose
+from std_msgs.msg import ColorRGBA
 from triago_qp_msgs.msg import QpState, QpTarget
+from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
 try:
@@ -124,21 +125,35 @@ class ProDMPReferenceGenerator(Node):
         # Generalization broadcast: once the motion is anchored (ee_callback),
         # publish the resolved start/goal/orientation-goal/tau that define the
         # goal-GENERALIZED trajectory this node rolls out (and shows in RViz),
-        # on a LATCHED topic so a late-joining shared_autonomy_arbitrator still
-        # receives it. The arbitrator rebuilds its own trajectory distribution
-        # from these values instead of the raw offline nominal (y0_nom/g_nom),
-        # so arbitration + haptic feedback + plotters all track the SAME
-        # generalized trajectory the operator sees in RViz rather than the
-        # offline-learned one (which ends at the trained goal, not the current
-        # goal). Layout (11 floats):
-        #   [0..2] start_pos (EE-anchored generalization start, base frame)
-        #   [3..5] goal position (possibly perception/grasp-derived)
-        #   [6..8] goal orientation as a rotation vector RELATIVE to q0_nom
-        #          (0 when no orientation model / nominal orientation)
-        #   [9]    tau (temporal scaling actually used for the rollout)
-        #   [10]   has_orientation flag (1.0/0.0)
+        # on a LATCHED (TRANSIENT_LOCAL) topic so a late-joining
+        # shared_autonomy_arbitrator still receives it. The arbitrator
+        # reconstructs its own trajectory distribution from these values
+        # instead of the raw offline nominal (y0_nom/g_nom), so arbitration +
+        # haptic feedback + plotters all track the SAME generalized
+        # trajectory the operator sees in RViz rather than the
+        # offline-learned one (which ends at the trained goal, not the
+        # current goal).
+        #
+        # Unified ProDMP generalization interface (triago-unified-prodmp-
+        # generalization-migration-handoff): this is a typed
+        # triago_shared_autonomy_msgs/ProDMPGeneralization message, the SAME
+        # message type published by every arm's reference generator
+        # regardless of trajectory-frame mode. The single arbitrator
+        # subscribes with ONE subscription type / ONE callback per arm and
+        # branches internally on trajectory_frame (see
+        # shared_autonomy_arbitrator/arbitrator_node.py's
+        # _generalization_callback). This REPLACES the previous untyped
+        # Float64MultiArray broadcast (right) and the left-only typed
+        # triago_cbf_msgs/ObjectRelativeProDMPInit contract -- both are
+        # removed from the active control graph after this migration.
+        # _generation_id increments only on a FRESH generalization (see
+        # _publish_generalization/​_generalization_runtime_context below);
+        # the arbitrator keys its dedup/staleness logic on
+        # (arm, generation_id, header.stamp) rather than a floating-point
+        # comparison over start/goal.
         self.generalization_pub = self.create_publisher(
-            Float64MultiArray, f"/prodmp/generalization/{self.arm}", latched)
+            ProDMPGeneralization, f"/prodmp/generalization/{self.arm}", latched)
+        self._generation_id = 0
         self._static_markers = []      # planned path, tube, start, goal (built at init)
         self._travelled = []           # geometry_msgs/Point history of the live target
         self._marker_tick = 0
@@ -216,6 +231,23 @@ class ProDMPReferenceGenerator(Node):
         self.declare_parameter('rviz_tube_samples', 30)   # spheres drawn along the tube
         self.declare_parameter('rviz_sigma_scale', 2.0)   # tube radius in sigmas (2 -> ~95%)
 
+        # Explicit generalization frame/skill metadata (unified ProDMP
+        # generalization migration, Section 8.2). This is a declarative,
+        # deployment-level statement of what THIS node is expected to
+        # publish -- used for validation/logging in
+        # _generalization_runtime_context (which warns if a subclass tries
+        # to publish a frame other than 'base' from the BASE implementation)
+        # and echoed into every ProDMPGeneralization message's skill_name
+        # field. The actual per-message trajectory_frame enum value is
+        # always derived from this string, not read twice from two
+        # different places.
+        self.declare_parameter(
+            'generalization.trajectory_frame',
+            str(default_params.get('generalization.trajectory_frame', 'base')))
+        self.declare_parameter(
+            'generalization.skill_name',
+            str(default_params.get('generalization.skill_name', '')))
+
         gp = self.get_parameter
         # expanduser() defensively: a literal "~" (e.g. from a hand-edited YAML
         # value, or "-p data_dir:=~/foo" which bash itself would not expand
@@ -243,6 +275,17 @@ class ProDMPReferenceGenerator(Node):
         self.rviz_tube_samples = gp('rviz_tube_samples').get_parameter_value().integer_value
         self.rviz_sigma_scale = gp('rviz_sigma_scale').get_parameter_value().double_value
         self.beta_z = self.alpha_z / 4.0
+
+        self.generalization_trajectory_frame_param = str(
+            gp('generalization.trajectory_frame').get_parameter_value().string_value
+        ).strip().lower() or 'base'
+        if self.generalization_trajectory_frame_param not in ('base', 'object'):
+            self.get_logger().warn(
+                f"generalization.trajectory_frame='{self.generalization_trajectory_frame_param}' "
+                "is not one of ('base', 'object'); defaulting to 'base'.")
+            self.generalization_trajectory_frame_param = 'base'
+        self.generalization_skill_name_param = str(
+            gp('generalization.skill_name').get_parameter_value().string_value)
 
         if self.arm not in ('left', 'right', 'head'):
             self.get_logger().warn(f"Unexpected arm '{self.arm}'; expected left/right/head.")
@@ -355,36 +398,88 @@ class ProDMPReferenceGenerator(Node):
             f"goal_ori_rv_norm={np.linalg.norm(self.current_g_ori)*180.0/np.pi:.1f} deg, "
             f"tau={self.tau:.2f}s, settle_time={self.settle_time:.2f}s. Starting ProDMP execution.")
 
+    def _generalization_runtime_context(self) -> dict:
+        """Return this generator's frame/metadata for the unified
+        ProDMPGeneralization message (triago-unified-prodmp-generalization-
+        migration-handoff, Section 5.2). The BASE implementation here is the
+        right-arm/base-frame default: TRAJECTORY_FRAME_BASE, no object
+        anchor. The held-object left-handover subclass
+        (prodmp_reference_generator_with_arbitrator_phase.py) overrides this
+        to return TRAJECTORY_FRAME_OBJECT plus the object_id/candidate_id/
+        anchor_pose for its 'held_object' goal source, and otherwise defers
+        to this base implementation (super()) for its 'sdf_object' mode."""
+        identity_pose = Pose()
+        identity_pose.orientation.w = 1.0
+        if self.generalization_trajectory_frame_param != 'base':
+            self.get_logger().warn(
+                f"generalization.trajectory_frame is configured as "
+                f"'{self.generalization_trajectory_frame_param}', but the base "
+                "ProDMPReferenceGenerator implementation always publishes "
+                "TRAJECTORY_FRAME_BASE. A subclass overriding "
+                "_generalization_runtime_context (e.g. the held_object goal "
+                "source) is expected to publish 'object' instead -- this base "
+                "call path never should.")
+        skill_name = self.generalization_skill_name_param or f"{self.arm}_pick_top_down"
+        return {
+            "skill_name": skill_name,
+            "trajectory_frame": ProDMPGeneralization.TRAJECTORY_FRAME_BASE,
+            "anchor_id": "",
+            "candidate_id": 0,
+            "anchor_pose": identity_pose,
+        }
+
     def _publish_generalization(self, preserve_state: bool = False):
-        """Publish the goal-generalization parameters on the latched topic.
+        """Publish the unified ProDMPGeneralization message on the latched
+        topic (triago-unified-prodmp-generalization-migration-handoff,
+        Section 5.1/5.2). These fields fully determine the generalized
+        trajectory (together with the y0_nom/g_nom the arbitrator loads from
+        the SAME .npz), so the arbitrator reconstructs an identical
+        mu(s)/mu_dot(s)/Sigma(s) instead of the nominal offline trajectory.
 
-        These fully determine the generalized trajectory (together with the
-        y0_nom/g_nom the arbitrator loads from the SAME .npz), so the arbitrator
-        reconstructs an identical mu(s)/mu_dot(s)/Sigma(s) instead of the
-        nominal offline trajectory.
+        preserve_state: False for a fresh skill (re)initialization -- the
+        default, unchanged behavior, which resets the arbitrator's
+        x_ref/q_ref/j_prev/alpha/M_Da for this arm's context. True marks this
+        broadcast as an intentional new trajectory VERSION that must
+        preserve arbitration state across the update (e.g. a live retarget
+        of a continuously-tracked moving anchor) rather than a brand new
+        skill instance. See shared_autonomy_arbitrator/arbitrator_node.py's
+        _generalization_callback for the consuming side.
 
-        preserve_state (12th float): False (0.0) for a fresh skill
-        (re)initialization -- the default, unchanged behavior, which resets
-        the arbitrator's x_ref/q_ref/j_prev/alpha/M_Da. True (1.0) marks this
-        broadcast as a LIVE RETARGET of a goal that is continuously tracking
-        a moving anchor (see
-        prodmp_reference_generator_with_arbitrator_phase.py's held_object
-        goal source): the arbitrator rebuilds the trajectory TABLES (the mean
-        path has moved) but preserves its arbitration state across the
-        update instead of restarting it on every tracked-object pose change.
-        See shared_autonomy_arbitrator/arbitrator_node.py's
-        _generalization_callback/_rebuild_tables for the consuming side.
+        _generation_id is incremented HERE, on every call to this method --
+        i.e. once per fresh generalization, matching the "increment on
+        fresh initialization" row of the migration handoff's Section 5.4
+        lifecycle table. A caller that wants to republish the SAME
+        generalization idempotently (e.g. a restarted arbitrator's
+        TRANSIENT_LOCAL re-delivery) relies on the publisher's QoS to
+        redeliver the LAST published message, not on this method being
+        called again -- do not call this method to "resend" without an
+        actual new resolution.
         """
-        msg = Float64MultiArray()
+        context = self._generalization_runtime_context()
+        self._generation_id += 1
+
+        msg = ProDMPGeneralization()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "base_footprint"
+        msg.arm = self.arm
+        msg.skill_name = str(context["skill_name"])
+        msg.generation_id = int(self._generation_id)
+        msg.trajectory_frame = int(context["trajectory_frame"])
+
+        msg.start_position = [
+            float(self.start_pos[0]), float(self.start_pos[1]), float(self.start_pos[2])]
+        msg.goal_position = [
+            float(self.current_goal[0]), float(self.current_goal[1]), float(self.current_goal[2])]
         g_ori = self.current_g_ori if self.has_orientation else np.zeros(3)
-        msg.data = [
-            float(self.start_pos[0]), float(self.start_pos[1]), float(self.start_pos[2]),
-            float(self.current_goal[0]), float(self.current_goal[1]), float(self.current_goal[2]),
-            float(g_ori[0]), float(g_ori[1]), float(g_ori[2]),
-            float(self.tau),
-            1.0 if self.has_orientation else 0.0,
-            1.0 if preserve_state else 0.0,
-        ]
+        msg.goal_orientation_rotvec = [float(g_ori[0]), float(g_ori[1]), float(g_ori[2])]
+        msg.tau = float(self.tau)
+        msg.has_orientation = bool(self.has_orientation)
+        msg.preserve_arbitration_state = bool(preserve_state)
+
+        msg.anchor_id = str(context["anchor_id"])
+        msg.candidate_id = int(context["candidate_id"])
+        msg.anchor_pose = context["anchor_pose"]
+
         self.generalization_pub.publish(msg)
 
     def timer_callback(self):

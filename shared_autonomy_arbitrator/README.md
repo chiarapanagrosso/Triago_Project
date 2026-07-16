@@ -47,27 +47,51 @@ argument), which duplicated model loading/arbitration state across
 processes and left some diagnostics (a single global `/arbitrator/j_star`)
 ambiguous between the two instances.
 
-## Hybrid trajectory frames ("Option A"): base for the right arm, object-relative for the left
+## Unified generalization interface
 
-Each `ArmContext` uses its own `trajectory_frame` mode, independently:
+Every arm publishes the SAME typed message,
+`triago_shared_autonomy_msgs/msg/ProDMPGeneralization`, on
+`/prodmp/generalization/<arm>` -- there is no longer a separate
+per-arm message type or topic for the object-relative case. The message's
+`trajectory_frame` field (`TRAJECTORY_FRAME_BASE` or
+`TRAJECTORY_FRAME_OBJECT`) tells this node which install path to use, and
+carries a `generation_id` (monotonically increasing per publish) plus the
+message's own `header.stamp` so the arbitrator can deduplicate/detect
+out-of-order redelivery without comparing floating-point payloads. Each
+`ArmContext` still declares an `expected_trajectory_frame_by_arm` entry
+(from `right_trajectory_frame`/`left_trajectory_frame` in
+`arbitrator_params.yaml`); every received message's `trajectory_frame` is
+validated against that expectation and REJECTED (logged, not installed) on
+mismatch -- this deployment-level expectation is a safety check, not a
+frame *selector*: the publisher (`prodmp_reference_generator`) alone decides
+which frame it generalizes into, via its own `generalization.trajectory_frame`
+parameter.
 
-- **Right, `trajectory_frame: "base"`** (unchanged): the trajectory tables
-  (`mu_t`/`sigma_t`/...) are rebuilt in `base_footprint` on **every**
-  `/prodmp/generalization/right` broadcast from `prodmp_reference_generator`.
-- **Left, `trajectory_frame: "object"`**: the left ProDMP is generalized
+## Hybrid trajectory frames: base for the right arm, object-relative for the left
+
+Each `ArmContext`'s expected frame drives a different install path in
+`_generalization_callback`, independently per arm:
+
+- **Right, expected frame `"base"`** (unchanged behavior): the trajectory
+  tables (`mu_t`/`sigma_t`/...) are rebuilt in `base_footprint` on **every**
+  `ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_BASE)` received on
+  `/prodmp/generalization/right`, via `_install_base_frame_tables`.
+- **Left, expected frame `"object"`**: the left ProDMP is generalized
   **exactly once per skill activation**, against the held-object pose
-  observed at that moment, via a typed, one-shot
-  `/prodmp/object_relative_init/left` (`triago_cbf_msgs/ObjectRelativeProDMPInit`)
-  message. This node then rigidly converts that ONE base-frame trajectory
-  distribution into the held-object frame and caches it there
+  observed at that moment, via a
+  `ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_OBJECT)` message
+  on the SAME `/prodmp/generalization/left` topic, carrying `anchor_id`/
+  `candidate_id`/`anchor_pose` identifying the held-object anchor used at
+  generation time. `_install_object_frame_tables` then rigidly converts
+  that ONE base-frame trajectory distribution into the held-object frame
+  and caches it there
   (`mu_t_object`/`sigma_t_object`/`mu_t_ori_object`/`sigma_t_ori_object`):
   ```
   mu_object       = R_anchor^T @ (mu_base - p_anchor)
   sigma_object[j] = R_anchor^T @ sigma_base[j] @ R_anchor
   ```
   where `p_anchor`/`R_anchor` are the held-object pose/orientation **at
-  generation time** (carried in the init message's
-  `object_pose_at_generation`).
+  generation time** (carried in the message's `anchor_pose` field).
 
 **The key property this buys**: ordinary held-object motion during the
 handover (the giver arm translating/rotating the object it is holding)
@@ -112,7 +136,7 @@ Because the coordinator (`handover_task_coordinator.py`) previously
 published `/handover/assistance_arm = "left"` immediately after activation
 -- safe only because this node falls back to pass-through while its tables
 are unavailable, but task-lifecycle-wise premature -- there is now an
-explicit **readiness handshake**: once `_object_relative_init_callback`
+explicit **readiness handshake**: once `_install_object_frame_tables`
 successfully builds/caches a left `ArmContext`'s object-relative tables, this
 node publishes `HandoverSkillReady(ready=true)` on
 `left_skill_ready_topic` (`/handover/left_skill_ready`, matching that
@@ -130,7 +154,7 @@ An object-frame arm's live anchor is validated every tick
 | --- | --- |
 | `held_object_valid` is false, object owned by this arm itself, or no pose received | Degrade to `alpha = 0` pass-through immediately; no stale guidance is published. |
 | Pose older than `object_pose_timeout_s` | Same as above. |
-| A single-tick pose jump exceeds `max_object_pose_jump_m` / `max_object_rotation_jump_rad` | **Invalidate** the cached skill package outright (never attempt to regenerate the trajectory in response) -- a new `HandoverSkillActivation`/`ObjectRelativeProDMPInit` is required. |
+| A single-tick pose jump exceeds `max_object_pose_jump_m` / `max_object_rotation_jump_rad` | **Invalidate** the cached skill package outright (never attempt to regenerate the trajectory in response) -- a new `HandoverSkillActivation` plus a fresh `ProDMPGeneralization` (new `generation_id`) is required. |
 | Tracked object speed exceeds `max_trackable_object_linear/angular_speed_*` | **Smoothly** scale `alpha` toward 0 as speed grows past the limit (not a hard cutoff). |
 | `held_object_id` changes mid-skill | Invalidate the cached skill package (object identity changed under an active skill). |
 
@@ -151,7 +175,8 @@ target_manager (triago_teleop_arms, teleop.mode='shared')
         v
 shared_autonomy_arbitrator  <-- this package (ONE process, two ArmContexts)
         |  reads each arm's generalized path from its OWN
-        |  prodmp_reference_generator (prodmp_processing) via
+        |  prodmp_reference_generator (prodmp_processing) via a unified,
+        |  typed triago_shared_autonomy_msgs/ProDMPGeneralization on
         |  /prodmp/generalization/<arm>
         |  reads /handover/assistance_arm (task selector) and
         |  virtuose/active_arm (operator gate)
@@ -187,8 +212,8 @@ for each arm in ["right", "left"]:
                                                      # ever arrives (active_arm
                                                      # is None until then)
     elif this arm's trajectory tables are not ready:
-        # base frame: generalized ProDMP tables not built yet
-        # object frame: no ObjectRelativeProDMPInit received/cached yet
+        # base frame: no ProDMPGeneralization(trajectory_frame=BASE) received yet
+        # object frame: no ProDMPGeneralization(trajectory_frame=OBJECT) received/cached yet
         pass through the teleop target unchanged
     else:
         (base frame)   seed x_ref if needed, compute j*/confidence/alpha
@@ -376,8 +401,7 @@ ownership and gating" above).
 | `assistance_arm_topic` (`/handover/assistance_arm`) | `std_msgs/String`, latched | in | Task-lifecycle assistance selector (`right`/`left`/`none`) -- see "Single process, two arm contexts" above. |
 | `active_arm_topic` (`virtuose/active_arm`) | `std_msgs/String` | in | Haption runtime gate; pass-through when an arm is not the active arm. |
 | `/grasp_module/grasp_state` | `triago_cbf_msgs/GraspStateUpdate` | in | Routed by `msg.arm` to the matching context; pauses arbitration for that arm during `APPROACHING`/`ATTACHED`. |
-| `/prodmp/generalization/right` (or `/left`, if `trajectory_frame == "base"`) | `std_msgs/Float64MultiArray`, latched | in | One subscription per BASE-FRAME arm; resolved start/goal/orientation-goal/tau from THAT arm's `prodmp_reference_generator`. Arbitration no-ops until its OWN broadcast arrives. |
-| `left_object_relative_init_topic` (`/prodmp/object_relative_init/left`) | `triago_cbf_msgs/ObjectRelativeProDMPInit`, TRANSIENT_LOCAL | in | One subscription per OBJECT-FRAME arm (left, by default); builds/caches that context's object-relative trajectory tables EXACTLY ONCE per skill activation. |
+| `/prodmp/generalization/right`, `/prodmp/generalization/left` | `triago_shared_autonomy_msgs/ProDMPGeneralization` | in | ONE subscription per arm, unconditionally (same message type/topic pattern for every arm). `trajectory_frame` (`TRAJECTORY_FRAME_BASE`/`_OBJECT`) selects `_install_base_frame_tables` (right, by default -- rebuilt on every message) or `_install_object_frame_tables` (left, by default -- built/cached EXACTLY ONCE per skill activation, using the message's `anchor_id`/`candidate_id`/`anchor_pose`). Rejected if it doesn't match that arm's `expected_trajectory_frame_by_arm`. |
 | `held_object_pose/twist/valid/id/owner_topic` (`/handover/held_object_*`) | `PoseStamped`/`TwistStamped`/`Bool`/`String`/`String` | in | Subscribed once; updates EVERY object-frame context's live anchor cache every tick (O(1); never rebuilds a trajectory table). |
 | `left_skill_ready_topic` (`/handover/left_skill_ready`) | `triago_cbf_msgs/HandoverSkillReady`, TRANSIENT_LOCAL | out | Published once an object-frame context's tables are built/invalidated -- the readiness handshake consumed by `handover_task_coordinator`. |
 | `/qp/target_state/right`, `/qp/target_state/left` | `triago_qp_msgs/QpTarget` | out | The sole publisher on BOTH topics while `teleop.mode='shared'` is active, at all times, for both arms. |
@@ -460,8 +484,7 @@ ROS parameter -- see the launch file's inline comment).
 | `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
 | `guidance_mode` | `blending_only` | See table above. |
 | `guidance_stiffness_sigma_ref_m`, `_rad` | `0.02`, `0.2618` | Reference std [m/rad] at which the guidance stiffness scale crosses 0.5 -- see "Haptic guidance publishers" above. |
-| `right_trajectory_frame`, `left_trajectory_frame` | `"base"`, `"object"` | Per-arm `ArmContext.trajectory_frame` mode -- see "Hybrid trajectory frames" above. |
-| `left_object_relative_init_topic` | `"/prodmp/object_relative_init/left"` | One-shot left initialization topic (object-frame arms only). |
+| `right_trajectory_frame`, `left_trajectory_frame` | `"base"`, `"object"` | Per-arm `expected_trajectory_frame_by_arm` entry -- the frame each arm's `/prodmp/generalization/<arm>` messages are expected to declare (validated, not selected) -- see "Hybrid trajectory frames" above. |
 | `left_skill_ready_topic` | `"/handover/left_skill_ready"` | Readiness handshake publisher (object-frame arms only). |
 | `held_object_pose/twist/valid/id/owner_topic` | `/handover/held_object_*` | Live held-object anchor topics (object-frame arms only). |
 | `object_pose_timeout_s`, `object_twist_timeout_s` | `0.3`, `0.3` | Staleness guards on the live anchor. |
@@ -511,10 +534,12 @@ scale; and the `alpha_lin`/`alpha_ang` authority bars.
 - An OBJECT-FRAME arm's held-object pose/twist callbacks are O(1) cache
   writes ONLY. The single place a `trajectory_frame == "object"` context's
   `mu_t_object`/`sigma_t_object`/... are (re)built is
-  `_object_relative_init_callback`, triggered by a NEW skill activation --
-  never by ordinary object motion. Do not add a live-regeneralization call
-  site to any held-object callback; that is exactly the design this hybrid-
-  frame refactor replaces.
+  `_install_object_frame_tables` (invoked from the unified
+  `_generalization_callback` when `msg.trajectory_frame ==
+  TRAJECTORY_FRAME_OBJECT`), triggered by a NEW skill activation's fresh
+  `generation_id` -- never by ordinary object motion. Do not add a
+  live-regeneralization call site to any held-object callback; that is
+  exactly the design this hybrid-frame refactor replaces.
 - All grasp-specific parameters (pregrasp distances, etc.) live in
   `triago_teleop_arms`'s config and are passed down through the launch
   chain to `prodmp_processing`; this package should never hold its own copy

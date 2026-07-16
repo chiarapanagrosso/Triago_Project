@@ -96,36 +96,59 @@ Only 'blending_only' and 'haptic_and_blending' forward the blend to the QP.
 Applied identically to both arm contexts (shared parameter).
 
 --------------------------------------------------------------------------
-GENERALIZATION DEPENDENCY: HYBRID-FRAME PER ARM ("Option A")
+GENERALIZATION DEPENDENCY: HYBRID-FRAME PER ARM ("Option A"), UNIFIED
+INTERFACE (triago-unified-prodmp-generalization-migration-handoff)
 --------------------------------------------------------------------------
-The two arm contexts intentionally use DIFFERENT trajectory-frame
-representations (ArmContext.trajectory_frame), per the "Option A hybrid-frame
-shared autonomy" implementation brief:
+Both arms' reference generators publish the SAME typed message,
+triago_shared_autonomy_msgs/ProDMPGeneralization, on
+/prodmp/generalization/<arm> (one subscription type, one validated callback
+per arm: _generalization_callback). The message's trajectory_frame field
+(TRAJECTORY_FRAME_BASE / TRAJECTORY_FRAME_OBJECT) tells this node which
+ArmContext representation to build/install -- the ROS INTERFACE is uniform;
+only the internal STORAGE/EVALUATION representation differs per arm, per the
+"Option A hybrid-frame shared autonomy" implementation brief:
 
-  * RIGHT ("base"): unchanged from the single-arbitrator refactor. The
-    desired path (mu_t / Sigma_t) is the trajectory GENERALIZED to the live
-    start and the actual goal, broadcast by prodmp_reference_generator on
-    /prodmp/generalization/right (latched, Float64MultiArray). Arbitration
-    no-ops until that broadcast arrives, then rebuilds mu_t/Sigma_t from it
-    (see _generalization_callback/_rebuild_tables). Every such rebuild is a
-    FRESH ProDMP generalization call.
+  * RIGHT ("base"): unchanged behavior. The desired path (mu_t / Sigma_t) is
+    the trajectory GENERALIZED to the live start and the actual goal, and is
+    rebuilt EVERY TIME a new generation_id arrives on
+    /prodmp/generalization/right (see _generalization_callback ->
+    _reconstruct_generalized_tables -> _install_base_frame_tables). Every
+    such rebuild is a FRESH ProDMP generalization call.
   * LEFT ("object"): the left ProDMP is generalized EXACTLY ONCE per skill
-    activation, against the held-object pose observed at that moment, via a
-    typed /prodmp/object_relative_init/left (ObjectRelativeProDMPInit)
-    message (see _object_relative_init_callback). This node converts that
-    ONE base-frame trajectory into the held-object frame and caches it there
-    (mu_t_object / sigma_t_object / mu_t_ori_object / sigma_t_ori_object).
-    Ordinary held-object motion afterward NEVER triggers another ProDMP
-    generalization or trajectory-table rebuild -- the arbitrator instead
-    transforms its CURRENT reference into the object frame every tick,
-    searches j*/confidence there, and transforms the selected target back
-    into base_footprint for blending and QP publication (see
+    activation (one generation_id), against the held-object pose observed at
+    that moment (carried in the SAME message's anchor_pose/anchor_id/
+    candidate_id fields, only populated when trajectory_frame ==
+    TRAJECTORY_FRAME_OBJECT). This node reconstructs that ONE base-frame
+    trajectory with the SAME shared helper as the right arm
+    (_reconstruct_generalized_tables), then rigidly rotates it into the
+    held-object frame and caches it there
+    (_install_object_frame_tables -> mu_t_object / sigma_t_object /
+    mu_t_ori_object / sigma_t_ori_object). Ordinary held-object motion
+    afterward NEVER triggers another ProDMP generalization or
+    trajectory-table rebuild -- the arbitrator instead transforms its
+    CURRENT reference into the object frame every tick, searches
+    j*/confidence there, and transforms the selected target back into
+    base_footprint for blending and QP publication (see
     _run_object_frame_arbitration). This is the central point of Option A:
     normal object motion is O(1) per tick (a few 3x3 rotations), never
     O(trajectory length) (a full generalized_trajectory_distribution call).
 
-A generalization/initialization update for one arm NEVER touches the other
-arm's context, in either representation.
+Deduplication/staleness is keyed on (arm, generation_id, header.stamp)
+rather than a floating-point comparison over start/goal (see
+ArmContext.last_generation_id/last_generation_stamp_ns and
+_generalization_callback's duplicate-ignore / conflict-reject rules).
+
+A generalization update for one arm NEVER touches the other arm's context,
+in either representation. This unified interface REPLACES the earlier
+asymmetric contracts: the untyped Float64MultiArray broadcast (used only by
+the right/base arm) and the left-only typed
+triago_cbf_msgs/ObjectRelativeProDMPInit message on a separate topic
+(/prodmp/object_relative_init/left) -- both removed from the active control
+graph. self.expected_trajectory_frame_by_arm (from
+right_trajectory_frame/left_trajectory_frame YAML parameters) is the
+DEPLOYMENT-level expectation of which frame each arm should use; a
+generalization message whose trajectory_frame does not match is rejected
+(logged as an error, not installed) rather than silently reinterpreted.
 
 --------------------------------------------------------------------------
 HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager), PER ARM
@@ -184,16 +207,16 @@ TOPIC WIRING
         BOTH arms from the corresponding message fields every callback.
   * human_target_topic   (/teleop/target_state/<arm>, QpTarget) -- one
         subscription PER ARM, routed to that arm's context.
-  * generalization_topic (/prodmp/generalization/<arm>, Float64MultiArray,
-        LATCHED) -- one subscription per BASE-FRAME arm (trajectory_frame
-        == 'base'), rebuilds ONLY that context's generalized trajectory
-        tables on every broadcast. Right arm only, by default.
-  * left_object_relative_init_topic (/prodmp/object_relative_init/left,
-        ObjectRelativeProDMPInit, TRANSIENT_LOCAL) -- one subscription per
-        OBJECT-FRAME arm (trajectory_frame == 'object'), builds/caches that
-        context's object-relative trajectory tables EXACTLY ONCE per skill
-        activation (see _object_relative_init_callback). Left arm only, by
-        default (Option A hybrid-frame).
+  * generalization_topic (/prodmp/generalization/<arm>,
+        triago_shared_autonomy_msgs/ProDMPGeneralization, TRANSIENT_LOCAL)
+        -- ONE subscription type/callback per arm, for EVERY arm regardless
+        of trajectory_frame (see _generalization_callback). For a
+        BASE-FRAME arm (trajectory_frame == 'base'), every new generation_id
+        rebuilds that context's base-frame trajectory tables. For an
+        OBJECT-FRAME arm (trajectory_frame == 'object'), the (typically
+        single) generation_id per skill activation builds/caches that
+        context's object-relative trajectory tables EXACTLY ONCE; ordinary
+        held-object motion afterward does NOT republish a new generation_id.
   * held_object_pose/twist/valid/id/owner_topic (/handover/held_object_*)
         -- subscribed once, update EVERY object-frame context's live anchor
         cache fields every tick (O(1); never rebuild a trajectory table).
@@ -227,8 +250,8 @@ from geometry_msgs.msg import Point, Vector3
 from std_msgs.msg import Bool, ColorRGBA, Float64, Float64MultiArray, String
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from triago_qp_msgs.msg import QpState, QpTarget
-from triago_cbf_msgs.msg import (
-    GraspStateUpdate, HandoverSkillReady, ObjectRelativeProDMPInit)
+from triago_cbf_msgs.msg import GraspStateUpdate, HandoverSkillReady
+from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
@@ -242,6 +265,29 @@ _BLENDING_MODES = ('blending_only', 'haptic_and_blending')
 _ALL_MODES = ('haptic_only',) + _BLENDING_MODES
 
 _VALID_ASSISTANCE_VALUES = ('right', 'left', 'none')
+
+
+@dataclass
+class _ReconstructedTables:
+    """Temporary result of reconstructing a ProDMP generalization in the
+    BASE frame (triago-unified-prodmp-generalization-migration-handoff,
+    Section 6.3). Returned by _reconstruct_generalized_tables; consumed by
+    EITHER _install_base_frame_tables (used as-is) or
+    _install_object_frame_tables (rotated into the held-object frame before
+    being cached on the ArmContext). Never stored directly on an ArmContext
+    itself -- it is intentionally ephemeral, so a bug can't accidentally let
+    a base-frame reconstruction leak into a context expecting object-frame
+    tables, or vice versa."""
+
+    mu_pos: np.ndarray
+    sigma_pos: np.ndarray
+    mu_ori: Optional[np.ndarray]
+    sigma_ori: Optional[np.ndarray]
+    start_position: np.ndarray
+    goal_position: np.ndarray
+    goal_orientation_rotvec: np.ndarray
+    tau: float
+    has_orientation: bool
 
 
 @dataclass
@@ -275,11 +321,12 @@ class ArmContext:
     #         broadcast on /prodmp/generalization/<arm> -- the right arm's
     #         unchanged behavior.
     # "object": this context's trajectory tables are expressed relative to
-    #         a held object's frame, built ONCE per skill activation from an
-    #         ObjectRelativeProDMPInit message and cached; ordinary
-    #         held-object motion updates ONLY the live anchor pose fields
-    #         below, never mu_t_object/sigma_t_object themselves -- the left
-    #         arm under Option A.
+    #         a held object's frame, built ONCE per skill activation from a
+    #         ProDMPGeneralization message (trajectory_frame ==
+    #         TRAJECTORY_FRAME_OBJECT) and cached; ordinary held-object
+    #         motion updates ONLY the live anchor pose fields below, never
+    #         mu_t_object/sigma_t_object themselves -- the left arm under
+    #         Option A.
     trajectory_frame: str = "base"
 
     # --- Generalized trajectory, BASE FRAME (rebuilt on this arm's
@@ -296,12 +343,25 @@ class ArmContext:
     gen_tau: float = 0.0
     n_traj: int = 0
     n_active: int = 0        # effective length excluding the settle tail
-    last_generalization: Optional[list] = None  # dedupe latched re-deliveries
+
+    # --- Unified ProDMP generalization dedup/staleness identity (triago-
+    # unified-prodmp-generalization-migration-handoff, Section 6.6). Keyed
+    # on (arm, generation_id, header stamp) instead of a floating-point
+    # allclose comparison over start/goal: a redelivery of the SAME
+    # generation_id (e.g. a restarted arbitrator re-receiving the
+    # TRANSIENT_LOCAL latch) is ignored; the SAME generation_id arriving
+    # again with DIFFERENT content is a conflict (logged as an error, never
+    # silently accepted). Shared identity fields for EITHER trajectory_frame
+    # representation. ------------------------------------------------------
+    last_generation_id: Optional[int] = None
+    last_generation_stamp_ns: Optional[int] = None
+    last_skill_name: str = ""
 
     # --- Generalized trajectory, OBJECT FRAME (built ONCE per activation
-    # from an ObjectRelativeProDMPInit message; trajectory_frame == "object"
-    # only -- left arm under Option A). Never rebuilt in response to
-    # held-object pose/twist updates -- see _object_relative_init_callback
+    # from a ProDMPGeneralization message with trajectory_frame ==
+    # TRAJECTORY_FRAME_OBJECT; trajectory_frame == "object" only -- left arm
+    # under Option A). Never rebuilt in response to held-object pose/twist
+    # updates -- see _generalization_callback/_install_object_frame_tables
     # vs. _held_object_pose_callback below. ------------------------------
     mu_t_object: Optional[np.ndarray] = None
     sigma_t_object: Optional[np.ndarray] = None
@@ -423,24 +483,15 @@ class SharedAutonomyArbitrator(Node):
                 QpTarget, f'/teleop/target_state/{arm}',
                 (lambda msg, a=arm: self._human_callback(a, msg)), 10)
 
-            ctx_frame = self.contexts[arm].trajectory_frame
-            if ctx_frame == 'object':
-                # Option A hybrid-frame: this arm's trajectory tables are
-                # built ONCE per activation from a typed
-                # ObjectRelativeProDMPInit message, not from the
-                # Float64MultiArray generalization broadcast (Section 5.1:
-                # "Replace the left control subscription with
-                # /prodmp/object_relative_init/left"). No subscription to
-                # /prodmp/generalization/<arm> is created for this arm.
-                init_topic = (self.left_object_relative_init_topic if arm == 'left'
-                             else f'/prodmp/object_relative_init/{arm}')
-                self.create_subscription(
-                    ObjectRelativeProDMPInit, init_topic,
-                    (lambda msg, a=arm: self._object_relative_init_callback(a, msg)), gen_qos)
-            else:
-                self.create_subscription(
-                    Float64MultiArray, f'/prodmp/generalization/{arm}',
-                    (lambda msg, a=arm: self._generalization_callback(a, msg)), gen_qos)
+            # Unified ProDMP generalization interface: ONE subscription type
+            # (ProDMPGeneralization) for EVERY arm, regardless of
+            # trajectory_frame. The message's own trajectory_frame field
+            # (validated against self.expected_trajectory_frame_by_arm in
+            # _generalization_callback) determines whether this arm's
+            # base-frame or object-frame tables get built/installed.
+            self.create_subscription(
+                ProDMPGeneralization, f'/prodmp/generalization/{arm}',
+                (lambda msg, a=arm: self._generalization_callback(a, msg)), gen_qos)
 
             self.pub_blended[arm] = self.create_publisher(
                 QpTarget, f'/qp/target_state/{arm}', 10)
@@ -489,10 +540,11 @@ class SharedAutonomyArbitrator(Node):
         # object being tracked); every object-frame ArmContext's live
         # anchor fields are updated from the SAME messages. These callbacks
         # are O(1) cache writes ONLY -- they must never rebuild a trajectory
-        # table (that only happens once, in
-        # _object_relative_init_callback). If no arm is configured with
-        # trajectory_frame == 'object', these subscriptions are harmless
-        # no-ops (the callbacks simply have no context to update).
+        # table (that only happens once per activation, in
+        # _generalization_callback -> _install_object_frame_tables). If no
+        # arm is configured with trajectory_frame == 'object', these
+        # subscriptions are harmless no-ops (the callbacks simply have no
+        # context to update).
         self.object_frame_arms = [
             arm for arm in self.arms if self.contexts[arm].trajectory_frame == 'object']
         self.sub_held_object_pose = self.create_subscription(
@@ -581,15 +633,20 @@ class SharedAutonomyArbitrator(Node):
         # Which representation each arm's context uses (see ArmContext.
         # trajectory_frame and the module docstring's "GENERALIZATION
         # DEPENDENCY" section). "base" rebuilds trajectory tables on every
-        # /prodmp/generalization/<arm> broadcast (right, unchanged); "object"
-        # builds them ONCE per skill activation from an
-        # ObjectRelativeProDMPInit message and caches them in the held-object
-        # frame (left). Arms not present in either dict below default to
-        # "base" (safe fallback matching pre-Option-A behavior).
+        # ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_BASE)
+        # received on /prodmp/generalization/<arm> (right, unchanged);
+        # "object" builds them ONCE per skill activation from a
+        # ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_OBJECT)
+        # message on the SAME topic and caches them in the held-object frame
+        # (left). Arms not present in either dict below default to "base"
+        # (safe fallback matching pre-Option-A behavior).
         self.declare_parameter('right_trajectory_frame', 'base')
         self.declare_parameter('left_trajectory_frame', 'object')
-        self.declare_parameter(
-            'left_object_relative_init_topic', '/prodmp/object_relative_init/left')
+        # NOTE: left_object_relative_init_topic REMOVED (unified ProDMP
+        # generalization migration): every arm's generalization -- base or
+        # object frame -- now arrives on the SAME /prodmp/generalization/
+        # <arm> topic with the SAME message type; there is no separate
+        # one-shot init topic any more.
         # Readiness handshake (brief Section 9): published once this arm's
         # object-relative tables are built and cached, consumed by
         # handover_task_coordinator to gate the LEFT_HANDOVER_PREPARING ->
@@ -612,9 +669,9 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('object_twist_timeout_s', 0.3)
         # Large single-tick discontinuity guards: a jump beyond these
         # bounds invalidates the left skill package (requires a NEW
-        # HandoverSkillActivation/ObjectRelativeProDMPInit) rather than
-        # attempting to regenerate the trajectory in response -- see
-        # _validate_live_anchor.
+        # HandoverSkillActivation plus a fresh ProDMPGeneralization
+        # generation_id) rather than attempting to regenerate the trajectory
+        # in response -- see _validate_live_anchor.
         self.declare_parameter('max_object_pose_jump_m', 0.15)
         self.declare_parameter('max_object_rotation_jump_rad', 0.7854)  # ~45 deg
         # Tracking-speed guard: above this speed the anchor is considered
@@ -764,20 +821,25 @@ class SharedAutonomyArbitrator(Node):
             gp('assistance_arm_topic').get_parameter_value().string_value)
 
         # --- Option A hybrid-frame: per-arm trajectory-frame mode -------------
-        self.trajectory_frame_by_arm = {
+        # DEPLOYMENT-level expectation of which trajectory_frame each arm's
+        # generalization messages should carry (renamed from
+        # trajectory_frame_by_arm -- unified ProDMP generalization migration,
+        # Section 8.1): the message declares the REQUESTED frame; this YAML
+        # setting declares what THIS deployment permits. A mismatch is
+        # rejected (logged as an error, not installed) rather than silently
+        # reinterpreted -- see _generalization_callback.
+        self.expected_trajectory_frame_by_arm = {
             'right': str(gp('right_trajectory_frame').get_parameter_value().string_value)
                      .strip().lower() or 'base',
             'left': str(gp('left_trajectory_frame').get_parameter_value().string_value)
                     .strip().lower() or 'object',
         }
-        for arm, frame in self.trajectory_frame_by_arm.items():
+        for arm, frame in self.expected_trajectory_frame_by_arm.items():
             if frame not in ('base', 'object'):
                 self.get_logger().warn(
                     f"trajectory_frame '{frame}' for arm '{arm}' is not one of "
                     "('base', 'object'); defaulting to 'base'.")
-                self.trajectory_frame_by_arm[arm] = 'base'
-        self.left_object_relative_init_topic = str(
-            gp('left_object_relative_init_topic').get_parameter_value().string_value)
+                self.expected_trajectory_frame_by_arm[arm] = 'base'
         self.left_skill_ready_topic = str(
             gp('left_skill_ready_topic').get_parameter_value().string_value)
 
@@ -895,9 +957,9 @@ class SharedAutonomyArbitrator(Node):
         self.get_logger().info(
             f"Loaded ProDMP model for arm '{arm}' from {npz_path}: tau_avg={tau_avg:.2f}s, "
             f"mu_w shape={mu_w.shape}, has_orientation={has_orientation}, "
-            f"trajectory_frame='{self.trajectory_frame_by_arm.get(arm, 'base')}'")
+            f"trajectory_frame='{self.expected_trajectory_frame_by_arm.get(arm, 'base')}'")
 
-        trajectory_frame = self.trajectory_frame_by_arm.get(arm, 'base')
+        trajectory_frame = self.expected_trajectory_frame_by_arm.get(arm, 'base')
 
         return ArmContext(
             arm=arm,
@@ -998,87 +1060,136 @@ class SharedAutonomyArbitrator(Node):
                 f"| configured bounds=[{ctx.c_r_ang_min}, {ctx.c_r_ang_max}]")
 
     # ------------------------------------------------------------------
-    # Goal-generalization: (re)build one arm context's trajectory tables
+    # Unified ProDMP generalization ingestion (triago-unified-prodmp-
+    # generalization-migration-handoff, Section 6.2-6.6). ONE validated
+    # callback for EVERY arm; branches on msg.trajectory_frame to install
+    # either base-frame or object-frame tables via the two dedicated
+    # installers below, both fed by the SAME reconstruction helper.
     # ------------------------------------------------------------------
-    def _generalization_callback(self, arm: str, msg: Float64MultiArray):
-        """Rebuild arm's generalized trajectory tables from ITS OWN reference
-        generator's broadcast. Layout (>=10 floats): start_pos(3), goal(3),
-        g_ori_rotvec(3), tau(1), [has_orientation(1)], [preserve_state(1)].
-        Identical consecutive broadcasts (comparing only the first 10 floats)
-        are ignored so a latched re-delivery does not reset x_ref.
+    def _generalization_callback(self, arm: str, msg: ProDMPGeneralization):
+        """Validate, dedupe, reconstruct, and install ONE arm's ProDMP
+        generalization. Operates EXCLUSIVELY on that arm's ArmContext; never
+        touches another arm's context.
 
-        preserve_state (12th float, optional, defaults to 0.0/False when
-        absent for backward compatibility with senders that only publish the
-        original 10/11-float layout): when 1.0, this broadcast is a LIVE
-        RETARGET of a goal that is continuously tracking a moving anchor
-        rather than a fresh skill (re)initialization. _rebuild_tables must
-        NOT reset x_ref/q_ref/j_prev/alpha/M_Da in that case -- doing so on
-        every tracked-object pose update would repeatedly restart
-        arbitration state for a continuously-moving goal."""
-        ctx = self.contexts[arm]
-        data = list(msg.data)
-        if len(data) < 10:
+        Dedup/staleness (Section 6.6): a redelivery of the SAME
+        (arm, generation_id, header.stamp) -- e.g. a restarted arbitrator
+        re-receiving the TRANSIENT_LOCAL latch -- is ignored. The SAME
+        generation_id arriving again with a DIFFERENT header.stamp is a
+        CONFLICT: logged as an error and rejected (never installed), since a
+        generation_id is meant to be a stable, one-time identity."""
+        ctx = self.contexts.get(arm)
+        if ctx is None:
             self.get_logger().warn(
-                f"[{arm}] Ignoring malformed generalization broadcast (len={len(data)}, "
-                f"expected >= 10).")
+                f"Ignoring ProDMPGeneralization for arm '{arm}': no ArmContext "
+                "configured for this arm.")
             return
-        if ctx.last_generalization is not None and np.allclose(
-                np.array(data[:10]), np.array(ctx.last_generalization[:10]), atol=1e-9):
+        if msg.arm != arm:
+            self.get_logger().warn(
+                f"[{arm}] Ignoring ProDMPGeneralization: message's own arm field "
+                f"('{msg.arm}') does not match the subscription's expected arm "
+                f"('{arm}').")
+            return
+        if not (msg.tau > 1e-6):
+            self.get_logger().warn(
+                f"[{arm}] Ignoring ProDMPGeneralization with non-positive tau "
+                f"({msg.tau}).")
             return
 
-        preserve_state = bool(len(data) > 11 and data[11] > 0.5)
+        stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+        generation_id = int(msg.generation_id)
+        if ctx.last_generation_id is not None and generation_id == ctx.last_generation_id:
+            if stamp_ns == ctx.last_generation_stamp_ns:
+                # Identical redelivery of the SAME generation (e.g. a
+                # restarted arbitrator's TRANSIENT_LOCAL re-receive) --
+                # ignore, do not reinstall/reset anything.
+                return
+            self.get_logger().error(
+                f"[{arm}] Conflicting ProDMPGeneralization: generation_id={generation_id} "
+                f"was already received with a different header.stamp (previous "
+                f"stamp_ns={ctx.last_generation_stamp_ns}, new stamp_ns={stamp_ns}). "
+                "Rejecting -- a generation_id must be a stable, one-time identity.")
+            return
 
-        log_msg = (
-            f"[{arm}][j* DEBUG] Generalization callback ACCEPTED (new data). "
-            f"data[:10]={np.round(data[:10], 4)}. "
-            f"preserve_state={preserve_state}. "
-            f"Previous={'None' if ctx.last_generalization is None else np.round(ctx.last_generalization[:10], 4)}. "
-            f"{'x_ref/_j_prev PRESERVED (live retarget).' if preserve_state else 'This will reset x_ref and _j_prev!'}"
-        )
-        if preserve_state:
-            self.get_logger().info(log_msg)
+        expected_frame = self.expected_trajectory_frame_by_arm.get(arm, 'base')
+        msg_frame = ('object' if msg.trajectory_frame == ProDMPGeneralization.TRAJECTORY_FRAME_OBJECT
+                    else 'base')
+        if msg_frame != expected_frame:
+            self.get_logger().error(
+                f"[{arm}] Rejecting ProDMPGeneralization: message requests "
+                f"trajectory_frame='{msg_frame}' but this deployment expects "
+                f"'{expected_frame}' for arm '{arm}' (see "
+                f"{'right' if arm == 'right' else 'left'}_trajectory_frame in "
+                "arbitrator_params.yaml). Not installed.")
+            return
+
+        tables = self._reconstruct_generalized_tables(ctx, msg)
+
+        if msg_frame == 'object':
+            installed = self._install_object_frame_tables(ctx, msg, tables)
         else:
-            self.get_logger().error(log_msg)
+            installed = self._install_base_frame_tables(ctx, msg, tables)
+        if not installed:
+            return
 
-        start_pos = np.array(data[0:3], dtype=float)
-        goal_pos = np.array(data[3:6], dtype=float)
-        g_ori = np.array(data[6:9], dtype=float)
-        tau = float(data[9]) if data[9] > 1e-6 else float(ctx.tau_avg)
+        ctx.last_generation_id = generation_id
+        ctx.last_generation_stamp_ns = stamp_ns
+        ctx.last_skill_name = str(msg.skill_name)
 
-        ctx.last_generalization = data
-        self._rebuild_tables(ctx, start_pos, goal_pos, g_ori, tau, preserve_state=preserve_state)
+    def _reconstruct_generalized_tables(self, ctx: ArmContext, msg: ProDMPGeneralization):
+        """Reconstruct the generalized ProDMP trajectory distribution in the
+        BASE frame from msg's specification, using the SAME core math for
+        every arm regardless of trajectory_frame (Section 6.3/9 non-goal:
+        "Do not change the ProDMP extraction/DBA/covariance/rollout
+        mathematics"). Returns a small namespace of the reconstructed
+        arrays; does NOT install anything onto ctx -- that is the caller's
+        job (_install_base_frame_tables / _install_object_frame_tables),
+        which decide whether these base-frame arrays are the final result
+        (right) or must still be rotated into the object frame (left)."""
+        start_pos = np.array(msg.start_position, dtype=float)
+        goal_pos = np.array(msg.goal_position, dtype=float)
+        g_ori = np.array(msg.goal_orientation_rotvec, dtype=float)
+        tau = float(msg.tau)
+        has_orientation = bool(msg.has_orientation) and ctx.has_orientation
 
-    def _rebuild_tables(self, ctx: ArmContext, start_pos, goal_pos, g_ori, tau,
-                        preserve_state: bool = False):
-        """(Re)build ctx.mu_t / ctx.sigma_t (and orientation equivalents) for
-        the GENERALIZED trajectory, matching that arm's reference generator's
-        rollout so arbitration tracks the same path drawn in RViz. Operates
-        EXCLUSIVELY on ctx; never touches another arm's context.
-
-        preserve_state=True skips resetting x_ref/q_ref/j_prev/alpha/M_Da:
-        the trajectory TABLES are still rebuilt (the mean path itself has
-        moved with the object), but arbitration continuity across the
-        update is preserved -- the operator keeps their current authority
-        state and j* keeps tracking locally."""
         settle = required_settle_time(self.alpha_s, tau, 1e-4)
         n_steps = int((tau + settle) / self.dt) + 1
 
-        _, ctx.mu_t, ctx.sigma_t = self.core.generalized_trajectory_distribution(
+        _, mu_pos, sigma_pos = self.core.generalized_trajectory_distribution(
             ctx.mu_w, ctx.sigma_w, start_pos, goal_pos,
             ctx.y0_nom, ctx.g_nom, tau, n_steps=n_steps)
 
-        if ctx.has_orientation:
-            _, ctx.mu_t_ori, ctx.sigma_t_ori = self.core.trajectory_distribution(
+        if has_orientation:
+            _, mu_ori, sigma_ori = self.core.trajectory_distribution(
                 ctx.mu_w_ori, ctx.sigma_w_ori, np.zeros(3), g_ori,
                 tau, n_steps=n_steps)
         else:
-            ctx.mu_t_ori = None
-            ctx.sigma_t_ori = None
+            mu_ori = None
+            sigma_ori = None
 
-        ctx.gen_start = start_pos
-        ctx.current_goal = goal_pos
-        ctx.current_g_ori = g_ori if ctx.has_orientation else np.zeros(3)
-        ctx.gen_tau = tau
+        return _ReconstructedTables(
+            mu_pos=mu_pos, sigma_pos=sigma_pos, mu_ori=mu_ori, sigma_ori=sigma_ori,
+            start_position=start_pos, goal_position=goal_pos,
+            goal_orientation_rotvec=g_ori, tau=tau, has_orientation=has_orientation)
+
+    def _install_base_frame_tables(self, ctx: ArmContext, msg: ProDMPGeneralization,
+                                   tables: "_ReconstructedTables") -> bool:
+        """Install a BASE-FRAME reconstruction directly as ctx's authoritative
+        trajectory tables (ctx.mu_t/sigma_t/mu_t_ori/sigma_t_ori) -- the
+        right arm's unchanged behavior. Clears stale object-frame tables if
+        this context previously held any (defensive; a context should not
+        flip trajectory_frame at runtime, but never leave stale arrays
+        readable if it somehow did). Never publishes HandoverSkillReady --
+        that handshake is object-frame-specific."""
+        ctx.mu_t = tables.mu_pos
+        ctx.sigma_t = tables.sigma_pos
+        ctx.mu_t_ori = tables.mu_ori
+        ctx.sigma_t_ori = tables.sigma_ori
+        ctx.has_orientation = tables.has_orientation
+
+        ctx.gen_start = tables.start_position
+        ctx.current_goal = tables.goal_position
+        ctx.current_g_ori = tables.goal_orientation_rotvec if tables.has_orientation else np.zeros(3)
+        ctx.gen_tau = tables.tau
         ctx.n_traj = ctx.mu_t.shape[0]
 
         seg = np.linalg.norm(np.diff(ctx.mu_t, axis=0), axis=1)  # (N-1,)
@@ -1086,6 +1197,13 @@ class SharedAutonomyArbitrator(Node):
         ctx.n_active = int(moving[-1]) + 2 if moving.size else ctx.n_traj
         ctx.n_active = max(2, min(ctx.n_traj, ctx.n_active))
 
+        # Clear any stale object-frame arrays (defensive -- see docstring).
+        ctx.mu_t_object = None
+        ctx.sigma_t_object = None
+        ctx.mu_t_ori_object = None
+        ctx.sigma_t_ori_object = None
+
+        preserve_state = bool(msg.preserve_arbitration_state)
         if preserve_state:
             if ctx.j_prev is not None:
                 ctx.j_prev = max(0, min(ctx.n_active - 1, ctx.j_prev))
@@ -1103,117 +1221,60 @@ class SharedAutonomyArbitrator(Node):
             self._calibrate_cr_bounds(ctx)
 
         self.get_logger().info(
-            f"[{ctx.arm}] Rebuilt GENERALIZED trajectory: {ctx.n_traj} points "
-            f"(active={ctx.n_active}, settle tail={ctx.n_traj - ctx.n_active} "
-            f"excluded from search), tau={tau:.2f}s, "
-            f"start={np.round(start_pos, 3)}, goal={np.round(goal_pos, 3)}, "
-            f"preserve_state={preserve_state}. Arbitration now tracks the "
-            f"goal-generalized path.")
+            f"[{ctx.arm}] Installed BASE-FRAME generalized trajectory "
+            f"(generation_id={msg.generation_id}, skill='{msg.skill_name}'): "
+            f"{ctx.n_traj} points (active={ctx.n_active}, settle tail="
+            f"{ctx.n_traj - ctx.n_active} excluded from search), tau={tables.tau:.2f}s, "
+            f"start={np.round(tables.start_position, 3)}, "
+            f"goal={np.round(tables.goal_position, 3)}, "
+            f"preserve_arbitration_state={preserve_state}. Arbitration now tracks "
+            "the goal-generalized path.")
         self._report_confidence_range(ctx)
+        return True
 
-    # ------------------------------------------------------------------
-    # Option A hybrid-frame: one-shot object-relative table construction
-    # (brief Section 5.2/5.3)
-    # ------------------------------------------------------------------
-    def _object_relative_init_callback(self, arm: str, msg: ObjectRelativeProDMPInit):
-        """Build/cache arm's OBJECT-RELATIVE trajectory tables EXACTLY ONCE
-        per skill activation, from a typed ObjectRelativeProDMPInit message.
-        This is the ONLY place a trajectory_frame == 'object' context's
-        mu_t_object/sigma_t_object/mu_t_ori_object/sigma_t_ori_object are
-        (re)built -- ordinary held-object pose/twist updates afterward
-        (_held_object_pose_callback etc.) never call this or any other
-        table-rebuilding routine."""
-        ctx = self.contexts.get(arm)
-        if ctx is None or ctx.trajectory_frame != 'object':
-            self.get_logger().warn(
-                f"Ignoring ObjectRelativeProDMPInit for arm '{arm}': not configured as "
-                "a trajectory_frame=='object' context.")
-            return
-        if not msg.object_id:
-            self.get_logger().warn(
-                f"[{arm}] Ignoring ObjectRelativeProDMPInit with empty object_id.")
-            return
+    def _install_object_frame_tables(self, ctx: ArmContext, msg: ProDMPGeneralization,
+                                     tables: "_ReconstructedTables") -> bool:
+        """Validate the object-frame fields, then rigidly rotate the
+        reconstructed base-frame distribution into the held-object frame
+        active at generation time and cache it there (Option A brief,
+        Section 5.2):
+            mu_object   = R_anchor^T @ (mu_base - p_anchor)
+            sigma_object[j] = R_anchor^T @ sigma_base[j] @ R_anchor
+        The base-frame arrays from `tables` are NOT retained as the
+        authoritative trajectory for this context -- only the object-relative
+        result is cached. Publishes the readiness handshake
+        (HandoverSkillReady) on success; returns False (without installing
+        anything) if validation fails."""
+        if not msg.anchor_id:
+            self.get_logger().error(
+                f"[{ctx.arm}] Rejecting ProDMPGeneralization (trajectory_frame=OBJECT) "
+                "with empty anchor_id.")
+            return False
 
         anchor_orientation = np.array([
-            msg.object_pose_at_generation.orientation.x,
-            msg.object_pose_at_generation.orientation.y,
-            msg.object_pose_at_generation.orientation.z,
-            msg.object_pose_at_generation.orientation.w])
+            msg.anchor_pose.orientation.x, msg.anchor_pose.orientation.y,
+            msg.anchor_pose.orientation.z, msg.anchor_pose.orientation.w])
         anchor_norm = float(np.linalg.norm(anchor_orientation))
         if anchor_norm < 1e-6:
             self.get_logger().error(
-                f"[{arm}] Rejecting ObjectRelativeProDMPInit: "
-                "object_pose_at_generation quaternion is invalid (near-zero norm).")
-            return
+                f"[{ctx.arm}] Rejecting ProDMPGeneralization (trajectory_frame=OBJECT): "
+                "anchor_pose quaternion is invalid (near-zero norm).")
+            return False
         anchor_orientation = anchor_orientation / anchor_norm
         anchor_position = np.array([
-            msg.object_pose_at_generation.position.x,
-            msg.object_pose_at_generation.position.y,
-            msg.object_pose_at_generation.position.z])
-
-        # Idempotent-redelivery guard (preserve_state=True, e.g. a
-        # restarted arbitrator re-receiving the TRANSIENT_LOCAL latch for
-        # an activation it has ALREADY built tables for): do not rebuild.
-        if (msg.preserve_state and ctx.tables_ready
-                and ctx.object_id == msg.object_id
-                and ctx.candidate_id == int(msg.candidate_id)):
-            return
-
-        start_pos = np.array(msg.start_position_base, dtype=float)
-        goal_pos = np.array(msg.goal_position_base, dtype=float)
-        g_ori = np.array(msg.goal_orientation_rotvec, dtype=float)
-        tau = float(msg.tau) if msg.tau > 1e-6 else float(ctx.tau_avg)
-        has_orientation = bool(msg.has_orientation) and ctx.has_orientation
-
-        self._build_object_relative_tables(
-            ctx, start_pos, goal_pos, g_ori, tau, has_orientation,
-            anchor_position, anchor_orientation)
-
-        ctx.object_id = str(msg.object_id)
-        ctx.candidate_id = int(msg.candidate_id)
-        ctx.skill_ready = True
-
-        self.get_logger().info(
-            f"[{arm}] Built OBJECT-RELATIVE trajectory tables (Option A "
-            f"hybrid-frame): object='{ctx.object_id}', candidate_id={ctx.candidate_id}, "
-            f"tau={tau:.2f}s, anchor_position={np.round(anchor_position, 3)}. Held-object "
-            "motion will NOT rebuild these tables again for this activation.")
-
-        self._publish_skill_ready(ctx)
-
-    def _build_object_relative_tables(
-            self, ctx: ArmContext, start_pos: np.ndarray, goal_pos: np.ndarray,
-            g_ori: np.ndarray, tau: float, has_orientation: bool,
-            anchor_position: np.ndarray, anchor_orientation: np.ndarray) -> None:
-        """Generalize the ProDMP ONCE in the base frame (using the SAME core
-        math as the base-frame path -- brief Section 9, non-goal: "Do not
-        change the ProDMP extraction/DBA/covariance/rollout mathematics"),
-        then rigidly convert the whole distribution into the object frame
-        active at generation time (brief Section 5.2):
-            mu_object   = R_anchor^T @ (mu_base - p_anchor)
-            sigma_object[j] = R_anchor^T @ sigma_base[j] @ R_anchor
-        The temporary base-frame arrays are NOT retained as the authoritative
-        trajectory -- only the object-relative result is cached on ctx."""
-        settle = required_settle_time(self.alpha_s, tau, 1e-4)
-        n_steps = int((tau + settle) / self.dt) + 1
-
-        _, mu_base, sigma_base = self.core.generalized_trajectory_distribution(
-            ctx.mu_w, ctx.sigma_w, start_pos, goal_pos,
-            ctx.y0_nom, ctx.g_nom, tau, n_steps=n_steps)
+            msg.anchor_pose.position.x, msg.anchor_pose.position.y,
+            msg.anchor_pose.position.z])
 
         R_anchor = Rotation.from_quat(anchor_orientation)
         R_anchor_inv = R_anchor.inv()
-        mu_object = R_anchor_inv.apply(mu_base - anchor_position[None, :])
+        mu_object = R_anchor_inv.apply(tables.mu_pos - anchor_position[None, :])
         R_mat_inv = R_anchor_inv.as_matrix()
-        sigma_object = np.einsum('ij,njk,kl->nil', R_mat_inv, sigma_base, R_mat_inv.T)
+        sigma_object = np.einsum('ij,njk,kl->nil', R_mat_inv, tables.sigma_pos, R_mat_inv.T)
 
         ctx.mu_t_object = mu_object
         ctx.sigma_t_object = sigma_object
 
-        if has_orientation:
-            _, mu_ori_base, sigma_ori_base = self.core.trajectory_distribution(
-                ctx.mu_w_ori, ctx.sigma_w_ori, np.zeros(3), g_ori,
-                tau, n_steps=n_steps)
+        if tables.has_orientation:
             # Orientation anchor conversion (brief Section 5.3):
             #   q0_object = inverse(q_object_at_generation) * q0_nom_base
             # The rotation-vector mean/covariance tables can be reused
@@ -1222,17 +1283,17 @@ class SharedAutonomyArbitrator(Node):
             # together with this q0_object (see
             # _run_object_frame_arbitration).
             ctx.q0_object = _quat_multiply(_quat_conjugate(anchor_orientation), ctx.q0_nom)
-            ctx.mu_t_ori_object = mu_ori_base
-            ctx.sigma_t_ori_object = sigma_ori_base
+            ctx.mu_t_ori_object = tables.mu_ori
+            ctx.sigma_t_ori_object = tables.sigma_ori
         else:
             ctx.q0_object = None
             ctx.mu_t_ori_object = None
             ctx.sigma_t_ori_object = None
 
-        ctx.has_orientation = has_orientation
+        ctx.has_orientation = tables.has_orientation
         ctx.anchor_object_position = anchor_position.copy()
         ctx.anchor_object_orientation = anchor_orientation.copy()
-        ctx.gen_tau = tau
+        ctx.gen_tau = tables.tau
         ctx.n_traj = ctx.mu_t_object.shape[0]
 
         seg = np.linalg.norm(np.diff(ctx.mu_t_object, axis=0), axis=1)
@@ -1240,19 +1301,30 @@ class SharedAutonomyArbitrator(Node):
         ctx.n_active = int(moving[-1]) + 2 if moving.size else ctx.n_traj
         ctx.n_active = max(2, min(ctx.n_traj, ctx.n_active))
 
-        # Fresh activation: always reset arbitration state (there is no
-        # preserve_state-equivalent concept here -- a NEW activation is, by
-        # construction, a NEW skill instance; see _object_relative_init_
-        # callback's idempotent-redelivery guard for the "same activation,
-        # redelivered" case, which returns before reaching this method).
-        ctx.M_Da_lin = 0.0
-        ctx.M_Da_ang = 0.0
-        ctx.alpha_lin = 0.0
-        ctx.alpha_ang = 0.0
-        ctx.x_ref = None
-        ctx.q_ref = None
-        ctx.j_prev = None
+        # Clear any stale base-frame arrays (defensive; see
+        # _install_base_frame_tables' docstring for the symmetric case).
+        ctx.mu_t = None
+        ctx.sigma_t = None
+        ctx.mu_t_ori = None
+        ctx.sigma_t_ori = None
+
+        preserve_state = bool(msg.preserve_arbitration_state)
+        if preserve_state:
+            if ctx.j_prev is not None:
+                ctx.j_prev = max(0, min(ctx.n_active - 1, ctx.j_prev))
+        else:
+            ctx.M_Da_lin = 0.0
+            ctx.M_Da_ang = 0.0
+            ctx.alpha_lin = 0.0
+            ctx.alpha_ang = 0.0
+            ctx.x_ref = None
+            ctx.q_ref = None
+            ctx.j_prev = None
         ctx.tables_ready = True
+
+        ctx.object_id = str(msg.anchor_id)
+        ctx.candidate_id = int(msg.candidate_id)
+        ctx.skill_ready = True
 
         if self.auto_calibrate_cr_bounds:
             # trace(Sigma) is invariant under rotation, so calibrating from
@@ -1262,18 +1334,30 @@ class SharedAutonomyArbitrator(Node):
             # the robot-confidence scale is unchanged by the conversion").
             self._calibrate_cr_bounds(ctx)
 
+        self.get_logger().info(
+            f"[{ctx.arm}] Installed OBJECT-RELATIVE trajectory tables "
+            f"(generation_id={msg.generation_id}, skill='{msg.skill_name}'): "
+            f"object='{ctx.object_id}', candidate_id={ctx.candidate_id}, "
+            f"tau={tables.tau:.2f}s, anchor_position={np.round(anchor_position, 3)}, "
+            f"preserve_arbitration_state={preserve_state}. Held-object motion will "
+            "NOT rebuild these tables again for this activation.")
+
+        self._publish_skill_ready(ctx)
+        return True
+
     def _invalidate_object_relative_skill(self, ctx: ArmContext, reason: str) -> None:
         """Invalidate ctx's cached object-relative skill package (brief
         Section 11: "Do not regenerate the trajectory in response to a
         large jump. Treat it as a skill invalidation."). Requires a NEW
-        HandoverSkillActivation/ObjectRelativeProDMPInit before this arm can
-        arbitrate again; degrades to pass-through in the meantime."""
+        HandoverSkillActivation plus a fresh ProDMPGeneralization
+        generation_id before this arm can arbitrate again; degrades to
+        pass-through in the meantime."""
         if not ctx.tables_ready:
             return
         self.get_logger().error(
             f"[{ctx.arm}] Invalidating object-relative skill package: {reason}. "
-            "A new HandoverSkillActivation/ObjectRelativeProDMPInit is required "
-            "before this arm can arbitrate again.")
+            "A new HandoverSkillActivation plus a fresh ProDMPGeneralization "
+            "generation_id is required before this arm can arbitrate again.")
         ctx.tables_ready = False
         ctx.skill_ready = False
         ctx.mu_t_object = None
@@ -1364,7 +1448,7 @@ class SharedAutonomyArbitrator(Node):
     # These callbacks are O(1) cache writes ONLY -- they update the live
     # anchor fields of every trajectory_frame == 'object' context, but they
     # NEVER rebuild a trajectory table (that happens exactly once, in
-    # _object_relative_init_callback). A large single-tick jump or excessive
+    # _install_object_frame_tables). A large single-tick jump or excessive
     # speed invalidates the skill package instead of regenerating it.
     # ------------------------------------------------------------------
     def _held_object_pose_callback(self, msg: PoseStamped) -> None:
@@ -1766,14 +1850,14 @@ class SharedAutonomyArbitrator(Node):
                 if not ctx.warned_no_tables:
                     if ctx.trajectory_frame == 'object':
                         source_hint = (
-                            f"a HandoverSkillActivation + one-shot "
-                            f"ObjectRelativeProDMPInit on "
-                            f"'{self.left_object_relative_init_topic}' (is the left "
+                            f"a HandoverSkillActivation + a one-shot "
+                            f"ProDMPGeneralization(trajectory_frame=OBJECT) on "
+                            f"/prodmp/generalization/{arm} (is the left "
                             f"prodmp_reference_generator and handover_task_coordinator "
                             f"running?)")
                     else:
                         source_hint = (
-                            f"a goal-generalization broadcast on "
+                            f"a ProDMPGeneralization(trajectory_frame=BASE) broadcast on "
                             f"/prodmp/generalization/{arm} (is prodmp_reference_generator "
                             f"running for this arm?)")
                     self.get_logger().warn(

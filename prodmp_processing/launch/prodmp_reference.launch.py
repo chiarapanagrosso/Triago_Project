@@ -37,17 +37,18 @@ Arguments:
                         (left_grasp_goal_source:=), which waits for an
                         explicit HandoverSkillActivation from
                         triago_teleop_arms/handover_task_coordinator.py
-                        instead of resolving a goal at startup. Under the
-                        Option A hybrid-frame architecture, this instance
-                        generalizes its ProDMP EXACTLY ONCE per activation
-                        and publishes a single, typed
-                        ObjectRelativeProDMPInit message on
-                        /prodmp/object_relative_init/left -- it does NOT
-                        publish a live-retargeted /prodmp/generalization/left
-                        broadcast in response to ordinary held-object motion
-                        any more (that responsibility moved entirely to
-                        shared_autonomy_arbitrator, which converts/caches
-                        the one-shot trajectory in the held-object frame).
+                        instead of resolving a goal at startup. This instance
+                        generalizes its ProDMP EXACTLY ONCE per activation and
+                        publishes a single, typed triago_shared_autonomy_msgs/
+                        ProDMPGeneralization message on the SAME unified
+                        topic every arm uses, /prodmp/generalization/left,
+                        with its trajectory_frame field set to
+                        ProDMPGeneralization.TRAJECTORY_FRAME_OBJECT (plus
+                        anchor_id/anchor_pose/candidate_id identifying the
+                        held-object anchor). shared_autonomy_arbitrator
+                        dispatches on that trajectory_frame field to install
+                        the tables in the object-relative frame instead of
+                        rebroadcasting a live-retargeted stream itself.
     left_grasp_goal_source:=held_object|sdf_object  goal source for the LEFT
                         instance started by both_arms:=true (default
                         held_object; see prodmp_reference_generator_with_

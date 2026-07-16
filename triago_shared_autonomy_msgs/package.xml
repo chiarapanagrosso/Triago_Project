@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>triago_shared_autonomy_msgs</name>
+  <version>0.1.0</version>
+  <description>
+    Shared-autonomy interfaces for TRIAGo: the unified ProDMP generalization
+    contract consumed by shared_autonomy_arbitrator and published by
+    prodmp_processing's reference generators (both the base-frame right-arm
+    skill and the object-frame left-handover skill). See the
+    triago-unified-prodmp-generalization-migration-handoff document and this
+    repo's left-handover steering note for the architecture this package's
+    message supports.
+  </description>
+
+  <maintainer email="user@todo.todo">user</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <build_depend>rosidl_default_generators</build_depend>
+  <exec_depend>rosidl_default_runtime</exec_depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
