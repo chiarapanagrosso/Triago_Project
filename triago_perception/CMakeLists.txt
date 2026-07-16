@@ -68,9 +68,8 @@ install(DIRECTORY config
   DESTINATION share/${PROJECT_NAME}
 )
 
-# 7. Install Python module. scene_contract.py is intentionally in this module
-# so its convergence rules can be imported by both the runtime adapter and
-# dependency-light unit tests.
+# 7. Install Python modules. scene_contract.py and table_footprint.py contain
+# pure policies/geometry so runtime adapters and unit tests share one source.
 ament_python_install_package(${PROJECT_NAME})
 
 # 8. Install Python scripts (executable nodes)
@@ -80,12 +79,13 @@ install(PROGRAMS
   scripts/perception_groundtruth_plotter.py
   scripts/perception_convergence_plotter.py
   scripts/gazebo_groundtruth_obstacles.py
+  scripts/table_footprint_adapter.py
   scripts/scene_contract_adapter.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
-# 9. Unit tests for shared perception types, geometry conversions and the
-# canonical scene-convergence policy.
+# 9. Unit tests for shared perception types, geometry conversions, canonical
+# scene convergence and support-surface footprint fitting.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
@@ -99,10 +99,15 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_geometry_conventions ${PCL_LIBRARIES})
 
-  # The helper module contains no ROS imports; adding the source package root
-  # to PYTHONPATH lets pytest exercise it without launching any nodes.
+  # Pure Python helpers contain no ROS-node startup side effects. Adding the
+  # source package root to PYTHONPATH lets pytest exercise them directly.
   ament_add_pytest_test(test_scene_contract
     test/test_scene_contract.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  ament_add_pytest_test(test_table_footprint
+    test/test_table_footprint.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
 endif()
