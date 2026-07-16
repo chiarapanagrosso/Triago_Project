@@ -28,11 +28,12 @@ find_package(PCL REQUIRED)
 
 # 3. Generate and compile the corrected tabletop-perception source.
 #
-# The source transformation fixes the original object-OBB contract before the
-# node is compiled: PCA axes and dimensions are reordered together, full cloud
+# The source transformation keeps one authoritative object OBB. Strongly
+# rectangular upper footprints use a convex-hull minimum-area rectangle for
+# physical edge yaw; circular/irregular/sparse footprints retain the PCA
+# fallback. Orientation and dimensions are updated as one tuple, full denoised
 # extents replace percentile underfitting, and tracking cannot smooth a box
-# below the current observation. The resulting C++ node remains the single
-# authoritative producer of object geometry.
+# below the current observation.
 set(TABLETOP_PERCEPTION_GENERATED_DIR
   ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
@@ -49,7 +50,7 @@ add_custom_command(
   DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tabletop_perception_node.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/triago_perception/cpp_geometry_patch.py
-  COMMENT "Generating tabletop_perception_node with coherent object OBB tracking"
+  COMMENT "Generating tabletop_perception_node with hybrid edge-aligned object OBBs"
   VERBATIM
 )
 
