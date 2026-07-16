@@ -13,29 +13,59 @@ def _source_text() -> str:
     ).read_text(encoding="utf-8")
 
 
-def test_patch_applies_all_three_geometry_corrections_once():
+def test_patch_replaces_pca_only_geometry_with_hybrid_estimator():
     corrected = patch_tabletop_source(_source_text())
 
-    # Legitimate cluster boundary points are no longer discarded.
-    assert "kObbTrimPercentile" not in corrected
-    assert corrected.count("std::minmax_element(xs.begin(), xs.end())") == 1
+    # The generated source has a selective edge-aligned estimator, not a global
+    # replacement that would force circular objects into arbitrary rectangle yaw.
+    assert "Hybrid Z-aligned object OBB" in corrected
+    assert "use_minimum_area_rectangle" in corrected
+    assert "minimum_area_rectangle" in corrected
+    assert "pca_fallback" in corrected
+    assert "rectangle_rectangularity" in corrected
 
-    # Long-axis normalization swaps dimensions and axes as one tuple.
-    assert corrected.count("old_x_dimension") == 1
-    assert corrected.count("ordered_axes.col(0) = ordered_axes.col(1)") == 1
+    # Parameters make the box/cylinder discrimination explicit and tunable.
+    assert '"objects.obb.top_band_fraction", 0.20' in corrected
+    assert '"objects.obb.min_rectangle_points", 20' in corrected
+    assert '"objects.obb.min_rectangularity", 0.86' in corrected
+
+    # The old PCA-only observation block is removed exactly once.
+    assert "// Compute Z-Aligned PCA (2D)" not in corrected
+    assert corrected.count("Hybrid Z-aligned object OBB") == 1
+
+
+def test_patch_preserves_one_coherent_authoritative_obb():
+    corrected = patch_tabletop_source(_source_text())
+
+    # Four physically equivalent rectangle-axis representations are considered.
+    # The 90-degree variants swap dimensions at the same time as the axes.
+    assert "std::array<EquivalentObb, 4>" in corrected
+    assert "axes_90.col(0) = observed_axes.col(1)" in corrected
+    assert "Eigen::Vector3f(obs.dimensions.y(), obs.dimensions.x()" in corrected
+    assert "selected_variant" in corrected
 
     # The old tracking-stage independent axis swap is gone.
     assert "Sort horizontal axes by corresponding dimensions" not in corrected
-    assert corrected.count("never rotate axes independently") == 0
-    assert corrected.count("Never rotate axes independently") == 1
 
-    # The single tracked box cannot be smoothed below the current observation.
-    assert corrected.count("ema_dimensions.cwiseMax(obs.dimensions)") == 1
+    # Full denoised-cluster extents replace percentile underfitting, and growth
+    # cannot be smoothed below the current observation.
+    assert "kObbTrimPercentile" not in corrected
+    assert "pcl::getMinMax3D(projected" in corrected
+    assert "ema_dimensions.cwiseMax(observed_dimensions)" in corrected
+
+
+def test_patch_keeps_circular_and_degenerate_fallback():
+    corrected = patch_tabletop_source(_source_text())
+
+    assert "PCA fallback for cylinders, irregular footprints and degenerate" in corrected
+    assert "hull.size() >= 3" in corrected
+    assert ">= static_cast<float>(object_obb_min_rectangularity_)" in corrected
+    assert "top_xy.size()) >= object_obb_min_rectangle_points_" in corrected
 
 
 def test_patch_is_fail_fast_instead_of_silently_drifting():
     source = _source_text().replace(
-        "// Percentile-trimmed extents (Section 8.1)",
+        "// Compute Z-Aligned PCA (2D)",
         "// deliberately changed source marker",
         1,
     )
@@ -43,6 +73,6 @@ def test_patch_is_fail_fast_instead_of_silently_drifting():
     try:
         patch_tabletop_source(source)
     except RuntimeError as error:
-        assert "full object extents" in str(error)
+        assert "hybrid rectangle/PCA observation geometry" in str(error)
     else:
         raise AssertionError("patch must fail when the expected source contract changes")
