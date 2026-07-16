@@ -68,9 +68,8 @@ install(DIRECTORY config
   DESTINATION share/${PROJECT_NAME}
 )
 
-# 7. Install Python modules. scene_contract.py, table_footprint.py and
-# table_components.py contain pure policies/geometry so runtime adapters and
-# unit tests share one implementation.
+# 7. Install Python modules. The pure modules contain no ROS-node startup side
+# effects, so runtime adapters and unit tests share the same implementation.
 ament_python_install_package(${PROJECT_NAME})
 
 # 8. Install Python scripts (executable nodes)
@@ -81,12 +80,13 @@ install(PROGRAMS
   scripts/perception_convergence_plotter.py
   scripts/gazebo_groundtruth_obstacles.py
   scripts/table_footprint_adapter.py
+  scripts/object_shape_adapter.py
   scripts/scene_contract_adapter.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
-# 9. Unit tests for shared perception types, geometry conversions, canonical
-# scene convergence, support-surface fitting and disconnected component choice.
+# 9. Unit tests for shared perception types, conversions, convergence, support
+# geometry, connected-component selection and primitive shape recognition.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
@@ -114,6 +114,11 @@ if(BUILD_TESTING)
 
   ament_add_pytest_test(test_table_components
     test/test_table_components.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  ament_add_pytest_test(test_primitive_shapes
+    test/test_primitive_shapes.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
 endif()
