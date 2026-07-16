@@ -1,77 +1,78 @@
 #!/usr/bin/env python3
-"""
-Perception pipeline diagnostics plotter.
+"""Live diagnostics for the externally visible perception pipeline.
 
-This live plotter inspects the *externally observable* behaviour of the
-``tabletop_perception_node`` (it does not require any modification of the C++
-node). It subscribes to the node input/output topics and derives four classes
-of health metrics:
+The plotter subscribes to the canonical topics exposed to downstream modules.
+In RGB-D mode these topics are now normalized by ``scene_contract_adapter``;
+in direct/legacy debugging they may still come directly from the C++ node.
+Both namespace conventions are supported.
 
-  1. Throughput        -- update rate (Hz) of the input cloud vs. the published
-                          outputs. A healthy node mirrors the input rate; a
-                          growing gap means the callback can't keep up.
-  2. Segmentation      -- point counts of the input cloud, the RANSAC table
-                          inliers and the object outliers. The table/object
-                          split tells you whether plane segmentation is healthy.
-  3. Tracking          -- number of ADDed target/obstacle bounding boxes per
-                          frame plus marker DELETE churn. Stable tracking shows
-                          a flat object count and ~zero DELETEs.
-  4. End-to-end latency-- wall-clock delay between an input cloud and the
-                          matching output (correlated by header stamp). This is
-                          the true per-frame processing cost as seen downstream.
+Health panels:
+
+1. Throughput: input/output rates and end-to-end rate gap.
+2. Segmentation: input, table and retained-object point counts.
+3. Tracking: graspable/obstacle marker counts and DELETE churn.
+4. Latency: wall-clock input-cloud to objects-cloud latency by header stamp.
 
 Usage:
     ros2 run triago_perception perception_diagnostics_plotter.py
-    # or, if not installed:
-    python3 perception_diagnostics_plotter.py
-
-Topics (override with ROS params or edit the constants below):
-    in   /filtered_cloud                 sensor_msgs/PointCloud2
-    in   /perception/table_cloud         sensor_msgs/PointCloud2
-    in   /perception/objects_cloud       sensor_msgs/PointCloud2
-    in   /perception/bounding_boxes      visualization_msgs/MarkerArray
 """
 
 import threading
 import time
 from collections import deque
 
+import matplotlib.animation as animation
+import matplotlib.pyplot as plt
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-
 from sensor_msgs.msg import PointCloud2
 from visualization_msgs.msg import Marker, MarkerArray
 
-import matplotlib.pyplot as plt
-import matplotlib.animation as animation
 
-# --- Topic configuration -----------------------------------------------------
 TOPIC_INPUT_CLOUD = "/filtered_cloud"
 TOPIC_TABLE_CLOUD = "/perception/table_cloud"
 TOPIC_OBJECTS_CLOUD = "/perception/objects_cloud"
 TOPIC_BBOXES = "/perception/bounding_boxes"
 
-# Namespaces published by the C++ node. Target/obstacle namespaces now carry a
-# unique per-track suffix ("target_17", "obstacle_3", ...) as of the Phase-1
-# identity fix (see tabletop_perception_node.cpp::trackNamespace), so match by
-# prefix rather than exact string.
+# The canonical adapter publishes role-independent object_<track_id>
+# namespaces. Legacy prefixes remain accepted when the C++ node is launched
+# directly without the adapter.
+NS_OBJECT_PREFIX = "object_"
 NS_TARGET_PREFIX = "target_"
 NS_OBSTACLE_PREFIX = "obstacle_"
 
-WINDOW_SECONDS = 20.0      # visible sliding window
-RATE_WINDOW_SECONDS = 2.0  # window used to estimate Hz
-MAX_POINTS = 3000          # ring-buffer cap per series
+WINDOW_SECONDS = 20.0
+RATE_WINDOW_SECONDS = 2.0
+MAX_POINTS = 3000
 
 
 def stamp_to_ns(stamp) -> int:
-    """Convert a builtin_interfaces/Time to an integer nanosecond key."""
+    """Convert builtin_interfaces/Time to an integer nanosecond key."""
+
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
 
-def point_count(msg: PointCloud2) -> int:
-    """Number of points encoded in a PointCloud2 (handles unordered clouds)."""
-    return int(msg.width) * int(msg.height)
+def point_count(message: PointCloud2) -> int:
+    """Return the number of points encoded by an organized or flat cloud."""
+
+    return int(message.width) * int(message.height)
+
+
+def canonical_marker_role(marker: Marker):
+    """Classify a canonical RGB-D object marker from its published color.
+
+    The C++ node currently colors graspable targets red and below-table
+    obstacles orange. The adapter changes only the namespace, preserving these
+    colors. Returning ``None`` for unknown markers avoids counting the table or
+    future debug geometry as tracked objects.
+    """
+
+    if not marker.ns.startswith(NS_OBJECT_PREFIX):
+        return None
+
+    # Target: (r=1, g=0, b=0). Obstacle: (r=1, g=0.5, b=0).
+    return "obstacle" if float(marker.color.g) >= 0.25 else "target"
 
 
 class PerceptionDiagnostics(Node):
@@ -81,7 +82,6 @@ class PerceptionDiagnostics(Node):
         self._lock = threading.Lock()
         self.t0 = time.monotonic()
 
-        # Time/value ring buffers (each entry is (t, value)).
         self.input_count = deque(maxlen=MAX_POINTS)
         self.table_count = deque(maxlen=MAX_POINTS)
         self.objects_count = deque(maxlen=MAX_POINTS)
@@ -92,80 +92,98 @@ class PerceptionDiagnostics(Node):
 
         self.latency_ms = deque(maxlen=MAX_POINTS)
 
-        # Arrival-time stamps used to compute Hz (wall clock).
         self.input_arrivals = deque(maxlen=MAX_POINTS)
         self.objects_arrivals = deque(maxlen=MAX_POINTS)
         self.bbox_arrivals = deque(maxlen=MAX_POINTS)
 
-        # stamp_ns -> input arrival monotonic time, for latency correlation.
+        # Header stamp -> wall-clock receipt time. Matching output stamps give
+        # externally observed processing latency without modifying the C++ node.
         self.pending_stamps = {}
 
         self.create_subscription(
-            PointCloud2, TOPIC_INPUT_CLOUD, self.input_cb, qos_profile_sensor_data)
+            PointCloud2,
+            TOPIC_INPUT_CLOUD,
+            self.input_cb,
+            qos_profile_sensor_data,
+        )
+        self.create_subscription(PointCloud2, TOPIC_TABLE_CLOUD, self.table_cb, 10)
         self.create_subscription(
-            PointCloud2, TOPIC_TABLE_CLOUD, self.table_cb, 10)
-        self.create_subscription(
-            PointCloud2, TOPIC_OBJECTS_CLOUD, self.objects_cb, 10)
-        self.create_subscription(
-            MarkerArray, TOPIC_BBOXES, self.bbox_cb, 10)
+            PointCloud2,
+            TOPIC_OBJECTS_CLOUD,
+            self.objects_cb,
+            10,
+        )
+        self.create_subscription(MarkerArray, TOPIC_BBOXES, self.bbox_cb, 10)
 
-        self.get_logger().info("Perception diagnostics plotter initialized.")
+        self.get_logger().info(
+            "Perception diagnostics initialized for canonical output topics."
+        )
 
     def now(self) -> float:
         return time.monotonic() - self.t0
 
-    # --- Callbacks -----------------------------------------------------------
-    def input_cb(self, msg: PointCloud2):
+    def input_cb(self, message: PointCloud2):
         t = self.now()
         with self._lock:
-            self.input_count.append((t, point_count(msg)))
+            self.input_count.append((t, point_count(message)))
             self.input_arrivals.append(time.monotonic())
-            # Record arrival keyed by stamp so an output can match it later.
-            key = stamp_to_ns(msg.header.stamp)
+
+            key = stamp_to_ns(message.header.stamp)
             if key != 0:
                 self.pending_stamps[key] = time.monotonic()
-                # Bound the dict so it never grows without limit.
                 if len(self.pending_stamps) > 200:
                     oldest = sorted(self.pending_stamps.keys())[:100]
-                    for k in oldest:
-                        self.pending_stamps.pop(k, None)
+                    for old_key in oldest:
+                        self.pending_stamps.pop(old_key, None)
 
-    def table_cb(self, msg: PointCloud2):
-        t = self.now()
+    def table_cb(self, message: PointCloud2):
         with self._lock:
-            self.table_count.append((t, point_count(msg)))
+            self.table_count.append((self.now(), point_count(message)))
 
-    def objects_cb(self, msg: PointCloud2):
+    def objects_cb(self, message: PointCloud2):
         t = self.now()
-        recv = time.monotonic()
+        received = time.monotonic()
         with self._lock:
-            self.objects_count.append((t, point_count(msg)))
-            self.objects_arrivals.append(recv)
-            key = stamp_to_ns(msg.header.stamp)
-            start = self.pending_stamps.pop(key, None)
-            if start is not None:
-                self.latency_ms.append((t, (recv - start) * 1000.0))
+            self.objects_count.append((t, point_count(message)))
+            self.objects_arrivals.append(received)
 
-    def bbox_cb(self, msg: MarkerArray):
+            key = stamp_to_ns(message.header.stamp)
+            started = self.pending_stamps.pop(key, None)
+            if started is not None:
+                self.latency_ms.append((t, (received - started) * 1000.0))
+
+    def bbox_cb(self, message: MarkerArray):
         t = self.now()
-        n_tgt = 0
-        n_obs = 0
-        n_del = 0
-        for m in msg.markers:
-            if m.action == Marker.DELETE or m.action == Marker.DELETEALL:
-                n_del += 1
+        targets = 0
+        obstacles = 0
+        deletes = 0
+
+        for marker in message.markers:
+            if marker.action in (Marker.DELETE, Marker.DELETEALL):
+                deletes += 1
                 continue
-            if m.ns.startswith(NS_TARGET_PREFIX):
-                n_tgt += 1
-            elif m.ns.startswith(NS_OBSTACLE_PREFIX):
-                n_obs += 1
+
+            # Direct/legacy C++ output.
+            if marker.ns.startswith(NS_TARGET_PREFIX):
+                targets += 1
+                continue
+            if marker.ns.startswith(NS_OBSTACLE_PREFIX):
+                obstacles += 1
+                continue
+
+            # Canonical scene_contract_adapter output.
+            role = canonical_marker_role(marker)
+            if role == "target":
+                targets += 1
+            elif role == "obstacle":
+                obstacles += 1
+
         with self._lock:
-            self.n_targets.append((t, n_tgt))
-            self.n_obstacles.append((t, n_obs))
-            self.n_deletes.append((t, n_del))
+            self.n_targets.append((t, targets))
+            self.n_obstacles.append((t, obstacles))
+            self.n_deletes.append((t, deletes))
             self.bbox_arrivals.append(time.monotonic())
 
-    # --- Snapshot helpers ----------------------------------------------------
     def snapshot(self):
         with self._lock:
             return {
@@ -182,83 +200,75 @@ class PerceptionDiagnostics(Node):
             }
 
     @staticmethod
-    def _rate(arrivals_deque) -> float:
-        """Hz estimated over the last RATE_WINDOW_SECONDS of arrivals."""
+    def _rate(arrivals) -> float:
         now = time.monotonic()
-        recent = [a for a in arrivals_deque if now - a <= RATE_WINDOW_SECONDS]
+        recent = [arrival for arrival in arrivals if now - arrival <= RATE_WINDOW_SECONDS]
         if len(recent) < 2:
             return 0.0
         span = recent[-1] - recent[0]
-        if span <= 0.0:
-            return 0.0
-        return (len(recent) - 1) / span
+        return 0.0 if span <= 0.0 else (len(recent) - 1) / span
 
 
 def _split(series):
     if not series:
         return [], []
-    t = [p[0] for p in series]
-    v = [p[1] for p in series]
-    return t, v
+    return [point[0] for point in series], [point[1] for point in series]
 
 
-def _autoscale_x(axes, t_now):
-    lo = max(0.0, t_now - WINDOW_SECONDS)
-    for ax in axes:
-        ax.set_xlim(lo, lo + WINDOW_SECONDS)
+def _autoscale_x(axes, now_seconds):
+    lower = max(0.0, now_seconds - WINDOW_SECONDS)
+    for axis in axes:
+        axis.set_xlim(lower, lower + WINDOW_SECONDS)
 
 
-def _autoscale_y(ax, *value_lists, floor=0.0, pad_frac=0.1, min_span=1.0):
-    vals = [v for vl in value_lists for v in vl]
-    if not vals:
+def _autoscale_y(axis, *value_lists, floor=0.0, pad_frac=0.1, min_span=1.0):
+    values = [value for values_list in value_lists for value in values_list]
+    if not values:
         return
-    vmin = min(min(vals), floor)
-    vmax = max(vals)
-    span = max(vmax - vmin, min_span)
-    ax.set_ylim(vmin - span * pad_frac, vmax + span * pad_frac)
+    value_min = min(min(values), floor)
+    value_max = max(values)
+    span = max(value_max - value_min, min_span)
+    axis.set_ylim(value_min - span * pad_frac, value_max + span * pad_frac)
 
 
 def update(_frame, node, lines, axes, texts):
-    snap = node.snapshot()
-    t_now = node.now()
-    _autoscale_x(axes, t_now)
+    data = node.snapshot()
+    _autoscale_x(axes, node.now())
 
-    # --- Panel 0: throughput rates (text + rolling marker count proxy) -------
-    ti, vi = _split(snap["input"])
-    tt, vt = _split(snap["table"])
-    to, vo = _split(snap["objects"])
+    input_t, input_v = _split(data["input"])
+    table_t, table_v = _split(data["table"])
+    objects_t, objects_v = _split(data["objects"])
 
-    # --- Panel 1: segmentation point counts ----------------------------------
-    lines["in"].set_data(ti, vi)
-    lines["tab"].set_data(tt, vt)
-    lines["obj"].set_data(to, vo)
-    _autoscale_y(axes[1], vi, vt, vo, min_span=100.0)
+    lines["input"].set_data(input_t, input_v)
+    lines["table"].set_data(table_t, table_v)
+    lines["objects"].set_data(objects_t, objects_v)
+    _autoscale_y(axes[1], input_v, table_v, objects_v, min_span=100.0)
 
-    # --- Panel 2: tracked-object counts + delete churn ------------------------
-    ttg, vtg = _split(snap["targets"])
-    tob, vob = _split(snap["obstacles"])
-    tdl, vdl = _split(snap["deletes"])
-    lines["tgt"].set_data(ttg, vtg)
-    lines["obs"].set_data(tob, vob)
-    lines["del"].set_data(tdl, vdl)
-    _autoscale_y(axes[2], vtg, vob, vdl, min_span=4.0)
+    target_t, target_v = _split(data["targets"])
+    obstacle_t, obstacle_v = _split(data["obstacles"])
+    delete_t, delete_v = _split(data["deletes"])
+    lines["targets"].set_data(target_t, target_v)
+    lines["obstacles"].set_data(obstacle_t, obstacle_v)
+    lines["deletes"].set_data(delete_t, delete_v)
+    _autoscale_y(axes[2], target_v, obstacle_v, delete_v, min_span=4.0)
 
-    # --- Panel 3: latency -----------------------------------------------------
-    tl, vl = _split(snap["latency"])
-    lines["lat"].set_data(tl, vl)
-    _autoscale_y(axes[3], vl, min_span=20.0)
+    latency_t, latency_v = _split(data["latency"])
+    lines["latency"].set_data(latency_t, latency_v)
+    _autoscale_y(axes[3], latency_v, min_span=20.0)
 
-    # --- Panel 0 text dashboard ----------------------------------------------
-    avg_lat = sum(vl[-30:]) / len(vl[-30:]) if vl else 0.0
-    dropped = snap["rate_input"] - snap["rate_objects"]
+    average_latency = (
+        sum(latency_v[-30:]) / len(latency_v[-30:]) if latency_v else 0.0
+    )
+    rate_gap = data["rate_input"] - data["rate_objects"]
     texts["rates"].set_text(
-        f"Input cloud   : {snap['rate_input']:5.2f} Hz\n"
-        f"Objects out   : {snap['rate_objects']:5.2f} Hz\n"
-        f"BBox out      : {snap['rate_bbox']:5.2f} Hz\n"
-        f"Rate gap      : {dropped:5.2f} Hz  (input - output)\n"
-        f"Avg latency   : {avg_lat:6.1f} ms  (last 30 frames)\n"
-        f"Tracked now   : {vtg[-1] if vtg else 0} target / "
-        f"{vob[-1] if vob else 0} obstacle")
+        f"Input cloud   : {data['rate_input']:5.2f} Hz\n"
+        f"Objects out   : {data['rate_objects']:5.2f} Hz\n"
+        f"BBox out      : {data['rate_bbox']:5.2f} Hz\n"
+        f"Rate gap      : {rate_gap:5.2f} Hz  (input - output)\n"
+        f"Avg latency   : {average_latency:6.1f} ms  (last 30 frames)\n"
+        f"Tracked now   : {target_v[-1] if target_v else 0} graspable / "
+        f"{obstacle_v[-1] if obstacle_v else 0} obstacle"
+    )
 
     return list(lines.values())
 
@@ -270,47 +280,67 @@ def main(args=None):
     spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
     spin_thread.start()
 
-    fig, axes = plt.subplots(4, 1, figsize=(11, 10), sharex=True)
-    fig.canvas.manager.set_window_title("Triago Perception - Pipeline Diagnostics")
+    figure, axes = plt.subplots(4, 1, figsize=(11, 10), sharex=True)
+    figure.canvas.manager.set_window_title(
+        "Triago Perception - Pipeline Diagnostics"
+    )
 
     lines = {}
     texts = {}
 
-    # Panel 0: text dashboard (no lines).
     axes[0].set_title("Throughput Dashboard")
     axes[0].axis("off")
     texts["rates"] = axes[0].text(
-        0.02, 0.95, "", va="top", ha="left", family="monospace",
-        fontsize=11, transform=axes[0].transAxes)
+        0.02,
+        0.95,
+        "",
+        va="top",
+        ha="left",
+        family="monospace",
+        fontsize=11,
+        transform=axes[0].transAxes,
+    )
 
-    axes[1].set_title("Segmentation: point counts (input vs table vs objects)")
+    axes[1].set_title("Segmentation: input, table and retained-object points")
     axes[1].set_ylabel("points")
-    lines["in"], = axes[1].plot([], [], label="input cloud", color="gray")
-    lines["tab"], = axes[1].plot([], [], label="table inliers", color="green")
-    lines["obj"], = axes[1].plot([], [], label="object outliers", color="orange")
+    lines["input"], = axes[1].plot([], [], label="input cloud", color="gray")
+    lines["table"], = axes[1].plot([], [], label="table inliers", color="green")
+    lines["objects"], = axes[1].plot(
+        [], [], label="object outliers", color="orange"
+    )
     axes[1].legend(loc="upper right", fontsize=8)
     axes[1].grid(True, linestyle="--", alpha=0.5)
 
-    axes[2].set_title("Tracking: bounding-box counts per frame + DELETE churn")
+    axes[2].set_title("Tracking: canonical bounding boxes and DELETE churn")
     axes[2].set_ylabel("count")
-    lines["tgt"], = axes[2].plot([], [], label="targets (ADD)", color="red")
-    lines["obs"], = axes[2].plot([], [], label="obstacles (ADD)", color="blue")
-    lines["del"], = axes[2].plot(
-        [], [], label="DELETEs", color="magenta", linestyle=":")
+    lines["targets"], = axes[2].plot(
+        [], [], label="graspable ADD", color="red"
+    )
+    lines["obstacles"], = axes[2].plot(
+        [], [], label="obstacle ADD", color="blue"
+    )
+    lines["deletes"], = axes[2].plot(
+        [], [], label="DELETEs", color="magenta", linestyle=":"
+    )
     axes[2].legend(loc="upper right", fontsize=8)
     axes[2].grid(True, linestyle="--", alpha=0.5)
 
-    axes[3].set_title("End-to-end latency (input cloud -> objects_cloud, by stamp)")
+    axes[3].set_title("End-to-end latency: filtered cloud to objects cloud")
     axes[3].set_ylabel("ms")
-    axes[3].set_xlabel("Time (s)")
-    lines["lat"], = axes[3].plot([], [], color="purple")
+    axes[3].set_xlabel("Wall time (s)")
+    lines["latency"], = axes[3].plot([], [], color="purple")
     axes[3].grid(True, linestyle="--", alpha=0.5)
 
     plt.tight_layout()
 
-    _ani = animation.FuncAnimation(
-        fig, update, fargs=(node, lines, axes, texts),
-        interval=100, blit=False, cache_frame_data=False)
+    _animation = animation.FuncAnimation(
+        figure,
+        update,
+        fargs=(node, lines, axes, texts),
+        interval=100,
+        blit=False,
+        cache_frame_data=False,
+    )
 
     try:
         plt.show()
