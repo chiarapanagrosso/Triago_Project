@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""Recognize upright boxes/cylinders before publishing the canonical scene.
+"""Classify upright graspable objects without corrupting tracked geometry.
 
-The legacy C++ perception node keeps ownership of preprocessing, clustering,
-tracking and conservative OBB generation. This RGB-D-only adapter combines:
+The legacy C++ node keeps ownership of preprocessing, clustering, persistent
+tracking and conservative OBB generation.  This RGB-D-only adapter combines:
 
-* ``/perception/objects_cloud`` for geometric evidence;
-* the table-corrected internal MarkerArray for per-track OBB crops;
-* the internal tracked scene for persistent object metadata.
+* ``/perception/objects_cloud`` for visible geometric evidence;
+* table-corrected internal markers for per-track crop geometry;
+* the internal tracked scene for unpadded dimensions and persistent metadata.
 
-Only graspable ``target_<track_id>`` objects are classified in this batch.
-Below-table obstacles remain conservative boxes until their separate cleanup.
-Ambiguous or missing evidence becomes SHAPE_UNKNOWN while retaining the OBB as
-safe collision geometry.
+The classifier is deliberately separated from geometry estimation.  A partial
+point cloud may decide BOX/CYLINDER/UNKNOWN, but it may not shrink or translate
+the persistent collision OBB.  Under-table obstacles remain conservative boxes
+until their separate cleanup batch.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 import time
 from collections import OrderedDict
 from typing import Dict, Optional, Tuple
@@ -27,6 +28,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
+from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
 from triago_perception.primitive_shapes import (
@@ -36,7 +38,7 @@ from triago_perception.primitive_shapes import (
     PrimitiveFit,
     PrimitiveHypothesis,
     ShapeHysteresisState,
-    crop_points_to_oriented_box,
+    assign_points_to_oriented_boxes,
     fit_upright_primitives,
     select_candidate,
     update_shape_hysteresis,
@@ -99,6 +101,14 @@ def _marker_dimensions(marker: Marker) -> np.ndarray:
     )
 
 
+def _shape_name(shape: int) -> str:
+    if shape == SHAPE_BOX:
+        return "BOX"
+    if shape == SHAPE_CYLINDER:
+        return "CYLINDER"
+    return "UNKNOWN"
+
+
 class ObjectShapeAdapter(Node):
     """Classify persistent graspable tracks as BOX, CYLINDER, or UNKNOWN."""
 
@@ -124,12 +134,15 @@ class ObjectShapeAdapter(Node):
             "output.tracked_scene_topic",
             "/perception/internal/shaped_tracked_scene",
         )
+        self.declare_parameter(
+            "diagnostics.topic", "/perception/shape_debug"
+        )
 
-        # Point association uses the conservative OBB plus a small margin. This
-        # margin absorbs tracking/measurement jitter without allowing adjacent
-        # objects to share substantial point sets.
+        # The crop margin absorbs normal tracking jitter.  Point ownership is
+        # still disjoint when crops overlap, so adjacent tracks cannot receive
+        # duplicate copies of the same depth points.
         self._crop_padding_m = float(
-            self.declare_parameter("fit.crop_padding_m", 0.012).value
+            self.declare_parameter("fit.crop_padding_m", 0.006).value
         )
         self._min_points = int(
             self.declare_parameter("fit.min_points", 50).value
@@ -140,16 +153,20 @@ class ObjectShapeAdapter(Node):
         self._side_band_fraction = float(
             self.declare_parameter("fit.side_band_fraction", 0.15).value
         )
+        self._top_band_fraction = float(
+            self.declare_parameter("fit.top_band_fraction", 0.12).value
+        )
         self._max_cylinder_xy_aspect = float(
             self.declare_parameter("fit.max_cylinder_xy_aspect", 1.35).value
         )
 
-        # Conservative selection: weak or nearly tied fits remain UNKNOWN.
+        # The improved scores are intentionally conservative.  UNKNOWN preserves
+        # a safe OBB and is preferable to a confident wrong primitive.
         self._min_shape_confidence = float(
-            self.declare_parameter("selection.min_confidence", 0.50).value
+            self.declare_parameter("selection.min_confidence", 0.55).value
         )
         self._min_score_margin = float(
-            self.declare_parameter("selection.min_score_margin", 0.08).value
+            self.declare_parameter("selection.min_score_margin", 0.12).value
         )
         self._confirmation_frames = int(
             self.declare_parameter("selection.confirmation_frames", 2).value
@@ -157,11 +174,18 @@ class ObjectShapeAdapter(Node):
         self._switch_frames = int(
             self.declare_parameter("selection.switch_frames", 3).value
         )
+        self._unknown_reset_frames = int(
+            self.declare_parameter("selection.unknown_reset_frames", 3).value
+        )
 
-        # Padding is applied after fitting and therefore represents collision
-        # inflation rather than measured object size.
+        # Incoming C++ target markers are already inflated by their own padding.
+        # The default is therefore zero to avoid the previous double inflation.
         self._marker_padding_m = float(
-            self.declare_parameter("marker.padding_m", 0.005).value
+            self.declare_parameter("marker.additional_padding_m", 0.0).value
+        )
+
+        self._diagnostics_enabled = bool(
+            self.declare_parameter("diagnostics.enabled", True).value
         )
 
         self._cache_size = int(
@@ -182,7 +206,11 @@ class ObjectShapeAdapter(Node):
             raise ValueError("shape adapter padding values must be non-negative")
         if self._min_points < 20:
             raise ValueError("fit.min_points must be at least 20")
-        if self._confirmation_frames < 1 or self._switch_frames < 1:
+        if (
+            self._confirmation_frames < 1
+            or self._switch_frames < 1
+            or self._unknown_reset_frames < 1
+        ):
             raise ValueError("shape hysteresis frame counts must be positive")
         if self._cache_size < 1:
             raise ValueError("synchronization.cache_size must be positive")
@@ -196,6 +224,7 @@ class ObjectShapeAdapter(Node):
         output_scene_topic = str(
             self.get_parameter("output.tracked_scene_topic").value
         )
+        diagnostics_topic = str(self.get_parameter("diagnostics.topic").value)
 
         self._boxes_publisher = self.create_publisher(
             MarkerArray, output_boxes_topic, 10
@@ -203,6 +232,7 @@ class ObjectShapeAdapter(Node):
         self._scene_publisher = self.create_publisher(
             PerceivedScene, output_scene_topic, 10
         )
+        self._debug_publisher = self.create_publisher(String, diagnostics_topic, 10)
 
         self.create_subscription(
             PointCloud2,
@@ -223,15 +253,13 @@ class ObjectShapeAdapter(Node):
             10,
         )
 
-        # All three streams refer to the same sensor frame. The table marker has
-        # a corrected non-zero stamp and provides the MarkerArray synchronization
-        # key even though legacy object markers themselves have no stamp.
+        # All three streams refer to one sensor frame.  The corrected table marker
+        # supplies a non-zero MarkerArray stamp even though legacy object markers
+        # may not carry useful timestamps individually.
         self._clouds: OrderedDict[int, Tuple[np.ndarray, float]] = OrderedDict()
         self._boxes: OrderedDict[int, Tuple[MarkerArray, float]] = OrderedDict()
         self._scenes: OrderedDict[int, Tuple[PerceivedScene, float]] = OrderedDict()
 
-        # Per-track hysteresis and last chosen fit are independent of callback
-        # ordering and survive ordinary confirmed/occluded transitions.
         self._shape_states: Dict[int, ShapeHysteresisState] = {}
         self._last_hypotheses: Dict[int, PrimitiveHypothesis] = {}
 
@@ -243,13 +271,14 @@ class ObjectShapeAdapter(Node):
 
         self.get_logger().info(
             "Object shape adapter active: min_points=%d confidence>=%.2f "
-            "margin>=%.2f confirmation=%d switch=%d"
+            "margin>=%.2f confirmation=%d switch=%d unknown_reset=%d"
             % (
                 self._min_points,
                 self._min_shape_confidence,
                 self._min_score_margin,
                 self._confirmation_frames,
                 self._switch_frames,
+                self._unknown_reset_frames,
             )
         )
 
@@ -359,56 +388,105 @@ class ObjectShapeAdapter(Node):
                 boxes,
                 scene,
                 "synchronized shape inputs exceeded max age",
+                key,
             )
             return
 
         try:
-            shaped_boxes, shaped_scene = self._classify_frame(
+            shaped_boxes, shaped_scene, diagnostics = self._classify_frame(
                 points,
                 boxes,
                 scene,
+                key,
             )
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
-            self._publish_fallback(boxes, scene, f"shape fitting failed: {error}")
+            self._publish_fallback(
+                boxes,
+                scene,
+                f"shape fitting failed: {error}",
+                key,
+            )
             return
 
         self._boxes_publisher.publish(shaped_boxes)
         self._scene_publisher.publish(shaped_scene)
+        self._publish_diagnostics(diagnostics)
+
+    @staticmethod
+    def _reference_dimensions(
+        obj: PerceivedObject,
+        marker: Marker,
+    ) -> np.ndarray:
+        """Prefer unpadded tracked dimensions over inflated marker scale."""
+
+        dimensions = np.asarray(list(obj.dimensions), dtype=float)
+        if (
+            dimensions.shape == (3,)
+            and np.all(np.isfinite(dimensions))
+            and np.all(dimensions > 0.005)
+        ):
+            return dimensions
+        return _marker_dimensions(marker)
 
     def _classify_frame(
         self,
         points_world: np.ndarray,
         incoming_boxes: MarkerArray,
         incoming_scene: PerceivedScene,
-    ) -> Tuple[MarkerArray, PerceivedScene]:
-        """Classify each graspable marker and update its structured object."""
+        frame_key: int,
+    ) -> Tuple[MarkerArray, PerceivedScene, dict]:
+        """Classify all targets using disjoint point ownership."""
 
         output_boxes = copy.deepcopy(incoming_boxes)
         output_scene = copy.deepcopy(incoming_scene)
         objects_by_track = {
             int(obj.track_id): obj for obj in output_scene.objects
         }
-        seen_target_ids = set()
 
+        # Gather all target crops before assigning points.  Performing one global
+        # ownership pass prevents overlapping OBBs from sharing depth points.
+        contexts = {}
+        boxes_for_assignment = []
         for marker in output_boxes.markers:
             if marker.action != Marker.ADD or not marker.ns.startswith("target_"):
                 continue
-
             track_id = int(marker.id)
-            seen_target_ids.add(track_id)
             obj = objects_by_track.get(track_id)
             if obj is None:
                 continue
 
-            center_world = _marker_center(marker)
+            center = _marker_center(marker)
             rotation = _marker_rotation(marker)
-            reference_dimensions = _marker_dimensions(marker)
-            local_points = crop_points_to_oriented_box(
-                points_world,
-                center_world=center_world,
-                rotation_world_from_local=rotation,
-                full_dimensions=reference_dimensions,
-                padding_m=self._crop_padding_m,
+            crop_dimensions = _marker_dimensions(marker)
+            reference_dimensions = self._reference_dimensions(obj, marker)
+            contexts[track_id] = (
+                marker,
+                obj,
+                center,
+                rotation,
+                reference_dimensions,
+            )
+            boxes_for_assignment.append(
+                (track_id, center, rotation, crop_dimensions)
+            )
+
+        assigned_points = assign_points_to_oriented_boxes(
+            points_world,
+            boxes_for_assignment,
+            padding_m=self._crop_padding_m,
+        )
+
+        diagnostics = {
+            "stamp_ns": int(frame_key),
+            "source_point_count": int(points_world.shape[0]),
+            "tracks": [],
+        }
+        seen_target_ids = set(contexts)
+
+        for track_id in sorted(contexts):
+            marker, obj, _, rotation, reference_dimensions = contexts[track_id]
+            local_points = assigned_points.get(
+                track_id, np.empty((0, 3), dtype=float)
             )
 
             fit: Optional[PrimitiveFit] = None
@@ -419,6 +497,7 @@ class ObjectShapeAdapter(Node):
                     reference_full_dimensions=reference_dimensions,
                     trim_percentile=self._trim_percentile,
                     side_band_fraction=self._side_band_fraction,
+                    top_band_fraction=self._top_band_fraction,
                     max_cylinder_xy_aspect=self._max_cylinder_xy_aspect,
                 )
                 observed_shape = select_candidate(
@@ -436,10 +515,16 @@ class ObjectShapeAdapter(Node):
                 observed_shape,
                 confirmation_frames=self._confirmation_frames,
                 switch_frames=self._switch_frames,
+                unknown_reset_frames=self._unknown_reset_frames,
             )
 
             hypothesis = self._hypothesis_for_shape(fit, committed_shape)
-            if hypothesis is None or not hypothesis.valid:
+            if hypothesis is not None and hypothesis.valid:
+                self._last_hypotheses[track_id] = hypothesis
+            elif committed_shape != SHAPE_UNKNOWN:
+                # Hysteresis may intentionally hold the prior type for one or two
+                # weak frames.  Reuse only its score metadata; geometry stays the
+                # current conservative marker OBB in all cases.
                 hypothesis = self._last_hypotheses.get(track_id)
 
             if (
@@ -448,16 +533,19 @@ class ObjectShapeAdapter(Node):
                 or not hypothesis.valid
             ):
                 self._set_unknown(obj, marker)
-                # The existing CUBE marker is the conservative UNKNOWN geometry.
-                continue
+            else:
+                self._apply_hypothesis(marker, obj, hypothesis)
 
-            self._last_hypotheses[track_id] = hypothesis
-            self._apply_hypothesis(
-                marker,
-                obj,
-                hypothesis,
-                rotation,
-                center_world,
+            diagnostics["tracks"].append(
+                self._diagnostic_record(
+                    track_id=track_id,
+                    reference_dimensions=reference_dimensions,
+                    assigned_count=int(local_points.shape[0]),
+                    fit=fit,
+                    observed_shape=observed_shape,
+                    committed_shape=committed_shape,
+                    state=state,
+                )
             )
 
         # A structured target without a corresponding filtered marker must not
@@ -469,7 +557,7 @@ class ObjectShapeAdapter(Node):
             ):
                 self._set_unknown(obj)
 
-        return output_boxes, output_scene
+        return output_boxes, output_scene, diagnostics
 
     @staticmethod
     def _hypothesis_for_shape(
@@ -489,30 +577,35 @@ class ObjectShapeAdapter(Node):
         marker: Marker,
         obj: PerceivedObject,
         hypothesis: PrimitiveHypothesis,
-        rotation: np.ndarray,
-        reference_center_world: np.ndarray,
     ) -> None:
-        """Write one accepted primitive into Marker and PerceivedObject."""
+        """Write a shape label while preserving conservative tracked geometry."""
 
-        center_world = reference_center_world + rotation @ hypothesis.center_local
-        marker.pose.position.x = float(center_world[0])
-        marker.pose.position.y = float(center_world[1])
-        marker.pose.position.z = float(center_world[2])
-
-        full_dimensions = np.asarray(hypothesis.full_dimensions, dtype=float)
         padding = 2.0 * self._marker_padding_m
+        full_dimensions = np.asarray(hypothesis.full_dimensions, dtype=float)
+
+        # Do not change marker pose.  The previous implementation shifted the
+        # object toward whichever surfaces happened to be visible in one frame.
         if hypothesis.shape == SHAPE_CYLINDER:
             marker.type = Marker.CYLINDER
-            marker.scale.x = max(0.01, float(full_dimensions[0] + padding))
+            # Circumscribe the incoming horizontal OBB so a shape decision never
+            # removes collision volume.  Incoming scale already includes C++
+            # target padding; only explicitly configured extra padding is added.
+            conservative_diameter = max(
+                float(marker.scale.x),
+                float(marker.scale.y),
+                float(full_dimensions[0]),
+            ) + padding
+            marker.scale.x = max(0.01, conservative_diameter)
             marker.scale.y = marker.scale.x
-            marker.scale.z = max(0.01, float(full_dimensions[2] + padding))
+            marker.scale.z = max(
+                0.01,
+                max(float(marker.scale.z), float(full_dimensions[2])) + padding,
+            )
             obj.shape_type = PerceivedObject.SHAPE_CYLINDER
             obj.dimensions = [
                 float(full_dimensions[0]),
                 float(full_dimensions[2]),
             ]
-            # Preserve the raw horizontal/vertical uncertainty convention while
-            # reducing x/y to one diameter variance.
             raw_variance = list(obj.dimension_variance)
             if len(raw_variance) >= 3:
                 obj.dimension_variance = [
@@ -521,9 +614,10 @@ class ObjectShapeAdapter(Node):
                 ]
         else:
             marker.type = Marker.CUBE
-            marker.scale.x = max(0.01, float(full_dimensions[0] + padding))
-            marker.scale.y = max(0.01, float(full_dimensions[1] + padding))
-            marker.scale.z = max(0.01, float(full_dimensions[2] + padding))
+            if padding > 0.0:
+                marker.scale.x += padding
+                marker.scale.y += padding
+                marker.scale.z += padding
             obj.shape_type = PerceivedObject.SHAPE_BOX
             obj.dimensions = [float(value) for value in full_dimensions]
 
@@ -541,22 +635,23 @@ class ObjectShapeAdapter(Node):
 
         obj.shape_type = PerceivedObject.SHAPE_UNKNOWN
         obj.shape_confidence = 0.0
-        obj.shape_fit_rms = float("inf")
+        # A finite sentinel is safer in DDS, bags, CSV exports and plotting tools.
+        obj.shape_fit_rms = -1.0
         obj.shape_inlier_ratio = 0.0
 
         if marker is not None:
-            # Marker scale contains the latest conservative full OBB dimensions.
+            marker.type = Marker.CUBE
             obj.pose = copy.deepcopy(marker.pose)
-            obj.dimensions = [
-                float(marker.scale.x),
-                float(marker.scale.y),
-                float(marker.scale.z),
-            ]
-            if len(obj.dimension_variance) != 3:
+            # Prefer the incoming structured OBB dimensions, which are unpadded.
+            # Marker scale is only a fallback because it includes collision margin.
+            if len(obj.dimensions) != 3:
+                obj.dimensions = [
+                    float(marker.scale.x),
+                    float(marker.scale.y),
+                    float(marker.scale.z),
+                ]
                 obj.dimension_variance = [0.0, 0.0, 0.0]
         elif len(obj.dimensions) == 2:
-            # A previously recognized cylinder stores [diameter, height]. Expand
-            # it back to a conservative OBB when a marker is temporarily absent.
             diameter = float(obj.dimensions[0])
             height = float(obj.dimensions[1])
             obj.dimensions = [diameter, diameter, height]
@@ -570,20 +665,89 @@ class ObjectShapeAdapter(Node):
             obj.dimensions = [0.01, 0.01, 0.01]
             obj.dimension_variance = [0.0, 0.0, 0.0]
 
+    @staticmethod
+    def _diagnostic_record(
+        *,
+        track_id: int,
+        reference_dimensions: np.ndarray,
+        assigned_count: int,
+        fit: Optional[PrimitiveFit],
+        observed_shape: int,
+        committed_shape: int,
+        state: ShapeHysteresisState,
+    ) -> dict:
+        """Build one compact JSON-serializable per-track diagnostic record."""
+
+        record = {
+            "track_id": int(track_id),
+            "assigned_points": int(assigned_count),
+            "reference_dimensions": [
+                round(float(value), 6) for value in reference_dimensions
+            ],
+            "observed_shape": _shape_name(observed_shape),
+            "committed_shape": _shape_name(committed_shape),
+            "pending_shape": _shape_name(state.pending_shape),
+            "pending_frames": int(state.pending_frames),
+            "unknown_frames": int(state.unknown_frames),
+        }
+        if fit is None:
+            record["status"] = "insufficient_points"
+            return record
+
+        record.update(
+            {
+                "status": "fit",
+                "side_points": int(fit.side_point_count),
+                "top_points": int(fit.top_point_count),
+                "top_circularity": round(float(fit.top_circularity), 6),
+                "top_rectangularity": round(float(fit.top_rectangularity), 6),
+                "xy_aspect": round(float(fit.reference_xy_aspect), 6),
+                "box_score": round(float(fit.box.confidence), 6),
+                "box_rms": round(float(fit.box.fit_rms), 6),
+                "box_inliers": round(float(fit.box.inlier_ratio), 6),
+                "cylinder_valid": bool(fit.cylinder.valid),
+                "cylinder_score": round(float(fit.cylinder.confidence), 6),
+                "cylinder_rms": round(float(fit.cylinder.fit_rms), 6),
+                "cylinder_inliers": round(float(fit.cylinder.inlier_ratio), 6),
+                "score_margin": round(float(fit.score_margin), 6),
+            }
+        )
+        return record
+
+    def _publish_diagnostics(self, payload: dict) -> None:
+        if not self._diagnostics_enabled:
+            return
+        message = String()
+        message.data = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        self._debug_publisher.publish(message)
+
     def _publish_fallback(
         self,
         boxes: MarkerArray,
         scene: PerceivedScene,
         reason: str,
+        frame_key: int = 0,
     ) -> None:
-        """Keep collision output alive while refusing legacy forced BOX labels."""
+        """Keep output alive while refusing the legacy forced BOX label."""
 
+        fallback_boxes = copy.deepcopy(boxes)
         fallback_scene = copy.deepcopy(scene)
+        for marker in fallback_boxes.markers:
+            if marker.action == Marker.ADD and marker.ns.startswith("target_"):
+                marker.type = Marker.CUBE
         for obj in fallback_scene.objects:
             if obj.role == PerceivedObject.ROLE_GRASPABLE:
                 self._set_unknown(obj)
-        self._boxes_publisher.publish(boxes)
+        self._boxes_publisher.publish(fallback_boxes)
         self._scene_publisher.publish(fallback_scene)
+        self._publish_diagnostics(
+            {
+                "stamp_ns": int(frame_key),
+                "status": "fallback",
+                "reason": reason,
+                "tracks": [],
+            }
+        )
         self._warn(f"Publishing UNKNOWN OBB shape fallback: {reason}")
 
     def _flush_expired_frames(self) -> None:
@@ -603,6 +767,7 @@ class ObjectShapeAdapter(Node):
                 boxes,
                 scene,
                 "objects_cloud synchronization timeout",
+                key,
             )
 
         # Bound stale single-stream entries even when no complete pair forms.
