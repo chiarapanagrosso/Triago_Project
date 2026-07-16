@@ -55,15 +55,26 @@ Every arm publishes the SAME typed message,
 per-arm message type or topic for the object-relative case. The message's
 `trajectory_frame` field (`TRAJECTORY_FRAME_BASE` or
 `TRAJECTORY_FRAME_OBJECT`) tells this node which install path to use, and
-carries a `generation_id` (monotonically increasing per publish) plus the
-message's own `header.stamp` so the arbitrator can deduplicate/detect
-out-of-order redelivery without comparing floating-point payloads. Each
+carries a `generation_id` (monotonically increasing per publish, and
+restart-safe: each generator process draws a random 32-bit session prefix
+at startup and composites it with a per-process counter, so a restarted
+generator's first fresh generalization is never mistaken for a stale
+identity conflict) plus the message's own `header.stamp` so the arbitrator
+can deduplicate/detect out-of-order redelivery without comparing
+floating-point payloads. `trajectory_frame` is a `uint8` and is validated
+STRICTLY against the two declared message constants before anything else
+happens with the message -- any other numeric value (malformed publisher,
+interface-version mismatch, future enum extension) is rejected outright
+(logged as an error) rather than silently falling back to `base`; a
+rejected message never touches the dedup fields, the installed tables, or
+publishes readiness. Only once the value is confirmed to be one of the two
+known constants does the deployment-level expectation check run: each
 `ArmContext` still declares an `expected_trajectory_frame_by_arm` entry
 (from `right_trajectory_frame`/`left_trajectory_frame` in
-`arbitrator_params.yaml`); every received message's `trajectory_frame` is
-validated against that expectation and REJECTED (logged, not installed) on
-mismatch -- this deployment-level expectation is a safety check, not a
-frame *selector*: the publisher (`prodmp_reference_generator`) alone decides
+`arbitrator_params.yaml`); a validly-enumerated message whose
+`trajectory_frame` doesn't match that expectation is likewise REJECTED
+(logged, not installed) -- this deployment-level expectation is a safety
+check, not a frame *selector*: the publisher (`prodmp_reference_generator`) alone decides
 which frame it generalizes into, via its own `generalization.trajectory_frame`
 parameter.
 
@@ -469,7 +480,7 @@ ROS parameter -- see the launch file's inline comment).
 | `initial_assistance_arm` | `"right"` | See launch-arguments table above. |
 | `assistance_arm_topic` | `"/handover/assistance_arm"` | See launch-arguments table above. |
 | `rate_hz` | `200.0` | Arbitration loop rate. |
-| `human_velocity_deadband` | `0.005` | Below this speed [m/s or rad/s] the operator counts as idle. |
+| `human_velocity_deadband` | `0.001` | Below this speed [m/s or rad/s] the operator counts as idle. Only needs to filter genuine device noise while the handle IS held -- "not touching" publishes an exact hardcoded zero twist (see `haption_strategy_*.py`), not noise. |
 | `human_input_timeout_s` | `0.2` | Stale teleop input is treated as idle. |
 | `spring_gain_lin`, `spring_gain_ang` | `3.0` | Assistive spring gain [1/s]. |
 | `lookahead_steps` | `20` | How far ahead of the nearest point the spring targets, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
@@ -480,7 +491,7 @@ ROS parameter -- see the launch file's inline comment).
 | `q_lin`, `q_ang` | `15.0` | Mahalanobis-distance scale in `C_H = exp(-M_Da/q)`. |
 | `T_f` | `20` | Running-average window (ticks) for `M_Da`. |
 | `sigma_floor_m`, `sigma_floor_rad` | `0.01`, `0.175` | Minimum trusted covariance tube width, applied before the Mahalanobis distance. |
-| `auto_calibrate_cr_bounds` | `true` | Rebuild `C_R_{lin,ang}_{min,max}` from the actual per-trajectory range of `C_R` on every generalization; disable to use the manual `C_R_*_min/max` values instead. |
+| `auto_calibrate_cr_bounds` | `true` | Rebuild `C_R_{lin,ang}_{min,max}` from the actual per-trajectory range of `C_R` on every generalization; disable to use the manual `C_R_*_min/max` values instead. Calibration (and the matching `[C_R range:<arm>]` diagnostic) resolves its covariance arrays through `_confidence_covariances(ctx)`, which selects `sigma_t`/`sigma_t_ori` for a `"base"` context or `sigma_t_object`/`sigma_t_ori_object` for an `"object"` context -- required so the FIRST left object-frame activation calibrates successfully instead of reading the (intentionally cleared to `None`) base-frame arrays. |
 | `cr_calibration_percentile` | `5.0` | Percentile used to clip the auto-calibration bounds instead of the strict min/max (`0.0` = strict min/max). Prevents a single extreme (but transient) sample from setting the ceiling/floor for the whole trajectory. Must be in `[0, 49]`. |
 | `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
 | `guidance_mode` | `blending_only` | See table above. |

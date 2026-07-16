@@ -119,7 +119,22 @@ shared_autonomy_arbitrator:
     # x_ref freezes -- if the operator stops, the assistance stops. This also
     # prevents drift from the zero-velocity QpTargets target_manager keeps
     # publishing while the Haption is not being touched.
-    human_velocity_deadband: 0.005
+    #
+    # "Not touching the device" publishes an EXACT hardcoded zero twist (every
+    # Haption strategy's on_deadman_inactive/clutch-engaged/homing path calls
+    # set_teleop_velocity(arm, 0,0,0[,0,0,0]) -- see haption_strategy_*.py), so
+    # this deadband only needs to filter genuine hand-tremor/device noise while
+    # the operator IS holding the handle, not guard against a noisy "idle"
+    # signal. The OLD default (0.005) was tuned too high: an operator holding
+    # the handle perfectly still logged twist norms of ~0.00047 m/s (linear)
+    # and ~0.0067 rad/s (angular) on real hardware, which the OLD threshold
+    # treated as "idle" (alpha forced to 0) even at a high-confidence, on-path
+    # point where the full C_R/C_H law would otherwise have pulled the
+    # reference toward the target as expected. Lowered to sit safely below
+    # that measured linear noise floor while staying well above the exact 0.0
+    # "not touching" signal. Re-tune per device/operator if this still clips a
+    # deliberate static hold, or chatters on/off from residual noise.
+    human_velocity_deadband: 0.001
 
     # --- Agreement / confidence tuning (independently tunable per channel,
     # SHARED across both arm contexts unless per-arm tuning is intentionally

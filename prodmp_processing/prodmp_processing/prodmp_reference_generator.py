@@ -32,6 +32,7 @@ rv_dot, in the same fixed/world frame as the linear velocity.
 """
 
 import os
+import secrets
 
 import numpy as np
 import rclpy
@@ -151,9 +152,27 @@ class ProDMPReferenceGenerator(Node):
         # the arbitrator keys its dedup/staleness logic on
         # (arm, generation_id, header.stamp) rather than a floating-point
         # comparison over start/goal.
+        #
+        # Restart-safe generation identity (three-issue-fix handoff, Issue
+        # 3): a plain per-process counter starting at 0 is only unique
+        # WITHIN one process's lifetime. If this generator process is
+        # restarted while the arbitrator keeps running, a bare counter would
+        # replay generation_id=1 with a new header.stamp, which the
+        # arbitrator (correctly, given ITS contract) treats as a CONFLICT
+        # and rejects -- permanently blocking a fresh trajectory until the
+        # arbitrator itself is also restarted or its dedup state is reset.
+        # Fix: split the uint64 generation_id into a random 32-bit
+        # process-session prefix (self._generation_session, drawn once at
+        # startup) and a 32-bit per-process counter
+        # (self._generation_counter). This keeps monotonic local ordering
+        # AND makes the composite id collide across restarts only with
+        # negligible probability, without changing the message definition
+        # -- see _next_generation_id below and _publish_generalization's
+        # use of it.
         self.generalization_pub = self.create_publisher(
             ProDMPGeneralization, f"/prodmp/generalization/{self.arm}", latched)
-        self._generation_id = 0
+        self._generation_session = secrets.randbits(32)
+        self._generation_counter = 0
         self._static_markers = []      # planned path, tube, start, goal (built at init)
         self._travelled = []           # geometry_msgs/Point history of the live target
         self._marker_tick = 0
@@ -428,6 +447,30 @@ class ProDMPReferenceGenerator(Node):
             "anchor_pose": identity_pose,
         }
 
+    def _next_generation_id(self) -> int:
+        """Return a restart-safe uint64 generation_id: the high 32 bits are
+        this process's random session prefix (self._generation_session,
+        drawn once at __init__ via secrets.randbits(32)), the low 32 bits
+        are a per-process monotonic counter (self._generation_counter).
+        This is the preferred fix for the three-issue-fix handoff's Issue
+        3: a bare per-process counter starting at 0 collides with a
+        pre-restart generator's identity of the same value, causing the
+        arbitrator to reject a perfectly fresh post-restart generalization
+        as a conflict. A restarted process draws a NEW random session
+        prefix, so its first fresh generalization gets a composite id the
+        arbitrator has never seen and is accepted -- while ordering WITHIN
+        one process session remains strictly monotonic (unchanged local
+        behavior). Supports > 4 billion generations per process session
+        before raising; shared unchanged by the held-object subclass, which
+        calls this via the inherited _publish_generalization rather than
+        reimplementing generation_id assignment."""
+        self._generation_counter += 1
+        if self._generation_counter > 0xFFFFFFFF:
+            raise OverflowError(
+                "Per-process ProDMP generation counter exhausted "
+                f"(arm='{self.arm}'); restart this node.")
+        return (self._generation_session << 32) | self._generation_counter
+
     def _publish_generalization(self, preserve_state: bool = False):
         """Publish the unified ProDMPGeneralization message on the latched
         topic (triago-unified-prodmp-generalization-migration-handoff,
@@ -456,14 +499,13 @@ class ProDMPReferenceGenerator(Node):
         actual new resolution.
         """
         context = self._generalization_runtime_context()
-        self._generation_id += 1
 
         msg = ProDMPGeneralization()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = "base_footprint"
         msg.arm = self.arm
         msg.skill_name = str(context["skill_name"])
-        msg.generation_id = int(self._generation_id)
+        msg.generation_id = self._next_generation_id()
         msg.trajectory_frame = int(context["trajectory_frame"])
 
         msg.start_position = [
