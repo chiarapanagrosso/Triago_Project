@@ -209,11 +209,10 @@ table_footprint_adapter:
       fallback_delay_wall_s: 0.25
 
 # ----------------------------------------------------------------------
-# Batch 4: recognize upright graspable objects as BOX or CYLINDER. The adapter
-# crops /perception/objects_cloud with each conservative target OBB, scores both
-# primitive models, applies temporal hysteresis and retains UNKNOWN OBB geometry
-# whenever the evidence is weak. Under-table obstacles are intentionally left
-# as conservative boxes for a later dedicated cleanup.
+# Batch 4 debug correction: classify upright graspables without changing their
+# persistent tracked geometry. Points are assigned to exactly one target OBB;
+# side-boundary evidence is combined with top-hull circularity/rectangularity;
+# weak evidence resets to UNKNOWN instead of preserving a wrong type forever.
 # ----------------------------------------------------------------------
 object_shape_adapter:
   ros__parameters:
@@ -227,27 +226,38 @@ object_shape_adapter:
       tracked_scene_topic: /perception/internal/shaped_tracked_scene
 
     fit:
-      # OBB expansion used only to associate points with one persistent track.
-      crop_padding_m: 0.012
+      # Small association margin. Overlapping crops use disjoint nearest-OBB
+      # ownership, so one point can never influence two object classifications.
+      crop_padding_m: 0.006
       min_points: 50
       trim_percentile: 1.0
-      # Exclude top/bottom bands when evaluating vertical faces/circular sides.
+      # Middle-height points provide rectangle-face/circular-side residuals.
       side_band_fraction: 0.15
+      # Upper visible band provides hull circularity and rectangularity.
+      top_band_fraction: 0.12
       # A clearly elongated horizontal OBB cannot be an upright cylinder.
       max_cylinder_xy_aspect: 1.35
 
     selection:
       # Weak or nearly tied evidence remains SHAPE_UNKNOWN with CUBE fallback.
-      min_confidence: 0.50
-      min_score_margin: 0.08
+      min_confidence: 0.55
+      min_score_margin: 0.12
       # Initial classification requires two consecutive observations; switching
       # a committed type requires three consecutive observations.
       confirmation_frames: 2
       switch_frames: 3
+      # Three weak/UNKNOWN frames clear a stale wrong committed type.
+      unknown_reset_frames: 3
 
     marker:
-      # Collision inflation applied after measuring primitive dimensions.
-      padding_m: 0.005
+      # C++ target markers already contain collision padding. Keep this at zero
+      # unless a deliberate second safety margin is required.
+      additional_padding_m: 0.0
+
+    diagnostics:
+      enabled: true
+      # Compact JSON, one message per processed scene frame.
+      topic: /perception/shape_debug
 
     synchronization:
       cache_size: 8
