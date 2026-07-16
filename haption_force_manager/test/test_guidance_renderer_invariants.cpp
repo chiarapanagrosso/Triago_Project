@@ -12,10 +12,10 @@
 // executed QP reference must not alter W_guide") and Section 8.2
 // ("Renderer-independent invariants").
 //
-// This file currently covers the IMPEDANCE renderer (GuidanceFeedbackComponent).
-// Once the vector_field renderer (PolicyFieldGuidanceComponent) exists, the
-// equivalent checks for it are added alongside (see the vector_field test
-// block below, added when Objective C lands).
+// Covers BOTH renderers: the IMPEDANCE renderer (GuidanceFeedbackComponent)
+// and the vector_field renderer (PolicyFieldGuidanceComponent, now rendering
+// a dedicated trajectory-flow policy field -- see the "TRIAGo Trajectory-
+// Flow Policy-Field Guidance" handoff -- rather than assist_lin/assist_ang).
 //
 // SANDBOX NOTE: see test_first_order_filter.cpp's header comment -- this
 // file was sanity-compiled/run in this session against a local,
@@ -143,7 +143,7 @@ TEST(GuidanceRendererInvariants, VectorFieldGuidanceIgnoresExecutedReference) {
     actual.position = Eigen::Vector3d(0.1, 0.2, 0.3);
 
     PolicyFieldGuidanceInput field_input;
-    field_input.linear_field = Eigen::Vector3d(0.5, -0.5, 0.2);  // e.g. assist_lin
+    field_input.linear_field = Eigen::Vector3d(0.5, -0.5, 0.2);  // e.g. a policy-field sample
 
     CartesianState executed_reference_cf;
     executed_reference_cf.position = Eigen::Vector3d(0.2, 0.1, 0.0);

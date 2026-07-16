@@ -47,25 +47,32 @@
 // virtuose/force_cmd -- that remains the sole responsibility of
 // force_router_node.cpp.
 //
-// GUIDANCE RENDERER SELECTOR (completion handoff Objective C): W_guide can
-// be physically rendered by either of two interchangeable components,
-// selected by feedback.clutch_shared_autonomy.guidance.renderer:
+// GUIDANCE RENDERER SELECTOR: W_guide can be physically rendered by either
+// of two interchangeable components, selected by
+// feedback.clutch_shared_autonomy.guidance.renderer:
 //   "impedance"    (default) -- GuidanceFeedbackComponent: an attractive
 //                   spring-damper from the raw operator anchor toward the
-//                   ProDMP guidance target's POSE.
-//   "vector_field"           -- PolicyFieldGuidanceComponent: a bounded
-//                   tanh-shaped feed-forward rendering of the ProDMP
-//                   guidance target's TWIST (assist_lin/assist_ang), the
-//                   closest analogue of the original repository's
-//                   belief-weighted policy velocity pi_blend.
+//                   ProDMP guidance target's POSE
+//                   (/arbitrator/guidance_target/<arm>).
+//   "vector_field"           -- PolicyFieldGuidanceComponent: a
+//                   direction-preserving, norm-bounded rendering of a
+//                   DEDICATED trajectory-flow haptic policy field
+//                   (tangential progression + normal recovery, computed
+//                   entirely upstream in shared_autonomy_arbitrator and
+//                   published on the SEPARATE topic
+//                   /arbitrator/policy_field/<arm>). See the "TRIAGo
+//                   Trajectory-Flow Policy-Field Guidance" handoff.
 // `renderer` selects the RENDERING LAW only, when guidance_enabled (F) is
-// on -- it is completely orthogonal to guidance_enabled and to B. Both
-// renderers consume the SAME upstream guidance_target/stiffness-scale
-// subscriptions below; there is still exactly one compute_feedback_force()
-// modality branch on guidance_ready, plus a second (config-time-only, not
-// per-tick-modality) branch on which renderer component to call -- neither
-// branch depends on B, and no blending_enabled concept exists in either
-// renderer (see CONTEXT.md and handoff Section 7.5, "Renderer invariant").
+// on -- it is completely orthogonal to guidance_enabled and to B. UNLIKE
+// impedance, vector_field does NOT consume guidance_target's twist -- it
+// has its own dedicated subscriptions/freshness check (see
+// left/right_policy_field_sub_ and ArmData::policy_field_stamp below).
+// There is still exactly one compute_feedback_force() modality branch
+// (guidance_ready is now RENDERER-SPECIFIC -- see Section 8.2), plus a
+// second (config-time-only, not per-tick-modality) branch on which renderer
+// component to call -- neither branch depends on B, and no
+// blending_enabled concept exists in either renderer (see CONTEXT.md and
+// the original handoff's Section 7.5, "Renderer invariant").
 
 #include "haption_force_manager/components/guidance_feedback_component.hpp"
 #include "haption_force_manager/components/policy_field_guidance_component.hpp"
@@ -75,6 +82,7 @@
 #include "triago_qp_msgs/msg/qp_state.hpp"
 #include "triago_qp_msgs/msg/qp_target.hpp"
 #include <algorithm>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <std_msgs/msg/float64.hpp>
@@ -140,24 +148,27 @@ public:
         guidance_component_ = GuidanceFeedbackComponent(impedance_config);
 
         // --- W_guide "vector_field" renderer configuration (nested
-        // namespace; handoff Section 11) ---
+        // namespace). use_covariance_scaling/use_authority_scaling are
+        // REMOVED from this renderer (TRIAGo Trajectory-Flow Policy-Field
+        // Guidance handoff, Section 7.1): confidence is already encoded
+        // semantically in the policy field's normal-recovery component
+        // upstream (shared_autonomy_arbitrator's
+        // policy_field.use_robot_confidence_for_normal); applying Cartesian
+        // elementwise scaling again here could distort the field's
+        // direction and would double-gate the same confidence signal. ---
         PolicyFieldGuidanceConfig field_config;
         field_config.linear_field_gain = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain", 33.6);
+            "feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain", 15.0);
         field_config.angular_field_gain = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain", 0.54);
+            "feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain", 0.5);
         field_config.max_force = declare_parameter<double>(
-            "feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n", 4.2);
+            "feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n", 2.0);
         field_config.max_torque = declare_parameter<double>(
             "feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm", 0.10);
         field_config.lpf_alpha = declare_parameter<double>(
             "feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha", 0.09);
         field_config.enable_torque = declare_parameter<bool>(
             "feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque", true);
-        field_config.use_covariance_scaling = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.guidance.vector_field.use_covariance_scaling", false);
-        field_config.use_authority_scaling = declare_parameter<bool>(
-            "feedback.clutch_shared_autonomy.guidance.vector_field.use_authority_scaling", false);
         policy_field_guidance_component_ = PolicyFieldGuidanceComponent(field_config);
 
         guidance_enabled_ = declare_parameter<bool>(
@@ -226,6 +237,35 @@ public:
                 std::lock_guard<std::mutex> lock(data_mutex_);
                 right_.guidance_target = from_qp_target(*m);
                 right_.guidance_target_stamp = now();
+            });
+
+        // --- W_guide "vector_field" renderer's DEDICATED input: the
+        // trajectory-flow policy field, a SEPARATE topic/contract from
+        // guidance_target above (TRIAGo Trajectory-Flow Policy-Field
+        // Guidance handoff, Section 8.1). Do NOT store this in
+        // ArmData::guidance_target -- the two renderers now consume
+        // genuinely different upstream signals. ---
+        left_policy_field_sub_ = create_subscription<geometry_msgs::msg::TwistStamped>(
+            declare_parameter<std::string>(
+                "feedback.topics.policy_field_left", "/arbitrator/policy_field/left"),
+            10, [this](const geometry_msgs::msg::TwistStamped::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                left_.policy_field_linear = {
+                    m->twist.linear.x, m->twist.linear.y, m->twist.linear.z};
+                left_.policy_field_angular = {
+                    m->twist.angular.x, m->twist.angular.y, m->twist.angular.z};
+                left_.policy_field_stamp = now();
+            });
+        right_policy_field_sub_ = create_subscription<geometry_msgs::msg::TwistStamped>(
+            declare_parameter<std::string>(
+                "feedback.topics.policy_field_right", "/arbitrator/policy_field/right"),
+            10, [this](const geometry_msgs::msg::TwistStamped::SharedPtr m) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                right_.policy_field_linear = {
+                    m->twist.linear.x, m->twist.linear.y, m->twist.linear.z};
+                right_.policy_field_angular = {
+                    m->twist.angular.x, m->twist.angular.y, m->twist.angular.z};
+                right_.policy_field_stamp = now();
             });
 
         // --- Per-axis covariance stiffness scale AND authority scaling,
@@ -344,13 +384,28 @@ protected:
         // THE ONLY PER-TICK MODALITY BRANCH: whether explicit guidance is
         // enabled AND fresh. Which RENDERER computes it (impedance vs.
         // vector_field) is a config-time selection, not a per-tick branch on
-        // B -- see the header comment "GUIDANCE RENDERER SELECTOR" above and
-        // handoff Section 7.5's "Renderer invariant". Still no
-        // blending_enabled branch anywhere.
+        // B -- see the header comment "GUIDANCE RENDERER SELECTOR" above.
+        // Still no blending_enabled branch anywhere.
+        //
+        // guidance_ready is now RENDERER-SPECIFIC (TRIAGo Trajectory-Flow
+        // Policy-Field Guidance handoff, Section 8.2): "impedance" requires
+        // BOTH the raw operator anchor and guidance_target to be fresh
+        // (unchanged); "vector_field" requires ONLY its own dedicated
+        // policy_field topic to be fresh -- it no longer reads
+        // guidance_target at all. Missing/stale input for either renderer
+        // degrades to sync-only (W_external = W_sync), never to total
+        // silence -- see the fail-safe behavior documented at the top of
+        // this file.
         Wrench6d guidance;
-        const bool guidance_ready = guidance_enabled_
-            && fresh(arm.operator_stamp, guidance_timeout_s_)
-            && fresh(arm.guidance_target_stamp, guidance_timeout_s_);
+        bool guidance_ready = false;
+        if (guidance_enabled_) {
+            if (guidance_renderer_ == "impedance") {
+                guidance_ready = fresh(arm.operator_stamp, guidance_timeout_s_)
+                    && fresh(arm.guidance_target_stamp, guidance_timeout_s_);
+            } else {  // "vector_field"
+                guidance_ready = fresh(arm.policy_field_stamp, guidance_timeout_s_);
+            }
+        }
         if (guidance_ready) {
             if (guidance_renderer_ == "impedance") {
                 GuidanceInput input;
@@ -364,12 +419,8 @@ protected:
                 policy_field_guidance_component_.reset();
             } else {  // "vector_field"
                 PolicyFieldGuidanceInput input;
-                input.linear_field = arm.guidance_target.linear_velocity;
-                input.angular_field = arm.guidance_target.angular_velocity;
-                input.stiffness_scale_linear = arm.stiffness_scale_linear;
-                input.stiffness_scale_angular = arm.stiffness_scale_angular;
-                input.authority_linear = arm.authority_linear;
-                input.authority_angular = arm.authority_angular;
+                input.linear_field = arm.policy_field_linear;
+                input.angular_field = arm.policy_field_angular;
                 guidance = policy_field_guidance_component_.compute(input);
                 guidance_component_.reset();
             }
@@ -396,6 +447,13 @@ private:
         rclcpp::Time operator_stamp;
         CartesianState guidance_target;
         rclcpp::Time guidance_target_stamp;
+        // Dedicated trajectory-flow policy field (TRIAGo Trajectory-Flow
+        // Policy-Field Guidance handoff, Section 8.1) -- the vector_field
+        // renderer's ONLY input; a SEPARATE signal from guidance_target
+        // above, with its own freshness timestamp.
+        Eigen::Vector3d policy_field_linear{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d policy_field_angular{Eigen::Vector3d::Zero()};
+        rclcpp::Time policy_field_stamp;
         // Per-arm guidance metadata (handoff Section 11): previously shared,
         // non-arm-namespaced member variables on the strategy itself -- see
         // the constructor comment above the stiffness-scale/alpha
@@ -451,6 +509,11 @@ private:
         left_operator_sub_, right_operator_sub_;
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr
         left_guidance_target_sub_, right_guidance_target_sub_;
+    // Dedicated policy-field subscriptions (TRIAGo Trajectory-Flow
+    // Policy-Field Guidance handoff, Section 8.1) -- see the constructor
+    // comment above where these are created.
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr
+        left_policy_field_sub_, right_policy_field_sub_;
     // Per-arm guidance metadata subscriptions (handoff Section 11) -- see the
     // constructor comment above where these are created.
     rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr

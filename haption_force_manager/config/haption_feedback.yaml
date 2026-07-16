@@ -18,6 +18,14 @@
     feedback.topics.target_right: qp/target_state/right
     feedback.topics.workspace_wrench_left: qp/cbf_haptic_wrench/left
     feedback.topics.workspace_wrench_right: qp/cbf_haptic_wrench/right
+    # Dedicated trajectory-flow haptic policy field (TRIAGo Trajectory-Flow
+    # Policy-Field Guidance handoff, Section 9.1) -- the vector_field
+    # renderer's ONLY input. A SEPARATE topic/contract from
+    # feedback.topics.guidance_target_left/_right (declared with their own
+    # defaults in clutch_shared_autonomy_strategy.hpp, unchanged, still used
+    # by the impedance renderer).
+    feedback.topics.policy_field_left: "/arbitrator/policy_field/left"
+    feedback.topics.policy_field_right: "/arbitrator/policy_field/right"
 
     feedback.workspace_boundaries.force_gain: 5.0
     feedback.workspace_boundaries.torque_gain: 1.0
@@ -89,24 +97,38 @@
     # is validated.
     feedback.clutch_shared_autonomy.guidance.impedance.use_authority_scaling: false
 
-    # W_guide "vector_field" renderer (bounded tanh feed-forward rendering
-    # of the ProDMP look-ahead TWIST, i.e. assist_lin/assist_ang -- the
-    # closest analogue of the original repository's policy velocity
-    # pi_blend). These numeric gains are the ORIGINAL REPOSITORY'S VALUES,
-    # adjusted only for this project's 250 Hz loop (vs. ~150 Hz originally);
-    # they are a starting point only, NOT validated for this hardware -- see
-    # CONTEXT.md. Start with lower gains on hardware and tune upward.
-    feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 45.0
+    # W_guide "vector_field" renderer: direction-preserving, norm-bounded
+    # rendering of the DEDICATED trajectory-flow policy field (tangential
+    # progression + normal recovery, computed entirely upstream in
+    # shared_autonomy_arbitrator's policy_field.py and published on
+    # feedback.topics.policy_field_left/_right above -- NOT
+    # assist_lin/assist_ang from guidance_target any more). See the "TRIAGo
+    # Trajectory-Flow Policy-Field Guidance" handoff.
+    #
+    # Conservative defaults: unlike the old spring-like assist_lin signal
+    # (which decayed to zero once the operator reached the target), the new
+    # policy field contains a PERSISTENT tangential term while the operator
+    # is anywhere near the trajectory (handoff Section 7.3). Start low and
+    # tune upward on hardware. NOTE: an empirical hardware tuning pass
+    # (linear_field_gain=45.0, max_force_n=4.0, lpf_alpha=0.15) was
+    # previously applied to this renderer, but that tuning was validated
+    # against the OLD assist_lin-rendering behavior this refactor replaces
+    # -- it does not carry over to the new field's different character, so
+    # this section resets to conservative starting values and needs a fresh
+    # tuning pass on hardware.
+    feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 15.0
     feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain: 0.5
-    feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 4.0
-    feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 0.15
-    feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.15
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 2.0
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 0.10
+    feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.09
     feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: true
-    # Recommended first implementation: both scalings OFF so the renderer can
-    # be characterized in isolation (handoff Section 6.6). Enable one at a
-    # time after the raw field rendering is validated.
-    feedback.clutch_shared_autonomy.guidance.vector_field.use_covariance_scaling: false
-    feedback.clutch_shared_autonomy.guidance.vector_field.use_authority_scaling: false
+    # use_covariance_scaling/use_authority_scaling REMOVED from this
+    # renderer (handoff Section 7.1): confidence is already encoded
+    # semantically in the policy field's normal-recovery component upstream
+    # (see shared_autonomy_arbitrator's policy_field.use_robot_confidence_
+    # for_normal); applying Cartesian elementwise scaling again here could
+    # distort the field's direction and would double-gate the same
+    # confidence signal.
 
     # The router is the only publisher of virtuose/force_cmd. It combines the
     # joystick centering request, optional external feedback, and—in direct or

@@ -71,20 +71,26 @@ interchangeable implementations -- see "Guidance renderers" below.
   with per-axis covariance-derived stiffness scaling and optional authority
   scaling.
 - **`PolicyFieldGuidanceComponent` (`W_guide`, renderer `"vector_field"`)**: a
-  bounded, per-axis `tanh`-shaped feed-forward rendering of the ProDMP
-  guidance target's *twist* (`assist_lin`/`assist_ang`), the closest analogue
-  in this project of the original reference implementation's belief-weighted
-  policy velocity `pi_blend`. It does not compare any pose/position error --
-  the direction and intensity come entirely from the arbitrator's already-
-  computed assistive velocity field.
+  direction-preserving, norm-bounded rendering of a **dedicated
+  trajectory-flow haptic policy field** -- tangential progression along the
+  generalized ProDMP trajectory plus normal recovery toward the trajectory
+  corridor, computed entirely upstream in `shared_autonomy_arbitrator` and
+  published on its own topic, `/arbitrator/policy_field/<arm>`
+  (`geometry_msgs/msg/TwistStamped`). This component does not compare any
+  pose/position error and does not reconstruct any trajectory geometry --
+  it only renders the field it is handed as a bounded wrench.
 
-Both `W_guide` implementations consume the exact same upstream signal
-(`/arbitrator/guidance_target/<arm>` plus the covariance-scale topics) and
-satisfy the same invariants (never reads the executed QP reference, never
-knows whether B is enabled, `W_guide^CF == W_guide^CFB` for identical
-inputs). Selecting between them is a config-time choice
-(`feedback.clutch_shared_autonomy.guidance.renderer`), never a per-tick
-branch tied to B.
+`impedance` consumes `/arbitrator/guidance_target/<arm>` (the look-ahead
+ProDMP attractor **pose**, used together with the raw operator pose).
+`vector_field` consumes the **separate**
+`/arbitrator/policy_field/<arm>` topic instead -- it no longer reads
+`guidance_target`'s twist at all. Both are derived from the SAME underlying
+generalized ProDMP trajectory distribution, but through different explicit
+guidance contracts; both satisfy the same invariants (never reads the
+executed QP reference, never knows whether B is enabled,
+`W_guide^CF == W_guide^CFB` for identical inputs). Selecting between them is
+a config-time choice (`feedback.clutch_shared_autonomy.guidance.renderer`),
+never a per-tick branch tied to B.
 
 `HapticStrategyBase` remains the sole owner of: robot→Haption frame rotation,
 global force/torque limiting, the workspace-boundary pulse overlay, and
@@ -155,14 +161,16 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
   clutch_guidance_enabled:=true
 ```
 
-**Status:** `shared_autonomy_arbitrator` now publishes the guidance
-contract this package expects (`/arbitrator/guidance_target/<arm>` as a
-stable `QpTarget`, plus the covariance-scale topics) -- see that package's
-README for the publisher semantics and startup/invalid-state behavior.
-`clutch_shared_autonomy` is still built to **fail safe to sync-only**
-(equivalent to C/CB) whenever guidance input is missing or stale (e.g.
-before the trajectory tables are ready, or during grasp autonomy), so it
-remains always safe to run with `guidance_enabled:=true`.
+**Status:** `shared_autonomy_arbitrator` publishes BOTH guidance contracts
+this package expects: `/arbitrator/guidance_target/<arm>` (a stable
+`QpTarget`, plus the covariance-scale topics, for `impedance`) and the
+dedicated `/arbitrator/policy_field/<arm>` (a `TwistStamped`, for
+`vector_field`) -- see that package's README for the publisher semantics
+and startup/invalid-state behavior of each. `clutch_shared_autonomy` is
+still built to **fail safe to sync-only** (equivalent to C/CB) whenever
+guidance input is missing or stale (e.g. before the trajectory tables are
+ready, or during grasp autonomy), for EITHER renderer, so it remains always
+safe to run with `guidance_enabled:=true`.
 
 ## Guidance renderers
 
@@ -177,25 +185,32 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
   strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field
 ```
 
-| `renderer` | Component | What it compares | Nested config namespace |
-|---|---|---|---|
-| `impedance` (default) | `GuidanceFeedbackComponent` | operator raw pose vs. guidance target pose | `feedback.clutch_shared_autonomy.guidance.impedance.*` |
-| `vector_field` | `PolicyFieldGuidanceComponent` | *(nothing -- renders the guidance target's twist directly)* | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
+| `renderer` | Component | Input topic | What it renders | Nested config namespace |
+|---|---|---|---|---|
+| `impedance` (default) | `GuidanceFeedbackComponent` | `/arbitrator/guidance_target/<arm>` (pose) | operator raw pose vs. guidance target pose (spring-damper) | `feedback.clutch_shared_autonomy.guidance.impedance.*` |
+| `vector_field` | `PolicyFieldGuidanceComponent` | `/arbitrator/policy_field/<arm>` (twist) | the dedicated tangent-plus-normal policy field, direction-preservingly bounded | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
 
-`vector_field`'s numeric gain defaults (`linear_field_gain: 33.6`,
-`angular_field_gain: 0.54`, `max_force_n: 4.2`, `max_torque_nm: 0.10`,
-`lpf_alpha: 0.09`) are the **original reference implementation's values**,
-adjusted only for this project's 250 Hz control loop (vs. ~150 Hz
-originally). They are a starting point, not a validated tuning for this
-hardware -- start with lower gains and increase gradually. Both renderers
-default `use_covariance_scaling`/`use_authority_scaling` off so each can be
-characterized in isolation before combining scaling mechanisms (enable one
-at a time).
+`vector_field`'s numeric gain defaults (`linear_field_gain: 15.0`,
+`angular_field_gain: 0.5`, `max_force_n: 2.0`, `max_torque_nm: 0.10`,
+`lpf_alpha: 0.09`) are conservative starting points, not a validated tuning
+for this hardware -- start low and increase gradually. Unlike the previous
+spring-like `assist_lin`/`assist_ang` signal (which decayed to zero once
+the operator reached the target), the trajectory-flow policy field
+contains a *persistent* tangential term while the operator is anywhere near
+the trajectory, so conservative gains matter more here. `vector_field` no
+longer has `use_covariance_scaling`/`use_authority_scaling` options:
+confidence is already encoded in the field's normal-recovery term upstream
+(see `shared_autonomy_arbitrator`'s `policy_field.use_robot_confidence_
+for_normal`); a second, Cartesian elementwise scale here could distort the
+field's direction and would double-gate the same confidence signal.
+`impedance` keeps both options, off by default.
 
 `vector_field` intentionally never applies its own robot→Haption frame
 mapping -- like `impedance`, its output stays in the robot frame, and
 `HapticStrategyBase` performs that rotation once, centrally, for the
-composed wrench.
+composed wrench. It also never reconstructs any trajectory geometry itself
+-- it only renders the field `shared_autonomy_arbitrator` already computed
+and published.
 
 ### Torque enabled by default
 
@@ -224,10 +239,11 @@ base_footprint`) so tuning and sign errors are directly observable:
 
 - `/haption_force_manager/debug/sync_wrench` — `W_sync` alone.
 - `/haption_force_manager/debug/guidance_wrench` — `W_guide` alone (zero when
-  disabled or degraded to sync-only). **The `torque` field on this topic
-  reads exactly zero by default for BOTH renderers** (`enable_torque: false`
-  is the shipped default) -- see "Why the torque field on `guidance_wrench`
-  reads zero by default" above before assuming this is a bug.
+  disabled or degraded to sync-only). Both renderers ship with
+  `enable_torque: true` by default (see "Torque enabled by default" above),
+  so this topic's `torque` field is non-zero whenever the corresponding
+  angular input is nonzero -- set `enable_torque: false` for the active
+  renderer if you need to isolate the linear channel while debugging.
 - `/haption_force_manager/debug/composed_wrench` — the exact sum returned to
   `HapticStrategyBase`, before the robot→Haption rotation and global limits.
 
@@ -242,13 +258,15 @@ Choose exactly one `feedback.strategy`:
   supplied by the QP stack. Kept for future use (not yet wired into
   `ClutchSharedAutonomyStrategy` as a component).
 
-`clutch_shared_autonomy` (when `guidance_enabled:=true`, either renderer)
-reads arbitrator topics (`/arbitrator/guidance_target/<arm>` and the
-associated stiffness-scale topics). `shared_autonomy_arbitrator` now
-publishes these -- see that package's README for the publisher contract and
-startup/invalid-state semantics. `clutch_shared_autonomy` always degrades
-safely to sync-only feedback (both renderers) when this input is missing or
-stale.
+`clutch_shared_autonomy` (when `guidance_enabled:=true`) reads arbitrator
+topics that differ by the selected renderer: `impedance` reads
+`/arbitrator/guidance_target/<arm>` plus the associated stiffness-scale
+topics; `vector_field` reads the dedicated
+`/arbitrator/policy_field/<arm>` topic instead. `shared_autonomy_arbitrator`
+publishes both contracts -- see that package's README for the publisher
+contract and startup/invalid-state semantics of each. `clutch_shared_autonomy`
+always degrades safely to sync-only feedback (either renderer) when its
+respective input is missing or stale.
 
 ## Build order
 

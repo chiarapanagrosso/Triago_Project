@@ -2,8 +2,14 @@
 //
 // gtest test that compiles and instantiates the REAL production header
 // (components/policy_field_guidance_component.hpp), the "vector_field"
-// guidance renderer added for Objective C of the completion handoff
-// (Section 8.1: "Production component tests").
+// guidance renderer -- see the "TRIAGo Trajectory-Flow Policy-Field
+// Guidance" handoff, Section 10.2 ("C++ renderer tests").
+//
+// Rewritten for the component's NEW contract: it now renders an
+// already-computed trajectory-flow policy field (linear_field/angular_field
+// only -- no stiffness/authority scaling inputs) via a direction-preserving
+// smooth norm limit, rather than the OLD per-axis tanh saturation of
+// assist_lin/assist_ang with optional covariance/authority scaling.
 //
 // SANDBOX NOTE: see test_first_order_filter.cpp's header comment -- this
 // file was sanity-compiled/run in this session against a local,
@@ -33,26 +39,14 @@ TEST(PolicyFieldGuidanceComponent, ZeroFieldProducesZeroWrench) {
     EXPECT_NEAR(result.torque.z(), 0.0, 1e-12);
 }
 
-TEST(PolicyFieldGuidanceComponent, ForceSignMatchesFieldSignOnEachAxis) {
-    PolicyFieldGuidanceConfig config;
-    config.lpf_alpha = 1.0;  // isolate the raw law from filter history
-    PolicyFieldGuidanceComponent component(config);
-
-    PolicyFieldGuidanceInput input;
-    input.linear_field = Eigen::Vector3d(1.0, -1.0, 0.5);
-    const Wrench6d result = component.compute(input);
-    EXPECT_GT(result.force.x(), 0.0);
-    EXPECT_LT(result.force.y(), 0.0);
-    EXPECT_GT(result.force.z(), 0.0);
-}
-
-TEST(PolicyFieldGuidanceComponent, SmallFieldBehavesApproximatelyLinearly) {
-    // tanh(z) ~= z for small z, so for a small field the rendered force
-    // should be close to gain * field (the linear regime).
+TEST(PolicyFieldGuidanceComponent, SmallFieldIsApproximatelyGainTimesField) {
+    // For a small field, gain * field's norm stays well under max_force, so
+    // the smooth norm limit (limit * tanh(x/limit)) is in its near-linear
+    // regime and the rendered force should be close to gain * field.
     PolicyFieldGuidanceConfig config;
     config.linear_field_gain = 10.0;
-    config.max_force = 100.0;  // large limit => small-signal regime is tiny z
-    config.lpf_alpha = 1.0;
+    config.max_force = 100.0;  // large limit => small-signal regime is tiny
+    config.lpf_alpha = 1.0;    // isolate the raw law from filter history
     PolicyFieldGuidanceComponent component(config);
 
     PolicyFieldGuidanceInput input;
@@ -62,7 +56,7 @@ TEST(PolicyFieldGuidanceComponent, SmallFieldBehavesApproximatelyLinearly) {
     EXPECT_NEAR(result.force.x(), linear_prediction, 1e-6);
 }
 
-TEST(PolicyFieldGuidanceComponent, LargeFieldSaturatesTowardConfiguredMax) {
+TEST(PolicyFieldGuidanceComponent, ForceNormNeverExceedsMaxForce) {
     PolicyFieldGuidanceConfig config;
     config.linear_field_gain = 50.0;
     config.max_force = 4.0;
@@ -70,11 +64,36 @@ TEST(PolicyFieldGuidanceComponent, LargeFieldSaturatesTowardConfiguredMax) {
     PolicyFieldGuidanceComponent component(config);
 
     PolicyFieldGuidanceInput input;
-    input.linear_field = Eigen::Vector3d(1000.0, 0.0, 0.0);  // huge field
+    input.linear_field = Eigen::Vector3d(1000.0, -500.0, 250.0);  // huge field
     const Wrench6d result = component.compute(input);
-    // tanh(huge) -> 1, so force -> max_force (asymptotically, never exceeding it).
-    EXPECT_NEAR(result.force.x(), config.max_force, 1e-6);
     EXPECT_LE(result.force.norm(), config.max_force + 1e-9);
+}
+
+TEST(PolicyFieldGuidanceComponent, SaturatedForcePreservesFieldDirection) {
+    // The rendered force direction must match the direction of
+    // (gain * field) exactly, even when the norm is saturated -- this is
+    // the whole point of the direction-preserving smooth_norm_bounded law
+    // (vs. the OLD per-axis tanh, which could rotate a multi-axis vector).
+    PolicyFieldGuidanceConfig config;
+    config.linear_field_gain = 50.0;
+    config.max_force = 4.0;
+    config.lpf_alpha = 1.0;
+    PolicyFieldGuidanceComponent component(config);
+
+    PolicyFieldGuidanceInput input;
+    input.linear_field = Eigen::Vector3d(3.0, -7.0, 1.5);  // saturating field
+    const Wrench6d result = component.compute(input);
+
+    const Eigen::Vector3d scaled_field = config.linear_field_gain * input.linear_field;
+    const double scaled_norm = scaled_field.norm();
+    const double result_norm = result.force.norm();
+    ASSERT_GT(scaled_norm, 1e-9);
+    ASSERT_GT(result_norm, 1e-9);
+    // Normalized directions must match on every axis.
+    EXPECT_NEAR(result.force.x() / result_norm, scaled_field.x() / scaled_norm, 1e-9);
+    EXPECT_NEAR(result.force.y() / result_norm, scaled_field.y() / scaled_norm, 1e-9);
+    EXPECT_NEAR(result.force.z() / result_norm, scaled_field.z() / scaled_norm, 1e-9);
+    EXPECT_LE(result_norm, config.max_force + 1e-9);
 }
 
 TEST(PolicyFieldGuidanceComponent, LpfResetClearsResidualGuidance) {
@@ -112,54 +131,25 @@ TEST(PolicyFieldGuidanceComponent, TorqueRemainsExactlyZeroWhenDisabled) {
     EXPECT_EQ(result.torque.z(), 0.0);
 }
 
-TEST(PolicyFieldGuidanceComponent, CovarianceScalingActsElementWise) {
+TEST(PolicyFieldGuidanceComponent, AngularNormLimitingWorksWhenEnabled) {
     PolicyFieldGuidanceConfig config;
-    config.linear_field_gain = 10.0;
-    config.max_force = 1000.0;  // no cap binding
+    config.enable_torque = true;
+    config.angular_field_gain = 100.0;
+    config.max_torque = 0.10;
     config.lpf_alpha = 1.0;
-    config.use_covariance_scaling = true;
     PolicyFieldGuidanceComponent component(config);
 
     PolicyFieldGuidanceInput input;
-    input.linear_field = Eigen::Vector3d(1.0, 1.0, 1.0);
-    input.stiffness_scale_linear = Eigen::Vector3d(0.0, 1.0, 0.5);
+    input.angular_field = Eigen::Vector3d(10.0, -10.0, 5.0);  // saturating
     const Wrench6d result = component.compute(input);
-    // Unscaled per-axis raw force (before covariance scaling) is
-    // max_force * tanh(gain * field / max_force) for each axis -- all three
-    // fields are equal here, so this is the same value on every axis before
-    // scaling. Compare the actual observed y-axis value (scale=1, i.e.
-    // unscaled) against x (scale=0) and z (scale=0.5) to check the SCALING
-    // relationship exactly, rather than assuming a specific tanh value.
-    const double unscaled = result.force.y();  // scale 1.0 => unscaled reference
-    EXPECT_GT(unscaled, 0.0);
-    EXPECT_NEAR(result.force.x(), 0.0, 1e-9);           // scale 0 => suppressed
-    EXPECT_NEAR(result.force.z(), 0.5 * unscaled, 1e-9);  // scale 0.5 => halved
-}
+    EXPECT_LE(result.torque.norm(), config.max_torque + 1e-9);
 
-TEST(PolicyFieldGuidanceComponent, AuthorityScalingIsBoundedToUnitInterval) {
-    PolicyFieldGuidanceConfig config;
-    config.linear_field_gain = 10.0;
-    config.max_force = 1000.0;
-    config.lpf_alpha = 1.0;
-    config.use_authority_scaling = false;  // compute the UNSCALED reference first
-    PolicyFieldGuidanceComponent reference_component(config);
-    PolicyFieldGuidanceInput reference_input;
-    reference_input.linear_field = Eigen::Vector3d(1.0, 0.0, 0.0);
-    const double unscaled = reference_component.compute(reference_input).force.x();
-    ASSERT_GT(unscaled, 0.0);
-
-    config.use_authority_scaling = true;
-    PolicyFieldGuidanceInput input = reference_input;
-
-    PolicyFieldGuidanceComponent component_over(config);
-    input.authority_linear = 1.5;  // out-of-range, should clamp to 1.0
-    const Wrench6d result_over = component_over.compute(input);
-    EXPECT_NEAR(result_over.force.x(), unscaled, 1e-9);  // clamp(1.5,0,1)=1 => unchanged
-
-    PolicyFieldGuidanceComponent component_under(config);
-    input.authority_linear = -0.5;  // out-of-range, should clamp to 0.0
-    const Wrench6d result_under = component_under.compute(input);
-    EXPECT_NEAR(result_under.force.x(), 0.0, 1e-9);  // clamp(-0.5,0,1)=0 => suppressed
+    const Eigen::Vector3d scaled = config.angular_field_gain * input.angular_field;
+    const double scaled_norm = scaled.norm();
+    const double result_norm = result.torque.norm();
+    ASSERT_GT(scaled_norm, 1e-9);
+    ASSERT_GT(result_norm, 1e-9);
+    EXPECT_NEAR(result.torque.x() / result_norm, scaled.x() / scaled_norm, 1e-9);
 }
 
 }  // namespace

@@ -266,6 +266,58 @@ shared_autonomy_arbitrator:
     # decides whether to consume it via its own guidance_enabled parameter).
     guidance_mode: "blending_only"
 
+    # --- Haptic trajectory-flow policy field (TRIAGo Trajectory-Flow
+    # Policy-Field Guidance handoff, Section 6.3) -------------------------
+    # Computed EXCLUSIVELY from the raw operator target (never ctx.x_ref)
+    # and the learned trajectory, and published on
+    # /arbitrator/policy_field/<arm> for haption_force_manager's
+    # "vector_field" guidance renderer to render as a bounded force. This is
+    # a SEPARATE contract from /arbitrator/guidance_target/<arm> (used by
+    # the "impedance" renderer): guidance_target retains its existing
+    # pose+assistive-velocity semantics; policy_field carries only the
+    # dedicated tangent-plus-normal haptic cue. See
+    # shared_autonomy_arbitrator's README.md for the full field equation.
+    policy_field:
+      # Half-width (trajectory samples) of the window used to estimate the
+      # local tangent/progress-speed at the haptic-policy phase index. >= 1.
+      tangent_half_window: 2
+      # Scales the tangential-progression term's magnitude relative to the
+      # trajectory's own local progress speed. >= 0.
+      progress_speed_scale: 1.0
+      # Hard cap on the tangential term's contribution before the final
+      # speed limit is applied [m/s]. >= 0.
+      max_progress_speed_mps: 0.08
+      # Gain on the normal-recovery term (pulls the operator back toward the
+      # trajectory corridor). >= 0.
+      normal_recovery_gain: 2.0
+      # Distance [m] at which the capture weight (which fades the tangential
+      # term as the operator moves off-corridor) has decayed to
+      # exp(-0.5) =~ 0.61 of its on-path value. Must be > 0.
+      capture_radius_m: 0.05
+      # Final speed limit applied to the combined tangent+normal field
+      # [m/s]. >= 0.
+      max_linear_speed_mps: 0.10
+      # Scale the normal-recovery term by robot confidence (tight corridor
+      # -> stronger recovery; wide/uncertain corridor -> weaker recovery),
+      # using the SAME confidence scalar the blending law computes
+      # (see _robot_confidence_scalar). If false, normal recovery uses
+      # confidence = 1.0 unconditionally.
+      use_robot_confidence_for_normal: true
+      # For object-frame trajectories (left arm), render motion relative to
+      # the object by default. Do not let the giver's own movement dominate
+      # the receiver's haptic cue -- see _run_object_frame_arbitration's
+      # policy-field call site. This is independent of
+      # object_feedforward_enabled above, which only affects the AUTONOMOUS
+      # BLENDING path's assistive twist, never the haptic policy field.
+      include_anchor_feedforward: false
+      # Initial implementation is linear only: do not derive an angular
+      # policy field from the current angular spring correction -- that
+      # would recreate rotational impedance under a different name. A later
+      # extension may derive a genuine angular field from the orientation
+      # ProDMP trajectory.
+      angular_enabled: false
+      max_angular_speed_radps: 0.0
+
     # --- Haptic guidance covariance-to-stiffness mapping (shared) ---
     # Reference std [m/rad] at which the per-axis guidance stiffness scale
     # (published on /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang)

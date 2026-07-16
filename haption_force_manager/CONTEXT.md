@@ -162,14 +162,14 @@ either — `dnf` cannot reach package mirrors here). This means:
 | `include/haption_force_manager/components/sync_feedback_component.hpp` | done | canonical `W_sync`. Mirror-tested in `test/test_sync_feedback_component_pbt.cpp`, incl. numerical-equivalence check vs. legacy `PoseErrorStrategy` formula |
 | `include/haption_force_manager/components/guidance_feedback_component.hpp` | done | canonical `W_guide`. Mirror-tested in `test/test_guidance_feedback_component_pbt.cpp` |
 | `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_qp_target`/`from_qp_pose_twist` -- thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review) |
-| `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | done | new composite strategy: `W_sync + (guidance_enabled && fresh ? W_guide : 0)`, no `blending_enabled` branch, freshness-based fail-safe (Point 15), debug wrenches (Point 23). Invariant-tested in `test/test_clutch_shared_autonomy_pbt.cpp`, including the CORE INVARIANT `W_guide^CF == W_guide^CFB` |
+| `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | done | composite strategy: `W_sync + (guidance_enabled && fresh ? W_guide : 0)`, no `blending_enabled` branch, freshness-based fail-safe (Point 15), debug wrenches (Point 23). Third handoff: added `left/right_policy_field_sub_` (`/arbitrator/policy_field/<arm>`) + `ArmData::policy_field_linear/angular/stamp`; `guidance_ready` is now RENDERER-SPECIFIC (`vector_field` checks only `policy_field_stamp`, no longer reads `guidance_target`). Invariant-tested in `test/test_clutch_shared_autonomy_pbt.cpp`, including the CORE INVARIANT `W_guide^CF == W_guide^CFB` (unaffected by the third handoff -- re-verified after the change) |
 | `include/haption_force_manager/strategies/workspace_boundaries_strategy.hpp` | kept (future use, not yet wired into ClutchSharedAutonomyStrategy) | forwards/scales per-arm workspace/CBF wrenches from the QP stack |
 | `include/haption_force_manager/haption_strategy_base.hpp` | unchanged | publication/safety boundary — do not move logic out of here |
 | `src/feedback_node.cpp` | done | registered `clutch_shared_autonomy`, updated error message |
 | `src/force_router_node.cpp` | unchanged | sole owner of `virtuose/force_cmd` |
-| `config/haption_feedback.yaml` | done | added `feedback.clutch_shared_autonomy.*` namespace with handoff Point 20 defaults; all legacy params untouched |
+| `config/haption_feedback.yaml` | done | added `feedback.clutch_shared_autonomy.*` namespace with handoff Point 20 defaults; all legacy params untouched. Third handoff: added `feedback.topics.policy_field_left/right`; lowered `guidance.vector_field.*` gains to conservative starting points; removed `guidance.vector_field.use_covariance_scaling/use_authority_scaling` (fields no longer exist on the config struct) |
 | `launch/haption_feedback.launch.py` | done | strategy argument description now lists `clutch_shared_autonomy` (and `blended_guidance`, which was missing from the description even before this refactor) |
-| `include/haption_force_manager/components/policy_field_guidance_component.hpp` | done | canonical `W_guide` "vector_field" renderer (Objective C, second handoff). gtest-tested in `test/test_policy_field_guidance_component.cpp`; mirror-tested in `test/test_policy_field_guidance_component_pbt.cpp` |
+| `include/haption_force_manager/components/policy_field_guidance_component.hpp` | done | canonical `W_guide` "vector_field" renderer. Originally added for Objective C (second handoff); REWRITTEN for the third handoff ("TRIAGo Trajectory-Flow Policy-Field Guidance") to render a dedicated trajectory-flow policy field via direction-preserving norm bounding, instead of re-rendering the arbitrator's blending spring. gtest-tested in `test/test_policy_field_guidance_component.cpp` (rewritten); mirror-tested in `test/test_policy_field_guidance_component_pbt.cpp` (rewritten) |
 | `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp`, `test_policy_field_guidance_component_pbt.cpp` added across both handoffs, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
 | `test/test_first_order_filter.cpp`, `test_sync_feedback_component.cpp`, `test_guidance_feedback_component.cpp`, `test_guidance_renderer_invariants.cpp`, `test_policy_field_guidance_component.cpp` | done (5 files, Objective A + C) | real `ament_cmake_gtest` tests against the actual production headers (not mirrors); wired into `CMakeLists.txt`/`package.xml`. Compiled+run in this sandbox against a local, non-committed Eigen3+gtest shim (see "Additional sandbox constraint" below) -- ALL PASS. |
 | `README.md` | done | rewritten with composable-component architecture, C/CF/CB/CFB table + condition-to-parameter mapping, guidance-renderer selector, debug topics, strategy catalog, legacy annotation, testing instructions |
@@ -314,7 +314,15 @@ session:** actually running this on a real robot/ROS 2 install to observe
 `ros2 topic echo /arbitrator/guidance_target/<arm>` producing sane values
 during a live trajectory -- see "Known gaps" below.
 
-## Objective C status (second handoff): vector_field guidance renderer — DONE
+## Objective C status (second handoff): vector_field guidance renderer — DONE, SUPERSEDED
+
+**Note: the vector_field renderer described in this section was
+SUPERSEDED by the third handoff ("TRIAGo Trajectory-Flow Policy-Field
+Guidance") -- see that section below for the current behavior.** This
+section is kept for historical context (why the renderer was originally
+built to re-render `assist_lin`/`assist_ang`, and why that made it feel
+similar to `impedance`), but the CURRENT `PolicyFieldGuidanceComponent`
+does NOT work the way described immediately below any more.
 
 Added `include/haption_force_manager/components/policy_field_guidance_component.hpp`
 (`PolicyFieldGuidanceComponent`, `PolicyFieldGuidanceConfig`,
@@ -372,6 +380,141 @@ running the two components it wires together (individually, and via the
 renderer-invariant tests). **A real `colcon build` on a ROS 2 workstation is
 required to confirm this header actually compiles** before merging to a
 robot-facing branch -- flagged again below.
+
+## Third handoff: TRIAGo Trajectory-Flow Policy-Field Guidance
+
+A third handoff document ("TRIAGo Trajectory-Flow Policy-Field Guidance")
+was supplied after Objectives A/B/C above landed. It observed that the
+`vector_field` renderer, as implemented for Objective C, rendered the SAME
+spring-like assistive velocity the arbitrator used for autonomous blending
+(`assist_lin`/`assist_ang`, carried on `/arbitrator/guidance_target/<arm>`'s
+twist) -- which made it feel almost identical to the `impedance` renderer
+(both were ultimately "trajectory error -> assistive spring velocity ->
+force"). It directs replacing that with a **genuinely distinct**
+trajectory-flow policy field: tangential progression along the generalized
+ProDMP trajectory, plus normal recovery toward the trajectory corridor,
+scaled by robot confidence. This field is a NEW, dedicated haptic policy
+projection -- not a second learned model, not a second autonomous-control
+stack, and not a reuse of the existing assistive spring.
+
+**Architectural decision (unchanged from the prior two handoffs): policy
+construction stays in `shared_autonomy_arbitrator`,
+`haption_force_manager` only renders.** `shared_autonomy_arbitrator` already
+owns the generalized ProDMP trajectory distributions, nearest-point
+tracking, phase continuity, and per-arm confidence -- it is the correct
+place to construct the field. `PolicyFieldGuidanceComponent` must NOT
+reconstruct any trajectory geometry; it must remain Eigen-only, ROS-free.
+
+### What changed in this package
+
+- **`PolicyFieldGuidanceComponent`'s role changed**: it used to compute
+  `raw_force_i = max_force * tanh(linear_field_gain * assist_lin_i /
+  max_force)` per axis (i.e. re-render the arbitrator's blending-spring
+  velocity). It now computes a direction-preserving, norm-bounded rendering
+  of whatever field it is handed:
+  ```
+  scaled       = gain * field
+  bounded_norm = limit * tanh(||scaled|| / limit)
+  result       = scaled * (bounded_norm / ||scaled||)
+  ```
+  This is a genuinely different bounding law (per-axis tanh could rotate a
+  multi-axis vector's direction whenever different axes saturated by
+  different amounts; the new norm-based law preserves the input direction
+  exactly). `PolicyFieldGuidanceInput` was simplified to contain ONLY
+  `linear_field`/`angular_field` -- the `stiffness_scale_linear/angular`
+  and `authority_linear/angular` fields, and the corresponding
+  `use_covariance_scaling`/`use_authority_scaling` config flags, were
+  REMOVED from this renderer (confidence is already encoded semantically in
+  the field's normal-recovery component upstream; applying Cartesian
+  elementwise scaling again here could distort the field's direction and
+  would double-gate the same confidence signal). This is a DIFFERENT
+  decision from `GuidanceFeedbackComponent` (`impedance`), which keeps both
+  scaling options -- the two renderers are no longer symmetric in this
+  respect, and that asymmetry is intentional.
+- **`ClutchSharedAutonomyStrategy` gained a dedicated subscription pair**
+  (`left/right_policy_field_sub_`, `geometry_msgs/msg/TwistStamped` on
+  `/arbitrator/policy_field/<arm>`) and a new `ArmData::policy_field_linear/
+  angular/stamp`. The `vector_field` branch of `compute_feedback_force()`
+  now builds its `PolicyFieldGuidanceInput` from this NEW signal instead of
+  `arm.guidance_target`'s twist -- `vector_field` no longer reads
+  `guidance_target` at all.
+- **Renderer-specific freshness** (handoff Section 8.2): `guidance_ready`
+  used to require BOTH `arm.operator_stamp` and `arm.guidance_target_stamp`
+  fresh, for either renderer. It is now branched: `impedance` keeps that
+  same two-stamp check; `vector_field` requires ONLY `arm.policy_field_stamp`
+  fresh. Missing/stale policy-field input still degrades to sync-only
+  (`W_external = W_sync`), never to total silence -- `W_sync` is never
+  zeroed just because guidance is unavailable.
+- **No `blending_enabled`-shaped branch was introduced.** The renderer
+  selector remains config-time-only and orthogonal to `condition`,
+  `guidance_enabled`, `guidance_mode`, and upstream blending -- this
+  invariant is unchanged from the prior two handoffs.
+- **Test files were rewritten, not merely patched**, to match the new
+  contract: `test/test_policy_field_guidance_component.cpp` (gtest, real
+  header) now checks zero-field, small-field linearity, force-norm-never-
+  exceeds-max, saturated-force-preserves-direction, LPF reset, torque-
+  disabled, and angular-norm-limiting -- the old covariance/authority-
+  scaling test cases were removed since those inputs no longer exist.
+  `test/test_policy_field_guidance_component_pbt.cpp` (standalone C++17
+  mirror) was rewritten to mirror `smooth_norm_bounded` instead of the old
+  per-axis `tanh_bounded`. `test/test_guidance_renderer_invariants.cpp`
+  needed only a comment fix (it already only touched `linear_field`, which
+  is unaffected).
+- **`config/haption_feedback.yaml`** gained
+  `feedback.topics.policy_field_left/right` (new, separate from
+  `guidance_target_left/right`, which is unchanged) and the
+  `guidance.vector_field.*` numeric defaults were lowered to conservative
+  starting points (`linear_field_gain: 33.6 -> 15.0`,
+  `angular_field_gain: 0.54 -> 0.5`, `max_force_n: 4.2 -> 2.0`) because the
+  new field contains a PERSISTENT tangential term while the operator is
+  anywhere near the trajectory, unlike the old spring-like signal which
+  decayed to zero at the target. `use_covariance_scaling`/
+  `use_authority_scaling` were removed from this section entirely (the
+  corresponding config struct fields no longer exist).
+
+### What did NOT change in this package
+
+- `GuidanceFeedbackComponent` (`impedance`) and its subscriptions/config are
+  completely unchanged.
+- `SyncFeedbackComponent` (`W_sync`) is unchanged.
+- The single `guidance_ready` per-tick modality branch structure in
+  `compute_feedback_force()` is unchanged in SHAPE (still exactly one
+  branch on whether guidance is enabled+ready, plus a config-time-only
+  branch on which renderer to call) -- only the CONTENTS of the
+  `guidance_ready` computation and the `vector_field` input-building branch
+  changed.
+- `HapticStrategyBase`'s frame conversion/global limiting/pulse overlay is
+  unchanged. `force_router_node.cpp` is unchanged.
+- All the trajectory-flow field CONSTRUCTION (the math itself: tangent
+  estimation, normal-displacement projection, capture weighting, confidence
+  scaling) lives entirely in `shared_autonomy_arbitrator`'s new
+  `policy_field.py` module and `arbitrator_node.py`'s
+  `_compute_and_publish_base_frame_policy_field`/
+  `_compute_and_publish_object_frame_policy_field` -- none of that math was
+  duplicated or reimplemented in this package.
+
+### Sandbox verification for this handoff
+
+Same constraints as before (see "Sandbox / verification constraints"
+above): no real ROS 2/colcon/Eigen3 toolchain. The refactored
+`policy_field_guidance_component.hpp` and both rewritten test files were
+sanity-compiled and run against the SAME local, non-committed Eigen3+gtest
+shim described above (extended slightly: added `Eigen::Quaterniond::
+w()/x()/y()/z()` accessors and an `EXPECT_NE` macro, neither of which this
+handoff's new code actually needed -- they were missing gaps in the
+pre-existing shim, found while re-verifying the UNCHANGED
+`test_sync_feedback_component.cpp`/`test_guidance_renderer_invariants.cpp`
+still compile after this refactor). All resulting binaries pass:
+`test_policy_field_guidance_component` (7/7), `test_guidance_renderer_
+invariants` (4/4), `test_policy_field_guidance_component_pbt` (zero-field,
+direction-preservation + cap over 2000 randomised trials, LPF first-step,
+reset-clears-state), plus every pre-existing test re-run for regression
+(`test_first_order_filter[_pbt]`, `test_sync_feedback_component[_pbt]`,
+`test_guidance_feedback_component[_pbt]`, `test_clutch_shared_autonomy_pbt`,
+`test_haptic_types_mirror`). A real `colcon build` on a ROS 2 workstation
+remains required before merging to a robot-facing branch -- this is an
+ADDITIONAL instance of the pre-existing "Known gaps" item, not a new
+category of gap.
 
 ## Field-testing note: torque is enabled by default
 

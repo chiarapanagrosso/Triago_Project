@@ -282,6 +282,9 @@ from prodmp_processing.prodmp_extractor import (
     _quat_conjugate, _quat_multiply, _quat_to_rotvec,
     rotvec_rate_to_angular_velocity, rotvec_to_quaternion)
 
+from shared_autonomy_arbitrator.policy_field import (
+    compute_trajectory_flow_field, normal_error, trajectory_tangent_and_speed)
+
 
 # Valid values for the guidance_mode parameter (see module docstring).
 _BLENDING_MODES = ('blending_only', 'haptic_and_blending')
@@ -437,6 +440,29 @@ class ArmContext:
     alpha_lin: float = 0.0
     alpha_ang: float = 0.0
 
+    # --- Haptic trajectory-flow policy-field phase state (TRIAGo Trajectory-
+    # Flow Policy-Field Guidance handoff, Section 5/6.2). Deliberately a
+    # SEPARATE phase from j_prev: j_prev tracks x_ref (which integrates
+    # v_blend under blending_only/haptic_and_blending, or the raw operator
+    # twist under haptic_only), so reusing it for the haptic policy would
+    # make the EXPLICIT haptic field depend on whether upstream reference
+    # blending (B) is enabled -- violating the handoff's required
+    # independence of the policy field from blending. policy_j_prev is
+    # driven EXCLUSIVELY by the raw operator target
+    # (ctx.human_target.pose.position) and the learned trajectory -- see
+    # _find_policy_nearest_point. Reset alongside j_prev at every site that
+    # invalidates/rebuilds this context's trajectory tables or restarts its
+    # skill (see _install_base_frame_tables, _install_object_frame_tables,
+    # _invalidate_object_relative_skill, and the grasp-release reseed in
+    # _grasp_state_callback) -- NOT merely because one timer tick happened
+    # to be pass-through.
+    policy_j_prev: Optional[int] = None
+    # Last-published policy field, in base_footprint, for diagnostics/tests.
+    # Not consumed by any arbitration math -- purely a cache of what was
+    # last sent on /arbitrator/policy_field/<arm>.
+    policy_field_linear_base: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    policy_field_angular_base: np.ndarray = field(default_factory=lambda: np.zeros(3))
+
     # Per-arm calibrated C_R scaling bounds. Seeded from the shared
     # C_R_*_min/max parameters, then independently recalibrated per rebuild
     # if auto_calibrate_cr_bounds is set -- a left-arm rebuild must NEVER
@@ -494,6 +520,7 @@ class SharedAutonomyArbitrator(Node):
 
         self.pub_blended: dict[str, object] = {}
         self.pub_guidance_target: dict[str, object] = {}
+        self.pub_policy_field: dict[str, object] = {}
         self.pub_guidance_scale_lin: dict[str, object] = {}
         self.pub_guidance_scale_ang: dict[str, object] = {}
         self.pub_alpha_lin_per_arm: dict[str, object] = {}
@@ -520,6 +547,14 @@ class SharedAutonomyArbitrator(Node):
                 QpTarget, f'/qp/target_state/{arm}', 10)
             self.pub_guidance_target[arm] = self.create_publisher(
                 QpTarget, f'/arbitrator/guidance_target/{arm}', 10)
+            # Dedicated trajectory-flow haptic policy field (TRIAGo
+            # Trajectory-Flow Policy-Field Guidance handoff, Section 6.4):
+            # a SEPARATE topic/contract from guidance_target above -- see
+            # _publish_policy_field. TwistStamped is already imported/used
+            # elsewhere in this module (held-object twist subscriptions), so
+            # no new geometry-message dependency is introduced.
+            self.pub_policy_field[arm] = self.create_publisher(
+                TwistStamped, f'/arbitrator/policy_field/{arm}', 10)
             # Per-arm stiffness-scale/alpha/j_star topics (handoff Section
             # 6.7/10.6/11): each arm context owns its own topic exclusively,
             # so two contexts inside this single process cannot clobber each
@@ -838,6 +873,33 @@ class SharedAutonomyArbitrator(Node):
         # Guidance mode (see module docstring). Set from the launch file.
         self.declare_parameter('guidance_mode', 'blending_only')
 
+        # --- Haptic trajectory-flow policy field (TRIAGo Trajectory-Flow
+        # Policy-Field Guidance handoff, Section 6.3). Computed from the raw
+        # operator target (never ctx.x_ref) and published on
+        # /arbitrator/policy_field/<arm> for haption_force_manager's
+        # "vector_field" renderer -- see _publish_policy_field. Independent
+        # of guidance_mode/blending: this field is always computed from the
+        # raw operator input, so it satisfies W_guide^CF == W_guide^CFB by
+        # construction.
+        self.declare_parameter('policy_field.tangent_half_window', 2)
+        self.declare_parameter('policy_field.progress_speed_scale', 1.0)
+        self.declare_parameter('policy_field.max_progress_speed_mps', 0.08)
+        self.declare_parameter('policy_field.normal_recovery_gain', 2.0)
+        self.declare_parameter('policy_field.capture_radius_m', 0.05)
+        self.declare_parameter('policy_field.max_linear_speed_mps', 0.10)
+        self.declare_parameter('policy_field.use_robot_confidence_for_normal', True)
+        # For object-frame trajectories (left arm), render motion relative
+        # to the object by default -- do not let the giver's own movement
+        # dominate the receiver's haptic cue (Section 6.8). Off by default;
+        # the autonomous blending path's object-motion feedforward is
+        # unaffected either way (see _object_feedforward_linear/_angular).
+        self.declare_parameter('policy_field.include_anchor_feedforward', False)
+        # Initial implementation is linear only (Section 6.10): do not reuse
+        # the angular spring correction as the angular policy field -- that
+        # would recreate rotational impedance under a different name.
+        self.declare_parameter('policy_field.angular_enabled', False)
+        self.declare_parameter('policy_field.max_angular_speed_radps', 0.0)
+
         # RViz debug-marker publish rate [Hz] for x_ref / x_near / assist arrow.
         self.declare_parameter('rviz_marker_hz', 20.0)
 
@@ -977,6 +1039,38 @@ class SharedAutonomyArbitrator(Node):
                 f"Unknown guidance_mode '{self.guidance_mode}'; expected one of "
                 f"{_ALL_MODES}. Falling back to 'blending_only'.")
             self.guidance_mode = 'blending_only'
+
+        # --- Haptic trajectory-flow policy field ------------------------------
+        self.policy_tangent_half_window = int(
+            gp('policy_field.tangent_half_window').get_parameter_value().integer_value)
+        if self.policy_tangent_half_window < 1:
+            self.get_logger().warn(
+                f"policy_field.tangent_half_window={self.policy_tangent_half_window} "
+                "must be >= 1; clamping to 1.")
+            self.policy_tangent_half_window = 1
+        self.policy_progress_speed_scale = max(0.0, float(
+            gp('policy_field.progress_speed_scale').get_parameter_value().double_value))
+        self.policy_max_progress_speed_mps = max(0.0, float(
+            gp('policy_field.max_progress_speed_mps').get_parameter_value().double_value))
+        self.policy_normal_recovery_gain = max(0.0, float(
+            gp('policy_field.normal_recovery_gain').get_parameter_value().double_value))
+        self.policy_capture_radius_m = float(
+            gp('policy_field.capture_radius_m').get_parameter_value().double_value)
+        if self.policy_capture_radius_m <= 0.0:
+            self.get_logger().warn(
+                f"policy_field.capture_radius_m={self.policy_capture_radius_m} must be "
+                "> 0; disabling capture weighting (treated as always-1.0) per "
+                "policy_field.py's convention.")
+        self.policy_max_linear_speed_mps = max(0.0, float(
+            gp('policy_field.max_linear_speed_mps').get_parameter_value().double_value))
+        self.policy_use_robot_confidence_for_normal = bool(
+            gp('policy_field.use_robot_confidence_for_normal').get_parameter_value().bool_value)
+        self.policy_include_anchor_feedforward = bool(
+            gp('policy_field.include_anchor_feedforward').get_parameter_value().bool_value)
+        self.policy_angular_enabled = bool(
+            gp('policy_field.angular_enabled').get_parameter_value().bool_value)
+        self.policy_max_angular_speed_radps = max(0.0, float(
+            gp('policy_field.max_angular_speed_radps').get_parameter_value().double_value))
 
     # ------------------------------------------------------------------
     # Model loading (per arm)
@@ -1390,6 +1484,8 @@ class SharedAutonomyArbitrator(Node):
         if preserve_state:
             if ctx.j_prev is not None:
                 ctx.j_prev = max(0, min(ctx.n_active - 1, ctx.j_prev))
+            if ctx.policy_j_prev is not None:
+                ctx.policy_j_prev = max(0, min(ctx.n_active - 1, ctx.policy_j_prev))
         else:
             ctx.M_Da_lin = 0.0
             ctx.M_Da_ang = 0.0
@@ -1398,6 +1494,11 @@ class SharedAutonomyArbitrator(Node):
             ctx.x_ref = None
             ctx.q_ref = None
             ctx.j_prev = None
+            # New ProDMP generalization installed (TRIAGo Trajectory-Flow
+            # Policy-Field Guidance handoff, Section 6.2): the haptic
+            # policy-field phase must restart from a global search too --
+            # the trajectory it was tracking no longer exists.
+            ctx.policy_j_prev = None
         ctx.tables_ready = True
 
         if self.auto_calibrate_cr_bounds:
@@ -1495,6 +1596,8 @@ class SharedAutonomyArbitrator(Node):
         if preserve_state:
             if ctx.j_prev is not None:
                 ctx.j_prev = max(0, min(ctx.n_active - 1, ctx.j_prev))
+            if ctx.policy_j_prev is not None:
+                ctx.policy_j_prev = max(0, min(ctx.n_active - 1, ctx.policy_j_prev))
         else:
             ctx.M_Da_lin = 0.0
             ctx.M_Da_ang = 0.0
@@ -1503,6 +1606,11 @@ class SharedAutonomyArbitrator(Node):
             ctx.x_ref = None
             ctx.q_ref = None
             ctx.j_prev = None
+            # New skill activation (TRIAGo Trajectory-Flow Policy-Field
+            # Guidance handoff, Section 6.2): the haptic policy-field phase
+            # must restart too -- see the symmetric reset in
+            # _install_base_frame_tables.
+            ctx.policy_j_prev = None
         ctx.tables_ready = True
 
         ctx.object_id = str(msg.anchor_id)
@@ -1551,6 +1659,10 @@ class SharedAutonomyArbitrator(Node):
         ctx.x_ref = None
         ctx.q_ref = None
         ctx.j_prev = None
+        # Skill invalidated (TRIAGo Trajectory-Flow Policy-Field Guidance
+        # handoff, Section 6.2): the haptic policy-field phase is meaningless
+        # once the trajectory it was tracking is gone.
+        ctx.policy_j_prev = None
         self._publish_skill_ready(ctx)
 
     def _publish_skill_ready(self, ctx: ArmContext) -> None:
@@ -1623,6 +1735,11 @@ class SharedAutonomyArbitrator(Node):
             ctx.x_ref = None
             ctx.q_ref = None
             ctx.j_prev = None
+            # New handover activation effectively replaces the previous
+            # skill's tracking context here too (TRIAGo Trajectory-Flow
+            # Policy-Field Guidance handoff, Section 6.2) -- the haptic
+            # policy-field phase must restart alongside the blending phase.
+            ctx.policy_j_prev = None
             self.get_logger().info(
                 f"Grasp released on '{msg.arm}' (phase={msg.grasp_phase}): "
                 f"arbitration RESUMED for this arm, x_ref will reseed from EE.")
@@ -1791,6 +1908,59 @@ class SharedAutonomyArbitrator(Node):
         ctx.j_prev = j
         return j
 
+    def _find_policy_nearest_point(self, ctx: ArmContext, query_position: np.ndarray,
+                                   trajectory: np.ndarray) -> int:
+        """Windowed nearest-point search for the HAPTIC POLICY-FIELD phase
+        (TRIAGo Trajectory-Flow Policy-Field Guidance handoff, Section 6.5).
+
+        Deliberately a SEPARATE search from _find_nearest_point / ctx.j_prev:
+        this method uses and updates ONLY ctx.policy_j_prev, and NEVER reads
+        or writes ctx.j_prev -- the two phases must stay independent so the
+        explicit haptic policy field never depends on whether upstream
+        reference blending (B) is enabled (see ArmContext.policy_j_prev's
+        docstring). `query_position` must be the RAW operator target
+        (ctx.human_target's position, transformed into whichever frame
+        `trajectory` is expressed in for the object-frame case) -- never
+        ctx.x_ref.
+
+        Position-only for this initial implementation (handoff: "initially
+        use position only") -- no orientation term, unlike
+        _find_nearest_point's optional orientation_weight blending. Still
+        respects nearest_search_window and phase_forward_only, and is
+        restricted to ctx.n_active, mirroring _find_nearest_point's
+        windowing/settle-tail-exclusion behavior exactly."""
+        if ctx.policy_j_prev is None:
+            lo, hi = 0, ctx.n_active
+        else:
+            w = self.nearest_search_window
+            lo = max(0, ctx.policy_j_prev - w)
+            hi = min(ctx.n_active, ctx.policy_j_prev + w + 1)
+        pos_dist_sq = np.sum((trajectory[lo:hi] - query_position[None, :]) ** 2, axis=1)
+        j = lo + int(np.argmin(pos_dist_sq))
+        if self.phase_forward_only and ctx.policy_j_prev is not None:
+            j = max(j, ctx.policy_j_prev)
+        ctx.policy_j_prev = j
+        return j
+
+    def _robot_confidence_scalar(self, sigma: np.ndarray, c_r_min: float,
+                                 c_r_max: float) -> float:
+        """Scalar robot confidence in [0, 1] from a covariance matrix, for
+        scaling the haptic policy field's normal-recovery term (handoff
+        Section 6.6). Reuses the SAME C_R = -log(trace(Sigma)) definition,
+        _scale_C_R mapping, and sigmoid as the blending law's C_Rs, but
+        returns a single scalar sigmoid(C_Rs) in [0, 1] rather than feeding
+        alpha/M_Da/authority state -- this must NOT update
+        M_Da_lin/alpha_lin/M_Da_ang/alpha_ang or any other arbitration
+        state; it is a PURE function of `sigma` and the calibrated bounds.
+        Using a single scalar (rather than elementwise scaling per axis, as
+        _covariance_to_stiffness_scale does for the impedance renderer)
+        avoids rotating the intended tangent-plus-normal field direction --
+        see the handoff's rationale for why elementwise scaling is
+        inappropriate here."""
+        c_r = -np.log(max(float(np.trace(sigma)), 1e-20))
+        c_r_scaled = self._scale_C_R(c_r, c_r_min, c_r_max)
+        return float(1.0 / (1.0 + np.exp(-c_r_scaled)))
+
     @staticmethod
     def _covariance_to_stiffness_scale(sigma_j: np.ndarray, sigma_ref: float) -> np.ndarray:
         """Per-axis covariance -> guidance stiffness scale in [0, 1]:
@@ -1878,6 +2048,37 @@ class SharedAutonomyArbitrator(Node):
         msg.y = float(values[1])
         msg.z = float(values[2])
         publisher.publish(msg)
+
+    def _publish_policy_field(self, ctx: ArmContext, linear_field_base: np.ndarray,
+                              angular_field_base: np.ndarray) -> None:
+        """Publish the dedicated haptic trajectory-flow policy field on
+        /arbitrator/policy_field/<ctx.arm> (TRIAGo Trajectory-Flow
+        Policy-Field Guidance handoff, Section 6.9). A SEPARATE contract
+        from _publish_guidance_target: this topic carries ONLY the
+        tangent-plus-normal policy field, in base_footprint, as a
+        TwistStamped -- it must never be conflated with or replace
+        guidance_target (which the impedance renderer still depends on for
+        its pose+assistive-velocity semantics).
+
+        Callers (_compute_and_publish_base_frame_policy_field /
+        the object-frame equivalent) are themselves only reached once every
+        _timer_callback early-return gate (task assistance, active arm,
+        tables ready, grasp autonomy) has passed for this tick, so this
+        topic simply goes stale under exactly the same conditions
+        guidance_target already goes stale under -- haption_force_manager
+        is expected to interpret a stale policy_field topic as sync-only
+        feedback, mirroring its existing guidance_target staleness
+        handling."""
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'base_footprint'
+        msg.twist.linear.x = float(linear_field_base[0])
+        msg.twist.linear.y = float(linear_field_base[1])
+        msg.twist.linear.z = float(linear_field_base[2])
+        msg.twist.angular.x = float(angular_field_base[0])
+        msg.twist.angular.y = float(angular_field_base[1])
+        msg.twist.angular.z = float(angular_field_base[2])
+        self.pub_policy_field[ctx.arm].publish(msg)
 
     @staticmethod
     def _compute_robot_confidence(sigma_j: np.ndarray) -> float:
@@ -2162,6 +2363,7 @@ class SharedAutonomyArbitrator(Node):
         self._publish_reference(ctx, v_ref_lin, v_ref_ang)
 
         self._publish_guidance_target(ctx, j_target, assist_lin, assist_ang)
+        self._compute_and_publish_base_frame_policy_field(ctx)
 
         # ---- diagnostics: per-arm topics ALWAYS, legacy unqualified topics
         # mirror whichever arm is CURRENTLY BLENDING (there is at most one,
@@ -2192,6 +2394,65 @@ class SharedAutonomyArbitrator(Node):
             else:
                 q_target = ctx.q_ref
             self._publish_debug_markers(ctx, ctx.mu_t[j_star], ctx.mu_t[j_target], q_target)
+
+    def _compute_and_publish_base_frame_policy_field(self, ctx: ArmContext) -> None:
+        """Compute and publish the dedicated haptic trajectory-flow policy
+        field for a BASE-FRAME context (TRIAGo Trajectory-Flow Policy-Field
+        Guidance handoff, Section 6.7). Called from
+        _run_base_frame_arbitration ONLY, i.e. only once every early-return
+        gate in _timer_callback (task assistance, active arm, tables ready,
+        grasp autonomy) has already passed for this tick -- matching
+        _publish_guidance_target's existing startup/invalid-state behavior
+        (Section 6.9): nothing is published for this arm on any tick where
+        this method is not reached.
+
+        Computed EXCLUSIVELY from ctx.human_target (the raw operator
+        target), never ctx.x_ref -- see policy_field.py's module docstring
+        for why this independence from the blending phase matters."""
+        if ctx.human_target is None:
+            return
+        operator_position_base = np.array([
+            ctx.human_target.pose.position.x,
+            ctx.human_target.pose.position.y,
+            ctx.human_target.pose.position.z])
+
+        j_policy = self._find_policy_nearest_point(ctx, operator_position_base, ctx.mu_t)
+        tangent, progress_speed = trajectory_tangent_and_speed(
+            ctx.mu_t, j_policy, self.dt, self.policy_tangent_half_window, ctx.n_active)
+        near_position = ctx.mu_t[j_policy]
+        normal_displacement = normal_error(operator_position_base, near_position, tangent)
+
+        if self.policy_use_robot_confidence_for_normal:
+            robot_confidence = self._robot_confidence_scalar(
+                ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
+        else:
+            robot_confidence = 1.0
+
+        # max_progress_speed_mps caps the RAW trajectory progress speed fed
+        # into the tangential term specifically (a property of the learned
+        # trajectory's own local speed); max_linear_speed_mps (applied
+        # inside compute_trajectory_flow_field) caps the FINAL combined
+        # tangent+normal field -- the two limits serve different purposes
+        # and are intentionally both configurable.
+        bounded_progress_speed = (
+            min(progress_speed, self.policy_max_progress_speed_mps)
+            if self.policy_max_progress_speed_mps > 1e-12 else progress_speed)
+
+        policy_linear_base = compute_trajectory_flow_field(
+            tangent=tangent,
+            progress_speed=bounded_progress_speed,
+            normal_displacement=normal_displacement,
+            normal_gain=self.policy_normal_recovery_gain,
+            capture_radius=self.policy_capture_radius_m,
+            robot_confidence=robot_confidence,
+            progress_scale=self.policy_progress_speed_scale,
+            max_speed=self.policy_max_linear_speed_mps)
+
+        policy_angular_base = np.zeros(3)  # linear only for now (Section 6.10)
+
+        ctx.policy_field_linear_base = policy_linear_base
+        ctx.policy_field_angular_base = policy_angular_base
+        self._publish_policy_field(ctx, policy_linear_base, policy_angular_base)
 
     # ------------------------------------------------------------------
     # Option A hybrid-frame: OBJECT-FRAME arbitration (brief Section 7)
@@ -2342,6 +2603,7 @@ class SharedAutonomyArbitrator(Node):
             ctx, j_target, assist_lin, assist_ang,
             target_position_base=target_base, q_target_base=q_target_base,
             sigma_lin_base=sigma_lin_base, sigma_ang_base=sigma_ang_base)
+        self._compute_and_publish_object_frame_policy_field(ctx, R_BO, p_BO)
 
         self._publish_float(self.pub_alpha_lin_per_arm[ctx.arm], ctx.alpha_lin)
         self._publish_float(self.pub_alpha_ang_per_arm[ctx.arm], ctx.alpha_ang)
@@ -2367,6 +2629,87 @@ class SharedAutonomyArbitrator(Node):
         ctx.marker_tick += 1
         if ctx.marker_tick % self._marker_decim == 0:
             self._publish_debug_markers(ctx, near_base, target_base, q_target_base)
+
+    def _compute_and_publish_object_frame_policy_field(
+            self, ctx: ArmContext, R_BO: Rotation, p_BO: np.ndarray) -> None:
+        """Compute and publish the dedicated haptic trajectory-flow policy
+        field for an OBJECT-FRAME context (TRIAGo Trajectory-Flow
+        Policy-Field Guidance handoff, Section 6.8). Called from
+        _run_object_frame_arbitration ONLY, AFTER the live-anchor validation
+        early-return, so this method (and therefore
+        /arbitrator/policy_field/<arm>) is never reached while the anchor is
+        invalid -- matching _publish_guidance_target's existing behavior for
+        this context.
+
+        Mirrors _compute_and_publish_base_frame_policy_field's structure,
+        but transforms the raw operator target from base into the LIVE
+        object frame first, computes the field entirely in object
+        coordinates against ctx.mu_t_object/sigma_t_object, then rotates the
+        resulting field vector back to base_footprint (R_BO.apply(...)) --
+        rotation-only, no anchor-position offset, since a field is a
+        direction/velocity, not a point.
+
+        By default this field describes DESIRED MOTION RELATIVE TO THE HELD
+        OBJECT: the object's own tracked linear/angular velocity
+        (object_linear_velocity/object_angular_velocity, i.e. the SAME
+        feedforward the autonomous blending path may add via
+        _object_feedforward_linear/_angular) is NOT added here unless
+        policy_field.include_anchor_feedforward is explicitly set true --
+        this keeps the giver arm's own movement from dominating the
+        receiver's haptic cue (Section 6.8). The autonomous blending path's
+        object-motion feedforward (object_feedforward_enabled) is completely
+        independent of this flag and is unaffected either way."""
+        if ctx.human_target is None:
+            return
+        operator_position_base = np.array([
+            ctx.human_target.pose.position.x,
+            ctx.human_target.pose.position.y,
+            ctx.human_target.pose.position.z])
+        operator_position_object = R_BO.inv().apply(operator_position_base - p_BO)
+
+        j_policy = self._find_policy_nearest_point(
+            ctx, operator_position_object, ctx.mu_t_object)
+        tangent, progress_speed = trajectory_tangent_and_speed(
+            ctx.mu_t_object, j_policy, self.dt, self.policy_tangent_half_window, ctx.n_active)
+        near_position_object = ctx.mu_t_object[j_policy]
+        normal_displacement_object = normal_error(
+            operator_position_object, near_position_object, tangent)
+
+        if self.policy_use_robot_confidence_for_normal:
+            robot_confidence = self._robot_confidence_scalar(
+                ctx.sigma_t_object[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
+        else:
+            robot_confidence = 1.0
+
+        bounded_progress_speed = (
+            min(progress_speed, self.policy_max_progress_speed_mps)
+            if self.policy_max_progress_speed_mps > 1e-12 else progress_speed)
+
+        policy_relative_object = compute_trajectory_flow_field(
+            tangent=tangent,
+            progress_speed=bounded_progress_speed,
+            normal_displacement=normal_displacement_object,
+            normal_gain=self.policy_normal_recovery_gain,
+            capture_radius=self.policy_capture_radius_m,
+            robot_confidence=robot_confidence,
+            progress_scale=self.policy_progress_speed_scale,
+            max_speed=self.policy_max_linear_speed_mps)
+
+        policy_linear_base = R_BO.apply(policy_relative_object)
+
+        if self.policy_include_anchor_feedforward:
+            policy_linear_base = policy_linear_base + self._object_feedforward_linear(
+                ctx, p_BO + R_BO.apply(near_position_object), p_BO)
+            speed = float(np.linalg.norm(policy_linear_base))
+            if self.policy_max_linear_speed_mps > 1e-12 and speed > self.policy_max_linear_speed_mps:
+                policy_linear_base = policy_linear_base * (
+                    self.policy_max_linear_speed_mps / speed)
+
+        policy_angular_base = np.zeros(3)  # linear only for now (Section 6.10)
+
+        ctx.policy_field_linear_base = policy_linear_base
+        ctx.policy_field_angular_base = policy_angular_base
+        self._publish_policy_field(ctx, policy_linear_base, policy_angular_base)
 
     def _object_feedforward_linear(self, ctx: ArmContext, target_base: np.ndarray,
                                    p_BO: np.ndarray) -> np.ndarray:
