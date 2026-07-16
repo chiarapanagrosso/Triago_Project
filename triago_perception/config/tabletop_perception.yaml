@@ -62,8 +62,9 @@ tabletop_perception_node:
       # How many successive planes to search for (via iterative inlier
       # removal) before picking the best-scoring gate-passing candidate.
       max_candidates: 4
-      # Robust table footprint: percentile trim + outward margin (Section 5
-      # "Robust table footprint" -- avoids raw min/max of plane inliers).
+      # Legacy internal footprint used by the C++ object-association stage.
+      # Batch 3 adds an independent edge-aligned canonical footprint below,
+      # but does not yet replace this internal association gate.
       footprint_trim_percentile: 2.0
       footprint_outward_margin_m: 0.02
       # Candidate-scoring weights (Section 5 "Candidate scoring").
@@ -146,9 +147,46 @@ tabletop_perception_node:
       max_cloud_age_s: 3.0
 
 # ----------------------------------------------------------------------
+# Batch 3: edge-aligned RGB-D support-surface footprint.
+# This adapter receives the already-segmented table cloud. It does not modify
+# /filtered_cloud, support-plane RANSAC, clustering or Gazebo ground truth.
+# ----------------------------------------------------------------------
+table_footprint_adapter:
+  ros__parameters:
+    input:
+      table_cloud_topic: /perception/table_cloud
+      table_pose_topic: /perception/internal/table_pose
+      bounding_boxes_topic: /perception/internal/raw_bounding_boxes
+
+    output:
+      table_pose_topic: /perception/table_pose
+      bounding_boxes_topic: /perception/internal/bounding_boxes
+
+    fit:
+      enabled: true
+      # Require enough plane inliers for a stable convex hull.
+      min_points: 100
+      # Bound CPU use while preserving deterministic behavior.
+      max_points: 12000
+      # First fit a minimum-area rectangle, trim in that fitted basis, then
+      # refit. This is less rotation-sensitive than world-axis percentile trim.
+      trim_percentile: 1.0
+      # Applied only after fitting. Full length/width therefore grow by 2 cm.
+      outward_margin_m: 0.01
+
+    synchronization:
+      # Pose and table cloud carry the same sensor stamp. Raw legacy markers do
+      # not, so the adapter uses the newest common pose/cloud pair on arrival.
+      cache_size: 8
+      max_sync_age_wall_s: 1.0
+      # Never suppress collision output if synchronization fails: after this
+      # short delay the original table marker is forwarded unchanged.
+      fallback_delay_wall_s: 0.25
+
+# ----------------------------------------------------------------------
 # Canonical RGB-D scene contract.
 # This node runs only when perception_source:=rgbd. Gazebo ground-truth mode
-# skips both RGB-D nodes, so none of these settings affect the GT publisher.
+# skips all RGB-D adapters, so none of these settings affect the GT publisher.
 # ----------------------------------------------------------------------
 scene_contract_adapter:
   ros__parameters:
