@@ -12,6 +12,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # 1. Find ROS2 packages
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
@@ -25,8 +26,36 @@ find_package(triago_perception_msgs REQUIRED)
 # 2. Find Point Cloud Library (System-level dependency)
 find_package(PCL REQUIRED)
 
-# 3. Add executable and include directories
-add_executable(tabletop_perception_node src/tabletop_perception_node.cpp)
+# 3. Generate and compile the corrected tabletop-perception source.
+#
+# The source transformation fixes the original object-OBB contract before the
+# node is compiled: PCA axes and dimensions are reordered together, full cloud
+# extents replace percentile underfitting, and tracking cannot smooth a box
+# below the current observation. The resulting C++ node remains the single
+# authoritative producer of object geometry.
+set(TABLETOP_PERCEPTION_GENERATED_DIR
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+)
+set(TABLETOP_PERCEPTION_GENERATED_SOURCE
+  ${TABLETOP_PERCEPTION_GENERATED_DIR}/tabletop_perception_node.cpp
+)
+add_custom_command(
+  OUTPUT ${TABLETOP_PERCEPTION_GENERATED_SOURCE}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${TABLETOP_PERCEPTION_GENERATED_DIR}
+  COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/triago_perception/cpp_geometry_patch.py
+    --input ${CMAKE_CURRENT_SOURCE_DIR}/src/tabletop_perception_node.cpp
+    --output ${TABLETOP_PERCEPTION_GENERATED_SOURCE}
+  DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tabletop_perception_node.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/triago_perception/cpp_geometry_patch.py
+  COMMENT "Generating tabletop_perception_node with coherent object OBB tracking"
+  VERBATIM
+)
+
+add_executable(tabletop_perception_node
+  ${TABLETOP_PERCEPTION_GENERATED_SOURCE}
+)
 
 target_include_directories(tabletop_perception_node PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -85,8 +114,8 @@ install(PROGRAMS
 )
 
 # Keep the existing classifier implementation as an importable sibling runtime
-# module. The public wrapper adds exact-stamp synchronization and conservative OBB
-# correction before calling this single classifier implementation.
+# module. The public wrapper adds exact-stamp synchronization before calling the
+# single classifier implementation. Source OBB correction is performed in C++.
 install(PROGRAMS
   scripts/object_shape_adapter.py
   DESTINATION lib/${PROJECT_NAME}
@@ -101,8 +130,7 @@ install(PROGRAMS
 )
 
 # 9. Unit tests for shared perception types, conversions, convergence, support
-# geometry, connected-component selection, object OBB correction, primitive
-# recognition and exact-stamp shape-frame synchronization.
+# geometry, source OBB patching, primitive recognition and synchronization.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
@@ -135,6 +163,11 @@ if(BUILD_TESTING)
 
   ament_add_pytest_test(test_object_geometry
     test/test_object_geometry.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  ament_add_pytest_test(test_cpp_geometry_patch
+    test/test_cpp_geometry_patch.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
 
