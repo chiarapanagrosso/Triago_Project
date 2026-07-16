@@ -66,7 +66,7 @@ def test_nearest_center_assignment_does_not_depend_on_bad_obb():
     assert assigned[13].shape == (2, 3)
 
 
-def test_rotated_cloud_is_fully_enclosed():
+def test_rotated_cloud_orientation_overrides_bad_prior_and_is_fully_enclosed():
     center = np.asarray([0.8, -0.2, 0.75])
     true_rotation = _rotation(math.radians(31.0))
     points = _box_surface_points(center, true_rotation, [0.10, 0.055, 0.09])
@@ -87,6 +87,14 @@ def test_rotated_cloud_is_fully_enclosed():
     assert containment_ratio(points, corrected) == pytest.approx(1.0)
     assert containment_ratio(previous_corners, corrected) == pytest.approx(1.0)
     assert corrected.full_dimensions[0] > 0.095 or corrected.full_dimensions[1] > 0.095
+
+    # The old box affects safe extents, but it must not pull the estimated axes away
+    # from the real cloud orientation. Account for equivalent U/V representations.
+    alignment = max(
+        abs(float(np.dot(corrected.rotation_world_from_local[:, 0], true_rotation[:, 0]))),
+        abs(float(np.dot(corrected.rotation_world_from_local[:, 0], true_rotation[:, 1]))),
+    )
+    assert alignment > 0.99
 
 
 def test_previous_collision_volume_cannot_shrink():
