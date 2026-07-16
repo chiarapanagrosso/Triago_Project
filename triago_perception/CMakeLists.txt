@@ -72,7 +72,7 @@ install(DIRECTORY config
 # effects, so runtime adapters and unit tests share the same implementation.
 ament_python_install_package(${PROJECT_NAME})
 
-# 8. Install Python scripts (executable nodes)
+# 8. Install Python scripts (executable nodes).
 install(PROGRAMS
   scripts/perception_diagnostics_plotter.py
   scripts/target_pose_stability_plotter.py
@@ -80,13 +80,30 @@ install(PROGRAMS
   scripts/perception_convergence_plotter.py
   scripts/gazebo_groundtruth_obstacles.py
   scripts/table_footprint_adapter.py
-  scripts/object_shape_adapter.py
   scripts/scene_contract_adapter.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
+# Keep the existing classifier implementation as an importable sibling runtime
+# module. The synchronized wrapper below subclasses it and changes only timestamp
+# buffering/expiration, so classifier behavior is not duplicated or forked.
+install(PROGRAMS
+  scripts/object_shape_adapter.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME object_shape_adapter_base.py
+)
+
+# Preserve the public executable name used by perception.launch.py while routing
+# it to the corrected exact-stamp synchronization policy.
+install(PROGRAMS
+  scripts/object_shape_adapter_synchronized.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME object_shape_adapter.py
+)
+
 # 9. Unit tests for shared perception types, conversions, convergence, support
-# geometry, connected-component selection and primitive shape recognition.
+# geometry, connected-component selection, primitive recognition and exact-stamp
+# shape-frame synchronization.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
@@ -119,6 +136,11 @@ if(BUILD_TESTING)
 
   ament_add_pytest_test(test_primitive_shapes
     test/test_primitive_shapes.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  ament_add_pytest_test(test_shape_synchronization
+    test/test_shape_synchronization.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
 endif()
