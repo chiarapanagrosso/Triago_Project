@@ -23,6 +23,19 @@ uint8 SHAPE_SPHERE = 2
 uint8 SHAPE_UNKNOWN = 3
 uint8 shape_type
 
+# Confidence [0.0, 1.0] of the selected primitive model. This is deliberately
+# separate from the overall tracking confidence below. A stable track may still
+# have an ambiguous primitive and therefore shape_type=SHAPE_UNKNOWN.
+float64 shape_confidence
+
+# RMS geometric residual of the selected primitive model in metres. UNKNOWN
+# uses +inf when no valid model was available.
+float64 shape_fit_rms
+
+# Fraction [0.0, 1.0] of evaluated boundary points accepted as inliers by the
+# selected primitive model.
+float64 shape_inlier_ratio
+
 # Pose of the object center in the scene's reference frame.
 geometry_msgs/Pose pose
 
@@ -36,7 +49,7 @@ geometry_msgs/Twist velocity
 #   UNKNOWN:  [length_x, length_y, length_z] (conservative bounding box)
 float64[] dimensions
 
-# Overall confidence [0.0, 1.0]. 0 = no confidence, 1 = fully trusted.
+# Overall tracking confidence [0.0, 1.0]. 0 = no confidence, 1 = fully trusted.
 float64 confidence
 
 # 6x6 pose covariance (row-major, same convention as geometry_msgs/PoseWithCovariance).
