@@ -137,6 +137,21 @@ Deduplication/staleness is keyed on (arm, generation_id, header.stamp)
 rather than a floating-point comparison over start/goal (see
 ArmContext.last_generation_id/last_generation_stamp_ns and
 _generalization_callback's duplicate-ignore / conflict-reject rules).
+generation_id itself is restart-safe: each generator process draws a random
+32-bit session prefix at startup and composites it with a 32-bit per-process
+counter (see prodmp_reference_generator.py's _next_generation_id), so a
+restarted generator's first fresh generalization is never mistaken for a
+conflicting redelivery of a pre-restart identity.
+
+msg.trajectory_frame is a uint8 and is validated STRICTLY against the two
+declared message constants (TRAJECTORY_FRAME_BASE / TRAJECTORY_FRAME_OBJECT)
+BEFORE any other frame-related decision: any other numeric value (a
+malformed publisher, an interface-version mismatch, or a future enum
+extension this node doesn't know about) is rejected outright (logged as an
+error) rather than silently falling back to 'base' -- this rejection happens
+before reconstruction and before any state mutation, including the dedup
+fields above. Only once the value is one of the two known constants does
+self.expected_trajectory_frame_by_arm (see below) get consulted.
 
 A generalization update for one arm NEVER touches the other arm's context,
 in either representation. This unified interface REPLACES the earlier
@@ -147,8 +162,16 @@ triago_cbf_msgs/ObjectRelativeProDMPInit message on a separate topic
 graph. self.expected_trajectory_frame_by_arm (from
 right_trajectory_frame/left_trajectory_frame YAML parameters) is the
 DEPLOYMENT-level expectation of which frame each arm should use; a
-generalization message whose trajectory_frame does not match is rejected
-(logged as an error, not installed) rather than silently reinterpreted.
+VALID (enum-wise) generalization message whose trajectory_frame does not
+match is likewise rejected (logged as an error, not installed) rather than
+silently reinterpreted.
+
+Confidence calibration/diagnostics (_calibrate_cr_bounds/
+_report_confidence_range) resolve their covariance arrays via
+_confidence_covariances(ctx), which selects sigma_t/sigma_t_ori for a
+"base" context or sigma_t_object/sigma_t_ori_object for an "object"
+context -- never assume ctx.sigma_t is populated, since
+_install_object_frame_tables explicitly clears it to None.
 
 --------------------------------------------------------------------------
 HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager), PER ARM
@@ -1107,6 +1130,27 @@ class SharedAutonomyArbitrator(Node):
             hi = lo + 1e-6
         return lo, hi
 
+    def _confidence_covariances(self, ctx: ArmContext):
+        """Return (sigma_lin, sigma_ang) -- the covariance tables
+        AUTHORITATIVE for this context's currently-installed trajectory,
+        selected by ctx.trajectory_frame rather than assuming the base-frame
+        arrays (three-issue-fix handoff, Issue 1). A base-frame context's
+        real tables live in ctx.sigma_t/ctx.sigma_t_ori; an object-frame
+        context's real tables live in ctx.sigma_t_object/sigma_t_ori_object
+        -- the base-frame arrays are explicitly cleared to None by
+        _install_object_frame_tables, so reading ctx.sigma_t for an
+        object-frame context always fails. trace(Sigma) is invariant under
+        the rigid rotation used to convert base->object (see
+        _install_object_frame_tables' docstring), so calibrating from
+        either representation is numerically equivalent -- this helper only
+        ensures we read the array that actually holds data."""
+        if ctx.trajectory_frame == 'object':
+            return ctx.sigma_t_object, ctx.sigma_t_ori_object
+        if ctx.trajectory_frame == 'base':
+            return ctx.sigma_t, ctx.sigma_t_ori
+        raise ValueError(
+            f"Unsupported trajectory_frame '{ctx.trajectory_frame}' for arm '{ctx.arm}'")
+
     def _calibrate_cr_bounds(self, ctx: ArmContext):
         """Set THIS CONTEXT's C_R scaling bounds to its own trajectory's
         robot-confidence range, restricted to ctx.n_active -- the SAME bound
@@ -1117,14 +1161,25 @@ class SharedAutonomyArbitrator(Node):
         every time this arm's tables are (re)built, AFTER ctx.n_active has
         already been computed by the caller. Never touches another
         context's bounds. Set auto_calibrate_cr_bounds:=false to keep the
-        manually configured C_R_*_min/max instead."""
+        manually configured C_R_*_min/max instead. Uses
+        _confidence_covariances to resolve the arrays authoritative for
+        ctx.trajectory_frame (base vs. object) instead of assuming
+        ctx.sigma_t/sigma_t_ori -- see _confidence_covariances' docstring
+        (Issue 1 of the three-issue-fix handoff)."""
+        sigma_lin, sigma_ang = self._confidence_covariances(ctx)
+        if sigma_lin is None:
+            raise RuntimeError(
+                f"[{ctx.arm}] Cannot calibrate confidence bounds: linear "
+                f"covariance for trajectory_frame='{ctx.trajectory_frame}' is "
+                "not installed.")
         ctx.c_r_lin_min, ctx.c_r_lin_max = self._cr_calibration_bounds(
-            ctx.sigma_t, ctx.n_active, self.cr_calibration_percentile)
-        if ctx.has_orientation and ctx.sigma_t_ori is not None:
+            sigma_lin, ctx.n_active, self.cr_calibration_percentile)
+        if ctx.has_orientation and sigma_ang is not None:
             ctx.c_r_ang_min, ctx.c_r_ang_max = self._cr_calibration_bounds(
-                ctx.sigma_t_ori, ctx.n_active, self.cr_calibration_percentile)
+                sigma_ang, ctx.n_active, self.cr_calibration_percentile)
         self.get_logger().info(
-            f"[C_R auto-calibrate:{ctx.arm}] linear bounds set to "
+            f"[C_R auto-calibrate:{ctx.arm}] (trajectory_frame="
+            f"'{ctx.trajectory_frame}') linear bounds set to "
             f"[{ctx.c_r_lin_min:.2f}, {ctx.c_r_lin_max:.2f}], angular "
             f"[{ctx.c_r_ang_min:.2f}, {ctx.c_r_ang_max:.2f}] (n_active={ctx.n_active}, "
             f"percentile={self.cr_calibration_percentile:.1f} -- 0.0 means strict "
@@ -1138,8 +1193,19 @@ class SharedAutonomyArbitrator(Node):
         Sharing that range with calibration (rather than scanning the raw
         trajectory, or a tau/dt-derived window that may exceed ctx.n_active,
         here) avoids this diagnostic reporting a misleading min/max that
-        calibration itself no longer uses."""
-        lo, med, hi = self._cr_stats(ctx.sigma_t, ctx.n_active)
+        calibration itself no longer uses. Uses _confidence_covariances so
+        this diagnostic always reads the SAME arrays _calibrate_cr_bounds
+        used, rather than the base-frame arrays directly -- otherwise the
+        two could silently disagree for an object-frame context (Issue 1 of
+        the three-issue-fix handoff)."""
+        sigma_lin, sigma_ang = self._confidence_covariances(ctx)
+        if sigma_lin is None:
+            self.get_logger().warn(
+                f"[C_R range:{ctx.arm}] Cannot report confidence range: linear "
+                f"covariance for trajectory_frame='{ctx.trajectory_frame}' is "
+                "not installed.")
+            return
+        lo, med, hi = self._cr_stats(sigma_lin, ctx.n_active)
         self.get_logger().info(
             f"[C_R range:{ctx.arm}] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
             f"| configured bounds=[{ctx.c_r_lin_min}, {ctx.c_r_lin_max}]")
@@ -1147,8 +1213,8 @@ class SharedAutonomyArbitrator(Node):
             self.get_logger().warn(
                 f"[C_R range:{ctx.arm}] linear bounds do NOT overlap the real C_R range -> "
                 f"alpha is pinned. Set C_R_lin_min/max to about [{lo:.1f}, {hi:.1f}].")
-        if ctx.has_orientation and ctx.sigma_t_ori is not None:
-            loa, meda, hia = self._cr_stats(ctx.sigma_t_ori, ctx.n_active)
+        if ctx.has_orientation and sigma_ang is not None:
+            loa, meda, hia = self._cr_stats(sigma_ang, ctx.n_active)
             self.get_logger().info(
                 f"[C_R range:{ctx.arm}] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
                 f"| configured bounds=[{ctx.c_r_ang_min}, {ctx.c_r_ang_max}]")
@@ -1204,9 +1270,32 @@ class SharedAutonomyArbitrator(Node):
                 "Rejecting -- a generation_id must be a stable, one-time identity.")
             return
 
+        # Strict trajectory_frame enum validation (three-issue-fix handoff,
+        # Issue 2): trajectory_frame is a uint8, so any value other than the
+        # two declared message constants (e.g. 2, 255 -- a malformed
+        # publisher, interface-version mismatch, memory corruption, or a
+        # future enum extension this arbitrator doesn't know about yet)
+        # must be REJECTED explicitly rather than silently falling back to
+        # 'base'. This check runs BEFORE _reconstruct_generalized_tables,
+        # before either installer, and before the dedup
+        # (last_generation_id/last_generation_stamp_ns) state update below
+        # -- a rejected message must never mutate active control state.
+        frame_value = int(msg.trajectory_frame)
+        if frame_value == ProDMPGeneralization.TRAJECTORY_FRAME_BASE:
+            msg_frame = 'base'
+        elif frame_value == ProDMPGeneralization.TRAJECTORY_FRAME_OBJECT:
+            msg_frame = 'object'
+        else:
+            self.get_logger().error(
+                f"[{arm}] Rejecting ProDMPGeneralization: unsupported "
+                f"trajectory_frame={frame_value}; expected "
+                f"{ProDMPGeneralization.TRAJECTORY_FRAME_BASE} (BASE) or "
+                f"{ProDMPGeneralization.TRAJECTORY_FRAME_OBJECT} (OBJECT). "
+                "Not installed; existing tables and generation identity left "
+                "unchanged.")
+            return
+
         expected_frame = self.expected_trajectory_frame_by_arm.get(arm, 'base')
-        msg_frame = ('object' if msg.trajectory_frame == ProDMPGeneralization.TRAJECTORY_FRAME_OBJECT
-                    else 'base')
         if msg_frame != expected_frame:
             self.get_logger().error(
                 f"[{arm}] Rejecting ProDMPGeneralization: message requests "
@@ -1435,6 +1524,7 @@ class SharedAutonomyArbitrator(Node):
             f"tau={tables.tau:.2f}s, anchor_position={np.round(anchor_position, 3)}, "
             f"preserve_arbitration_state={preserve_state}. Held-object motion will "
             "NOT rebuild these tables again for this activation.")
+        self._report_confidence_range(ctx)
 
         self._publish_skill_ready(ctx)
         return True
