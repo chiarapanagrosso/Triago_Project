@@ -47,6 +47,99 @@ argument), which duplicated model loading/arbitration state across
 processes and left some diagnostics (a single global `/arbitrator/j_star`)
 ambiguous between the two instances.
 
+## Hybrid trajectory frames ("Option A"): base for the right arm, object-relative for the left
+
+Each `ArmContext` uses its own `trajectory_frame` mode, independently:
+
+- **Right, `trajectory_frame: "base"`** (unchanged): the trajectory tables
+  (`mu_t`/`sigma_t`/...) are rebuilt in `base_footprint` on **every**
+  `/prodmp/generalization/right` broadcast from `prodmp_reference_generator`.
+- **Left, `trajectory_frame: "object"`**: the left ProDMP is generalized
+  **exactly once per skill activation**, against the held-object pose
+  observed at that moment, via a typed, one-shot
+  `/prodmp/object_relative_init/left` (`triago_cbf_msgs/ObjectRelativeProDMPInit`)
+  message. This node then rigidly converts that ONE base-frame trajectory
+  distribution into the held-object frame and caches it there
+  (`mu_t_object`/`sigma_t_object`/`mu_t_ori_object`/`sigma_t_ori_object`):
+  ```
+  mu_object       = R_anchor^T @ (mu_base - p_anchor)
+  sigma_object[j] = R_anchor^T @ sigma_base[j] @ R_anchor
+  ```
+  where `p_anchor`/`R_anchor` are the held-object pose/orientation **at
+  generation time** (carried in the init message's
+  `object_pose_at_generation`).
+
+**The key property this buys**: ordinary held-object motion during the
+handover (the giver arm translating/rotating the object it is holding)
+**never** triggers another ProDMP generalization or trajectory-table
+rebuild. Every held-object pose/twist update is an O(1) cache write on the
+live anchor fields (`object_position`/`object_orientation`/
+`object_linear_velocity`/`object_angular_velocity`); the arbitrator instead
+transforms its **current** base-frame reference into the object frame every
+arbitration tick, searches `j*`/confidence there against the cached tables,
+and transforms the selected look-ahead target back into `base_footprint`
+for blending, publication, and haptic guidance. `x_ref`/`q_ref` themselves
+always remain base-frame quantities — only the phase search and confidence
+evaluation happen in the object frame.
+
+This is a strictly better regime for a moving anchor than repeatedly
+re-generalizing the ProDMP toward a retargeted world-frame goal (the
+previous "online-retargeting fallback" this design replaces): the learned
+trajectory *shape* is invariant under the anchor's rigid motion by
+construction, instead of being approximately preserved by a bounded,
+rate-limited retarget.
+
+### One-shot initialization and the readiness handshake
+
+```
+left ProDMP initialization        (once per skill activation)
+        |
+        v
+left object-relative trajectory cached by THIS arbitrator
+        |
+        v
+held_object_tracker -> live object pose/twist (O(1) cache updates only)
+        |
+        v
+single arbitrator, every tick:
+    transform left reference state to the object frame
+    compute j* and confidence there
+    transform the selected target back to the base frame
+    blend and publish
+```
+
+Because the coordinator (`handover_task_coordinator.py`) previously
+published `/handover/assistance_arm = "left"` immediately after activation
+-- safe only because this node falls back to pass-through while its tables
+are unavailable, but task-lifecycle-wise premature -- there is now an
+explicit **readiness handshake**: once `_object_relative_init_callback`
+successfully builds/caches a left `ArmContext`'s object-relative tables, this
+node publishes `HandoverSkillReady(ready=true)` on
+`left_skill_ready_topic` (`/handover/left_skill_ready`, matching that
+activation's `object_id`/`candidate_id`). The coordinator only transitions
+`LEFT_HANDOVER_PREPARING -> LEFT_HANDOVER_ASSISTED` (and only then publishes
+`assistance_arm = "left"`) after receiving a matching ready message -- see
+`triago_teleop_arms/handover_task_coordinator.py`'s docstring.
+
+### Object-tracking safety (Section 11)
+
+An object-frame arm's live anchor is validated every tick
+(`_validate_live_anchor`) before arbitrating in that frame:
+
+| Condition | Behavior |
+| --- | --- |
+| `held_object_valid` is false, object owned by this arm itself, or no pose received | Degrade to `alpha = 0` pass-through immediately; no stale guidance is published. |
+| Pose older than `object_pose_timeout_s` | Same as above. |
+| A single-tick pose jump exceeds `max_object_pose_jump_m` / `max_object_rotation_jump_rad` | **Invalidate** the cached skill package outright (never attempt to regenerate the trajectory in response) -- a new `HandoverSkillActivation`/`ObjectRelativeProDMPInit` is required. |
+| Tracked object speed exceeds `max_trackable_object_linear/angular_speed_*` | **Smoothly** scale `alpha` toward 0 as speed grows past the limit (not a hard cutoff). |
+| `held_object_id` changes mid-skill | Invalidate the cached skill package (object identity changed under an active skill). |
+
+The object's tracked twist also contributes a **bounded anchor-motion
+feedforward** to the assistive twist (`v_target = v_object + omega_object x
+offset`, clipped to `max_object_feedforward_linear/angular_*`), so the
+assist anticipates a continuously-moving anchor instead of only chasing its
+current retargeted position; disable via `object_feedforward_enabled: false`.
+
 ## Where it sits in the pipeline
 
 ```
@@ -88,13 +181,24 @@ for each arm in ["right", "left"]:
         pass through the teleop target unchanged
     elif arm != task_assistance_arm:
         pass through the teleop target unchanged
-    elif active_arm is not None and arm != active_arm:
-        pass through the teleop target unchanged
-    elif this arm's generalized ProDMP tables are not ready:
+    elif arm != active_arm:                 # STRICT equality: also
+        pass through the teleop target unchanged   # pass-through before the
+                                                     # FIRST active_arm message
+                                                     # ever arrives (active_arm
+                                                     # is None until then)
+    elif this arm's trajectory tables are not ready:
+        # base frame: generalized ProDMP tables not built yet
+        # object frame: no ObjectRelativeProDMPInit received/cached yet
         pass through the teleop target unchanged
     else:
-        seed x_ref if needed, compute j*/confidence/alpha, publish the
-        blended reference
+        (base frame)   seed x_ref if needed, compute j*/confidence/alpha
+                        directly against the cached base-frame tables
+        (object frame)  validate the live held-object anchor; on failure,
+                        degrade to alpha=0 pass-through. Otherwise transform
+                        x_ref/q_ref into the object frame, compute
+                        j*/confidence there, transform the selected target
+                        back to base_footprint
+        publish the blended reference (base_footprint) either way
 ```
 
 Pass-through NEVER resets `x_ref`/`j_prev`/authority state for that arm --
@@ -272,7 +376,10 @@ ownership and gating" above).
 | `assistance_arm_topic` (`/handover/assistance_arm`) | `std_msgs/String`, latched | in | Task-lifecycle assistance selector (`right`/`left`/`none`) -- see "Single process, two arm contexts" above. |
 | `active_arm_topic` (`virtuose/active_arm`) | `std_msgs/String` | in | Haption runtime gate; pass-through when an arm is not the active arm. |
 | `/grasp_module/grasp_state` | `triago_cbf_msgs/GraspStateUpdate` | in | Routed by `msg.arm` to the matching context; pauses arbitration for that arm during `APPROACHING`/`ATTACHED`. |
-| `/prodmp/generalization/right`, `/prodmp/generalization/left` | `std_msgs/Float64MultiArray`, latched | in | One subscription per arm; resolved start/goal/orientation-goal/tau from THAT arm's `prodmp_reference_generator`. Each arm's arbitration no-ops until its OWN broadcast arrives. |
+| `/prodmp/generalization/right` (or `/left`, if `trajectory_frame == "base"`) | `std_msgs/Float64MultiArray`, latched | in | One subscription per BASE-FRAME arm; resolved start/goal/orientation-goal/tau from THAT arm's `prodmp_reference_generator`. Arbitration no-ops until its OWN broadcast arrives. |
+| `left_object_relative_init_topic` (`/prodmp/object_relative_init/left`) | `triago_cbf_msgs/ObjectRelativeProDMPInit`, TRANSIENT_LOCAL | in | One subscription per OBJECT-FRAME arm (left, by default); builds/caches that context's object-relative trajectory tables EXACTLY ONCE per skill activation. |
+| `held_object_pose/twist/valid/id/owner_topic` (`/handover/held_object_*`) | `PoseStamped`/`TwistStamped`/`Bool`/`String`/`String` | in | Subscribed once; updates EVERY object-frame context's live anchor cache every tick (O(1); never rebuilds a trajectory table). |
+| `left_skill_ready_topic` (`/handover/left_skill_ready`) | `triago_cbf_msgs/HandoverSkillReady`, TRANSIENT_LOCAL | out | Published once an object-frame context's tables are built/invalidated -- the readiness handshake consumed by `handover_task_coordinator`. |
 | `/qp/target_state/right`, `/qp/target_state/left` | `triago_qp_msgs/QpTarget` | out | The sole publisher on BOTH topics while `teleop.mode='shared'` is active, at all times, for both arms. |
 | `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | out | Explicit haptic guidance contract for `haption_force_manager`, per arm -- see "Haptic guidance publishers" below. |
 | `/arbitrator/<arm>/guidance_stiffness_scale_{lin,ang}` | `geometry_msgs/Vector3` | out | Per-axis covariance-derived guidance stiffness scale in `[0,1]`, namespaced per arm. |
@@ -353,6 +460,15 @@ ROS parameter -- see the launch file's inline comment).
 | `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
 | `guidance_mode` | `blending_only` | See table above. |
 | `guidance_stiffness_sigma_ref_m`, `_rad` | `0.02`, `0.2618` | Reference std [m/rad] at which the guidance stiffness scale crosses 0.5 -- see "Haptic guidance publishers" above. |
+| `right_trajectory_frame`, `left_trajectory_frame` | `"base"`, `"object"` | Per-arm `ArmContext.trajectory_frame` mode -- see "Hybrid trajectory frames" above. |
+| `left_object_relative_init_topic` | `"/prodmp/object_relative_init/left"` | One-shot left initialization topic (object-frame arms only). |
+| `left_skill_ready_topic` | `"/handover/left_skill_ready"` | Readiness handshake publisher (object-frame arms only). |
+| `held_object_pose/twist/valid/id/owner_topic` | `/handover/held_object_*` | Live held-object anchor topics (object-frame arms only). |
+| `object_pose_timeout_s`, `object_twist_timeout_s` | `0.3`, `0.3` | Staleness guards on the live anchor. |
+| `max_object_pose_jump_m`, `max_object_rotation_jump_rad` | `0.15`, `0.7854` (~45°) | Single-tick discontinuity guards; invalidate the skill package rather than regenerate. |
+| `max_trackable_object_linear/angular_speed_*` | `1.0` m/s, `3.0` rad/s | Above this speed, `alpha` is smoothly scaled toward 0. |
+| `object_feedforward_enabled` | `true` | Enable the bounded anchor-motion feedforward term. |
+| `max_object_feedforward_linear/angular_*` | `0.5` m/s, `1.5` rad/s | Clip bounds on the anchor-motion feedforward. |
 
 ## Live plotters
 
@@ -392,6 +508,13 @@ scale; and the `alpha_lin`/`alpha_ang` authority bars.
   infers that from grasp messages or from `virtuose/active_arm` alone -- it
   only reads the explicit `/handover/assistance_arm` selector plus the
   Haption runtime gate.
+- An OBJECT-FRAME arm's held-object pose/twist callbacks are O(1) cache
+  writes ONLY. The single place a `trajectory_frame == "object"` context's
+  `mu_t_object`/`sigma_t_object`/... are (re)built is
+  `_object_relative_init_callback`, triggered by a NEW skill activation --
+  never by ordinary object motion. Do not add a live-regeneralization call
+  site to any held-object callback; that is exactly the design this hybrid-
+  frame refactor replaces.
 - All grasp-specific parameters (pregrasp distances, etc.) live in
   `triago_teleop_arms`'s config and are passed down through the launch
   chain to `prodmp_processing`; this package should never hold its own copy

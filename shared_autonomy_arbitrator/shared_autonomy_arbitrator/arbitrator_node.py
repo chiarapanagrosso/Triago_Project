@@ -96,15 +96,36 @@ Only 'blending_only' and 'haptic_and_blending' forward the blend to the QP.
 Applied identically to both arm contexts (shared parameter).
 
 --------------------------------------------------------------------------
-GENERALIZATION DEPENDENCY (kept, now per-arm)
+GENERALIZATION DEPENDENCY: HYBRID-FRAME PER ARM ("Option A")
 --------------------------------------------------------------------------
-The desired path (mu_t / Sigma_t) is NOT the raw offline nominal. It is the
-trajectory GENERALIZED to the live start and the actual (possibly perception-
-/grasp-derived) goal, broadcast by that arm's prodmp_reference_generator on
-/prodmp/generalization/<arm> (latched). Each arm's context's arbitration
-no-ops until ITS OWN broadcast arrives, then rebuilds that context's
-mu_t/Sigma_t from it so arbitration tracks exactly the path shown in RViz. A
-generalization update for one arm NEVER touches the other arm's context.
+The two arm contexts intentionally use DIFFERENT trajectory-frame
+representations (ArmContext.trajectory_frame), per the "Option A hybrid-frame
+shared autonomy" implementation brief:
+
+  * RIGHT ("base"): unchanged from the single-arbitrator refactor. The
+    desired path (mu_t / Sigma_t) is the trajectory GENERALIZED to the live
+    start and the actual goal, broadcast by prodmp_reference_generator on
+    /prodmp/generalization/right (latched, Float64MultiArray). Arbitration
+    no-ops until that broadcast arrives, then rebuilds mu_t/Sigma_t from it
+    (see _generalization_callback/_rebuild_tables). Every such rebuild is a
+    FRESH ProDMP generalization call.
+  * LEFT ("object"): the left ProDMP is generalized EXACTLY ONCE per skill
+    activation, against the held-object pose observed at that moment, via a
+    typed /prodmp/object_relative_init/left (ObjectRelativeProDMPInit)
+    message (see _object_relative_init_callback). This node converts that
+    ONE base-frame trajectory into the held-object frame and caches it there
+    (mu_t_object / sigma_t_object / mu_t_ori_object / sigma_t_ori_object).
+    Ordinary held-object motion afterward NEVER triggers another ProDMP
+    generalization or trajectory-table rebuild -- the arbitrator instead
+    transforms its CURRENT reference into the object frame every tick,
+    searches j*/confidence there, and transforms the selected target back
+    into base_footprint for blending and QP publication (see
+    _run_object_frame_arbitration). This is the central point of Option A:
+    normal object motion is O(1) per tick (a few 3x3 rotations), never
+    O(trajectory length) (a full generalized_trajectory_distribution call).
+
+A generalization/initialization update for one arm NEVER touches the other
+arm's context, in either representation.
 
 --------------------------------------------------------------------------
 HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager), PER ARM
@@ -164,8 +185,22 @@ TOPIC WIRING
   * human_target_topic   (/teleop/target_state/<arm>, QpTarget) -- one
         subscription PER ARM, routed to that arm's context.
   * generalization_topic (/prodmp/generalization/<arm>, Float64MultiArray,
-        LATCHED) -- one subscription per arm, rebuilds ONLY that context's
-        generalized trajectory tables.
+        LATCHED) -- one subscription per BASE-FRAME arm (trajectory_frame
+        == 'base'), rebuilds ONLY that context's generalized trajectory
+        tables on every broadcast. Right arm only, by default.
+  * left_object_relative_init_topic (/prodmp/object_relative_init/left,
+        ObjectRelativeProDMPInit, TRANSIENT_LOCAL) -- one subscription per
+        OBJECT-FRAME arm (trajectory_frame == 'object'), builds/caches that
+        context's object-relative trajectory tables EXACTLY ONCE per skill
+        activation (see _object_relative_init_callback). Left arm only, by
+        default (Option A hybrid-frame).
+  * held_object_pose/twist/valid/id/owner_topic (/handover/held_object_*)
+        -- subscribed once, update EVERY object-frame context's live anchor
+        cache fields every tick (O(1); never rebuild a trajectory table).
+  * left_skill_ready_topic (/handover/left_skill_ready, HandoverSkillReady,
+        TRANSIENT_LOCAL) -- published once an object-frame context's tables
+        are built/invalidated, so handover_task_coordinator can gate
+        assistance_arm on actual readiness instead of assuming it.
   * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- one publisher
         per arm; this node is the SOLE publisher on both topics while
         teleop.mode='shared' is active, for BOTH arms, at all times.
@@ -178,18 +213,22 @@ TOPIC WIRING
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
+from rclpy.time import Time
+from scipy.spatial.transform import Rotation
 
 from geometry_msgs.msg import Point, Vector3
-from std_msgs.msg import ColorRGBA, Float64, Float64MultiArray, String
+from std_msgs.msg import Bool, ColorRGBA, Float64, Float64MultiArray, String
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from triago_qp_msgs.msg import QpState, QpTarget
-from triago_cbf_msgs.msg import GraspStateUpdate
+from triago_cbf_msgs.msg import (
+    GraspStateUpdate, HandoverSkillReady, ObjectRelativeProDMPInit)
 from visualization_msgs.msg import Marker, MarkerArray
 
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
@@ -230,7 +269,22 @@ class ArmContext:
     q0_nom: Optional[np.ndarray] = None
     g_ori_nom: Optional[np.ndarray] = None
 
-    # --- Generalized trajectory (rebuilt on this arm's broadcast) --------
+    # --- Trajectory-frame mode (Option A hybrid-frame brief, Section 2) --
+    # "base": this context's trajectory tables (mu_t/sigma_t/...) are
+    #         expressed in base_footprint, rebuilt on every generalization
+    #         broadcast on /prodmp/generalization/<arm> -- the right arm's
+    #         unchanged behavior.
+    # "object": this context's trajectory tables are expressed relative to
+    #         a held object's frame, built ONCE per skill activation from an
+    #         ObjectRelativeProDMPInit message and cached; ordinary
+    #         held-object motion updates ONLY the live anchor pose fields
+    #         below, never mu_t_object/sigma_t_object themselves -- the left
+    #         arm under Option A.
+    trajectory_frame: str = "base"
+
+    # --- Generalized trajectory, BASE FRAME (rebuilt on this arm's
+    # /prodmp/generalization/<arm> broadcast; trajectory_frame == "base"
+    # only -- right arm) -------------------------------------------------
     mu_t: Optional[np.ndarray] = None
     sigma_t: Optional[np.ndarray] = None
     mu_t_ori: Optional[np.ndarray] = None
@@ -243,6 +297,46 @@ class ArmContext:
     n_traj: int = 0
     n_active: int = 0        # effective length excluding the settle tail
     last_generalization: Optional[list] = None  # dedupe latched re-deliveries
+
+    # --- Generalized trajectory, OBJECT FRAME (built ONCE per activation
+    # from an ObjectRelativeProDMPInit message; trajectory_frame == "object"
+    # only -- left arm under Option A). Never rebuilt in response to
+    # held-object pose/twist updates -- see _object_relative_init_callback
+    # vs. _held_object_pose_callback below. ------------------------------
+    mu_t_object: Optional[np.ndarray] = None
+    sigma_t_object: Optional[np.ndarray] = None
+    mu_t_ori_object: Optional[np.ndarray] = None
+    sigma_t_ori_object: Optional[np.ndarray] = None
+    q0_object: Optional[np.ndarray] = None
+    object_id: str = ""
+    candidate_id: Optional[int] = None
+    # The held-object pose ACTIVE AT GENERATION TIME (the anchor used to
+    # convert the one-shot base-frame trajectory into the object frame).
+    # Fixed for the lifetime of one activation; distinct from the LIVE
+    # object_position/object_orientation below, which update every tick.
+    anchor_object_position: Optional[np.ndarray] = None
+    anchor_object_orientation: Optional[np.ndarray] = None
+    skill_ready: bool = False
+
+    # --- Live held-object tracking state (trajectory_frame == "object"
+    # only; updated by the held_object_pose/twist/valid/id/owner
+    # subscriptions EVERY tick -- see Section 5.1/11 of the brief. These
+    # updates are O(1) cache writes; they never trigger a trajectory
+    # rebuild.) ------------------------------------------------------------
+    object_position: Optional[np.ndarray] = None
+    object_orientation: Optional[np.ndarray] = None
+    object_linear_velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    object_angular_velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    object_pose_stamp: Optional[Time] = None
+    object_twist_stamp: Optional[Time] = None
+    object_valid: bool = False
+    object_owner: str = ""
+    # Previous tick's live object pose, used only for the large-jump/
+    # excessive-speed safety checks in _validate_live_anchor (Section 11);
+    # never used for any trajectory or arbitration math.
+    _prev_object_position: Optional[np.ndarray] = None
+    _prev_object_orientation: Optional[np.ndarray] = None
+    _prev_object_stamp: Optional[Time] = None
 
     # --- Teleop / robot state --------------------------------------------
     ee_position: Optional[np.ndarray] = None
@@ -328,9 +422,25 @@ class SharedAutonomyArbitrator(Node):
             self.create_subscription(
                 QpTarget, f'/teleop/target_state/{arm}',
                 (lambda msg, a=arm: self._human_callback(a, msg)), 10)
-            self.create_subscription(
-                Float64MultiArray, f'/prodmp/generalization/{arm}',
-                (lambda msg, a=arm: self._generalization_callback(a, msg)), gen_qos)
+
+            ctx_frame = self.contexts[arm].trajectory_frame
+            if ctx_frame == 'object':
+                # Option A hybrid-frame: this arm's trajectory tables are
+                # built ONCE per activation from a typed
+                # ObjectRelativeProDMPInit message, not from the
+                # Float64MultiArray generalization broadcast (Section 5.1:
+                # "Replace the left control subscription with
+                # /prodmp/object_relative_init/left"). No subscription to
+                # /prodmp/generalization/<arm> is created for this arm.
+                init_topic = (self.left_object_relative_init_topic if arm == 'left'
+                             else f'/prodmp/object_relative_init/{arm}')
+                self.create_subscription(
+                    ObjectRelativeProDMPInit, init_topic,
+                    (lambda msg, a=arm: self._object_relative_init_callback(a, msg)), gen_qos)
+            else:
+                self.create_subscription(
+                    Float64MultiArray, f'/prodmp/generalization/{arm}',
+                    (lambda msg, a=arm: self._generalization_callback(a, msg)), gen_qos)
 
             self.pub_blended[arm] = self.create_publisher(
                 QpTarget, f'/qp/target_state/{arm}', 10)
@@ -373,6 +483,35 @@ class SharedAutonomyArbitrator(Node):
         self.sub_grasp_state = self.create_subscription(
             GraspStateUpdate, '/grasp_module/grasp_state',
             self._grasp_state_callback, 10)
+
+        # --- Held-object tracking (Option A hybrid-frame, brief Section
+        # 5.1/11). Single set of subscriptions (there is one physical held
+        # object being tracked); every object-frame ArmContext's live
+        # anchor fields are updated from the SAME messages. These callbacks
+        # are O(1) cache writes ONLY -- they must never rebuild a trajectory
+        # table (that only happens once, in
+        # _object_relative_init_callback). If no arm is configured with
+        # trajectory_frame == 'object', these subscriptions are harmless
+        # no-ops (the callbacks simply have no context to update).
+        self.object_frame_arms = [
+            arm for arm in self.arms if self.contexts[arm].trajectory_frame == 'object']
+        self.sub_held_object_pose = self.create_subscription(
+            PoseStamped, self.held_object_pose_topic, self._held_object_pose_callback, 10)
+        self.sub_held_object_twist = self.create_subscription(
+            TwistStamped, self.held_object_twist_topic, self._held_object_twist_callback, 10)
+        self.sub_held_object_valid = self.create_subscription(
+            Bool, self.held_object_valid_topic, self._held_object_valid_callback, 10)
+        self.sub_held_object_id = self.create_subscription(
+            String, self.held_object_id_topic, self._held_object_id_callback, 10)
+        self.sub_held_object_owner = self.create_subscription(
+            String, self.held_object_owner_topic, self._held_object_owner_callback, 10)
+
+        # Readiness handshake publisher (brief Section 9): one topic shared
+        # by every object-frame arm; each ready message identifies its own
+        # arm/object_id/candidate_id so the coordinator can match it against
+        # the activation it is currently waiting on.
+        self.pub_skill_ready = self.create_publisher(
+            HandoverSkillReady, self.left_skill_ready_topic, gen_qos)
 
         # --- Legacy unqualified diagnostics (mirror whichever arm is
         # currently blending -- see module docstring "HAPTIC GUIDANCE
@@ -437,6 +576,61 @@ class SharedAutonomyArbitrator(Node):
         # approach is assisted first in the handover task).
         self.declare_parameter('initial_assistance_arm', 'right')
         self.declare_parameter('assistance_arm_topic', '/handover/assistance_arm')
+
+        # --- Option A hybrid-frame: per-arm trajectory-frame mode -------------
+        # Which representation each arm's context uses (see ArmContext.
+        # trajectory_frame and the module docstring's "GENERALIZATION
+        # DEPENDENCY" section). "base" rebuilds trajectory tables on every
+        # /prodmp/generalization/<arm> broadcast (right, unchanged); "object"
+        # builds them ONCE per skill activation from an
+        # ObjectRelativeProDMPInit message and caches them in the held-object
+        # frame (left). Arms not present in either dict below default to
+        # "base" (safe fallback matching pre-Option-A behavior).
+        self.declare_parameter('right_trajectory_frame', 'base')
+        self.declare_parameter('left_trajectory_frame', 'object')
+        self.declare_parameter(
+            'left_object_relative_init_topic', '/prodmp/object_relative_init/left')
+        # Readiness handshake (brief Section 9): published once this arm's
+        # object-relative tables are built and cached, consumed by
+        # handover_task_coordinator to gate the LEFT_HANDOVER_PREPARING ->
+        # LEFT_HANDOVER_ASSISTED transition instead of assuming readiness
+        # immediately after activation.
+        self.declare_parameter('left_skill_ready_topic', '/handover/left_skill_ready')
+
+        # --- Object-tracking safety parameters (brief Section 11) -------------
+        # Topics the object-frame arm context(s) subscribe to for the live
+        # held-object anchor (held_object_tracker.py's publishers).
+        self.declare_parameter('held_object_pose_topic', '/handover/held_object_pose')
+        self.declare_parameter('held_object_twist_topic', '/handover/held_object_twist')
+        self.declare_parameter('held_object_valid_topic', '/handover/held_object_valid')
+        self.declare_parameter('held_object_id_topic', '/handover/held_object_id')
+        self.declare_parameter('held_object_owner_topic', '/handover/held_object_owner')
+        # Staleness guards: an object-frame arm falls back to alpha=0
+        # pass-through (never regenerates its trajectory) if the anchor pose/
+        # twist has not been refreshed within these windows.
+        self.declare_parameter('object_pose_timeout_s', 0.3)
+        self.declare_parameter('object_twist_timeout_s', 0.3)
+        # Large single-tick discontinuity guards: a jump beyond these
+        # bounds invalidates the left skill package (requires a NEW
+        # HandoverSkillActivation/ObjectRelativeProDMPInit) rather than
+        # attempting to regenerate the trajectory in response -- see
+        # _validate_live_anchor.
+        self.declare_parameter('max_object_pose_jump_m', 0.15)
+        self.declare_parameter('max_object_rotation_jump_rad', 0.7854)  # ~45 deg
+        # Tracking-speed guard: above this speed the anchor is considered
+        # too fast to track reliably; assistance is smoothly reduced
+        # (alpha scaled toward 0) rather than cut immediately, per Section 11.
+        self.declare_parameter('max_trackable_object_linear_speed_mps', 1.0)
+        self.declare_parameter('max_trackable_object_angular_speed_radps', 3.0)
+        # Bounded anchor-motion feedforward (Section 7.5): the object's
+        # tracked linear/angular velocity contributes a feedforward term to
+        # the object-frame arm's assistive twist so the assist anticipates a
+        # continuously-moving anchor instead of only chasing its current
+        # retargeted position. Clipped to these limits regardless of the
+        # tracker's raw estimate.
+        self.declare_parameter('object_feedforward_enabled', True)
+        self.declare_parameter('max_object_feedforward_linear_mps', 0.5)
+        self.declare_parameter('max_object_feedforward_angular_radps', 1.5)
 
         # Shared topics.
         self.declare_parameter('ee_state_topic', '/qp_debug/ee_real')
@@ -569,6 +763,54 @@ class SharedAutonomyArbitrator(Node):
         self.assistance_arm_topic = str(
             gp('assistance_arm_topic').get_parameter_value().string_value)
 
+        # --- Option A hybrid-frame: per-arm trajectory-frame mode -------------
+        self.trajectory_frame_by_arm = {
+            'right': str(gp('right_trajectory_frame').get_parameter_value().string_value)
+                     .strip().lower() or 'base',
+            'left': str(gp('left_trajectory_frame').get_parameter_value().string_value)
+                    .strip().lower() or 'object',
+        }
+        for arm, frame in self.trajectory_frame_by_arm.items():
+            if frame not in ('base', 'object'):
+                self.get_logger().warn(
+                    f"trajectory_frame '{frame}' for arm '{arm}' is not one of "
+                    "('base', 'object'); defaulting to 'base'.")
+                self.trajectory_frame_by_arm[arm] = 'base'
+        self.left_object_relative_init_topic = str(
+            gp('left_object_relative_init_topic').get_parameter_value().string_value)
+        self.left_skill_ready_topic = str(
+            gp('left_skill_ready_topic').get_parameter_value().string_value)
+
+        # --- Object-tracking safety parameters ---------------------------------
+        self.held_object_pose_topic = str(
+            gp('held_object_pose_topic').get_parameter_value().string_value)
+        self.held_object_twist_topic = str(
+            gp('held_object_twist_topic').get_parameter_value().string_value)
+        self.held_object_valid_topic = str(
+            gp('held_object_valid_topic').get_parameter_value().string_value)
+        self.held_object_id_topic = str(
+            gp('held_object_id_topic').get_parameter_value().string_value)
+        self.held_object_owner_topic = str(
+            gp('held_object_owner_topic').get_parameter_value().string_value)
+        self.object_pose_timeout_s = float(
+            gp('object_pose_timeout_s').get_parameter_value().double_value)
+        self.object_twist_timeout_s = float(
+            gp('object_twist_timeout_s').get_parameter_value().double_value)
+        self.max_object_pose_jump_m = float(
+            gp('max_object_pose_jump_m').get_parameter_value().double_value)
+        self.max_object_rotation_jump_rad = float(
+            gp('max_object_rotation_jump_rad').get_parameter_value().double_value)
+        self.max_trackable_object_linear_speed_mps = float(
+            gp('max_trackable_object_linear_speed_mps').get_parameter_value().double_value)
+        self.max_trackable_object_angular_speed_radps = float(
+            gp('max_trackable_object_angular_speed_radps').get_parameter_value().double_value)
+        self.object_feedforward_enabled = bool(
+            gp('object_feedforward_enabled').get_parameter_value().bool_value)
+        self.max_object_feedforward_linear_mps = float(
+            gp('max_object_feedforward_linear_mps').get_parameter_value().double_value)
+        self.max_object_feedforward_angular_radps = float(
+            gp('max_object_feedforward_angular_radps').get_parameter_value().double_value)
+
         self.ee_state_topic = gp('ee_state_topic').get_parameter_value().string_value
         self.active_arm_topic = gp('active_arm_topic').get_parameter_value().string_value
 
@@ -652,13 +894,17 @@ class SharedAutonomyArbitrator(Node):
 
         self.get_logger().info(
             f"Loaded ProDMP model for arm '{arm}' from {npz_path}: tau_avg={tau_avg:.2f}s, "
-            f"mu_w shape={mu_w.shape}, has_orientation={has_orientation}")
+            f"mu_w shape={mu_w.shape}, has_orientation={has_orientation}, "
+            f"trajectory_frame='{self.trajectory_frame_by_arm.get(arm, 'base')}'")
+
+        trajectory_frame = self.trajectory_frame_by_arm.get(arm, 'base')
 
         return ArmContext(
             arm=arm,
             mu_w=mu_w, sigma_w=sigma_w, tau_avg=tau_avg, y0_nom=y0_nom, g_nom=g_nom,
             has_orientation=has_orientation,
             mu_w_ori=mu_w_ori, sigma_w_ori=sigma_w_ori, q0_nom=q0_nom, g_ori_nom=g_ori_nom,
+            trajectory_frame=trajectory_frame,
             gen_start=np.array(y0_nom, dtype=float),
             current_goal=np.array(g_nom, dtype=float),
             current_g_ori=(np.array(g_ori_nom, dtype=float) if has_orientation else np.zeros(3)),
@@ -836,6 +1082,191 @@ class SharedAutonomyArbitrator(Node):
         self._report_confidence_range(ctx)
 
     # ------------------------------------------------------------------
+    # Option A hybrid-frame: one-shot object-relative table construction
+    # (brief Section 5.2/5.3)
+    # ------------------------------------------------------------------
+    def _object_relative_init_callback(self, arm: str, msg: ObjectRelativeProDMPInit):
+        """Build/cache arm's OBJECT-RELATIVE trajectory tables EXACTLY ONCE
+        per skill activation, from a typed ObjectRelativeProDMPInit message.
+        This is the ONLY place a trajectory_frame == 'object' context's
+        mu_t_object/sigma_t_object/mu_t_ori_object/sigma_t_ori_object are
+        (re)built -- ordinary held-object pose/twist updates afterward
+        (_held_object_pose_callback etc.) never call this or any other
+        table-rebuilding routine."""
+        ctx = self.contexts.get(arm)
+        if ctx is None or ctx.trajectory_frame != 'object':
+            self.get_logger().warn(
+                f"Ignoring ObjectRelativeProDMPInit for arm '{arm}': not configured as "
+                "a trajectory_frame=='object' context.")
+            return
+        if not msg.object_id:
+            self.get_logger().warn(
+                f"[{arm}] Ignoring ObjectRelativeProDMPInit with empty object_id.")
+            return
+
+        anchor_orientation = np.array([
+            msg.object_pose_at_generation.orientation.x,
+            msg.object_pose_at_generation.orientation.y,
+            msg.object_pose_at_generation.orientation.z,
+            msg.object_pose_at_generation.orientation.w])
+        anchor_norm = float(np.linalg.norm(anchor_orientation))
+        if anchor_norm < 1e-6:
+            self.get_logger().error(
+                f"[{arm}] Rejecting ObjectRelativeProDMPInit: "
+                "object_pose_at_generation quaternion is invalid (near-zero norm).")
+            return
+        anchor_orientation = anchor_orientation / anchor_norm
+        anchor_position = np.array([
+            msg.object_pose_at_generation.position.x,
+            msg.object_pose_at_generation.position.y,
+            msg.object_pose_at_generation.position.z])
+
+        # Idempotent-redelivery guard (preserve_state=True, e.g. a
+        # restarted arbitrator re-receiving the TRANSIENT_LOCAL latch for
+        # an activation it has ALREADY built tables for): do not rebuild.
+        if (msg.preserve_state and ctx.tables_ready
+                and ctx.object_id == msg.object_id
+                and ctx.candidate_id == int(msg.candidate_id)):
+            return
+
+        start_pos = np.array(msg.start_position_base, dtype=float)
+        goal_pos = np.array(msg.goal_position_base, dtype=float)
+        g_ori = np.array(msg.goal_orientation_rotvec, dtype=float)
+        tau = float(msg.tau) if msg.tau > 1e-6 else float(ctx.tau_avg)
+        has_orientation = bool(msg.has_orientation) and ctx.has_orientation
+
+        self._build_object_relative_tables(
+            ctx, start_pos, goal_pos, g_ori, tau, has_orientation,
+            anchor_position, anchor_orientation)
+
+        ctx.object_id = str(msg.object_id)
+        ctx.candidate_id = int(msg.candidate_id)
+        ctx.skill_ready = True
+
+        self.get_logger().info(
+            f"[{arm}] Built OBJECT-RELATIVE trajectory tables (Option A "
+            f"hybrid-frame): object='{ctx.object_id}', candidate_id={ctx.candidate_id}, "
+            f"tau={tau:.2f}s, anchor_position={np.round(anchor_position, 3)}. Held-object "
+            "motion will NOT rebuild these tables again for this activation.")
+
+        self._publish_skill_ready(ctx)
+
+    def _build_object_relative_tables(
+            self, ctx: ArmContext, start_pos: np.ndarray, goal_pos: np.ndarray,
+            g_ori: np.ndarray, tau: float, has_orientation: bool,
+            anchor_position: np.ndarray, anchor_orientation: np.ndarray) -> None:
+        """Generalize the ProDMP ONCE in the base frame (using the SAME core
+        math as the base-frame path -- brief Section 9, non-goal: "Do not
+        change the ProDMP extraction/DBA/covariance/rollout mathematics"),
+        then rigidly convert the whole distribution into the object frame
+        active at generation time (brief Section 5.2):
+            mu_object   = R_anchor^T @ (mu_base - p_anchor)
+            sigma_object[j] = R_anchor^T @ sigma_base[j] @ R_anchor
+        The temporary base-frame arrays are NOT retained as the authoritative
+        trajectory -- only the object-relative result is cached on ctx."""
+        settle = required_settle_time(self.alpha_s, tau, 1e-4)
+        n_steps = int((tau + settle) / self.dt) + 1
+
+        _, mu_base, sigma_base = self.core.generalized_trajectory_distribution(
+            ctx.mu_w, ctx.sigma_w, start_pos, goal_pos,
+            ctx.y0_nom, ctx.g_nom, tau, n_steps=n_steps)
+
+        R_anchor = Rotation.from_quat(anchor_orientation)
+        R_anchor_inv = R_anchor.inv()
+        mu_object = R_anchor_inv.apply(mu_base - anchor_position[None, :])
+        R_mat_inv = R_anchor_inv.as_matrix()
+        sigma_object = np.einsum('ij,njk,kl->nil', R_mat_inv, sigma_base, R_mat_inv.T)
+
+        ctx.mu_t_object = mu_object
+        ctx.sigma_t_object = sigma_object
+
+        if has_orientation:
+            _, mu_ori_base, sigma_ori_base = self.core.trajectory_distribution(
+                ctx.mu_w_ori, ctx.sigma_w_ori, np.zeros(3), g_ori,
+                tau, n_steps=n_steps)
+            # Orientation anchor conversion (brief Section 5.3):
+            #   q0_object = inverse(q_object_at_generation) * q0_nom_base
+            # The rotation-vector mean/covariance tables can be reused
+            # numerically unchanged as long as every later conversion to a
+            # base-frame target uses the CURRENT live object orientation
+            # together with this q0_object (see
+            # _run_object_frame_arbitration).
+            ctx.q0_object = _quat_multiply(_quat_conjugate(anchor_orientation), ctx.q0_nom)
+            ctx.mu_t_ori_object = mu_ori_base
+            ctx.sigma_t_ori_object = sigma_ori_base
+        else:
+            ctx.q0_object = None
+            ctx.mu_t_ori_object = None
+            ctx.sigma_t_ori_object = None
+
+        ctx.has_orientation = has_orientation
+        ctx.anchor_object_position = anchor_position.copy()
+        ctx.anchor_object_orientation = anchor_orientation.copy()
+        ctx.gen_tau = tau
+        ctx.n_traj = ctx.mu_t_object.shape[0]
+
+        seg = np.linalg.norm(np.diff(ctx.mu_t_object, axis=0), axis=1)
+        moving = np.where(seg > self.settle_motion_tol_m)[0]
+        ctx.n_active = int(moving[-1]) + 2 if moving.size else ctx.n_traj
+        ctx.n_active = max(2, min(ctx.n_traj, ctx.n_active))
+
+        # Fresh activation: always reset arbitration state (there is no
+        # preserve_state-equivalent concept here -- a NEW activation is, by
+        # construction, a NEW skill instance; see _object_relative_init_
+        # callback's idempotent-redelivery guard for the "same activation,
+        # redelivered" case, which returns before reaching this method).
+        ctx.M_Da_lin = 0.0
+        ctx.M_Da_ang = 0.0
+        ctx.alpha_lin = 0.0
+        ctx.alpha_ang = 0.0
+        ctx.x_ref = None
+        ctx.q_ref = None
+        ctx.j_prev = None
+        ctx.tables_ready = True
+
+        if self.auto_calibrate_cr_bounds:
+            # trace(Sigma) is invariant under rotation, so calibrating from
+            # the object-frame covariance gives IDENTICAL C_R bounds to
+            # calibrating from the base-frame covariance (brief Section
+            # 5.2: "Because covariance trace is invariant under rotation,
+            # the robot-confidence scale is unchanged by the conversion").
+            self._calibrate_cr_bounds(ctx)
+
+    def _invalidate_object_relative_skill(self, ctx: ArmContext, reason: str) -> None:
+        """Invalidate ctx's cached object-relative skill package (brief
+        Section 11: "Do not regenerate the trajectory in response to a
+        large jump. Treat it as a skill invalidation."). Requires a NEW
+        HandoverSkillActivation/ObjectRelativeProDMPInit before this arm can
+        arbitrate again; degrades to pass-through in the meantime."""
+        if not ctx.tables_ready:
+            return
+        self.get_logger().error(
+            f"[{ctx.arm}] Invalidating object-relative skill package: {reason}. "
+            "A new HandoverSkillActivation/ObjectRelativeProDMPInit is required "
+            "before this arm can arbitrate again.")
+        ctx.tables_ready = False
+        ctx.skill_ready = False
+        ctx.mu_t_object = None
+        ctx.sigma_t_object = None
+        ctx.mu_t_ori_object = None
+        ctx.sigma_t_ori_object = None
+        ctx.x_ref = None
+        ctx.q_ref = None
+        ctx.j_prev = None
+        self._publish_skill_ready(ctx)
+
+    def _publish_skill_ready(self, ctx: ArmContext) -> None:
+        """Publish the readiness handshake (brief Section 9) for ctx's
+        CURRENT object_id/candidate_id and ready state."""
+        msg = HandoverSkillReady()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.arm = ctx.arm
+        msg.object_id = ctx.object_id
+        msg.candidate_id = int(ctx.candidate_id) if ctx.candidate_id is not None else 0
+        msg.ready = bool(ctx.skill_ready and ctx.tables_ready)
+        self.pub_skill_ready.publish(msg)
+
+    # ------------------------------------------------------------------
     # Subscriber callbacks
     # ------------------------------------------------------------------
     def _ee_callback(self, msg: QpState):
@@ -899,6 +1330,105 @@ class SharedAutonomyArbitrator(Node):
                 f"arbitration RESUMED for this arm, x_ref will reseed from EE.")
 
     # ------------------------------------------------------------------
+    # Held-object tracking (Option A hybrid-frame, brief Section 5.1/11).
+    # These callbacks are O(1) cache writes ONLY -- they update the live
+    # anchor fields of every trajectory_frame == 'object' context, but they
+    # NEVER rebuild a trajectory table (that happens exactly once, in
+    # _object_relative_init_callback). A large single-tick jump or excessive
+    # speed invalidates the skill package instead of regenerating it.
+    # ------------------------------------------------------------------
+    def _held_object_pose_callback(self, msg: PoseStamped) -> None:
+        position = np.array([
+            msg.pose.position.x, msg.pose.position.y, msg.pose.position.z])
+        orientation = np.array([
+            msg.pose.orientation.x, msg.pose.orientation.y,
+            msg.pose.orientation.z, msg.pose.orientation.w])
+        now = self.get_clock().now()
+        for arm in self.object_frame_arms:
+            ctx = self.contexts[arm]
+            self._check_object_pose_jump(ctx, position, orientation, now)
+            ctx.object_position = position
+            ctx.object_orientation = orientation
+            ctx.object_pose_stamp = now
+
+    def _held_object_twist_callback(self, msg: TwistStamped) -> None:
+        linear = np.array([msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z])
+        angular = np.array([msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z])
+        now = self.get_clock().now()
+        for arm in self.object_frame_arms:
+            ctx = self.contexts[arm]
+            ctx.object_linear_velocity = linear
+            ctx.object_angular_velocity = angular
+            ctx.object_twist_stamp = now
+
+    def _held_object_valid_callback(self, msg: Bool) -> None:
+        for arm in self.object_frame_arms:
+            self.contexts[arm].object_valid = bool(msg.data)
+
+    def _held_object_id_callback(self, msg: String) -> None:
+        for arm in self.object_frame_arms:
+            ctx = self.contexts[arm]
+            if ctx.tables_ready and ctx.object_id and msg.data and msg.data != ctx.object_id:
+                self._invalidate_object_relative_skill(
+                    ctx, f"held-object tracker now reports a different object_id "
+                    f"('{msg.data}' != this skill's '{ctx.object_id}')")
+
+    def _held_object_owner_callback(self, msg: String) -> None:
+        for arm in self.object_frame_arms:
+            self.contexts[arm].object_owner = str(msg.data)
+
+    def _check_object_pose_jump(self, ctx: ArmContext, position: np.ndarray,
+                                orientation: np.ndarray, now) -> None:
+        """Large single-tick discontinuity guard (brief Section 11): invalidate
+        the skill package rather than attempt to regenerate the trajectory in
+        response to a teleport-sized jump in the tracked object pose."""
+        if ctx._prev_object_position is None or ctx._prev_object_stamp is None:
+            ctx._prev_object_position = position.copy()
+            ctx._prev_object_orientation = orientation.copy()
+            ctx._prev_object_stamp = now
+            return
+        translation_jump = float(np.linalg.norm(position - ctx._prev_object_position))
+        rotation_jump = float((
+            Rotation.from_quat(ctx._prev_object_orientation).inv()
+            * Rotation.from_quat(orientation)).magnitude())
+        if ctx.tables_ready and (
+                translation_jump > self.max_object_pose_jump_m
+                or rotation_jump > self.max_object_rotation_jump_rad):
+            self._invalidate_object_relative_skill(
+                ctx, f"held-object pose jumped {translation_jump*1000:.1f}mm / "
+                f"{np.degrees(rotation_jump):.1f}deg in one tick (limits: "
+                f"{self.max_object_pose_jump_m*1000:.0f}mm / "
+                f"{np.degrees(self.max_object_rotation_jump_rad):.0f}deg)")
+        ctx._prev_object_position = position.copy()
+        ctx._prev_object_orientation = orientation.copy()
+        ctx._prev_object_stamp = now
+
+    def _validate_live_anchor(self, ctx: ArmContext) -> bool:
+        """True iff ctx's live held-object anchor is currently trustworthy
+        enough to arbitrate in the object frame (brief Section 7.1). Checks
+        validity, object identity/ownership, and pose/twist freshness. Does
+        NOT check tracking speed (that degrades assistance smoothly instead
+        of gating outright -- see _object_feedforward and alpha scaling in
+        _run_object_frame_arbitration)."""
+        if not ctx.object_valid:
+            return False
+        if ctx.object_id and ctx.object_id != '' and ctx.object_owner:
+            # object_owner is expected to be the GIVER arm (the arm that
+            # currently holds/owns the object being handed over), never the
+            # receiver context's own arm.
+            if ctx.object_owner == ctx.arm:
+                return False
+        if ctx.object_position is None or ctx.object_orientation is None:
+            return False
+        if ctx.object_pose_stamp is None:
+            return False
+        now = self.get_clock().now()
+        pose_age = (now - ctx.object_pose_stamp).nanoseconds * 1e-9
+        if pose_age > self.object_pose_timeout_s:
+            return False
+        return True
+
+    # ------------------------------------------------------------------
     # Arbitration helpers (all operate on an explicit ArmContext)
     # ------------------------------------------------------------------
     def _is_human_input_active(self, ctx: ArmContext) -> bool:
@@ -923,8 +1453,18 @@ class SharedAutonomyArbitrator(Node):
                 or float(np.linalg.norm(v_ang)) > self.human_velocity_deadband)
 
     def _find_nearest_point(self, ctx: ArmContext, x_r: np.ndarray,
-                            rv_r: np.ndarray = None) -> int:
-        """Windowed nearest-point projection of x_r onto ctx's mean path.
+                            rv_r: np.ndarray = None,
+                            mu_t: Optional[np.ndarray] = None,
+                            mu_t_ori: Optional[np.ndarray] = None) -> int:
+        """Windowed nearest-point projection of x_r onto a mean path.
+
+        mu_t/mu_t_ori default to ctx.mu_t/ctx.mu_t_ori (the base-frame
+        tables) when not given explicitly, preserving the original
+        single-representation call sites unchanged. The object-frame
+        arbitration path (_run_object_frame_arbitration) passes
+        ctx.mu_t_object/ctx.mu_t_ori_object instead, so the SAME windowed
+        search logic runs in either frame -- x_r/rv_r must already be
+        expressed in the SAME frame as whichever mu_t/mu_t_ori is passed.
 
         The search is restricted to +/- nearest_search_window indices around the
         PREVIOUS index, so j* tracks the operator LOCALLY and can never teleport
@@ -932,15 +1472,19 @@ class SharedAutonomyArbitrator(Node):
         after a (re)seed (ctx.j_prev is None) is global. With
         phase_forward_only, j* is additionally clamped non-decreasing. Combines
         position (m^2) and orientation (rad^2, weighted by orientation_weight)."""
+        if mu_t is None:
+            mu_t = ctx.mu_t
+        if mu_t_ori is None:
+            mu_t_ori = ctx.mu_t_ori
         if ctx.j_prev is None:
             lo, hi = 0, ctx.n_active
         else:
             w = self.nearest_search_window
             lo = max(0, ctx.j_prev - w)
             hi = min(ctx.n_active, ctx.j_prev + w + 1)
-        pos_dist_sq = np.sum((ctx.mu_t[lo:hi] - x_r[None, :]) ** 2, axis=1)
-        if ctx.has_orientation and rv_r is not None and ctx.mu_t_ori is not None:
-            ori_dist_sq = np.sum((ctx.mu_t_ori[lo:hi] - rv_r[None, :]) ** 2, axis=1)
+        pos_dist_sq = np.sum((mu_t[lo:hi] - x_r[None, :]) ** 2, axis=1)
+        if ctx.has_orientation and rv_r is not None and mu_t_ori is not None:
+            ori_dist_sq = np.sum((mu_t_ori[lo:hi] - rv_r[None, :]) ** 2, axis=1)
             j = lo + int(np.argmin(pos_dist_sq + self.orientation_weight * ori_dist_sq))
         else:
             j = lo + int(np.argmin(pos_dist_sq))
@@ -966,12 +1510,32 @@ class SharedAutonomyArbitrator(Node):
         scale = sigma_ref_sq / (sigma_ref_sq + variance)
         return np.clip(scale, 0.0, 1.0)
 
-    def _publish_guidance_target(self, ctx: ArmContext, j_target, assist_lin, assist_ang):
+    def _publish_guidance_target(self, ctx: ArmContext, j_target, assist_lin, assist_ang,
+                                 target_position_base: Optional[np.ndarray] = None,
+                                 q_target_base: Optional[np.ndarray] = None,
+                                 sigma_lin_base: Optional[np.ndarray] = None,
+                                 sigma_ang_base: Optional[np.ndarray] = None):
         """Publish the SAME look-ahead target and assistive twist this node
         already uses internally for blending THIS arm, plus the per-axis
         covariance stiffness scales, for haption_force_manager's explicit
-        W_guide term. See module docstring "HAPTIC GUIDANCE PUBLISHERS"."""
-        if ctx.has_orientation and ctx.mu_t_ori is not None:
+        W_guide term. See module docstring "HAPTIC GUIDANCE PUBLISHERS".
+
+        target_position_base/q_target_base/sigma_lin_base/sigma_ang_base let
+        the OBJECT-FRAME arbitration path (_run_object_frame_arbitration)
+        pass its already-base-frame-transformed target/covariance (Option A
+        brief, Section 8: "The left guidance target must be published in
+        base_footprint, even though the stored trajectory is
+        object-relative"). When omitted (the base-frame call sites,
+        unchanged), they default to ctx.mu_t/ctx.sigma_t indexed at
+        j_target, exactly as before this refactor."""
+        if target_position_base is None:
+            target_position_base = ctx.mu_t[j_target]
+        if sigma_lin_base is None:
+            sigma_lin_base = ctx.sigma_t[j_target]
+
+        if q_target_base is not None:
+            q_target = q_target_base
+        elif ctx.has_orientation and ctx.mu_t_ori is not None:
             q_target = rotvec_to_quaternion(ctx.mu_t_ori[j_target], ctx.q0_nom)
         else:
             q_target = ctx.q_ref
@@ -979,9 +1543,9 @@ class SharedAutonomyArbitrator(Node):
         msg = QpTarget()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = "base_footprint"
-        msg.pose.position.x = float(ctx.mu_t[j_target][0])
-        msg.pose.position.y = float(ctx.mu_t[j_target][1])
-        msg.pose.position.z = float(ctx.mu_t[j_target][2])
+        msg.pose.position.x = float(target_position_base[0])
+        msg.pose.position.y = float(target_position_base[1])
+        msg.pose.position.z = float(target_position_base[2])
         msg.pose.orientation.x = float(q_target[0])
         msg.pose.orientation.y = float(q_target[1])
         msg.pose.orientation.z = float(q_target[2])
@@ -996,10 +1560,13 @@ class SharedAutonomyArbitrator(Node):
         self.pub_guidance_target[ctx.arm].publish(msg)
 
         scale_lin = self._covariance_to_stiffness_scale(
-            ctx.sigma_t[j_target], self.guidance_stiffness_sigma_ref_m)
+            sigma_lin_base, self.guidance_stiffness_sigma_ref_m)
         self._publish_vector3(self.pub_guidance_scale_lin[ctx.arm], scale_lin)
 
-        if ctx.has_orientation and ctx.sigma_t_ori is not None:
+        if sigma_ang_base is not None:
+            scale_ang = self._covariance_to_stiffness_scale(
+                sigma_ang_base, self.guidance_stiffness_sigma_ref_rad)
+        elif ctx.has_orientation and ctx.sigma_t_ori is not None:
             scale_ang = self._covariance_to_stiffness_scale(
                 ctx.sigma_t_ori[j_target], self.guidance_stiffness_sigma_ref_rad)
         else:
@@ -1152,19 +1719,35 @@ class SharedAutonomyArbitrator(Node):
                 continue
 
             # Operator is not currently controlling the task-selected arm.
-            # (None => active_arm topic not yet received; do not block.)
-            if self.active_arm is not None and self.active_arm != arm:
+            # STRICT equality (Option A brief, Section 10): before the first
+            # active_arm message ever arrives (self.active_arm is None), NO
+            # arm may blend -- this enforces the documented invariant
+            # task_assistance_arm == active_arm == arm exactly, closing a
+            # startup race where blending could begin before the Haption
+            # active-arm gate had published anything at all.
+            if self.active_arm != arm:
                 self._publish_pass_through(ctx)
                 continue
 
             # This arm's learned skill has not produced a generalized
-            # trajectory yet.
+            # trajectory yet (base frame) / has not yet received a skill
+            # activation's one-shot init (object frame).
             if not ctx.tables_ready:
                 if not ctx.warned_no_tables:
+                    if ctx.trajectory_frame == 'object':
+                        source_hint = (
+                            f"a HandoverSkillActivation + one-shot "
+                            f"ObjectRelativeProDMPInit on "
+                            f"'{self.left_object_relative_init_topic}' (is the left "
+                            f"prodmp_reference_generator and handover_task_coordinator "
+                            f"running?)")
+                    else:
+                        source_hint = (
+                            f"a goal-generalization broadcast on "
+                            f"/prodmp/generalization/{arm} (is prodmp_reference_generator "
+                            f"running for this arm?)")
                     self.get_logger().warn(
-                        f"[{arm}] Waiting for goal-generalization broadcast on "
-                        f"/prodmp/generalization/{arm} before arbitrating (is "
-                        f"prodmp_reference_generator running for this arm?). "
+                        f"[{arm}] Waiting for {source_hint} before arbitrating. "
                         f"Passing the operator's target straight through to "
                         f"the QP in the meantime.")
                     ctx.warned_no_tables = True
@@ -1178,6 +1761,19 @@ class SharedAutonomyArbitrator(Node):
 
             self._run_arbitration_for_arm(ctx)
 
+    def _run_arbitration_for_arm(self, ctx: ArmContext):
+        """Dispatch to the frame-specific arbitration implementation (Option
+        A hybrid-frame brief, Section 6): base-frame contexts (right) run
+        the original single-representation law unchanged; object-frame
+        contexts (left) run the per-tick object<->base transform law. Do NOT
+        add frame-condition branches inside either implementation -- keep
+        the two paths separate and let this dispatch be the only place that
+        distinguishes them."""
+        if ctx.trajectory_frame == 'object':
+            self._run_object_frame_arbitration(ctx)
+        else:
+            self._run_base_frame_arbitration(ctx)
+
     def _publish_pass_through(self, ctx: ArmContext):
         """Republish ctx's latest human teleop target UNCHANGED on
         /qp/target_state/<arm>. Never resets x_ref/j_prev -- a transient
@@ -1187,10 +1783,13 @@ class SharedAutonomyArbitrator(Node):
         if ctx.human_target is not None:
             self.pub_blended[ctx.arm].publish(ctx.human_target)
 
-    def _run_arbitration_for_arm(self, ctx: ArmContext):
-        """Run the full confidence-weighted blending law for ctx and publish
-        the result on /qp/target_state/<ctx.arm>, plus the haptic guidance
-        contract and diagnostics (per-arm AND legacy-unqualified mirrors)."""
+    def _run_base_frame_arbitration(self, ctx: ArmContext):
+        """Run the full confidence-weighted blending law for a BASE-FRAME
+        context (ctx.trajectory_frame == 'base') and publish the result on
+        /qp/target_state/<ctx.arm>, plus the haptic guidance contract and
+        diagnostics (per-arm AND legacy-unqualified mirrors). This is the
+        original single-representation arbitration law, UNCHANGED by the
+        Option A hybrid-frame refactor (right arm)."""
         # Seed x_ref from the current EE on the first valid tick for this arm.
         if ctx.x_ref is None:
             ctx.x_ref = ctx.ee_position.copy()
@@ -1295,6 +1894,239 @@ class SharedAutonomyArbitrator(Node):
             else:
                 q_target = ctx.q_ref
             self._publish_debug_markers(ctx, ctx.mu_t[j_star], ctx.mu_t[j_target], q_target)
+
+    # ------------------------------------------------------------------
+    # Option A hybrid-frame: OBJECT-FRAME arbitration (brief Section 7)
+    # ------------------------------------------------------------------
+    def _run_object_frame_arbitration(self, ctx: ArmContext):
+        """Run the confidence-weighted blending law for an OBJECT-FRAME
+        context (ctx.trajectory_frame == 'object') and publish the result on
+        /qp/target_state/<ctx.arm>. x_ref/q_ref remain BASE-FRAME quantities
+        throughout (they are what is published to the QP); every tick:
+
+          1. Validate the live held-object anchor (7.1). On failure, degrade
+             to alpha=0 pass-through with no stale guidance -- never block,
+             never regenerate the trajectory.
+          2. Transform the current base-frame reference into the object
+             frame (7.2).
+          3. Compute phase (j*) and confidence THERE, against the cached
+             object-relative tables (7.3).
+          4. Transform the selected look-ahead target back to base (7.4).
+          5. Compute the spring + bounded anchor-motion feedforward, in the
+             base frame (7.5).
+          6. Blend and integrate exactly like the base-frame path (7.6)."""
+        if ctx.x_ref is None:
+            ctx.x_ref = ctx.ee_position.copy()
+            ctx.q_ref = (ctx.ee_quaternion.copy()
+                        if ctx.ee_quaternion is not None
+                        else np.array([0.0, 0.0, 0.0, 1.0]))
+            self.get_logger().info(
+                f"[{ctx.arm}] x_ref seeded from the current EE pose (object-frame arbitration).")
+
+        # ---- 7.1: validate the live anchor -----------------------------------
+        if not self._validate_live_anchor(ctx):
+            ctx.alpha_lin = 0.0
+            ctx.alpha_ang = 0.0
+            self._publish_pass_through(ctx)
+            self._publish_float(self.pub_alpha_lin_per_arm[ctx.arm], 0.0)
+            self._publish_float(self.pub_alpha_ang_per_arm[ctx.arm], 0.0)
+            return
+
+        human_active = self._is_human_input_active(ctx)
+        if human_active:
+            t = ctx.human_target.twist
+            user_lin = np.array([t.linear.x, t.linear.y, t.linear.z])
+            user_ang = np.array([t.angular.x, t.angular.y, t.angular.z])
+        else:
+            user_lin = np.zeros(3)
+            user_ang = np.zeros(3)
+
+        R_BO = Rotation.from_quat(ctx.object_orientation)
+        p_BO = ctx.object_position
+
+        # ---- 7.2: transform the reference into the object frame -------------
+        x_ref_object = R_BO.inv().apply(ctx.x_ref - p_BO)
+        rv_ref_object = None
+        if ctx.has_orientation and ctx.q0_object is not None:
+            # q_ref_object = inverse(q_base_object_live) * q_ref_base, then its
+            # rotation vector relative to q0_object (matches the
+            # ctx.mu_t_ori_object convention -- see _build_object_relative_tables).
+            q_ref_object = _quat_multiply(_quat_conjugate(ctx.object_orientation), ctx.q_ref)
+            q_rel = _quat_multiply(_quat_conjugate(ctx.q0_object), q_ref_object)
+            rv_ref_object = _quat_to_rotvec(q_rel)
+
+        # ---- 7.3: phase + confidence search in the OBJECT frame -------------
+        j_star = self._find_nearest_point(
+            ctx, x_ref_object, rv_ref_object,
+            mu_t=ctx.mu_t_object, mu_t_ori=ctx.mu_t_ori_object)
+
+        ctx.j_log_counter += 1
+        if ctx.j_log_counter % 200 == 0:
+            self.get_logger().info(
+                f"[{ctx.arm}][j* TRACK][object-frame] j*={j_star}/{ctx.n_active-1} (active), "
+                f"x_ref_object={np.round(x_ref_object, 3)}")
+
+        j_target = min(j_star + self.lookahead_steps, ctx.n_active - 1)
+
+        # ---- 7.4: transform the selected target back to base ----------------
+        target_object = ctx.mu_t_object[j_target]
+        target_base = p_BO + R_BO.apply(target_object)
+        near_object = ctx.mu_t_object[j_star]
+        near_base = p_BO + R_BO.apply(near_object)
+
+        if ctx.has_orientation and ctx.mu_t_ori_object is not None and ctx.q0_object is not None:
+            q_target_object = rotvec_to_quaternion(ctx.mu_t_ori_object[j_target], ctx.q0_object)
+            q_target_base = _quat_multiply(ctx.object_orientation, q_target_object)
+        else:
+            q_target_base = ctx.q_ref
+
+        # ---- 7.5: assistance computed in the BASE frame ----------------------
+        sigma_lin_object = ctx.sigma_t_object[j_star]
+        sigma_lin_base = R_BO.as_matrix() @ sigma_lin_object @ R_BO.as_matrix().T
+
+        (alpha_lin, ctx.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,
+         diag_lin) = self._run_channel(
+            x_ref_object, near_object, sigma_lin_object,
+            ctx.c_r_lin_min, ctx.c_r_lin_max, self.q_lin,
+            ctx.M_Da_lin, human_active, self.sigma_floor_m)
+        alpha_lin = self._scale_alpha_for_tracking_speed(alpha_lin, ctx, linear=True)
+        ctx.alpha_lin = alpha_lin
+
+        spring_linear_base = self.spring_gain_lin * (target_base - ctx.x_ref)
+        anchor_feedforward_linear = self._object_feedforward_linear(ctx, target_base, p_BO)
+        assist_lin = spring_linear_base + anchor_feedforward_linear
+        v_blend_lin = (1.0 - alpha_lin) * user_lin + alpha_lin * assist_lin
+
+        if ctx.has_orientation and rv_ref_object is not None and ctx.mu_t_ori_object is not None:
+            sigma_ang_object = ctx.sigma_t_ori_object[j_star]
+            sigma_ang_base = R_BO.as_matrix() @ sigma_ang_object @ R_BO.as_matrix().T
+            (alpha_ang, ctx.M_Da_ang, C_R_ang, C_H_ang, C_Rs_ang, C_Hs_ang,
+             diag_ang) = self._run_channel(
+                rv_ref_object, ctx.mu_t_ori_object[j_star], sigma_ang_object,
+                ctx.c_r_ang_min, ctx.c_r_ang_max, self.q_ang,
+                ctx.M_Da_ang, human_active, self.sigma_floor_rad)
+            alpha_ang = self._scale_alpha_for_tracking_speed(alpha_ang, ctx, linear=False)
+            ctx.alpha_ang = alpha_ang
+
+            # Relative angular correction computed in the OBJECT frame, then
+            # transformed to base (Section 7.5).
+            rv_dot_object = self.spring_gain_ang * (
+                ctx.mu_t_ori_object[j_target] - rv_ref_object)
+            relative_omega_object = rotvec_rate_to_angular_velocity(
+                rv_ref_object, rv_dot_object, ctx.q0_object)
+            relative_omega_base = R_BO.apply(relative_omega_object)
+            anchor_feedforward_angular = self._object_feedforward_angular(ctx)
+            assist_ang = relative_omega_base + anchor_feedforward_angular
+            v_blend_ang = (1.0 - alpha_ang) * user_ang + alpha_ang * assist_ang
+        else:
+            ctx.alpha_ang = 0.0
+            C_R_ang = C_H_ang = C_Rs_ang = C_Hs_ang = 0.0
+            diag_ang = [0.0] * 11
+            sigma_ang_base = None
+            v_blend_ang = user_ang
+            assist_ang = np.zeros(3)
+
+        if self.guidance_mode in _BLENDING_MODES:
+            v_ref_lin = v_blend_lin
+            v_ref_ang = v_blend_ang
+        else:
+            v_ref_lin = user_lin
+            v_ref_ang = user_ang
+
+        # ---- 7.6: blend and integrate in the BASE frame ----------------------
+        ctx.x_ref = ctx.x_ref + v_ref_lin * self._dt_loop
+        ctx.q_ref = self._integrate_quaternion(ctx.q_ref, v_ref_ang, self._dt_loop)
+        self._publish_reference(ctx, v_ref_lin, v_ref_ang)
+
+        # ---- Section 8: guidance target / covariance / RViz, all published
+        # in base_footprint even though the stored trajectory is object-relative.
+        self._publish_guidance_target(
+            ctx, j_target, assist_lin, assist_ang,
+            target_position_base=target_base, q_target_base=q_target_base,
+            sigma_lin_base=sigma_lin_base, sigma_ang_base=sigma_ang_base)
+
+        self._publish_float(self.pub_alpha_lin_per_arm[ctx.arm], ctx.alpha_lin)
+        self._publish_float(self.pub_alpha_ang_per_arm[ctx.arm], ctx.alpha_ang)
+        self._publish_float(self.pub_j_star_per_arm[ctx.arm], float(j_star))
+
+        self._publish_float(self.pub_alpha_lin, ctx.alpha_lin)
+        self._publish_float(self.pub_alpha_ang, ctx.alpha_ang)
+        self._publish_float(self.pub_C_R_lin, C_R_lin)
+        self._publish_float(self.pub_C_H_lin, C_H_lin)
+        self._publish_float(self.pub_C_R_ang, C_R_ang)
+        self._publish_float(self.pub_C_H_ang, C_H_ang)
+        self._publish_float(self.pub_C_Rs_lin, C_Rs_lin)
+        self._publish_float(self.pub_C_Rs_ang, C_Rs_ang)
+        self._publish_float(self.pub_C_Hs_lin, C_Hs_lin)
+        self._publish_float(self.pub_C_Hs_ang, C_Hs_ang)
+        self._publish_float(self.pub_j_star, float(j_star))
+        self._publish_float_array(self.pub_conf_debug_lin, diag_lin)
+        self._publish_float_array(self.pub_conf_debug_ang, diag_ang)
+
+        # RViz debug markers -- transform the object-relative near/target
+        # points into base_footprint first (right markers are unaffected;
+        # they are built directly in base frame by the base-frame path).
+        ctx.marker_tick += 1
+        if ctx.marker_tick % self._marker_decim == 0:
+            self._publish_debug_markers(ctx, near_base, target_base, q_target_base)
+
+    def _object_feedforward_linear(self, ctx: ArmContext, target_base: np.ndarray,
+                                   p_BO: np.ndarray) -> np.ndarray:
+        """Bounded object-anchor linear feedforward (brief Section 7.5):
+            v_target = v_object + omega_object x offset
+        where offset is the vector from the object's tracked origin to the
+        selected base-frame target. Returns zero if
+        object_feedforward_enabled is false or the object's twist estimate
+        is stale (brief Section 11: a stale twist must not silently inject a
+        stale feedforward)."""
+        if not self.object_feedforward_enabled:
+            return np.zeros(3)
+        if ctx.object_twist_stamp is None:
+            return np.zeros(3)
+        age = (self.get_clock().now() - ctx.object_twist_stamp).nanoseconds * 1e-9
+        if age > self.object_twist_timeout_s:
+            return np.zeros(3)
+        offset_base = target_base - p_BO
+        feedforward = ctx.object_linear_velocity + np.cross(
+            ctx.object_angular_velocity, offset_base)
+        speed = float(np.linalg.norm(feedforward))
+        if speed > self.max_object_feedforward_linear_mps and speed > 1e-9:
+            feedforward = feedforward * (self.max_object_feedforward_linear_mps / speed)
+        return feedforward
+
+    def _object_feedforward_angular(self, ctx: ArmContext) -> np.ndarray:
+        """Bounded object-anchor angular feedforward (brief Section 7.5):
+        the object's own tracked angular velocity, clipped. Same staleness
+        guard as the linear feedforward."""
+        if not self.object_feedforward_enabled:
+            return np.zeros(3)
+        if ctx.object_twist_stamp is None:
+            return np.zeros(3)
+        age = (self.get_clock().now() - ctx.object_twist_stamp).nanoseconds * 1e-9
+        if age > self.object_twist_timeout_s:
+            return np.zeros(3)
+        omega = ctx.object_angular_velocity.copy()
+        speed = float(np.linalg.norm(omega))
+        if speed > self.max_object_feedforward_angular_radps and speed > 1e-9:
+            omega = omega * (self.max_object_feedforward_angular_radps / speed)
+        return omega
+
+    def _scale_alpha_for_tracking_speed(self, alpha: float, ctx: ArmContext,
+                                        linear: bool) -> float:
+        """Smoothly reduce authority as the tracked object's speed approaches
+        (and exceeds) the configured trackable-speed limit (brief Section 11:
+        "velocity above tracking limit: smoothly reduce assistance"), rather
+        than gating outright like the validity/staleness checks in
+        _validate_live_anchor. Scales linearly to zero at 2x the limit;
+        unaffected (scale=1) at or below the limit."""
+        speed = (float(np.linalg.norm(ctx.object_linear_velocity)) if linear
+                else float(np.linalg.norm(ctx.object_angular_velocity)))
+        limit = (self.max_trackable_object_linear_speed_mps if linear
+                else self.max_trackable_object_angular_speed_radps)
+        if limit <= 1e-9 or speed <= limit:
+            return alpha
+        scale = max(0.0, 1.0 - (speed - limit) / limit)
+        return alpha * scale
 
     # Gripper cuboid offsets/sizes matching target_manager's visualization.
     _GRIPPER_PARTS = (

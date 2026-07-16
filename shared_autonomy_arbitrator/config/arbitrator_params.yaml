@@ -29,6 +29,62 @@ shared_autonomy_arbitrator:
     assistance_arm_topic: "/handover/assistance_arm"
     active_arm_topic: "virtuose/active_arm"
 
+    # --- Option A hybrid-frame: per-arm trajectory-frame mode -------------
+    # "base": rebuild this arm's trajectory tables on every
+    #         /prodmp/generalization/<arm> broadcast (unchanged single-
+    #         arbitrator-refactor behavior).
+    # "object": build this arm's trajectory tables ONCE per skill
+    #         activation, from a typed ObjectRelativeProDMPInit message, and
+    #         cache them in the held-object frame -- ordinary held-object
+    #         motion afterward NEVER triggers another ProDMP generalization
+    #         or trajectory-table rebuild. See arbitrator_node.py's module
+    #         docstring, "GENERALIZATION DEPENDENCY: HYBRID-FRAME PER ARM".
+    right_trajectory_frame: "base"
+    left_trajectory_frame: "object"
+    # Typed, one-shot left initialization topic (supersedes the untyped
+    # Float64MultiArray generalization broadcast for the left arm only).
+    left_object_relative_init_topic: "/prodmp/object_relative_init/left"
+    # Readiness handshake published once the left ArmContext's object-
+    # relative tables are built/invalidated; consumed by
+    # handover_task_coordinator to gate LEFT_HANDOVER_PREPARING ->
+    # LEFT_HANDOVER_ASSISTED instead of assuming readiness immediately after
+    # activation.
+    left_skill_ready_topic: "/handover/left_skill_ready"
+
+    # --- Object-tracking safety parameters (Option A hybrid-frame brief,
+    # Section 11) -----------------------------------------------------------
+    # Topics the object-frame arm context(s) subscribe to for the live
+    # held-object anchor (held_object_tracker.py's publishers).
+    held_object_pose_topic: "/handover/held_object_pose"
+    held_object_twist_topic: "/handover/held_object_twist"
+    held_object_valid_topic: "/handover/held_object_valid"
+    held_object_id_topic: "/handover/held_object_id"
+    held_object_owner_topic: "/handover/held_object_owner"
+    # Staleness guards: an object-frame arm falls back to alpha=0
+    # pass-through (never regenerates its trajectory) if the anchor pose/
+    # twist has not been refreshed within these windows.
+    object_pose_timeout_s: 0.3
+    object_twist_timeout_s: 0.3
+    # Large single-tick discontinuity guards: a jump beyond these bounds
+    # invalidates the left skill package (requires a NEW
+    # HandoverSkillActivation/ObjectRelativeProDMPInit) rather than
+    # attempting to regenerate the trajectory in response.
+    max_object_pose_jump_m: 0.15
+    max_object_rotation_jump_rad: 0.7854   # ~45 deg
+    # Tracking-speed guard: above this speed the anchor is considered too
+    # fast to track reliably; assistance is smoothly reduced (alpha scaled
+    # toward 0) rather than cut immediately.
+    max_trackable_object_linear_speed_mps: 1.0
+    max_trackable_object_angular_speed_radps: 3.0
+    # Bounded anchor-motion feedforward: the object's tracked linear/angular
+    # velocity contributes a feedforward term to the object-frame arm's
+    # assistive twist so the assist anticipates a continuously-moving
+    # anchor. Clipped to these limits regardless of the tracker's raw
+    # estimate.
+    object_feedforward_enabled: true
+    max_object_feedforward_linear_mps: 0.5
+    max_object_feedforward_angular_radps: 1.5
+
     alpha_z: 30.0
     alpha_s: 4.0
     num_basis: 700
