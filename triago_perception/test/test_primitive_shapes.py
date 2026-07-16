@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import pytest
 
 from triago_perception.primitive_shapes import (
     SHAPE_BOX,
