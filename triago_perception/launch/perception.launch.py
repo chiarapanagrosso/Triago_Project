@@ -26,7 +26,7 @@ def _setup_launch(context, *args, **kwargs):
     # point-cloud pipeline ('rgbd'), the Gazebo ground-truth stand-in
     # ('gazebo_groundtruth', started separately by
     # triago_qp_controller/launch/simulation.launch.py), or neither ('none').
-    # This launch file only ever controls the 'rgbd' node; it is documented
+    # This launch file only ever controls the 'rgbd' nodes; it is documented
     # here so the same enum/convention is used on both sides.
     perception_source = LaunchConfiguration('perception_source').perform(context)
     if perception_source not in ('rgbd', 'gazebo_groundtruth', 'none'):
@@ -42,9 +42,9 @@ def _setup_launch(context, *args, **kwargs):
 
     if perception_source != 'rgbd':
         actions.append(LogInfo(msg=(
-            f"perception_source='{perception_source}': tabletop_perception_node "
-            "and scene_contract_adapter will NOT be started by this launch "
-            "file. Ensure the intended source (e.g. "
+            f"perception_source='{perception_source}': tabletop_perception_node, "
+            "table_footprint_adapter and scene_contract_adapter will NOT be "
+            "started by this launch file. Ensure the intended source (e.g. "
             "gazebo_groundtruth_obstacles.py) is the only node publishing on "
             "/perception/bounding_boxes."
         )))
@@ -118,11 +118,12 @@ def _setup_launch(context, *args, **kwargs):
     tabletop_perception_config_path = os.path.join(
         perception_share, 'config', 'tabletop_perception.yaml')
 
-    # The existing C++ node keeps ownership of point-cloud processing. Only its
-    # scene/Marker outputs are remapped to internal topics. The adapter below
-    # then exposes the canonical downstream contract with stable IDs and
-    # stricter convergence. /filtered_cloud and all upstream processing remain
-    # exactly unchanged.
+    # The existing C++ node keeps ownership of point-cloud preprocessing,
+    # support-plane selection, object extraction and tracking.  Its table marker
+    # and table pose are routed through table_footprint_adapter before they are
+    # exposed downstream.  Scene output then passes through scene_contract_adapter
+    # for stable object IDs and convergence. /filtered_cloud and all upstream
+    # processing remain exactly unchanged.
     actions.append(Node(
         package='triago_perception',
         executable='tabletop_perception_node',
@@ -130,15 +131,28 @@ def _setup_launch(context, *args, **kwargs):
         output='screen',
         parameters=[tabletop_perception_config_path, sim_time_param],
         remappings=[
-            ('perception/bounding_boxes', '/perception/internal/bounding_boxes'),
+            ('perception/bounding_boxes', '/perception/internal/raw_bounding_boxes'),
+            ('perception/table_pose', '/perception/internal/table_pose'),
             ('perception/tracked_scene', '/perception/internal/tracked_scene'),
             ('perception/world_snapshot', '/perception/internal/world_snapshot'),
         ],
     ))
 
-    # This adapter is launched only in RGB-D mode. Gazebo ground-truth mode
-    # returns above before either RGB-D node is created, so its existing marker
-    # names and behaviour are not modified.
+    # Refine only RGB-D table geometry.  The adapter consumes the already
+    # segmented table cloud and publishes an edge-aligned minimum-area table
+    # marker on /perception/internal/bounding_boxes.  Object markers pass through
+    # unchanged.  Gazebo ground-truth mode returns above before this node exists.
+    actions.append(Node(
+        package='triago_perception',
+        executable='table_footprint_adapter.py',
+        name='table_footprint_adapter',
+        output='screen',
+        parameters=[tabletop_perception_config_path, sim_time_param],
+    ))
+
+    # Apply the canonical downstream contract after table refinement.  This node
+    # rewrites object IDs, completes SupportSurface metadata and owns canonical
+    # /perception/bounding_boxes, /tracked_scene and /world_snapshot.
     actions.append(Node(
         package='triago_perception',
         executable='scene_contract_adapter.py',
@@ -186,14 +200,14 @@ def generate_launch_description():
         choices=['rgbd', 'gazebo_groundtruth', 'none'],
         description=(
             'Selects which node is authoritative on /perception/bounding_boxes. '
-            "'rgbd' starts tabletop_perception_node plus scene_contract_adapter. "
-            "'gazebo_groundtruth' and 'none' both SKIP the RGB-D pipeline -- "
-            "'gazebo_groundtruth' assumes triago_qp_controller/launch/"
-            'simulation.launch.py (or another launch file) is running '
-            'gazebo_groundtruth_obstacles.py instead. Only one source should '
-            'ever be active at a time; running two nodes that publish on '
-            '/perception/bounding_boxes simultaneously produces interleaved/'
-            'conflicting obstacles in the CBF.'
+            "'rgbd' starts tabletop_perception_node, table_footprint_adapter and "
+            "scene_contract_adapter. 'gazebo_groundtruth' and 'none' both SKIP "
+            "the RGB-D pipeline -- 'gazebo_groundtruth' assumes "
+            'triago_qp_controller/launch/simulation.launch.py (or another launch '
+            'file) is running gazebo_groundtruth_obstacles.py instead. Only one '
+            'source should ever be active at a time; running two nodes that '
+            'publish on /perception/bounding_boxes simultaneously produces '
+            'interleaved/conflicting obstacles in the CBF.'
         )
     )
 
