@@ -2345,14 +2345,14 @@ class SharedAutonomyArbitrator(Node):
         q_ref /= max(float(np.linalg.norm(q_ref)), 1e-12)
         markers += self._gripper_markers(
             ctx.x_ref, q_ref, id_offset=0,
-            rgba=(0.0, 1.0, 0.0, 0.45),
+            rgba=(0.0, 1.0, 0.0, 0.65),
             frame_id=frame_id, namespace=namespace, stamp=stamp)
 
         q_tgt = np.asarray(q_target, dtype=float)
         q_tgt /= max(float(np.linalg.norm(q_tgt)), 1e-12)
         markers += self._gripper_markers(
             x_target, q_tgt, id_offset=10,
-            rgba=(0.2, 0.4, 1.0, 0.45),
+            rgba=(0.2, 0.4, 1.0, 0.65),
             frame_id=frame_id, namespace=namespace, stamp=stamp)
 
         arrow = Marker()
