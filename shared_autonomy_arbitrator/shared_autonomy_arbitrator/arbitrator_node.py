@@ -699,7 +699,21 @@ class SharedAutonomyArbitrator(Node):
         # Minimum device speed [m/s or rad/s] to be considered "active". Below
         # it the operator is idle: alpha=0 and user_twist=0, so v_blend=0 and
         # x_ref freezes -- if the operator stops, the assistance stops.
-        self.declare_parameter('human_velocity_deadband', 0.005)
+        #
+        # "Not touching the device" publishes an EXACT hardcoded zero twist
+        # (every Haption strategy's on_deadman_inactive/clutch-engaged/homing
+        # path calls set_teleop_velocity(arm, 0,0,0[,0,0,0]) -- see
+        # haption_strategy_*.py), so this only needs to filter genuine
+        # hand-tremor/device noise while the operator IS holding the handle,
+        # not guard against a noisy "idle" signal. The OLD default (0.005)
+        # was tuned too high: holding the handle perfectly still logged twist
+        # norms of ~0.00047 m/s (linear) / ~0.0067 rad/s (angular) on real
+        # hardware, which the old threshold could still classify as "idle"
+        # (alpha forced to 0) even at a high-confidence, on-path point where
+        # the full C_R/C_H law would otherwise pull the reference toward the
+        # target as expected. Lowered to sit below that measured linear noise
+        # floor while staying well above the exact 0.0 "not touching" signal.
+        self.declare_parameter('human_velocity_deadband', 0.001)
 
         # Confidence / arbitration tuning (independent per channel, shared
         # across both arm contexts).

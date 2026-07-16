@@ -469,7 +469,7 @@ ROS parameter -- see the launch file's inline comment).
 | `initial_assistance_arm` | `"right"` | See launch-arguments table above. |
 | `assistance_arm_topic` | `"/handover/assistance_arm"` | See launch-arguments table above. |
 | `rate_hz` | `200.0` | Arbitration loop rate. |
-| `human_velocity_deadband` | `0.005` | Below this speed [m/s or rad/s] the operator counts as idle. |
+| `human_velocity_deadband` | `0.001` | Below this speed [m/s or rad/s] the operator counts as idle. Only needs to filter genuine device noise while the handle IS held -- "not touching" publishes an exact hardcoded zero twist (see `haption_strategy_*.py`), not noise. |
 | `human_input_timeout_s` | `0.2` | Stale teleop input is treated as idle. |
 | `spring_gain_lin`, `spring_gain_ang` | `3.0` | Assistive spring gain [1/s]. |
 | `lookahead_steps` | `20` | How far ahead of the nearest point the spring targets, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
