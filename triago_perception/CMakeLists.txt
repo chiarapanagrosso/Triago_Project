@@ -6,7 +6,6 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -29,8 +28,9 @@ find_package(PCL REQUIRED)
 # 3. Add executable and include directories
 add_executable(tabletop_perception_node src/tabletop_perception_node.cpp)
 
-# Include PCL headers
 target_include_directories(tabletop_perception_node PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
 )
 
@@ -56,6 +56,10 @@ install(TARGETS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(DIRECTORY include/
+  DESTINATION include
+)
+
 install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
@@ -76,5 +80,19 @@ install(PROGRAMS
   scripts/gazebo_groundtruth_obstacles.py
   DESTINATION lib/${PROJECT_NAME}
 )
+
+# 9. Unit tests for shared perception types and conversion conventions.
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
+  ament_add_gtest(test_geometry_conventions
+    test/test_geometry_conventions.cpp
+  )
+  target_include_directories(test_geometry_conventions PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PCL_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_geometry_conventions ${PCL_LIBRARIES})
+endif()
 
 ament_package()
