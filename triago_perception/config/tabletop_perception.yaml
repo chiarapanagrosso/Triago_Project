@@ -133,16 +133,9 @@ tabletop_perception_node:
       check_rate_hz: 2.0
 
     # ------------------------------------------------------------------
-    # Phase 4, Section 13: convergence criteria for trusted world snapshots.
-    # A scene is considered converged only when ALL of the following hold
-    # for stable_frames_required consecutive frames:
-    #   - All confirmed tracks have confidence >= min_object_confidence
-    #   - Position drift (frame-to-frame) < max_position_drift_m
-    #   - Dimension drift (frame-to-frame) < max_dimension_drift_m
-    #   - Cloud data is current (age < max_cloud_age_s)
-    # When converged, the node publishes /perception/world_snapshot
-    # (reliable, transient-local QoS). Call /perception/request_snapshot
-    # service to reset convergence and re-acquire.
+    # Legacy internal convergence. In RGB-D mode the launch file remaps the
+    # legacy scene to /perception/internal/* and scene_contract_adapter below
+    # becomes authoritative for canonical convergence and snapshots.
     # ------------------------------------------------------------------
     convergence:
       enabled: true
@@ -151,3 +144,28 @@ tabletop_perception_node:
       max_dimension_drift_m: 0.01
       stable_frames_required: 5
       max_cloud_age_s: 3.0
+
+# ----------------------------------------------------------------------
+# Canonical RGB-D scene contract.
+# This node runs only when perception_source:=rgbd. Gazebo ground-truth mode
+# skips both RGB-D nodes, so none of these settings affect the GT publisher.
+# ----------------------------------------------------------------------
+scene_contract_adapter:
+  ros__parameters:
+    internal:
+      tracked_scene_topic: /perception/internal/tracked_scene
+      bounding_boxes_topic: /perception/internal/bounding_boxes
+
+    scene_stale_topic: /perception/scene_stale
+    tracked_scene_topic: /perception/tracked_scene
+    world_snapshot_topic: /perception/world_snapshot
+    bounding_boxes_topic: /perception/bounding_boxes
+
+    convergence:
+      # Prevent empty scenes from converging. Set this to 5 when the handover
+      # world must contain all three boxes and both cylinders before snapshot.
+      min_confirmed_objects: 1
+      min_object_confidence: 0.60
+      max_position_drift_m: 0.01
+      max_dimension_drift_m: 0.01
+      stable_frames_required: 5
