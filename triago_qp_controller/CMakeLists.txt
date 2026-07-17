@@ -19,9 +19,10 @@ find_package(triago_qp_msgs REQUIRED)
 find_package(casadi REQUIRED)
 find_package(urdf)
 
-# Generate the QP source with a fail-safe perception/QP head ownership gate.
-# The original solver source remains readable and unchanged; only head publish
-# sites are conditionally suppressed while EXPLORING heartbeats are fresh.
+# Generate the QP source with the temporary soft optical-frame tracking task.
+# The task is parameterized at runtime, so activation does not rebuild the solver.
+# During explorer head ownership, the normal vision-CBF rows are made vacuous while
+# collision CBFs, arm CLFs, joint limits and the hard CBF safety gate stay active.
 set(QP_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set(QP_GENERATED_SOURCE ${QP_GENERATED_DIR}/qp_controller.cpp)
 add_custom_command(
@@ -34,7 +35,7 @@ add_custom_command(
   DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qp_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/qp_head_ownership_patch.py
-  COMMENT "Generating QP controller with exploration head-command ownership gate"
+  COMMENT "Generating QP controller with soft camera-viewpoint tracking"
   VERBATIM
 )
 
