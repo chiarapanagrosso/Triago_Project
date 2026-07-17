@@ -73,8 +73,6 @@ def generate_launch_description():
     with open(qp_controller_config_path, 'r') as config_file:
         qp_controller_params = yaml.safe_load(config_file)['qp_controller_node']['ros__parameters']
 
-    camera_mount_translation = [str(value) for value in qp_controller_params['camera_mount_translation']]
-    camera_mount_quaternion = [str(value) for value in qp_controller_params['camera_mount_quaternion_xyzw']]
     optical_translation = [str(value) for value in qp_controller_params['optical_translation']]
     optical_rpy = [str(value) for value in qp_controller_params['optical_rpy']]
     camera_optical_frame_name = qp_controller_params['camera_optical_frame_name']
@@ -228,27 +226,14 @@ def generate_launch_description():
         ],
     )
 
-    static_tf_camera = Node(
-        package='tf2_ros',
-        executable='static_transform_publisher',
-        name='static_tf_head_camera',
-        arguments=[
-            *camera_mount_translation,
-            *camera_mount_quaternion,
-            qp_controller_params['camera_mount_parent_frame'],
-            [camera_link_name]
-        ],
-        condition=IfCondition(use_vision)
-    )    
-    
-    static_tf_camera = Node(
+    static_tf_camera_optical = Node(
         package='tf2_ros',
         executable='static_transform_publisher',
         name='static_tf_head_camera_optical',
         arguments=[
             *optical_translation,
             *optical_rpy,
-            qp_controller_params['camera_link_name'],
+            [camera_link_name],
             [camera_optical_frame_name]
         ],
         condition=IfCondition(use_vision)
@@ -326,7 +311,7 @@ def generate_launch_description():
             target_action=switch_head_arm,
             on_exit=[
                 LogInfo(msg="Controllers switched successfully. Launching CBF and QP nodes..."),
-                static_tf_camera,
+                static_tf_camera_optical,
                 cbf_node,
                 start_qp_action,
                 groundtruth_obstacles_action,
