@@ -3,7 +3,7 @@
 <package format="3">
   <name>triago_qp_controller</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>QP whole-upper-body controller with coordinated head-command ownership.</description>
   <maintainer email="user@todo.todo">user</maintainer>
   <license>TODO: License declaration</license>
 
@@ -19,14 +19,12 @@
   <depend>triago_cbf_msgs</depend>
   <depend>triago_qp_msgs</depend>
   <depend>pinocchio</depend>
-  <depend>casadi</depend> 
+  <depend>casadi</depend>
   <depend>urdf</depend>
   <depend>triago_cbf_constructor</depend>
 
-  <!-- Python Visualizer Runtime Dependencies -->
   <exec_depend>rclpy</exec_depend>
   <exec_depend>gazebo_msgs</exec_depend>
-  <!-- <exec_depend>sensor_msgs</exec_depend> -->
   <exec_depend>cv_bridge</exec_depend>
   <exec_depend>tf2_ros_py</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
@@ -37,6 +35,7 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ros2bag</exec_depend>
 
+  <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
 
