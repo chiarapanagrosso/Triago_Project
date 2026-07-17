@@ -5,6 +5,7 @@ from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDesc
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, SetParameter
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -44,9 +45,13 @@ def generate_launch_description():
         output="screen",
         parameters=[
             {
-                "use_sim_time": LaunchConfiguration("use_sim_time"),
+                "use_sim_time": ParameterValue(
+                    LaunchConfiguration("use_sim_time"), value_type=bool
+                ),
                 "enabled": True,
-                "minimum_views": LaunchConfiguration("minimum_views"),
+                "minimum_views": ParameterValue(
+                    LaunchConfiguration("minimum_views"), value_type=int
+                ),
             }
         ],
     )
