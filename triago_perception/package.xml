@@ -3,7 +3,7 @@
 <package format="3">
   <name>triago_perception</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>Geometric RGB-D tabletop perception, persistent object tracking, primitive recognition, scene snapshots, and live diagnostics for TRIAGo.</description>
   <maintainer email="user@todo.todo">user</maintainer>
   <license>TODO: License declaration</license>
 
