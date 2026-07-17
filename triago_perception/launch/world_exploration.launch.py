@@ -1,0 +1,56 @@
+"""Launch RGB-D perception plus the first settled-view world explorer."""
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
+from launch.substitutions import PathJoinSubstitution
+
+
+def generate_launch_description():
+    environment = LaunchConfiguration("environment")
+    publish_camera_tf = LaunchConfiguration("publish_camera_tf")
+
+    perception = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            PathJoinSubstitution(
+                [FindPackageShare("triago_perception"), "launch", "perception.launch.py"]
+            )
+        ),
+        launch_arguments={
+            "environment": environment,
+            "perception_source": "rgbd",
+            "publish_camera_tf": publish_camera_tf,
+        }.items(),
+    )
+
+    explorer = Node(
+        package="triago_perception",
+        executable="world_explorer.py",
+        name="world_explorer",
+        output="screen",
+        parameters=[
+            {
+                "use_sim_time": LaunchConfiguration("use_sim_time"),
+                "enabled": True,
+                "minimum_views": LaunchConfiguration("minimum_views"),
+            }
+        ],
+    )
+
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument(
+                "environment",
+                default_value="simulation",
+                choices=["simulation", "real"],
+            ),
+            DeclareLaunchArgument("use_sim_time", default_value="true"),
+            DeclareLaunchArgument("publish_camera_tf", default_value="false"),
+            DeclareLaunchArgument("minimum_views", default_value="3"),
+            perception,
+            explorer,
+        ]
+    )
