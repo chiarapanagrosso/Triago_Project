@@ -21,6 +21,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -91,6 +92,16 @@ def generate_launch_description() -> LaunchDescription:
         ),
     )
 
+    angular_tunnel_enabled_arg = DeclareLaunchArgument(
+        "angular_tunnel_enabled",
+        default_value="true",
+        description=(
+            "Enable the pure-damping angular policy tunnel. Rotation along the "
+            "learned angular twist at the policy j* is free; backward and "
+            "outward off-axis rotation are resisted."
+        ),
+    )
+
     use_sim_time_arg = DeclareLaunchArgument(
         "use_sim_time",
         default_value="true",
@@ -111,11 +122,14 @@ def generate_launch_description() -> LaunchDescription:
             {"initial_assistance_arm": LaunchConfiguration("initial_assistance_arm"),
              "assistance_arm_topic": LaunchConfiguration("assistance_arm_topic"),
              "guidance_mode": LaunchConfiguration("guidance_mode"),
+             "policy_field.angular_enabled": ParameterValue(
+                 LaunchConfiguration("angular_tunnel_enabled"), value_type=bool),
              "use_sim_time": LaunchConfiguration("use_sim_time")},
         ],
     )
 
     return LaunchDescription([
         params_file_arg, initial_assistance_arm_arg,
-        assistance_arm_topic_arg, guidance_mode_arg, use_sim_time_arg,
+        assistance_arm_topic_arg, guidance_mode_arg,
+        angular_tunnel_enabled_arg, use_sim_time_arg,
         arbitrator_node])
