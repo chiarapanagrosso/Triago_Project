@@ -17,6 +17,21 @@ qp_controller_node:
     optical_translation: [0.0, 0.0, 0.0]
     optical_rpy: [-1.570, 0.0, -1.570]
 
+    # ------------------------------------------------------------------
+    # Temporary soft camera-viewpoint task used by world_explorer.
+    # The task is active only while EXPLORING ownership and a fresh target
+    # are both present. During explorer ownership the normal vision CBF rows
+    # are disabled; collision CBFs and joint limits remain active.
+    # ------------------------------------------------------------------
+    head_tracking_world_frame: base_footprint
+    head_tracking_position_gain: 1.2
+    head_tracking_orientation_gain: 1.5
+    head_tracking_max_linear_velocity: 0.04
+    head_tracking_max_angular_velocity: 0.15
+    head_tracking_position_weight: 100.0
+    head_tracking_orientation_weight: 30.0
+    head_tracking_lease_seconds: 1.0
+
     left_gripper_base_link_name: gripper_left_base_link
     left_ee_frame_name: gripper_left_grasping_link
     right_gripper_base_link_name: gripper_right_base_link
