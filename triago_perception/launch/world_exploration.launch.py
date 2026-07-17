@@ -35,6 +35,9 @@ def _create_explorer(context):
                     "minimum_views": ParameterValue(
                         LaunchConfiguration("minimum_views"), value_type=int
                     ),
+                    "motion_timeout_s": ParameterValue(
+                        LaunchConfiguration("motion_timeout_s"), value_type=float
+                    ),
                     "world_frame": LaunchConfiguration("world_frame"),
                     "controlled_ee_frame": "arm_head_7_link",
                     "camera_optical_frame": optical_frame,
@@ -83,6 +86,11 @@ def generate_launch_description():
             DeclareLaunchArgument("use_sim_time", default_value="true"),
             DeclareLaunchArgument("publish_camera_tf", default_value="false"),
             DeclareLaunchArgument("minimum_views", default_value="3"),
+            DeclareLaunchArgument(
+                "motion_timeout_s",
+                default_value="35.0",
+                description="Per-view and return-home timeout for the soft QP head task.",
+            ),
             DeclareLaunchArgument("world_frame", default_value="base_footprint"),
             DeclareLaunchArgument(
                 "camera_optical_frame",
