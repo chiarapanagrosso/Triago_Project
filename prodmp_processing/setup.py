@@ -26,7 +26,7 @@ setup(
     entry_points={
         'console_scripts': [
             'extractor_node = prodmp_processing.extractor_node:main',
-            'prodmp_reference_generator = prodmp_processing.prodmp_reference_generator_with_arbitrator_phase:main',
+            'prodmp_reference_generator = prodmp_processing.prodmp_reference_generator_runtime_visualization:main',
             'prodmp_visualizer = prodmp_processing.prodmp_visualizer:main',
             'validate_prodmp_extraction = prodmp_processing.validate_prodmp_extraction:main',
             'data_recorder_node = prodmp_processing.data_recorder_node:main',
