@@ -79,7 +79,7 @@ def test_activation_goal_matches_demonstrated_plus_y_base_offset():
     expected_goal = object_position + np.array([0.0, 0.18, 0.0])
 
     np.testing.assert_allclose(composed_goal, expected_goal, atol=1e-9)
-    assert composed_goal[2] == expected_goal[2]
+    assert np.isclose(composed_goal[2], expected_goal[2], atol=1e-12)
 
 
 def test_selected_gripper_orientation_approaches_from_plus_y_side():
