@@ -26,8 +26,8 @@ def test_patch_adds_soft_head_tracking_without_suppressing_qp_output():
     assert "v_head_tracking_sym" in corrected
     assert "head_tracking_activation_sym" in corrected
     assert "head_tracking_residual" in corrected
-    assert "LOCAL_WORLD_ALIGNED" in corrected
-    assert "layout" not in corrected or True  # No custom ROS message is introduced.
+    assert "pinocchio::LOCAL_WORLD_ALIGNED" in corrected
+    assert "geometry_msgs::msg::PoseStamped" in corrected
 
     # The QP remains the sole head joint-command producer. The old exploration
     # implementation suppressed these sites and drove a separate TSID controller.
