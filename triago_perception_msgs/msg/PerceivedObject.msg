@@ -7,6 +7,13 @@
 # grasp-state updates, visualization, logging and diagnostics.
 string object_id
 
+# Optional simulator attachment metadata. Geometry consumers MUST NOT depend on
+# these fields. Gazebo ground-truth fills them so the simulation grasp manager
+# can call the link-attacher using the physical model/link names; RGB-D and real
+# providers leave them empty.
+string attachment_model
+string attachment_link
+
 # Numeric track ID (monotonically increasing, never reused within a session).
 uint32 track_id
 
