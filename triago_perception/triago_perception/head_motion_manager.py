@@ -33,7 +33,7 @@ class HeadMotionManager:
         ))
         command_topic = str(self._parameter(
             "cartesian_velocity_command_topic",
-            "/arm_head_cartesian_vel_controller_ee_frame/desired_velocity",
+            "/arm_head_cartesian_vel_controller_ee_frame/vel_cmd",
         ))
         self._linear_gain = float(self._parameter("cartesian_linear_gain", 1.2))
         self._angular_gain = float(self._parameter("cartesian_angular_gain", 1.5))
@@ -81,7 +81,7 @@ class HeadMotionManager:
 
         node.get_logger().info(
             "Cartesian velocity interface: "
-            f"controller='{self._cartesian_controller}', topic='{command_topic}', "
+            f"controller='{self._cartesian_controller}', command_topic='{command_topic}', "
             "type='geometry_msgs/msg/Twist', command_frame='current EE'."
         )
 
