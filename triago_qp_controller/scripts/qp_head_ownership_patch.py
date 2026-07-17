@@ -24,7 +24,7 @@ def patch_qp_source(source: str) -> str:
     source = _replace_once(
         source,
         r'#include <stdexcept>\n',
-        '#include <stdexcept>\n#include <atomic>\n#include <chrono>\n',
+        '#include <stdexcept>\n#include <atomic>\n#include <chrono>\n#include <cstdint>\n',
         'ownership includes',
     )
 
@@ -59,7 +59,7 @@ bool explorerOwnsHead() {
         source,
         r'(    joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>\(\n        "/joint_states", 10, std::bind\(&QPControllerNode::jointStateCallback, this, std::placeholders::_1\)\);\n)',
         r'''\1
-    // The explorer publishes EXPLORING at 10 Hz while it owns the head. QP
+    // The explorer publishes EXPLORING at 20 Hz while it owns the head. QP
     // continues solving, but its head output is suppressed by explorerOwnsHead().
     g_head_owner_subscription = this->create_subscription<std_msgs::msg::String>(
         "/perception/head_control_owner", 10,
