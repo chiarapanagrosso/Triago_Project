@@ -47,4 +47,40 @@ install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
+  # Production-header component tests (Eigen-only, no ROS dependency,
+  # matching the dependency contract of model/*.hpp and components/*.hpp).
+  ament_add_gtest(test_first_order_filter
+    test/test_first_order_filter.cpp)
+  target_include_directories(test_first_order_filter PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS})
+
+  ament_add_gtest(test_sync_feedback_component
+    test/test_sync_feedback_component.cpp)
+  target_include_directories(test_sync_feedback_component PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS})
+
+  ament_add_gtest(test_guidance_feedback_component
+    test/test_guidance_feedback_component.cpp)
+  target_include_directories(test_guidance_feedback_component PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS})
+
+  ament_add_gtest(test_guidance_renderer_invariants
+    test/test_guidance_renderer_invariants.cpp)
+  target_include_directories(test_guidance_renderer_invariants PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS})
+
+  ament_add_gtest(test_policy_field_guidance_component
+    test/test_policy_field_guidance_component.cpp)
+  target_include_directories(test_policy_field_guidance_component PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS})
+endif()
+
 ament_package()

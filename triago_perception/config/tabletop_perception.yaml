@@ -1,0 +1,210 @@
+# ROS 2 parameters for tabletop_perception_node (triago_perception).
+#
+# Phase 1 made previously hard-coded constants tunable without changing
+# behaviour. Phase 2 introduces preprocessing and constrained support-plane
+# detection. Later batches add connected-table selection and primitive shapes.
+tabletop_perception_node:
+  ros__parameters:
+    target_frame: base_footprint
+    cloud_topic: /filtered_cloud
+
+    # Input preprocessing.
+    range:
+      min_m: 0.25
+      max_m: 2.5
+
+    workspace:
+      enabled: true
+      min_x: 0.2
+      max_x: 1.8
+      min_y: -1.0
+      max_y: 1.0
+      min_z: 0.05
+      max_z: 1.8
+
+    voxel:
+      enabled: true
+      leaf_size_m: 0.005
+
+    outlier_filter:
+      enabled: true
+      mean_k: 20
+      stddev_multiplier: 1.0
+
+    # Constrained support-plane detection.
+    plane:
+      max_iterations: 200
+      distance_threshold_m: 0.01
+      min_inlier_count: 200
+      min_inlier_ratio: 0.08
+      expected_normal: [0.0, 0.0, 1.0]
+      max_normal_angle_deg: 15.0
+      min_height_m: 0.3
+      max_height_m: 1.3
+      min_area_m2: 0.08
+      max_candidates: 4
+      # Legacy raw footprint used inside the monolithic extraction stage.
+      # Canonical output is corrected by table_footprint_adapter below.
+      footprint_trim_percentile: 2.0
+      footprint_outward_margin_m: 0.02
+      score_weights:
+        normal_alignment: 1.0
+        inlier_count: 1.0
+        area: 1.0
+        height_plausibility: 0.5
+        distance_from_robot: 0.5
+        temporal_consistency: 1.0
+
+    # Above-plane object filtering and source-level object OBB estimation.
+    objects:
+      min_height_above_plane_m: 0.008
+      max_height_above_plane_m: 0.50
+      footprint_margin_m: 0.03
+
+      # Hybrid horizontal orientation estimator:
+      #   rectangular upper hull -> minimum-area rectangle edge yaw
+      #   circular/irregular/sparse hull -> PCA fallback
+      obb:
+        # Use the upper 20% of the measured object height to reduce the sampling
+        # bias from camera-facing vertical surfaces.
+        top_band_fraction: 0.20
+        # Fewer samples are considered too weak for an edge-aligned rectangle.
+        min_rectangle_points: 20
+        # In the recorded scene, box upper hulls are approximately 0.88-0.95,
+        # while cylinders are approximately 0.78-0.81. This gate protects the
+        # cylinders from arbitrary rectangle yaw.
+        min_rectangularity: 0.86
+
+    clustering:
+      tolerance_m: 0.02
+      min_points: 30
+      max_points: 100000
+
+    # Tracking. Observation orientation and dimensions remain one coherent tuple.
+    tracking:
+      assignment_position_gate_m: 0.12
+      confirmation_hits: 3
+      max_missed_frames: 10
+      max_missed_seconds: 1.0
+      # Shrinkage is EMA filtered; growth is immediate so the one published OBB
+      # cannot remain smaller than the current observation.
+      dimension_ema_alpha: 0.3
+      velocity_ema_alpha: 0.2
+      # Edge-aligned rectangle yaw is reliable for the orange square despite
+      # small sampling-induced X/Y size differences. Only extremely isotropic
+      # observations freeze yaw.
+      orientation_degeneracy_threshold: 0.02
+
+    watchdog:
+      max_cloud_timeout_s: 4.5
+      check_rate_hz: 2.0
+
+    convergence:
+      enabled: true
+      min_object_confidence: 0.60
+      max_position_drift_m: 0.01
+      max_dimension_drift_m: 0.01
+      stable_frames_required: 5
+      max_cloud_age_s: 3.0
+
+# Select one connected RGB-D support-surface patch before fitting the table.
+table_footprint_adapter:
+  ros__parameters:
+    input:
+      table_cloud_topic: /perception/table_cloud
+      table_pose_topic: /perception/internal/table_pose
+      bounding_boxes_topic: /perception/internal/raw_bounding_boxes
+
+    output:
+      table_pose_topic: /perception/table_pose
+      bounding_boxes_topic: /perception/internal/geometry_bounding_boxes
+      selected_table_cloud_topic: /perception/selected_table_cloud
+
+    component_selection:
+      enabled: true
+      cluster_tolerance_m: 0.05
+      min_points: 100
+      min_area_m2: 0.08
+      max_center_jump_m: 0.35
+
+    association:
+      filter_graspable_markers: true
+      footprint_margin_m: 0.03
+
+    fit:
+      enabled: true
+      min_points: 100
+      max_points: 12000
+      trim_percentile: 1.0
+      outward_margin_m: 0.01
+
+    synchronization:
+      cache_size: 8
+      max_sync_age_wall_s: 1.0
+      fallback_delay_wall_s: 0.25
+
+# Classify upright graspables without replacing the C++ geometry.
+object_shape_adapter:
+  ros__parameters:
+    input:
+      objects_cloud_topic: /perception/objects_cloud
+      bounding_boxes_topic: /perception/internal/geometry_bounding_boxes
+      tracked_scene_topic: /perception/internal/tracked_scene
+
+    output:
+      bounding_boxes_topic: /perception/internal/bounding_boxes
+      tracked_scene_topic: /perception/internal/shaped_tracked_scene
+
+    fit:
+      crop_padding_m: 0.006
+      min_points: 50
+      trim_percentile: 1.0
+      side_band_fraction: 0.15
+      top_band_fraction: 0.12
+      max_cylinder_xy_aspect: 1.35
+
+    selection:
+      min_confidence: 0.55
+      min_score_margin: 0.12
+      confirmation_frames: 2
+      switch_frames: 3
+      unknown_reset_frames: 3
+
+    marker:
+      additional_padding_m: 0.0
+
+    # The corrected C++ tracker provides the one authoritative OBB.
+    geometry_correction:
+      enabled: false
+
+    diagnostics:
+      enabled: true
+      topic: /perception/shape_debug
+
+    synchronization:
+      cache_size: 24
+      incomplete_frame_timeout_wall_s: 10.0
+      maintenance_period_wall_s: 0.5
+
+# Canonical RGB-D scene contract.
+scene_contract_adapter:
+  ros__parameters:
+    internal:
+      tracked_scene_topic: /perception/internal/shaped_tracked_scene
+      bounding_boxes_topic: /perception/internal/bounding_boxes
+
+    scene_stale_topic: /perception/scene_stale
+    tracked_scene_topic: /perception/tracked_scene
+    world_snapshot_topic: /perception/world_snapshot
+    bounding_boxes_topic: /perception/bounding_boxes
+
+    association:
+      filter_graspables_outside_surface: true
+      footprint_margin_m: 0.03
+
+    convergence:
+      min_confirmed_objects: 1
+      min_object_confidence: 0.60
+      max_position_drift_m: 0.01
+      max_dimension_drift_m: 0.01
+      stable_frames_required: 5

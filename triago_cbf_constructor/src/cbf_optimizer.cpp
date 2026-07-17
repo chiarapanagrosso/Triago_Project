@@ -17,6 +17,7 @@
 #include <fstream>
 #include <thread>
 #include <chrono>
+#include <cmath> // std::isfinite (obstacleCallback dimension/pose validation)
 #include <omp.h> 
 
 // Pinocchio Parsers & Algorithms
@@ -385,6 +386,18 @@ void CBFConstructor::octomapCallback(const octomap_msgs::msg::Octomap::SharedPtr
     }
 }
 
+namespace {
+// Shape types matching the visualization_msgs/Marker::{CUBE,CYLINDER,SPHERE}
+// constants that gazebo_groundtruth_obstacles.py and tabletop_perception_node
+// already emit (see triago_perception's marker-construction code). This is
+// the Phase-1 "respect the reported shape type" fix (engineering brief,
+// Section 1.3): every perceived object was previously boxed regardless of
+// marker.type, which is INCORRECT TODAY for any CYLINDER marker (e.g. a
+// "red_cylinder" obstacle gets approximated as a box using scale.x/y/z as if
+// they were box side lengths, rather than [diameter, diameter, length]).
+bool isFiniteAndPositive(double v) { return std::isfinite(v) && v > 0.0; }
+}  // namespace
+
 void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray::SharedPtr msg)
 {
     // Lock the geometry model to prevent the QP solver from reading while we write
@@ -393,20 +406,69 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
     bool model_changed = false;
 
     for (const auto& marker : msg->markers) {
+        // --- Frame validation (Section 1.3: "Validate header.frame_id"). ---
+        // obstacleCallback places geometry directly in the universe/world
+        // frame (joint 0), which is what the CBF/QP pipeline treats as
+        // base_footprint. A marker in any other frame would be silently
+        // misplaced with no TF transform applied, corrupting collision
+        // geometry. We do not yet have a generic TF lookup here (Phase 2+ if
+        // a real sensor-frame source is added); for now, reject anything that
+        // isn't already in the expected frame rather than silently
+        // mis-placing it.
+        static const std::string kExpectedFrame = "base_footprint";
+        if (!marker.header.frame_id.empty() && marker.header.frame_id != kExpectedFrame) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                "[Obstacle] Marker ns='%s' has frame_id='%s' (expected '%s'). "
+                "obstacleCallback does not transform obstacle poses; dropping "
+                "this marker to avoid placing geometry in the wrong frame.",
+                marker.ns.c_str(), marker.header.frame_id.c_str(), kExpectedFrame.c_str());
+            continue;
+        }
+
         // Use the marker namespace directly as the obstacle name.
         // The groundtruth node sets ns = gazebo_model_name (e.g., "red_cylinder",
         // "picking_table"), which is the same identifier the grasp module uses
         // in GraspStateUpdate.object_id. This ensures both systems refer to the
-        // same obstacle by the same name.
+        // same obstacle by the same name. tabletop_perception_node (Phase 1)
+        // now sets ns = "<role>_<track_id>" (e.g. "target_17"), which is
+        // likewise unique per tracked object -- both sources satisfy the
+        // "one CBF object per perceived object" identity contract without any
+        // change to this key-extraction line.
         std::string obs_name = marker.ns;
+
+        // Handle DELETEALL: clear every obstacle this callback has ever
+        // registered (Section 1.3: "Handle DELETE and DELETEALL"). We only
+        // clear the marker-sourced obstacles -- world_objects_ registered via
+        // GraspStateUpdate are a distinct registry and are intentionally left
+        // alone (they are managed by the grasp lifecycle, not this topic).
+        if (marker.action == visualization_msgs::msg::Marker::DELETEALL) {
+            for (auto& go : geom_model_.geometryObjects) {
+                if (world_objects_.find(go.name) == world_objects_.end()) {
+                    go.placement.translation() = Eigen::Vector3d(100, 100, 100);
+                }
+            }
+            RCLCPP_INFO(this->get_logger(), "[Obstacle] DELETEALL: parked all non-grasp obstacles.");
+            continue;
+        }
 
         // Handle DELETE action: remove the obstacle from the geometry model.
         if (marker.action == visualization_msgs::msg::Marker::DELETE) {
             if (geom_model_.existGeometryName(obs_name)) {
+                // Never let this topic delete/park a grasp-managed object: the
+                // grasp module owns that lifecycle via GraspStateUpdate, and a
+                // stray DELETE here (e.g. a tracker churn on the perception
+                // side while an object is attached) must not yank it out from
+                // under an in-progress grasp.
+                if (world_objects_.find(obs_name) != world_objects_.end()) {
+                    RCLCPP_WARN(this->get_logger(),
+                        "[Obstacle] Ignoring DELETE for '%s': object is grasp-managed "
+                        "(owned by GraspStateUpdate lifecycle, not this topic).",
+                        obs_name.c_str());
+                    continue;
+                }
                 // We cannot easily remove a geometry from Pinocchio's geom_model_
                 // at runtime without rebuilding. Instead, move it far away so it
-                // doesn't generate constraints. The grasp module will handle the
-                // actual collision pair management via GraspStateUpdate.
+                // doesn't generate constraints.
                 pinocchio::GeomIndex geom_id = geom_model_.getGeometryId(obs_name);
                 geom_model_.geometryObjects[geom_id].placement.translation() = Eigen::Vector3d(100, 100, 100);
             }
@@ -424,26 +486,141 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
         double sy = marker.scale.y;
         double sz = marker.scale.z;
 
-        Eigen::Quaterniond quat(quat_w, quat_x, quat_y, quat_z);
+        // --- Reject invalid geometry/pose (Section 1.3: "Reject zero, NaN or
+        // invalid dimensions"). A malformed marker must never reach FCL: a
+        // zero or NaN dimension can produce an FCL shape with undefined
+        // collision behaviour, silently defeating the safety boundary this
+        // callback exists to enforce. ---
+        bool pose_finite = std::isfinite(x) && std::isfinite(y) && std::isfinite(z)
+            && std::isfinite(quat_x) && std::isfinite(quat_y) && std::isfinite(quat_z) && std::isfinite(quat_w);
+        bool quat_norm_ok = std::abs(quat_x*quat_x + quat_y*quat_y + quat_z*quat_z + quat_w*quat_w - 1.0) < 0.1;
+        if (!pose_finite || !quat_norm_ok) {
+            RCLCPP_WARN(this->get_logger(),
+                "[Obstacle] Rejecting marker ns='%s': non-finite or non-unit pose/orientation.",
+                obs_name.c_str());
+            continue;
+        }
 
+        Eigen::Quaterniond quat(quat_w, quat_x, quat_y, quat_z);
+        quat.normalize();
+
+        // --- Shape-aware geometry construction (Section 1.3). ---
+        // Mirrors the marker-construction convention documented in
+        // triago_perception/scripts/gazebo_groundtruth_obstacles.py:
+        //   CUBE     -> Box with FULL side lengths (scale.x/y/z), not half-extents.
+        //   CYLINDER -> scale.x = scale.y = diameter, scale.z = length.
+        //   SPHERE   -> scale.x = scale.y = scale.z = diameter.
+        // Anything else (LINE_LIST, TEXT_VIEW_FACING, etc.) is not a
+        // collision-relevant shape and is skipped rather than mis-boxed.
+        hpp::fcl::CollisionGeometryPtr_t fcl_shape;
+        bool dims_valid = false;
+        switch (marker.type) {
+            case visualization_msgs::msg::Marker::CYLINDER: {
+                double diameter = sx; // sx == sy by convention
+                double length = sz;
+                dims_valid = isFiniteAndPositive(diameter) && isFiniteAndPositive(length);
+                if (dims_valid) {
+                    fcl_shape.reset(new hpp::fcl::Cylinder(diameter / 2.0, length));
+                }
+                break;
+            }
+            case visualization_msgs::msg::Marker::SPHERE: {
+                double diameter = sx;
+                dims_valid = isFiniteAndPositive(diameter);
+                if (dims_valid) {
+                    fcl_shape.reset(new hpp::fcl::Sphere(diameter / 2.0));
+                }
+                break;
+            }
+            case visualization_msgs::msg::Marker::CUBE:
+            default: {
+                // Unknown/unspecified marker types fall back to a conservative
+                // box using the reported scale, matching prior behaviour for
+                // any producer that only ever sends CUBE (the default type
+                // when a Marker is default-constructed).
+                dims_valid = isFiniteAndPositive(sx) && isFiniteAndPositive(sy) && isFiniteAndPositive(sz);
+                if (dims_valid) {
+                    fcl_shape.reset(new hpp::fcl::Box(sx, sy, sz));
+                }
+                break;
+            }
+        }
+
+        if (!dims_valid || !fcl_shape) {
+            RCLCPP_WARN(this->get_logger(),
+                "[Obstacle] Rejecting marker ns='%s' (type=%d): zero/NaN/invalid dimensions "
+                "(scale=[%.4f, %.4f, %.4f]).",
+                obs_name.c_str(), marker.type, sx, sy, sz);
+            continue;
+        }
 
         if (geom_model_.existGeometryName(obs_name)) {
-            // OBSTACLE EXISTS: Dynamically update its position in the world
+            // OBSTACLE EXISTS: update its pose AND geometry.
             pinocchio::GeomIndex geom_id = geom_model_.getGeometryId(obs_name);
             geom_model_.geometryObjects[geom_id].placement.translation() = Eigen::Vector3d(x, y, z);
             geom_model_.geometryObjects[geom_id].placement.rotation() = quat.toRotationMatrix();
+
+            // --- Update dimensions/shape when changed (Section 1.3: "Update
+            // geometry when dimensions change beyond a configurable
+            // threshold"). The previous implementation only ever updated
+            // pose; a shrinking/growing perceived object (or a shape-type
+            // change, e.g. UNKNOWN->CYLINDER once enough points accumulate)
+            // never reached the collision model after creation.
+            //
+            // Determine "did the shape category change" by comparing the
+            // just-built fcl_shape's runtime type against the existing
+            // geometry's runtime type (rather than re-deriving it from
+            // marker.type), so this stays correct regardless of which marker
+            // types map to which FCL shape above. ---
+            auto* existing_geom = geom_model_.geometryObjects[geom_id].geometry.get();
+            bool shape_type_changed =
+                (dynamic_cast<hpp::fcl::Cylinder*>(fcl_shape.get()) && !dynamic_cast<hpp::fcl::Cylinder*>(existing_geom))
+                || (dynamic_cast<hpp::fcl::Sphere*>(fcl_shape.get()) && !dynamic_cast<hpp::fcl::Sphere*>(existing_geom))
+                || (dynamic_cast<hpp::fcl::Box*>(fcl_shape.get()) && !dynamic_cast<hpp::fcl::Box*>(existing_geom));
+
+            bool dims_changed = false;
+            if (!shape_type_changed) {
+                // Compare against the current geometry's extent using the
+                // same convention used to build it, gated by a small
+                // configurable threshold so pose-only republishes (the common
+                // case) don't trigger a swap every frame.
+                const double kDimChangeThresholdM = 0.01; // 1cm, matches Section 1.3's "configurable threshold"
+                if (auto* box = dynamic_cast<hpp::fcl::Box*>(geom_model_.geometryObjects[geom_id].geometry.get())) {
+                    Eigen::Vector3d full_side = box->halfSide * 2.0;
+                    dims_changed = (std::abs(full_side.x() - sx) > kDimChangeThresholdM)
+                        || (std::abs(full_side.y() - sy) > kDimChangeThresholdM)
+                        || (std::abs(full_side.z() - sz) > kDimChangeThresholdM);
+                } else if (auto* cyl = dynamic_cast<hpp::fcl::Cylinder*>(geom_model_.geometryObjects[geom_id].geometry.get())) {
+                    dims_changed = (std::abs(cyl->radius * 2.0 - sx) > kDimChangeThresholdM)
+                        || (std::abs(cyl->halfLength * 2.0 - sz) > kDimChangeThresholdM);
+                } else if (auto* sph = dynamic_cast<hpp::fcl::Sphere*>(geom_model_.geometryObjects[geom_id].geometry.get())) {
+                    dims_changed = std::abs(sph->radius * 2.0 - sx) > kDimChangeThresholdM;
+                }
+            }
+
+            if (shape_type_changed || dims_changed) {
+                geom_model_.geometryObjects[geom_id].geometry = fcl_shape;
+                RCLCPP_INFO(this->get_logger(),
+                    "[Obstacle] Updated geometry for '%s' (shape_type_changed=%d, dims_changed=%d).",
+                    obs_name.c_str(), shape_type_changed, dims_changed);
+                // Replacing the geometry pointer in place does not change the
+                // number of geometry objects or collision pairs, so no
+                // model_changed/geom_data_ reinit is required for this case
+                // alone -- FCL reads geometryObjects[i].geometry fresh each
+                // distance query.
+            }
         } 
 
         else {
             // NEW OBSTACLE: Add it to the Pinocchio model
-            RCLCPP_INFO(this->get_logger(), "Adding new collision object to CBF: %s", obs_name.c_str());
+            RCLCPP_INFO(this->get_logger(), "Adding new collision object to CBF: %s (type=%d)",
+                        obs_name.c_str(), marker.type);
             
-            hpp::fcl::CollisionGeometryPtr_t fcl_box(new hpp::fcl::Box(sx, sy, sz));
             pinocchio::SE3 placement(quat.toRotationMatrix(), Eigen::Vector3d(x, y, z));
             
             // 0 is the universe (world) frame in Pinocchio
-            pinocchio::GeometryObject box_obj(obs_name, 0, placement, fcl_box);
-            size_t new_obs_geom_id = geom_model_.addGeometryObject(box_obj);
+            pinocchio::GeometryObject new_obj(obs_name, 0, placement, fcl_shape);
+            size_t new_obs_geom_id = geom_model_.addGeometryObject(new_obj);
             
             // Add collision pairs between the new obstacle and all robot links
             for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
@@ -458,7 +635,8 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
     }
 
     // If a new object was added, we MUST reinitialize the geom_data_ struct
-    // so FCL knows about the new collision pairs.
+    // so FCL knows about the new collision pairs (Section 1.3: "Reinitialize
+    // GeometryData when geometry objects or collision pairs change").
     if (model_changed) {
         geom_data_ = pinocchio::GeometryData(geom_model_);
     }
@@ -2294,14 +2472,19 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
 
     // --- Handover detection. ------------------------------------------------
     // A handover is in progress when THIS arm is APPROACHING an object that
-    // the OTHER arm currently reports as ATTACHED. Detected purely from the
-    // existing per-arm state map -- no new message fields required.
+    // the OTHER arm currently reports as ATTACHED (or its later, more
+    // detailed HOLDING state -- the object is still rigidly held either way;
+    // HOLDING only adds the "LIFT has completed" coordination signal on top
+    // of ATTACHED, it does not change collision-pair ownership). Detected
+    // purely from the existing per-arm state map -- no new message fields
+    // required.
     const std::string other_arm = (arm == "left") ? "right" : "left";
     bool other_arm_holds_object = false;
     {
         auto other_it = arm_grasp_states_.find(other_arm);
         other_arm_holds_object = (other_it != arm_grasp_states_.end()
-            && other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::ATTACHED
+            && (other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::ATTACHED
+                || other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::HOLDING)
             && other_it->second.object_id == object_id);
     }
 
@@ -2341,6 +2524,19 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
             // removes arm<->object pairs for the arm named in the call, so it
             // does not disturb the giver's still-active (relaxed) pairs.
             configureAttachedObjectPairs(arm, object_id);
+            break;
+
+        case triago_cbf_msgs::msg::GraspStateUpdate::HOLDING:
+            // Coordination-only signal (LIFT has completed and the grasp
+            // transaction is in its stable held state): the collision-pair
+            // configuration established at ATTACHED is still correct and
+            // must NOT be touched here. This case exists only so HOLDING does
+            // not fall through to `default` below, which would incorrectly
+            // wipe arm_grasp_states_[arm] and make the CBF forget the arm is
+            // still holding the object. Consumers outside the CBF (e.g.
+            // triago_teleop_arms/handover_task_coordinator.py) use HOLDING to
+            // gate the second arm's handover-approach skill; the CBF itself
+            // has no work to do for this phase.
             break;
 
         case triago_cbf_msgs::msg::GraspStateUpdate::RELEASED:

@@ -8,12 +8,15 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED) #Needed?
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CBFParams.msg"
   "msg/CBFVision.msg"
   "msg/GraspStateUpdate.msg"
-  DEPENDENCIES std_msgs 
+  "msg/HandoverSkillActivation.msg"
+  "msg/HandoverSkillReady.msg"
+  DEPENDENCIES std_msgs geometry_msgs
 )
 ament_package()

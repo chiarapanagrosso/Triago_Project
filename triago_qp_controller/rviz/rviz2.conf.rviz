@@ -792,7 +792,7 @@ Visualization Manager:
         Value: /triago/vision_debug_image
       Value: true
     - Class: rviz_default_plugins/Marker
-      Enabled: true
+      Enabled: false
       Name: Left Gripper Target
       Namespaces:
         {}
@@ -803,9 +803,9 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /visualization_marker/left
-      Value: true
+      Value: false
     - Class: rviz_default_plugins/Marker
-      Enabled: true
+      Enabled: false
       Name: Right Gripper Target
       Namespaces:
         {}
@@ -816,7 +816,7 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /visualization_marker/right
-      Value: true
+      Value: false
     - Class: rviz_default_plugins/InteractiveMarkers
       Enable Transparency: true
       Enabled: true
@@ -898,7 +898,10 @@ Visualization Manager:
       Enabled: true
       Name: MarkerArray
       Namespaces:
-        {}
+        continuous_grasp_target_left: true
+        continuous_grasp_target_right: true
+        gazebo_scene: true
+        grasp_objects: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -910,7 +913,7 @@ Visualization Manager:
       Enabled: true
       Name: ProDMP Right
       Namespaces:
-        {}
+        prodmp_right: true
       Topic:
         Depth: 5
         Durability Policy: Transient Local
@@ -929,6 +932,30 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /rviz/prodmp_reference_left
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: MarkerArray
+      Namespaces:
+        arbitrator_right: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /rviz/arbitrator_right
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: MarkerArray
+      Namespaces:
+        {}
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /rviz/arbitrator_left
       Value: true
   Enabled: true
   Global Options:
@@ -991,10 +1018,10 @@ Visualization Manager:
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.13479715585708618
+      Pitch: 0.359796941280365
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
-      Yaw: 4.967247009277344
+      Yaw: 4.402245044708252
     Saved: ~
 Window Geometry:
   Displays:
@@ -1015,4 +1042,4 @@ Window Geometry:
     collapsed: true
   Width: 1854
   X: 66
-  Y: 32
+  Y: 173

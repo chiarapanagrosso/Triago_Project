@@ -1,0 +1,151 @@
+"""
+prodmp_reference.launch.py
+=========================
+
+Starts the online ProDMP reference generator(s). Does NOT launch RViz: RViz is
+expected to already be running (e.g. via simulation.launch.py), and there is
+no mechanism to add a display to an already running RViz session from a
+launch file or CLI. To view the trajectory in that already-running instance,
+either:
+  (a) add the display live via the GUI: Panels -> Displays -> Add -> By topic
+      -> /rviz/prodmp_reference_<arm> -> MarkerArray, or
+  (b) merge the "ProDMP <arm>" MarkerArray display from
+      prodmp_processing/rviz/prodmp_reference.rviz into the config that
+      instance was launched with (e.g. triago_qp_controller/rviz/rviz2.conf.rviz)
+      so it is preloaded the next time RViz starts.
+      (This has already been done for triago_qp_controller/rviz/rviz2.conf.rviz.)
+
+The generator anchors to the current end-effector pose (``/qp_debug/ee_real``),
+integrates the learned ProDMP and publishes:
+  * ``/prodmp/target_state/<arm>``        (QpTarget)          -> shared_autonomy_arbitrator
+        This is the RAW autonomous reference only -- it is NOT sent to the QP
+        controller directly. In the shared-autonomy architecture,
+        shared_autonomy_arbitrator subscribes to this topic (its
+        prodmp_target_topic parameter), blends it with the human's teleop
+        target, and publishes the final command on ``/qp/target_state/<arm>``.
+  * ``/rviz/prodmp_reference_<arm>``      (MarkerArray)       -> RViz live view
+        planned mean path, +/-2 sigma uncertainty tube, start/goal, the live
+        moving target and the travelled path.
+
+Arguments:
+    arm:=left|right     which arm to drive (default: right, the only arm with
+                        recorded demonstrations right now)
+    both_arms:=true     launch a second generator for the left arm too. For the
+                        left-handover shared-autonomy skill (see the repo's
+                        left-handover implementation notes), the second
+                        instance defaults to grasp_goal.source:=held_object
+                        (left_grasp_goal_source:=), which waits for an
+                        explicit HandoverSkillActivation from
+                        triago_teleop_arms/handover_task_coordinator.py
+                        instead of resolving a goal at startup. This instance
+                        generalizes its ProDMP EXACTLY ONCE per activation and
+                        publishes a single, typed triago_shared_autonomy_msgs/
+                        ProDMPGeneralization message on the SAME unified
+                        topic every arm uses, /prodmp/generalization/left,
+                        with its trajectory_frame field set to
+                        ProDMPGeneralization.TRAJECTORY_FRAME_OBJECT (plus
+                        anchor_id/anchor_pose/candidate_id identifying the
+                        held-object anchor). shared_autonomy_arbitrator
+                        dispatches on that trajectory_frame field to install
+                        the tables in the object-relative frame instead of
+                        rebroadcasting a live-retargeted stream itself.
+    left_grasp_goal_source:=held_object|sdf_object  goal source for the LEFT
+                        instance started by both_arms:=true (default
+                        held_object; see prodmp_reference_generator_with_
+                        arbitrator_phase.py).
+"""
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def generate_launch_description():
+    arm = LaunchConfiguration("arm")
+    both_arms = LaunchConfiguration("both_arms")
+    rviz_phase_gripper_source = LaunchConfiguration("rviz_phase_gripper_source")
+    use_sim_time = LaunchConfiguration("use_sim_time")
+    left_grasp_goal_source = LaunchConfiguration("left_grasp_goal_source")
+
+    return LaunchDescription([
+        DeclareLaunchArgument("arm", default_value="right",
+                              description="Arm to drive: left or right. Defaults to "
+                                          "right (the only arm with recorded "
+                                          "demonstrations right now); left has no "
+                                          "trained .npz model unless you have run the "
+                                          "offline extractor for it."),
+        DeclareLaunchArgument("both_arms", default_value="false",
+                              description="Also start a second generator for the LEFT "
+                                          "arm (only useful once left-arm demos/model "
+                                          "exist; do not enable this otherwise). For "
+                                          "the left-handover shared-autonomy skill, "
+                                          "leave left_grasp_goal_source at its default "
+                                          "'held_object' so this second instance waits "
+                                          "for an explicit HandoverSkillActivation "
+                                          "instead of initializing at startup."),
+        DeclareLaunchArgument("left_grasp_goal_source", default_value="held_object",
+                              description="grasp_goal.source override for the LEFT "
+                                          "instance started by both_arms:=true: "
+                                          "'held_object' (default -- the left-handover "
+                                          "skill; waits for an explicit "
+                                          "HandoverSkillActivation and tracks the live "
+                                          "held-object pose, see "
+                                          "prodmp_reference_generator_with_arbitrator_"
+                                          "phase.py) or 'sdf_object' (a static "
+                                          "SDF-registry goal, only useful for a "
+                                          "standalone left-arm pick skill, not the "
+                                          "handover)."),
+        DeclareLaunchArgument("rviz_phase_gripper_source", default_value="prodmp_rollout",
+                              description="What the RViz phase gripper marker shows: "
+                                          "'prodmp_rollout' (the generalized ProDMP "
+                                          "reference at j*) or 'blended_reference' "
+                                          "(the actual blended command the QP tracks "
+                                          "when guidance_mode:=haptic_and_blending)."),
+        DeclareLaunchArgument("use_sim_time", default_value="true",
+                              description="Use simulation time (/clock). Must match the "
+                                          "QP controller and target_manager so the "
+                                          "generator's timer, header stamps, and the "
+                                          "generalization broadcast are on the same clock."),
+        DeclareLaunchArgument("top_down_pregrasp_distance_m", default_value="0.10",
+                              description="Top-down pregrasp standoff distance [m]. "
+                                          "Should match grasp_module.top_down_pregrasp_distance_m "
+                                          "in the teleop config (single source of truth)."),
+
+        # NOTE: prodmp_params.yaml is NOT passed here as a --params-file source.
+        # prodmp_reference_generator.py already reads it directly in Python
+        # (load_yaml_parameters()) via get_package_share_directory(), to seed its
+        # declare_parameter(...) defaults. The file also contains a top-level
+        # "shared_prodmp_params" anchor-only block (merged into the real
+        # ros__parameters sections via YAML "<<:" merge keys) that is NOT itself a
+        # valid "<node_name>: {ros__parameters: {...}}" entry. rclpy's own
+        # --params-file loader enforces that structure strictly and fails to parse
+        # the file for that reason if it is forwarded here. Only the small,
+        # well-formed "{arm: ...}" override dict is passed instead.
+        Node(
+            package="prodmp_processing",
+            executable="prodmp_reference_generator",
+            name="prodmp_reference_generator",
+            output="screen",
+            parameters=[{"arm": arm,
+                         "rviz_phase_gripper_source": rviz_phase_gripper_source,
+                         "use_sim_time": use_sim_time,
+                         "grasp_goal.top_down_pregrasp_distance_m":
+                             LaunchConfiguration("top_down_pregrasp_distance_m")}],
+        ),
+
+        Node(
+            package="prodmp_processing",
+            executable="prodmp_reference_generator",
+            name="prodmp_reference_generator_left",
+            output="screen",
+            parameters=[{"arm": "left",
+                         "rviz_phase_gripper_source": rviz_phase_gripper_source,
+                         "use_sim_time": use_sim_time,
+                         "grasp_goal.source": left_grasp_goal_source,
+                         "grasp_goal.top_down_pregrasp_distance_m":
+                             LaunchConfiguration("top_down_pregrasp_distance_m")}],
+            condition=IfCondition(both_arms),
+        ),
+    ])

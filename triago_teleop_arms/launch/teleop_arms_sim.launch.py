@@ -6,16 +6,51 @@ import subprocess
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
+from launch.actions import (
+    DeclareLaunchArgument, LogInfo, OpaqueFunction, IncludeLaunchDescription,
+    SetLaunchConfiguration,
+)
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PythonExpression, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+from triago_teleop_arms.condition_mapping import (
+    CONDITION_FEEDBACK_STRATEGY, InvalidConditionError, resolve_condition,
+)
 
 
 HAPTION_STRATEGIES = {'haption_direct', 'haption_clutch', 'haption_joystick'}
 HAPTION_NODE_NAMES = {'/virtuose_server', '/virtuose_server_node_config'}
 HAPTION_TOPICS = {'/virtuose/pose', '/virtuose/velocity', '/virtuose/deadman'}
+
+
+def _resolve_condition_launch_config(context, *args, **kwargs):
+    """See teleop_arms_robot.launch.py::_resolve_condition_launch_config --
+    identical logic, kept in sync by both files importing the same
+    triago_teleop_arms.condition_mapping module (single source of truth for
+    the condition -> guidance_mode/guidance_enabled mapping itself)."""
+    condition = context.perform_substitution(LaunchConfiguration('condition'))
+    if not condition:
+        return []
+    try:
+        resolved = resolve_condition(condition)
+    except InvalidConditionError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return [
+        SetLaunchConfiguration('mode', 'shared'),
+        SetLaunchConfiguration('guidance_mode', resolved['guidance_mode']),
+        SetLaunchConfiguration('feedback', CONDITION_FEEDBACK_STRATEGY),
+        SetLaunchConfiguration(
+            'clutch_guidance_enabled', 'true' if resolved['guidance_enabled'] else 'false'),
+        LogInfo(msg=(
+            f"condition:={condition.upper()} resolved to mode:=shared, "
+            f"guidance_mode:={resolved['guidance_mode']}, "
+            f"feedback:={CONDITION_FEEDBACK_STRATEGY}, "
+            f"feedback.clutch_shared_autonomy.guidance_enabled:="
+            f"{resolved['guidance_enabled']}")),
+    ]
 
 
 def _default_world_name():
@@ -76,6 +111,49 @@ def _maybe_start_haption_server(context, *args, **kwargs):
     ]
 
 
+def _create_haption_manager_node(context, *args, **kwargs):
+    """Build the haption_manager_node Node, adding the
+    feedback.clutch_shared_autonomy.guidance_enabled and
+    feedback.clutch_shared_autonomy.guidance.renderer parameter overrides
+    ONLY when explicitly resolved (condition:=/guidance_renderer:= set, or
+    clutch_guidance_enabled:= passed directly). Left at their default empty
+    strings, the YAML values govern unchanged -- this keeps
+    feedback:=clutch_shared_autonomy usable exactly as any other feedback
+    strategy without condition:= (backward compatible). See
+    teleop_arms_robot.launch.py for the identical pattern."""
+    feedback = context.perform_substitution(LaunchConfiguration('feedback'))
+    is_haption = context.perform_substitution(LaunchConfiguration('strategy')) in HAPTION_STRATEGIES
+    if not (is_haption and feedback != 'none'):
+        return []
+
+    pulse_enabled = context.perform_substitution(LaunchConfiguration('pulse')) == 'true'
+    parameters = [
+        LaunchConfiguration('feedback_config'),
+        {'feedback.strategy': feedback},
+        {'feedback.pulse.enabled': pulse_enabled},
+    ]
+    clutch_guidance_enabled = context.perform_substitution(
+        LaunchConfiguration('clutch_guidance_enabled'))
+    if clutch_guidance_enabled:
+        parameters.append({
+            'feedback.clutch_shared_autonomy.guidance_enabled':
+                clutch_guidance_enabled == 'true'})
+    guidance_renderer = context.perform_substitution(LaunchConfiguration('guidance_renderer'))
+    if guidance_renderer:
+        parameters.append({
+            'feedback.clutch_shared_autonomy.guidance.renderer': guidance_renderer})
+
+    return [Node(
+        package='haption_force_manager', executable='haption_manager_node',
+        name='haption_force_manager', output='screen', emulate_tty=True,
+        # This OpaqueFunction runs the node for any feedback != 'none'.
+        # NOTE: the event topic must match on both sides -- workspace.event.topic
+        # (teleop config) and feedback.pulse.event_topic (feedback config) both
+        # default to 'teleop/workspace_boundary_event', so no remap is needed.
+        parameters=parameters,
+    )]
+
+
 def _create_target_manager_node(context, *args, **kwargs):
     """Create the target_manager node with world_sdf_path resolved at runtime.
 
@@ -92,6 +170,7 @@ def _create_target_manager_node(context, *args, **kwargs):
 
     strategy = context.perform_substitution(LaunchConfiguration('strategy'))
     workspace = context.perform_substitution(LaunchConfiguration('workspace'))
+    mode = context.perform_substitution(LaunchConfiguration('mode'))
     close_mode = 'hold' if strategy in ('keyboard', 'joypad') else 'latched'
     # use_sim_time MUST be true in simulation. target_manager integrates the
     # teleop reference on its control-loop timer (self.create_timer -> node clock)
@@ -114,6 +193,7 @@ def _create_target_manager_node(context, *args, **kwargs):
         parameters=[LaunchConfiguration('config'),
                     {'strategy': strategy, 'grippers.real.close_mode': close_mode,
                      'workspace.enabled': workspace == 'true',
+                     'teleop.mode': mode,
                      'use_sim_time': use_sim_time,
                      'grasp_module.world_sdf_path': runtime_world_sdf_path}],
     )]
@@ -135,11 +215,10 @@ def generate_launch_description():
     # still overrides this mapping.
     joy_default = os.path.join(share, 'config', 'joypad.yaml')
     strategy = LaunchConfiguration('strategy')
-    feedback = LaunchConfiguration('feedback')
     feedback_config = LaunchConfiguration('feedback_config')
-    # Optional CLI switches to turn the workspace clamp / boundary pulse on
-    # without editing YAML. Both default to 'false' so behaviour is unchanged.
-    pulse = LaunchConfiguration('pulse')
+    # Optional CLI switch to turn the workspace clamp on without editing YAML.
+    # Defaults to 'false' so behaviour is unchanged. (The boundary-pulse
+    # override is read directly inside _create_haption_manager_node.)
     workspace = LaunchConfiguration('workspace')
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
@@ -170,14 +249,51 @@ def generate_launch_description():
             'virtuose_config',
             default_value=os.path.join(haption_interface_share, 'config', 'virtuose_config.yaml'),
             description='virtuose_server_node_config ROS parameter YAML file.'),
+        # --- Experiment-friendly condition selector (see completion handoff,
+        # Section 4.2 and teleop_arms_robot.launch.py). Overrides
+        # mode/guidance_mode/feedback/clutch_guidance_enabled when non-empty;
+        # leave at '' for the pre-existing manual workflow (backward
+        # compatible).
+        DeclareLaunchArgument('condition', default_value='',
+                              description="Clutch shared-autonomy experimental condition: "
+                                          "C, CF, CB, or CFB (case-insensitive). When set, this "
+                                          "OVERRIDES mode, guidance_mode, feedback, and "
+                                          "clutch_guidance_enabled with the canonical mapping "
+                                          "(see haption_force_manager/README.md and this "
+                                          "package's README for the full table): "
+                                          "C=(haptic_only,F=off), CF=(haptic_only,F=on), "
+                                          "CB=(blending_only,F=off), "
+                                          "CFB=(haptic_and_blending,F=on). feedback is always "
+                                          "set to clutch_shared_autonomy. Leave empty ('') to "
+                                          "use mode/guidance_mode/feedback directly instead. "
+                                          "Example: condition:=CFB guidance_renderer:=vector_field."),
         DeclareLaunchArgument('feedback', default_value='none',
-                              description='Haption feedback: none, qp_residual, pose_error, workspace_boundaries, or pulse_only.'),
+                              description='Haption feedback STRATEGY selector (this starts the '
+                                          'haption_force_manager node): none, '
+                                          'clutch_shared_autonomy, or workspace_boundaries. '
+                                          'Prefer condition:= over setting this directly for the '
+                                          'canonical C/CF/CB/CFB experiment. Do NOT confuse with '
+                                          'feedback_config (the YAML file path).'),
+        DeclareLaunchArgument('clutch_guidance_enabled', default_value='',
+                              description="Override for "
+                                          "feedback.clutch_shared_autonomy.guidance_enabled "
+                                          "('true'/'false'). Empty ('') leaves the YAML value "
+                                          "unchanged. Set automatically when condition:= is used."),
+        # Selects the physical rendering law for W_guide when F is on
+        # (feedback.clutch_shared_autonomy.guidance.renderer). Orthogonal to
+        # condition:= -- see haption_force_manager/README.md.
+        DeclareLaunchArgument('guidance_renderer', default_value='',
+                              description="Override for "
+                                          "feedback.clutch_shared_autonomy.guidance.renderer "
+                                          "('impedance'/'vector_field'). Empty ('') leaves the "
+                                          "YAML value unchanged."),
         DeclareLaunchArgument(
             'feedback_config',
             default_value=os.path.join(
                 get_package_share_directory('haption_force_manager'),
                 'config', 'haption_feedback.yaml'),
-            description='Haption force-manager ROS parameter YAML file.'),
+            description='Haption force-manager ROS parameter YAML FILE PATH (not the strategy '
+                        'name -- use the feedback arg to pick the strategy).'),
         # Enable the one-shot workspace-boundary vibration pulse from the CLI
         # (overrides feedback.pulse.enabled in feedback_config). Default 'false'
         # keeps the YAML value (also false), so behaviour is unchanged.
@@ -190,6 +306,66 @@ def generate_launch_description():
         DeclareLaunchArgument('workspace', default_value='false',
                               description='If true, enable teleop workspace reference clamping '
                                           '(workspace.enabled) on target_manager.'),
+        # PURE vs SHARED teleoperation. 'pure' (default) is the unchanged
+        # legacy behaviour. 'shared' additionally starts the ProDMP reference
+        # generator and the shared_autonomy_arbitrator for arbitrator_arm.
+        DeclareLaunchArgument('mode', default_value='pure',
+                              description="Teleoperation mode: 'pure' (target_manager writes "
+                                          "directly to /qp/target_state/<arm>, unchanged legacy "
+                                          "behaviour) or 'shared' (target_manager writes to "
+                                          "/teleop/target_state/<arm>; the ProDMP reference "
+                                          "generator and shared_autonomy_arbitrator are started "
+                                          "automatically and publish the blended command on "
+                                          "/qp/target_state/<arm>)."),
+        DeclareLaunchArgument('arbitrator_arm', default_value='right',
+                              description="Arm driven by the RIGHT ProDMP reference generator "
+                                          "(only right has a trained model by default). "
+                                          "Also seeds the single arbitrator's "
+                                          "initial_assistance_arm before "
+                                          "handover_task_coordinator's first publish on "
+                                          "/handover/assistance_arm arrives (single-arbitrator "
+                                          "refactor: this no longer selects which arbitrator "
+                                          "PROCESS is launched -- there is always exactly one, "
+                                          "owning both arm contexts -- only which arm is "
+                                          "assisted before the task coordinator says otherwise)."),
+        # --- Bimanual handover: left-arm shared-autonomy extension. ---------
+        # Only takes effect when mode:=shared. Starts a SECOND ProDMP
+        # reference generator + arbitrator instance (arm=left), the
+        # held-object tracker, and the handover task coordinator, alongside
+        # the existing right-arm pick/lift instance (arbitrator_arm:=right).
+        # See triago_teleop_arms/handover_task_coordinator.py and
+        # prodmp_reference_generator_with_arbitrator_phase.py's held_object
+        # goal source for the runtime behavior this wires together.
+        DeclareLaunchArgument('left_handover', default_value='false',
+                              description="If true (and mode:=shared), also launch the "
+                                          "left-arm handover-approach shared-autonomy "
+                                          "skill: a second ProDMP reference generator "
+                                          "(arm=left, grasp_goal.source=held_object) and "
+                                          "arbitrator instance, plus "
+                                          "held_object_tracker and "
+                                          "handover_task_coordinator. Requires a trained "
+                                          "left-arm ProDMP model (see prodmp_processing's "
+                                          "extractor_node.py) and arbitrator_arm left at "
+                                          "its default 'right' (the giver)."),
+        DeclareLaunchArgument('left_handover_object_id', default_value='',
+                              description="Restrict left-handover activation to this "
+                                          "object_id (empty = activate for ANY object the "
+                                          "giver arm holds). Passed to "
+                                          "handover_task_coordinator's target_object_id "
+                                          "parameter."),
+        DeclareLaunchArgument('guidance_mode', default_value='haptic_only',
+                              description="Arbitrator guidance mode (only used when mode:=shared): "
+                                          "'haptic_only' (QP follows human target, blend only "
+                                          "felt on the handle), 'blending_only' (QP follows the "
+                                          "blend, no haptic feedback), or 'haptic_and_blending' "
+                                          "(blend forwarded to the QP + felt on handle). Set "
+                                          "automatically by condition:=; pair manual "
+                                          "'haptic_and_blending' with "
+                                          "feedback:=clutch_shared_autonomy or "
+                                          "feedback:=blended_guidance."),
+        # Resolve condition:= into mode/guidance_mode/feedback/
+        # clutch_guidance_enabled BEFORE any node/include below reads them.
+        OpaqueFunction(function=_resolve_condition_launch_config),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
             parameters=[LaunchConfiguration('joy_config')],
@@ -197,26 +373,78 @@ def generate_launch_description():
         ),
         OpaqueFunction(function=_create_target_manager_node),
         OpaqueFunction(function=_maybe_start_haption_server),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource([
+                PathJoinSubstitution([
+                    get_package_share_directory('prodmp_processing'),
+                    'launch', 'prodmp_reference.launch.py'])]),
+            launch_arguments={
+                'arm': LaunchConfiguration('arbitrator_arm'),
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
+                'top_down_pregrasp_distance_m': '0.10',
+                # When the arbitrator blends the input to the QP, the RViz
+                # gripper should show the BLENDED pose (where the arm actually
+                # goes), not the pure ProDMP rollout.
+                'rviz_phase_gripper_source': PythonExpression([
+                    "'blended_reference' if '",
+                    LaunchConfiguration('guidance_mode'),
+                    "' == 'haptic_and_blending' else 'prodmp_rollout'"]),
+                # Start the LEFT reference generator too (grasp_goal.source
+                # defaults to 'held_object' -- the handover-approach skill;
+                # it stays uninitialized until handover_task_coordinator
+                # publishes a HandoverSkillActivation).
+                'both_arms': LaunchConfiguration('left_handover'),
+            }.items(),
+            condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
+        ),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource([
+                PathJoinSubstitution([
+                    get_package_share_directory('shared_autonomy_arbitrator'),
+                    'launch', 'arbitrator.launch.py'])]),
+            launch_arguments={
+                'guidance_mode': LaunchConfiguration('guidance_mode'),
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
+                # Always launches exactly ONE arbitrator process (owning
+                # both left and right ArmContexts -- see arbitrator_node.py's
+                # module docstring for the single-arbitrator, dual-arm-
+                # context architecture). Which arm may actually receive
+                # blending is controlled at runtime by
+                # handover_task_coordinator's /handover/assistance_arm
+                # publish (started below when left_handover:=true) combined
+                # with the Haption active-arm gate; it is NOT determined by
+                # which nodes are launched here.
+                'initial_assistance_arm': LaunchConfiguration('arbitrator_arm'),
+            }.items(),
+            condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
+        ),
+        # --- Bimanual handover coordination nodes. ---------------------------
+        # Independent of mode:=shared/pure at the launch-description level
+        # (they only gate the LEFT skill, which is itself inert without
+        # mode:=shared's arbitrator/generator pair above), but gated on
+        # left_handover:=true so they are not started for ordinary single-arm
+        # runs.
+        Node(
+            package='triago_teleop_arms', executable='held_object_tracker',
+            name='held_object_tracker', output='screen', emulate_tty=True,
+            parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time')}],
+            condition=IfCondition(LaunchConfiguration('left_handover')),
+        ),
+        Node(
+            package='triago_teleop_arms', executable='handover_task_coordinator',
+            name='handover_task_coordinator', output='screen', emulate_tty=True,
+            parameters=[{
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
+                'giver_arm': LaunchConfiguration('arbitrator_arm'),
+                'receiver_arm': 'left',
+                'target_object_id': LaunchConfiguration('left_handover_object_id'),
+            }],
+            condition=IfCondition(LaunchConfiguration('left_handover')),
+        ),
         Node(
             package='haption_force_manager', executable='haption_force_router',
             name='haption_force_router', output='screen', emulate_tty=True,
             parameters=[feedback_config], condition=IfCondition(is_haption),
         ),
-        Node(
-            package='haption_force_manager', executable='haption_manager_node',
-            name='haption_force_manager', output='screen', emulate_tty=True,
-            # feedback.strategy accepts 'pulse_only' too; the condition below runs
-            # the node for any feedback != 'none' (including pulse_only).
-            # The 'pulse' arg overrides feedback.pulse.enabled from the YAML so the
-            # boundary vibration can be enabled from the CLI (default false).
-            # NOTE: the event topic must match on both sides -- workspace.event.topic
-            # (teleop config) and feedback.pulse.event_topic (feedback config) both
-            # default to 'teleop/workspace_boundary_event', so no remap is needed.
-            parameters=[feedback_config, {'feedback.strategy': feedback},
-                        {'feedback.pulse.enabled': ParameterValue(
-                            PythonExpression(["'", pulse, "' == 'true'"]), value_type=bool)}],
-            condition=IfCondition(PythonExpression([
-                is_haption, " and '", feedback, "' != 'none'"
-            ])),
-        ),
+        OpaqueFunction(function=_create_haption_manager_node),
     ])

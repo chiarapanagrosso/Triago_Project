@@ -15,9 +15,16 @@
     control.rate_hz: 100.0
     control.min_jerk_duration_s: 2.0
 
+    # --- PURE vs SHARED teleoperation mode ------------------------------------
+    # See robot.yaml for the full explanation. Default 'pure' keeps the
+    # existing simulation behaviour unchanged.
+    teleop.mode: pure
+
     topics.qp_state: qp_debug/ee_real
     topics.qp_target_left: qp/target_state/left
     topics.qp_target_right: qp/target_state/right
+    topics.teleop_target_left: teleop/target_state/left
+    topics.teleop_target_right: teleop/target_state/right
     topics.marker_left: visualization_marker/left_array
     topics.marker_right: visualization_marker/right_array
 
@@ -30,6 +37,18 @@
     grippers.left.closed_position: 0.045
     grippers.right.closed_position: 0.045
     grippers.command_duration_s: 1.0
+
+    # --- Dimension-based closure ---
+    # Close the fingers to the measured object width instead of the flat
+    # closed_position. Physical fingertip gap is mapped to a finger joint value
+    # by a two-point calibration (open/closed). CALIBRATE jaw_gap_* per gripper
+    # (values below are placeholders for the TIAGo parallel gripper).
+    grippers.width_close.enabled: true
+    grippers.left.jaw_gap_open_m: 0.09
+    grippers.right.jaw_gap_open_m: 0.09
+    grippers.left.jaw_gap_closed_m: 0.0
+    grippers.right.jaw_gap_closed_m: 0.0
+    grippers.grasp_squeeze_m: 0.005
 
     grippers.real.enabled: false
 
@@ -127,7 +146,7 @@
     grasp_module.left.ee_link: arm_left_7_link
     grasp_module.right.ee_link: arm_right_7_link
 
-    grasp_module.pregrasp_distance_m: 0.08
+    grasp_module.pregrasp_distance_m: 0.1
     grasp_module.release_retreat_distance_m: 0.10
     grasp_module.top_down_pregrasp_distance_m: 0.1
     grasp_module.lift_distance_m: 0.05

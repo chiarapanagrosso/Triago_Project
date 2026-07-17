@@ -27,7 +27,11 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'target_manager = triago_teleop_arms.target_manager:main'
+            # Preserve the public executable name while replacing the grasp
+            # geometry backend with the canonical PerceivedScene consumer.
+            'target_manager = triago_teleop_arms.scene_target_manager:main',
+            'held_object_tracker = triago_teleop_arms.held_object_tracker:main',
+            'handover_task_coordinator = triago_teleop_arms.handover_task_coordinator_sdf_geometry:main',
         ],
     },
 )

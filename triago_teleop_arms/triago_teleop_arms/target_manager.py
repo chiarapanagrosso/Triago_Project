@@ -38,10 +38,39 @@ class TargetManager(Node):
 
         self._setup_workspace_limiters()
 
-        self.pub_right = self.create_publisher(
-            QpTarget, self.param('topics.qp_target_right'), 10)
-        self.pub_left = self.create_publisher(
-            QpTarget, self.param('topics.qp_target_left'), 10)
+        # --- PURE TELEOPERATION vs SHARED TELEOPERATION ---------------------
+        # PURE  (default, unchanged behaviour): control_loop() writes directly
+        #       to topics.qp_target_{left,right} (/qp/target_state/<arm>),
+        #       exactly as before this toggle existed. The QP controller
+        #       consumes the teleop target with no intermediary.
+        # SHARED: control_loop() can no longer publish on /qp/target_state/<arm>
+        #       (that topic is reserved for the shared_autonomy_arbitrator's
+        #       final blended output). Instead it publishes the SAME QpTarget
+        #       (full desired pose + twist) on the intermediate
+        #       topics.teleop_target_{left,right} (/teleop/target_state/<arm>).
+        #       The arbitrator subscribes there, computes the nearest point on
+        #       the learned ProDMP trajectory, the robot/human confidences and
+        #       the blended command, and publishes THAT on
+        #       /qp/target_state/<arm> for the QP controller.
+        self.teleop_mode = str(self.param('teleop.mode')).strip().lower()
+        if self.teleop_mode not in ('pure', 'shared'):
+            self.get_logger().warn(
+                f"Unknown teleop.mode '{self.teleop_mode}'; expected 'pure' or "
+                f"'shared'. Falling back to 'pure' (unchanged legacy behaviour).")
+            self.teleop_mode = 'pure'
+
+        if self.teleop_mode == 'shared':
+            right_target_topic = self.param('topics.teleop_target_right')
+            left_target_topic = self.param('topics.teleop_target_left')
+        else:
+            right_target_topic = self.param('topics.qp_target_right')
+            left_target_topic = self.param('topics.qp_target_left')
+
+        self.pub_right = self.create_publisher(QpTarget, right_target_topic, 10)
+        self.pub_left = self.create_publisher(QpTarget, left_target_topic, 10)
+        self.get_logger().info(
+            f"Teleop mode: {self.teleop_mode.upper()}. Publishing right target on "
+            f"'{right_target_topic}', left target on '{left_target_topic}'.")
         self.pub_gripper_left = self.create_publisher(
             JointTrajectory, self.param('grippers.left.command_topic'), 10)
         self.pub_gripper_right = self.create_publisher(
@@ -52,6 +81,32 @@ class TargetManager(Node):
             MarkerArray, self.param('topics.marker_left'), 10)
         self.sub_current_poses = self.create_subscription(
             QpState, self.param('topics.qp_state'), self.real_pose_callback, 10)
+
+        # --- SHARED-mode reference re-anchoring -----------------------------
+        # When blending, the robot follows the arbitrator's command on
+        # /qp/target_state/<arm>, NOT the operator's own integrated target. If
+        # we kept integrating the twist on our OWN previous target, that target
+        # would drift away from the reference the robot actually tracks (two
+        # independent integrators). Instead we RE-ANCHOR the integration on the
+        # last commanded pose so the operator always reacts to the CURRENT robot
+        # reference:  p_target = p_cmd + v_user*dt,  q_target = dq(w_user)*q_cmd.
+        # In haptic_only the arbitrator passes the operator's target straight
+        # through, so p_cmd == our own last target and this reduces to plain
+        # integration; until the first command arrives we also fall back to it.
+        self._reanchor = (self.teleop_mode == 'shared'
+                          and bool(self.param('teleop.reanchor_blended')))
+        self._anchor_pos = {'left': None, 'right': None}
+        self._anchor_quat = {'left': None, 'right': None}
+        if self._reanchor:
+            self.sub_cmd_right = self.create_subscription(
+                QpTarget, self.param('topics.qp_target_right'),
+                lambda m: self._command_pose_callback('right', m), 10)
+            self.sub_cmd_left = self.create_subscription(
+                QpTarget, self.param('topics.qp_target_left'),
+                lambda m: self._command_pose_callback('left', m), 10)
+            self.get_logger().info(
+                "Shared mode: re-anchoring teleop targets on the blended command "
+                "(/qp/target_state/<arm>).")
 
         self.p_curr_right = self.v_curr_right = None
         self.q_curr_right = self.w_curr_right = None
@@ -85,9 +140,30 @@ class TargetManager(Node):
             'strategy': 'haption_direct',
             'control.rate_hz': 100.0,
             'control.min_jerk_duration_s': 2.0,
+            # --- PURE vs SHARED teleoperation mode. ---------------------------
+            # 'pure'   : unchanged legacy behaviour -- publish target_state
+            #            directly on topics.qp_target_{left,right}.
+            # 'shared' : publish on topics.teleop_target_{left,right} instead;
+            #            the shared_autonomy_arbitrator reads that, blends it
+            #            with the ProDMP autonomous reference, and publishes
+            #            the final command on /qp/target_state/<arm>.
+            'teleop.mode': 'pure',
+            # In teleop.mode='shared', RE-ANCHOR the teleop target on the
+            # reference the robot actually follows (/qp/target_state/<arm>, the
+            # blended policy when blending is active) instead of integrating the
+            # operator's twist on our own previous target. This keeps the
+            # operator's target from drifting away from the blended command the
+            # robot tracks -- the operator reacts to the CURRENT robot reference,
+            # not to an independently-drifting one. Ignored in 'pure' mode. Set
+            # false to restore the old open-loop integration.
+            'teleop.reanchor_blended': True,
             'topics.qp_state': 'qp_debug/ee_real',
             'topics.qp_target_left': 'qp/target_state/left',
             'topics.qp_target_right': 'qp/target_state/right',
+            # Intermediate topic used only in teleop.mode='shared'; consumed by
+            # shared_autonomy_arbitrator (arbitrator_params.yaml: human_target_topic).
+            'topics.teleop_target_left': 'teleop/target_state/left',
+            'topics.teleop_target_right': 'teleop/target_state/right',
             'topics.marker_left': 'visualization_marker/left_array',
             'topics.marker_right': 'visualization_marker/right_array',
             'grippers.left.command_topic': 'gripper_left_controller/joint_trajectory',
@@ -99,6 +175,23 @@ class TargetManager(Node):
             'grippers.left.closed_position': 0.045,
             'grippers.right.closed_position': 0.045,
             'grippers.command_duration_s': 1.0,
+            # --- Dimension-based closure (simulation grasp module). ----------
+            # When enabled, the grasp module closes the fingers to the MEASURED
+            # object width instead of the single flat closed_position, so the
+            # grip matches the real object size. The physical fingertip gap is
+            # mapped to a finger joint value by a two-point linear calibration:
+            #   joint = open_position   <-> fingertip gap = jaw_gap_open_m
+            #   joint = closed_position <-> fingertip gap = jaw_gap_closed_m
+            # CALIBRATE these gaps per gripper from the URDF/geometry; the
+            # defaults below are placeholders for the TIAGo parallel gripper.
+            'grippers.width_close.enabled': True,
+            'grippers.left.jaw_gap_open_m': 0.09,
+            'grippers.right.jaw_gap_open_m': 0.09,
+            'grippers.left.jaw_gap_closed_m': 0.0,
+            'grippers.right.jaw_gap_closed_m': 0.0,
+            # Close this far past the object width (total) so the fingers press
+            # firmly on the surface rather than resting exactly at it.
+            'grippers.grasp_squeeze_m': 0.005,
             # --- Real-hardware grasping (incremental, contact-stopped). ------
             # Disabled by default; enable only on the physical robot.  When on,
             # open/close requests are handled by RealGripperController instead
@@ -431,6 +524,18 @@ class TargetManager(Node):
         self.is_initialized = True
         self.get_logger().info('Targets initialized from the current robot poses.')
 
+    def _command_pose_callback(self, arm, msg):
+        """Cache the pose the robot is actually commanded to follow on
+        /qp/target_state/<arm> (the blended policy output when blending is
+        active). Used in shared mode to re-anchor the teleop integration so the
+        operator's target tracks the reference the robot follows rather than
+        drifting on an independent integrator (see __init__)."""
+        self._anchor_pos[arm] = np.array([
+            msg.pose.position.x, msg.pose.position.y, msg.pose.position.z])
+        self._anchor_quat[arm] = np.array([
+            msg.pose.orientation.x, msg.pose.orientation.y,
+            msg.pose.orientation.z, msg.pose.orientation.w])
+
     def add_strategy(self, strategy):
         strategy.init_strategy(self)
 
@@ -564,17 +669,29 @@ class TargetManager(Node):
             if self.safety_policy == 'hold' and not safe:
                 self.set_teleop_velocity(arm, 0.0, 0.0, 0.0)
             else:
+                # Base pose the operator's twist integrates ON TOP OF. In shared
+                # mode we RE-ANCHOR on the reference the robot is actually
+                # following (/qp/target_state/<arm> -- the blended policy when
+                # blending is active), so the teleop target cannot drift away
+                # from it. Falls back to our own previous target until the first
+                # command arrives (and in pure mode, where _reanchor is False).
+                if self._reanchor and self._anchor_pos[arm] is not None:
+                    p_base = self._anchor_pos[arm]
+                    q_base = self._anchor_quat[arm]
+                else:
+                    p_base = getattr(self, f'p_curr_{arm}')
+                    q_base = getattr(self, f'q_curr_{arm}')
                 limiter = (self.workspace_limiters.get(arm)
                            if self.workspace_enabled else None)
                 if limiter is not None:
                     # Workspace clamp (position only, Requirements 1.1-1.3):
-                    # integrate the candidate, project it back into the arm's
-                    # reachable region, and publish the tangent (outward-normal-
-                    # removed) velocity so the reference stops cleanly at the
-                    # boundary (Requirement 3.3). The ClampResult is stashed so
-                    # Task 5.2 can publish a WorkspaceBoundaryEvent.
+                    # integrate the candidate FROM p_base, project it back into
+                    # the arm's reachable region, and publish the tangent
+                    # (outward-normal-removed) velocity so the reference stops
+                    # cleanly at the boundary (Requirement 3.3). The ClampResult
+                    # is stashed so Task 5.2 can publish a WorkspaceBoundaryEvent.
                     v_curr = getattr(self, f'v_curr_{arm}')
-                    p_next = getattr(self, f'p_curr_{arm}') + v_curr * self.dt
+                    p_next = p_base + v_curr * self.dt
                     result = limiter.project(p_next, v_curr)
                     setattr(self, f'p_curr_{arm}', result.position)
                     setattr(self, f'v_curr_{arm}', result.velocity)
@@ -586,10 +703,11 @@ class TargetManager(Node):
                     if result.boundary_hit and self.pub_boundary_event is not None:
                         self._publish_boundary_event(arm, result)
                 else:
-                    # Legacy unbounded integration (workspace disabled): behave
-                    # exactly as before (Requirement 2.3).
-                    setattr(self, f'p_curr_{arm}', getattr(self, f'p_curr_{arm}') + getattr(self, f'v_curr_{arm}') * self.dt)
-                setattr(self, f'q_curr_{arm}', self.integrate_angular_velocity(getattr(self, f'q_curr_{arm}'), getattr(self, f'w_curr_{arm}')))
+                    # Unbounded integration (workspace disabled), from p_base.
+                    setattr(self, f'p_curr_{arm}',
+                            p_base + getattr(self, f'v_curr_{arm}') * self.dt)
+                setattr(self, f'q_curr_{arm}',
+                        self.integrate_angular_velocity(q_base, getattr(self, f'w_curr_{arm}')))
             if arm == 'right':
                 self.stress_right = stress
             else:
@@ -707,6 +825,51 @@ class TargetManager(Node):
         self._command_gripper_position(
             side, self.param(f'grippers.{side}.{position_name}'),
             self.param('grippers.command_duration_s'))
+
+    def _command_gripper_close_to_width(self, side, width_m):
+        """Close the fingers onto an object of physical width ``width_m``.
+
+        Maps the desired fingertip gap (object width minus the squeeze margin)
+        to a finger joint value via the two-point calibration (open/closed) and
+        publishes it. Falls back to the flat ``closed_position`` when the
+        feature is disabled or the width is missing/invalid, so callers can
+        always route closure through here.
+        """
+        if side not in ('left', 'right'):
+            self.get_logger().error(f"Invalid gripper side: {side}.")
+            return
+        open_joint = float(self.param(f'grippers.{side}.open_position'))
+        closed_joint = float(self.param(f'grippers.{side}.closed_position'))
+        duration = self.param('grippers.command_duration_s')
+
+        if (not bool(self.param('grippers.width_close.enabled'))
+                or width_m is None
+                or not np.isfinite(width_m)
+                or width_m <= 0.0):
+            # Dimension-based closure unavailable: fall back to the flat close.
+            self._command_gripper_position(side, closed_joint, duration)
+            return
+
+        gap_open = float(self.param(f'grippers.{side}.jaw_gap_open_m'))
+        gap_closed = float(self.param(f'grippers.{side}.jaw_gap_closed_m'))
+        squeeze = float(self.param('grippers.grasp_squeeze_m'))
+
+        # Target fingertip gap: close slightly past the object surface.
+        target_gap = float(width_m) - squeeze
+
+        denom = gap_open - gap_closed
+        if abs(denom) < 1e-9:
+            joint = closed_joint
+        else:
+            joint = closed_joint + (open_joint - closed_joint) * (
+                (target_gap - gap_closed) / denom)
+
+        # Clamp to the valid joint range (handle either joint ordering).
+        low, high = (closed_joint, open_joint) if closed_joint <= open_joint else (
+            open_joint, closed_joint)
+        joint = max(low, min(high, joint))
+
+        self._command_gripper_position(side, joint, duration)
 
 
 def main(args=None):

@@ -17,6 +17,24 @@ qp_controller_node:
     optical_translation: [0.0, 0.0, 0.0]
     optical_rpy: [-1.570, 0.0, -1.570]
 
+    # ------------------------------------------------------------------
+    # Temporary camera optical-frame CLFs used by world_explorer.
+    # They are active only while EXPLORING ownership and a fresh target
+    # are both present. When active, the normal vision-CBF rows are
+    # disabled; collision CBFs and joint limits remain active.
+    #
+    # Large persistent head slacks indicate that safety/joint constraints
+    # prevent the requested viewpoint from decreasing at the desired rate.
+    # ------------------------------------------------------------------
+    head_tracking_world_frame: base_footprint
+    head_tracking_clf_gamma_pos: 2.0
+    head_tracking_clf_gamma_rot: 2.0
+    head_tracking_position_error_saturation: 0.20
+    head_tracking_orientation_error_saturation: 0.35
+    head_tracking_slack_weight_pos: 10000.0
+    head_tracking_slack_weight_rot: 5000.0
+    head_tracking_lease_seconds: 1.0
+
     left_gripper_base_link_name: gripper_left_base_link
     left_ee_frame_name: gripper_left_grasping_link
     right_gripper_base_link_name: gripper_right_base_link

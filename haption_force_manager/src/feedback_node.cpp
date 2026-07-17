@@ -2,9 +2,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <string>
 
-#include "haption_force_manager/strategies/pose_error_strategy.hpp"
-#include "haption_force_manager/strategies/pulse_only_strategy.hpp"
-#include "haption_force_manager/strategies/qp_residual_strategy.hpp"
+#include "haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp"
 #include "haption_force_manager/strategies/workspace_boundaries_strategy.hpp"
 
 int main(int argc, char ** argv) {
@@ -17,17 +15,14 @@ int main(int argc, char ** argv) {
     selector.reset();
     std::shared_ptr<haption_force_manager::HapticStrategyBase> node;
 
-    if (strategy == "qp_residual") {
-        node = std::make_shared<haption_force_manager::QpResidualStrategy>(options);
-    } else if (strategy == "pose_error") {
-        node = std::make_shared<haption_force_manager::PoseErrorStrategy>(options);
+    if (strategy == "clutch_shared_autonomy") {
+        node = std::make_shared<haption_force_manager::ClutchSharedAutonomyStrategy>(options);
     } else if (strategy == "workspace_boundaries") {
         node = std::make_shared<haption_force_manager::WorkspaceBoundariesStrategy>(options);
-    } else if (strategy == "pulse_only") {
-        node = std::make_shared<haption_force_manager::PulseOnlyStrategy>(options);
     } else {
         RCLCPP_ERROR(rclcpp::get_logger("haption_force_manager"),
-            "feedback.strategy must be qp_residual, pose_error, workspace_boundaries, or pulse_only; got '%s'.", strategy.c_str());
+            "feedback.strategy must be clutch_shared_autonomy or workspace_boundaries; "
+            "got '%s'.", strategy.c_str());
         rclcpp::shutdown();
         return 1;
     }

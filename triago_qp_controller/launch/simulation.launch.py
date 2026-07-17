@@ -52,6 +52,16 @@ def _default_world_name():
 #
 # Object discovery is now automatic via SDF parsing (world_sdf_path parameter).
 # A single shared config file provides non-world-specific settings.
+#
+# Single-source convention (engineering brief, Section 1.4): exactly one node
+# may publish /perception/bounding_boxes at a time. `start_groundtruth_obstacles`
+# below is this launch file's half of that contract; the other half is the
+# `perception_source` argument on triago_perception/launch/perception.launch.py
+# ('rgbd' vs 'gazebo_groundtruth' vs 'none'). If both this launch file (with
+# start_groundtruth_obstacles:=true) and perception.launch.py (with
+# perception_source:=rgbd) are run at the same time, tabletop_perception_node's
+# own runtime guard will detect the duplicate publisher and log an error, but
+# the operational contract is still: pick exactly one source per run.
 GROUNDTRUTH_OBSTACLES_CONFIG = 'groundtruth_obstacles.yaml'
 
 
@@ -62,6 +72,11 @@ def generate_launch_description():
     qp_controller_config_path = os.path.join(pkg_share, 'config', 'qp_controller_sim.yaml')
     with open(qp_controller_config_path, 'r') as config_file:
         qp_controller_params = yaml.safe_load(config_file)['qp_controller_node']['ros__parameters']
+
+    optical_translation = [str(value) for value in qp_controller_params['optical_translation']]
+    optical_rpy = [str(value) for value in qp_controller_params['optical_rpy']]
+    camera_optical_frame_name = qp_controller_params['camera_optical_frame_name']
+    camera_link_name = qp_controller_params['camera_link_name']
 
     # Resolve the groundtruth obstacles config path (single shared config).
     perception_share = get_package_share_directory('triago_perception')
@@ -203,13 +218,26 @@ def generate_launch_description():
         condition=IfCondition(randomize_handover_objects),
     )
 
-    # start_handover_object_randomizer = TimerAction(
-    #     period=5.0,
-    #     actions=[
-    #         LogInfo(msg='QP startup complete; randomizing handover objects...'),
-    #         handover_object_randomizer,
-    #     ],
-    # )
+    start_handover_object_randomizer = TimerAction(
+        period=5.0,
+        actions=[
+            LogInfo(msg='QP startup complete; randomizing handover objects...'),
+            handover_object_randomizer,
+        ],
+    )
+
+    static_tf_camera_optical = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='static_tf_head_camera_optical',
+        arguments=[
+            *optical_translation,
+            *optical_rpy,
+            [camera_link_name],
+            [camera_optical_frame_name]
+        ],
+        condition=IfCondition(use_vision)
+    )
 
     # 4. Define custom controller nodes
     cbf_node = Node(
@@ -283,10 +311,11 @@ def generate_launch_description():
             target_action=switch_head_arm,
             on_exit=[
                 LogInfo(msg="Controllers switched successfully. Launching CBF and QP nodes..."),
+                static_tf_camera_optical,
                 cbf_node,
                 start_qp_action,
                 groundtruth_obstacles_action,
-                # start_handover_object_randomizer,
+                start_handover_object_randomizer,
             ]
         )
     )

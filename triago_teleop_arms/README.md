@@ -71,7 +71,8 @@ The shipped files are deliberately small and editable:
 | File | Purpose |
 | --- | --- |
 | `config/teleop_robot.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers (incremental contact-stopped closure), safety, and joystick tuning. |
-| `config/teleop_sim.yaml` | Standalone simulation TargetManager profile: grasp module, object registry, and all teleoperation settings for any Gazebo world. |
+| `config/teleop_sim.yaml` | Standalone simulation TargetManager profile: grasp module, object registry, and all teleoperation settings for any Gazebo world. This is also the single source of truth for grasp *execution* distances (`grasp_module.pregrasp_distance_m`, `grasp_module.top_down_pregrasp_distance_m`); `prodmp_processing`'s grasp-derived goal reads the top-down one via a forwarded launch argument rather than its own copy. |
+| `config/grasp_strategies.yaml` | Per-shape grasp generator selection (`cylinder_lateral`, `top_down_only`, `discrete_box`, ...), applied to every dynamic object of that shape discovered in the SDF world, plus default visualization colors. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
 
 Each launcher already selects the right TargetManager profile, so you normally
@@ -142,6 +143,76 @@ If homing is too weak, tune `haption.joystick.linear_stiffness_n_per_m` and
 `linear_damping_ns_per_m` together; keep `max_force_n` at or below the router's
 `router.max_force_n` limit.
 
+## Shared autonomy mode
+
+Both entry points accept `mode:=shared` to route the teleoperation command
+through `shared_autonomy_arbitrator` instead of driving the QP directly:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+    strategy:=joypad mode:=shared guidance_mode:=blending_only world_name:=handover
+```
+
+| Mode | `target_manager` publishes on | QP receives |
+| --- | --- | --- |
+| `pure` (default) | `/qp/target_state/<arm>` directly | the operator's raw target (unchanged legacy behaviour) |
+| `shared` | `/teleop/target_state/<arm>` | the confidence-blended reference computed by `shared_autonomy_arbitrator` |
+
+`mode:=shared` automatically starts `prodmp_processing`'s
+`prodmp_reference_generator` and `shared_autonomy_arbitrator` for
+`arbitrator_arm` (default `right`, the only arm with a trained ProDMP model
+today). `guidance_mode` (default `haptic_only`; `shared_autonomy_arbitrator`
+itself defaults to `blending_only` when launched standalone — pass it
+explicitly here) selects whether the blend reaches the QP, is only felt on
+the Haption handle, or both — see that package's README for the full
+authority-blending law and `prodmp_processing`'s README for how the
+reference is trained and generalized to the live start/goal.
+
+`use_sim_time` (default `true` in `teleop_arms_sim.launch.py`) is forwarded
+to every node this launch file starts, including the reference generator and
+the arbitrator, so the whole shared-autonomy pipeline stays on one clock.
+
+Grasping is unaffected by `mode:=shared`: the grasp module always runs in
+full autonomy, and the arbitrator pauses blending (passes the teleop target
+straight through) whenever a grasp is `APPROACHING` or `ATTACHED` on its arm.
+
+## The C/CF/CB/CFB shared-autonomy experiment
+
+Both entry points accept a single `condition:=C|CF|CB|CFB` argument that
+selects the complete clutch shared-autonomy factorial condition, instead of
+having to hand-coordinate `mode`, `guidance_mode`, `feedback`, and
+`feedback.clutch_shared_autonomy.guidance_enabled` yourself:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field \
+  world_name:=handover
+```
+
+| Condition | `mode` | `guidance_mode` | `feedback` | `guidance_enabled` |
+| --- | --- | --- | --- | --- |
+| `C`   | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `false` |
+| `CF`  | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `true`  |
+| `CB`  | `shared` | `blending_only`       | `clutch_shared_autonomy` | `false` |
+| `CFB` | `shared` | `haptic_and_blending` | `clutch_shared_autonomy` | `true`  |
+
+`condition` is case-insensitive and validated: an unrecognized value fails
+the launch with a clear error rather than silently falling back to a
+default. `feedback` is always `clutch_shared_autonomy` for every condition
+-- only `guidance_mode` (the **B**lending axis, owned entirely by
+`shared_autonomy_arbitrator`) and `guidance_enabled` (the explicit haptic
+**F**eedback axis, owned entirely by `haption_force_manager`) vary between
+conditions. This mapping is defined once, in
+`triago_teleop_arms/condition_mapping.py`, and imported by both launch
+files, so it cannot drift out of sync between them.
+
+`condition:=` is purely additive: leaving it at its default empty string
+falls back to the pre-existing manual workflow (`mode`/`guidance_mode`/
+`feedback` set individually), so this does not change any existing
+behaviour. `guidance_renderer:=impedance|vector_field` is orthogonal to
+`condition` and selects how the explicit guidance force (F) is physically
+rendered when it's on -- see `haption_force_manager`'s README.
+
 ## Optional force feedback
 
 Feedback is disabled by default. For a Haption direct or clutch session, select
@@ -149,12 +220,14 @@ one feedback type with the `feedback` launch argument:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
-  strategy:=haption_clutch feedback:=pose_error
+  strategy:=haption_clutch feedback:=clutch_shared_autonomy
 ```
 
-Available types are `pose_error`, `qp_residual`, and
-`workspace_boundaries`. They are implemented by `haption_force_manager`; its
-single configuration file is `haption_force_manager/config/haption_feedback.yaml`.
+Available types are `clutch_shared_autonomy` (canonical, composable W_sync +
+optional W_guide for the C/CF/CB/CFB experiment) and `workspace_boundaries`
+(kept for future use, forwards CBF wrenches from the QP stack). They are
+implemented by `haption_force_manager`; its single configuration file is
+`haption_force_manager/config/haption_feedback.yaml`.
 `feedback:=none` sends no force feedback.
 In `haption_clutch` mode, holding the clutch button disables external feedback
 until the button is released, so repositioning the device feels unresisted.

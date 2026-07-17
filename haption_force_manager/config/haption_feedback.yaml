@@ -7,8 +7,8 @@
     feedback.active_arm_topic: virtuose/active_arm
     feedback.enabled_topic: virtuose/feedback_enabled
     feedback.require_enable_signal: true
-    feedback.max_force_n: 10.0
-    feedback.max_torque_nm: 1.0
+    feedback.max_force_n: 15.0
+    feedback.max_torque_nm: 2.0
     feedback.log_wrench: false
     # TRIAGo base to Haption base: 180 degree rotation about Z.
     feedback.robot_to_haption_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
@@ -18,14 +18,14 @@
     feedback.topics.target_right: qp/target_state/right
     feedback.topics.workspace_wrench_left: qp/cbf_haptic_wrench/left
     feedback.topics.workspace_wrench_right: qp/cbf_haptic_wrench/right
-
-    feedback.qp_residual.linear_damping_gain: 20.0
-    feedback.qp_residual.angular_damping_gain: 0.2
-    feedback.qp_residual.lpf_alpha: 0.4
-
-    # Stronger virtual spring makes position tracking error more perceptible.
-    feedback.pose_error.linear_stiffness_n_per_m: 30.0
-    feedback.pose_error.angular_stiffness_nm_per_rad: 1.0
+    # Dedicated trajectory-flow haptic policy field (TRIAGo Trajectory-Flow
+    # Policy-Field Guidance handoff, Section 9.1) -- the vector_field
+    # renderer's ONLY input. A SEPARATE topic/contract from
+    # feedback.topics.guidance_target_left/_right (declared with their own
+    # defaults in clutch_shared_autonomy_strategy.hpp, unchanged, still used
+    # by the impedance renderer).
+    feedback.topics.policy_field_left: "/arbitrator/policy_field/left"
+    feedback.topics.policy_field_right: "/arbitrator/policy_field/right"
 
     feedback.workspace_boundaries.force_gain: 5.0
     feedback.workspace_boundaries.torque_gain: 1.0
@@ -49,6 +49,94 @@
     feedback.pulse.min_retrigger_interval_s: 0.20
     feedback.pulse.max_force_n: 6.0
     feedback.pulse.require_active_arm_match: true
+
+    # clutch_shared_autonomy (feedback:=clutch_shared_autonomy): the NEW
+    # canonical composite strategy for the C/CF/CB/CFB shared-autonomy
+    # factorial experiment. W_external = W_sync + (guidance_enabled ? W_guide
+    # : 0). B (blending) is NOT a parameter here -- it is reflected
+    # automatically because W_sync reads whatever is currently published on
+    # qp/target_state/<arm> (human-only or blended). See
+    # haption_force_manager/CONTEXT.md and README.md for the full
+    # architecture and the condition -> parameter mapping table.
+    feedback.clutch_shared_autonomy.guidance_enabled: false
+    feedback.clutch_shared_autonomy.input_timeout_s: 0.25
+    feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
+    # W_sync (clutch synchronization feedback, felt in EVERY condition).
+    feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m: 30.0
+    feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 3.0
+    feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 0.5
+    feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
+    feedback.clutch_shared_autonomy.sync.enable_torque: true
+
+    # W_guide renderer selector: which physical law renders the explicit
+    # ProDMP guidance signal when guidance_enabled is true. "impedance" and
+    # "vector_field" are two interchangeable renderings of the SAME upstream
+    # arbitrator signal (/arbitrator/guidance_target/<arm> etc.) -- selecting
+    # one does not change F on/off, does not change B, and CF/CFB use
+    # identical W_guide for a given renderer and identical inputs. See
+    # haption_force_manager/README.md and CONTEXT.md.
+    feedback.clutch_shared_autonomy.guidance.renderer: "impedance"  # impedance | vector_field
+
+    # W_guide "impedance" renderer (spring-damper toward the ProDMP
+    # look-ahead POSE). Identical law for both CF and CFB -- see the core
+    # experimental invariant in CONTEXT.md.
+    feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 45.0
+    feedback.clutch_shared_autonomy.guidance.impedance.linear_damping_ns_per_m: 3.0
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.5
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_damping_nms_per_rad: 0.0
+    feedback.clutch_shared_autonomy.guidance.impedance.max_position_error_m: 0.05 # this could limit the total force
+    feedback.clutch_shared_autonomy.guidance.impedance.max_orientation_error_rad: 0.20 # this could limit the total force
+    feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 4.0
+    feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm: 0.15
+    feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha: 0.15
+    feedback.clutch_shared_autonomy.guidance.impedance.enable_torque: true
+    feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling: false
+    # Off by default: start with covariance scaling only (handoff Point 14).
+    # Multiplying several confidence gates can make guidance disappear and
+    # complicate debugging. Enable only after the baseline guidance behavior
+    # is validated.
+    feedback.clutch_shared_autonomy.guidance.impedance.use_authority_scaling: false
+
+    # W_guide "vector_field" renderer: direction-preserving, norm-bounded
+    # rendering of the DEDICATED anisotropic TUNNEL policy field, computed
+    # entirely upstream in shared_autonomy_arbitrator's policy_field.py
+    # (compute_tunnel_field) and published on
+    # feedback.topics.policy_field_left/_right above. The tunnel is FREE
+    # along the trajectory's twist direction at j* and RESISTIVE laterally /
+    # backward. See the "TRIAGo Trajectory-Flow Policy-Field Guidance"
+    # handoff.
+    #
+    # The tunnel is now PURE DAMPING (no position spring), so the field is
+    # ZERO whenever the operator is not actively leaving the corridor -- at
+    # steady state W_sync is the only external force (W_sync dominant by
+    # construction). The wall damping STIFFNESS lives in the arbitrator's
+    # policy_field.* gains (lateral_damping_gain, backward_damping_gain --
+    # see arbitrator_params.yaml), which output the field already in
+    # force-shaped units; linear_field_gain here is a unitless MASTER TRIM
+    # (default 1.0).
+    #
+    # max_force_n caps how hard the walls may push -- keep it comfortably
+    # BELOW the peak W_sync magnitude so W_sync stays dominant (raise
+    # sync.linear_stiffness_n_per_m, or lower this, to shift the balance).
+    # lpf_alpha smooths the rendered force: too high (~1.0) lets device/
+    # velocity noise buzz through; too low adds lag that can make a damper
+    # feel mushy or, in the worst case, oscillate. If you still see
+    # oscillation, first LOWER max_force_n and lateral_damping_gain; the
+    # position-spring oscillation source was removed upstream (there is no
+    # centering spring any more).
+    feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 1.0
+    feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain: 1.0
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 4.0
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 0.10
+    feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.15
+    feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: true
+    # use_covariance_scaling/use_authority_scaling REMOVED from this
+    # renderer (handoff Section 7.1): confidence is already encoded
+    # semantically in the policy field's normal-recovery component upstream
+    # (see shared_autonomy_arbitrator's policy_field.use_robot_confidence_
+    # for_normal); applying Cartesian elementwise scaling again here could
+    # distort the field's direction and would double-gate the same
+    # confidence signal.
 
     # The router is the only publisher of virtuose/force_cmd. It combines the
     # joystick centering request, optional external feedback, and—in direct or

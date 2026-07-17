@@ -13,6 +13,8 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
         (os.path.join('share', package_name, 'data'), glob('data/*.npz')),
+        (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
+        (os.path.join('share', package_name, 'rviz'), glob('rviz/*.rviz')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -24,8 +26,10 @@ setup(
     entry_points={
         'console_scripts': [
             'extractor_node = prodmp_processing.extractor_node:main',
-            'prodmp_reference_generator = prodmp_processing.prodmp_reference_generator:main',
+            'prodmp_reference_generator = prodmp_processing.prodmp_reference_generator_with_arbitrator_phase:main',
             'prodmp_visualizer = prodmp_processing.prodmp_visualizer:main',
+            'validate_prodmp_extraction = prodmp_processing.validate_prodmp_extraction:main',
+            'data_recorder_node = prodmp_processing.data_recorder_node:main',
         ],
     },
 )

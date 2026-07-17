@@ -1,0 +1,342 @@
+shared_autonomy_arbitrator:
+  ros__parameters:
+    # --- ProDMP model parameters (shared across both arm contexts) ---
+    # MUST match the alpha_z/alpha_s/num_basis/basis_width/dt used to train
+    # and roll out the model for EACH arm (see prodmp_processing's
+    # config/prodmp_params.yaml). data_dir/output_filename together with
+    # each arm name locate <data_dir>/<arm>/<output_filename>_<arm>.npz, the
+    # same per-arm layout written by prodmp_processing's extractor_node.py.
+    # Because only ONE arbitrator node remains (single-arbitrator refactor),
+    # node-name wildcard YAML scoping is no longer a concern for this
+    # package -- there is exactly one node block to configure.
+    data_dir: "/home/user/exchange/ros2_ws_sim_force_manager/src/prodmp_processing/data"
+    output_filename: "prodmp_extracted_data"
+
+    # Which arm ArmContexts this node loads/owns at startup. Both models are
+    # loaded once, here, at process start (see arbitrator_node.py's
+    # _load_model_for_arm). Override to a single-element list for a
+    # single-arm-only deployment.
+    arms: ["right", "left"]
+    # Which arm task_assistance_arm defaults to before the task
+    # coordinator's first publish is received (see handover_task_
+    # coordinator.py). The handover task assists the right (giver) arm's
+    # pick approach first.
+    initial_assistance_arm: "right"
+    # Task-lifecycle assistance selector (std_msgs/String, TRANSIENT_LOCAL),
+    # published by triago_teleop_arms/handover_task_coordinator.py. Values:
+    # "right", "left", "none". See arbitrator_node.py's module docstring for
+    # the full task_assistance_arm / active_arm gating rule.
+    assistance_arm_topic: "/handover/assistance_arm"
+    active_arm_topic: "virtuose/active_arm"
+
+    # --- Option A hybrid-frame: per-arm trajectory-frame mode, unified
+    # ProDMP generalization interface (triago-unified-prodmp-generalization-
+    # migration-handoff, Section 8.1) -------------------------------------
+    # Both arms' reference generators publish the SAME typed message
+    # (triago_shared_autonomy_msgs/ProDMPGeneralization) on
+    # /prodmp/generalization/<arm>; the fields below are this DEPLOYMENT's
+    # EXPECTED trajectory_frame for each arm -- the message itself declares
+    # the REQUESTED frame, and a mismatch against these expectations is
+    # rejected (logged as an error, not installed) rather than silently
+    # reinterpreted. See arbitrator_node.py's
+    # self.expected_trajectory_frame_by_arm and _generalization_callback.
+    # "base": rebuild this arm's trajectory tables on every new
+    #         generation_id received on /prodmp/generalization/<arm>
+    #         (unchanged single-arbitrator-refactor behavior).
+    # "object": build this arm's trajectory tables ONCE per skill
+    #         activation (one generation_id), from a
+    #         ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_OBJECT)
+    #         message, and cache them in the held-object frame -- ordinary
+    #         held-object motion afterward NEVER triggers another ProDMP
+    #         generalization or trajectory-table rebuild. See
+    #         arbitrator_node.py's module docstring, "GENERALIZATION
+    #         DEPENDENCY: HYBRID-FRAME PER ARM".
+    right_trajectory_frame: "base"
+    left_trajectory_frame: "object"
+    # NOTE: left_object_relative_init_topic REMOVED (unified ProDMP
+    # generalization migration): both arms now use the SAME
+    # /prodmp/generalization/<arm> topic and message type; there is no
+    # separate one-shot left-only init topic any more.
+    # Readiness handshake published once the left ArmContext's object-
+    # relative tables are built/invalidated; consumed by
+    # handover_task_coordinator to gate LEFT_HANDOVER_PREPARING ->
+    # LEFT_HANDOVER_ASSISTED instead of assuming readiness immediately after
+    # activation.
+    left_skill_ready_topic: "/handover/left_skill_ready"
+
+    # --- Object-tracking safety parameters (Option A hybrid-frame brief,
+    # Section 11) -----------------------------------------------------------
+    # Topics the object-frame arm context(s) subscribe to for the live
+    # held-object anchor (held_object_tracker.py's publishers).
+    held_object_pose_topic: "/handover/held_object_pose"
+    held_object_twist_topic: "/handover/held_object_twist"
+    held_object_valid_topic: "/handover/held_object_valid"
+    held_object_id_topic: "/handover/held_object_id"
+    held_object_owner_topic: "/handover/held_object_owner"
+    # Staleness guards: an object-frame arm falls back to alpha=0
+    # pass-through (never regenerates its trajectory) if the anchor pose/
+    # twist has not been refreshed within these windows.
+    object_pose_timeout_s: 0.3
+    object_twist_timeout_s: 0.3
+    # Large single-tick discontinuity guards: a jump beyond these bounds
+    # invalidates the left skill package (requires a NEW
+    # HandoverSkillActivation + a fresh ProDMPGeneralization generation_id)
+    # rather than attempting to regenerate the trajectory in response.
+    max_object_pose_jump_m: 0.15
+    max_object_rotation_jump_rad: 0.7854   # ~45 deg
+    # Tracking-speed guard: above this speed the anchor is considered too
+    # fast to track reliably; assistance is smoothly reduced (alpha scaled
+    # toward 0) rather than cut immediately.
+    max_trackable_object_linear_speed_mps: 1.0
+    max_trackable_object_angular_speed_radps: 3.0
+    # Bounded anchor-motion feedforward: the object's tracked linear/angular
+    # velocity contributes a feedforward term to the object-frame arm's
+    # assistive twist so the assist anticipates a continuously-moving
+    # anchor. Clipped to these limits regardless of the tracker's raw
+    # estimate.
+    object_feedforward_enabled: true
+    max_object_feedforward_linear_mps: 0.5
+    max_object_feedforward_angular_radps: 1.5
+
+    alpha_z: 30.0
+    alpha_s: 4.0
+    num_basis: 700
+    basis_width: 1.0
+    dt: 0.1
+
+    # --- Shared topics ---
+    # (see arbitrator_node.py module docstring "TOPIC WIRING" for the full
+    # data-flow explanation)
+    ee_state_topic: "/qp_debug/ee_real"
+
+    # --- Behaviour ---
+    # Mid-frequency arbitration rate, decoupled from the high-frequency QP loop.
+    rate_hz: 200.0
+    # Human input older than this is treated as idle (no assistance).
+    human_input_timeout_s: 0.2
+    # Minimum device speed [m/s or rad/s] for the operator to count as "active".
+    # Below it the operator is idle: alpha=0 and user_twist=0, so v_blend=0 and
+    # x_ref freezes -- if the operator stops, the assistance stops. This also
+    # prevents drift from the zero-velocity QpTargets target_manager keeps
+    # publishing while the Haption is not being touched.
+    #
+    # "Not touching the device" publishes an EXACT hardcoded zero twist (every
+    # Haption strategy's on_deadman_inactive/clutch-engaged/homing path calls
+    # set_teleop_velocity(arm, 0,0,0[,0,0,0]) -- see haption_strategy_*.py), so
+    # this deadband only needs to filter genuine hand-tremor/device noise while
+    # the operator IS holding the handle, not guard against a noisy "idle"
+    # signal. The OLD default (0.005) was tuned too high: an operator holding
+    # the handle perfectly still logged twist norms of ~0.00047 m/s (linear)
+    # and ~0.0067 rad/s (angular) on real hardware, which the OLD threshold
+    # treated as "idle" (alpha forced to 0) even at a high-confidence, on-path
+    # point where the full C_R/C_H law would otherwise have pulled the
+    # reference toward the target as expected. Lowered to sit safely below
+    # that measured linear noise floor while staying well above the exact 0.0
+    # "not touching" signal. Re-tune per device/operator if this still clips a
+    # deliberate static hold, or chatters on/off from residual noise.
+    human_velocity_deadband: 0.001
+
+    # --- Agreement / confidence tuning (independently tunable per channel,
+    # SHARED across both arm contexts unless per-arm tuning is intentionally
+    # added later -- do not add this unless the two learned skills
+    # demonstrably need different tuning) ---
+    # q: Mahalanobis-distance scale in C_H = exp(-M_Da / q). Larger q -> the
+    # human keeps confidence over a wider range of deviation from the learned
+    # trajectory before authority shifts to the robot.
+    q_lin: 15.0
+    q_ang: 15.0
+    # T_f: running-average window length (in arbitration ticks) for M_Da.
+    T_f: 20
+    # C_R_*_min/max: bounds used to scale C_R = -log(trace(Sigma)) into
+    # [-10, 10] before the sigmoid. IGNORED when auto_calibrate_cr_bounds is
+    # true (the default), which sets them online, PER ARM CONTEXT, from that
+    # context's own trajectory's real range. Only used as the manual/shared
+    # seed value when auto-calibration is disabled.
+    C_R_lin_min: -10.0
+    C_R_lin_max: 10.0
+    C_R_ang_min: -10.0
+    C_R_ang_max: 10.0
+    # Auto-calibrate the C_R bounds online: every time an arm context's
+    # trajectory tables are (re)built, set THAT CONTEXT'S C_R_*_min/max to
+    # the actual per-trajectory min/max of C_R = -log(trace Sigma), scaling
+    # the robot confidence onto the full [-10, 10] sigmoid range for the
+    # loaded model. This is what makes the operator roam freely where the
+    # covariance is high and receive full guidance where it is tight,
+    # without hand-tuning bounds per model. A left-arm rebuild never
+    # overwrites the right arm's calibrated bounds (see ArmContext). Set
+    # false to use the manual C_R_*_min/max above instead (shared value).
+    auto_calibrate_cr_bounds: true
+    # Percentile used to clip the C_R auto-calibration bounds instead of the
+    # strict min/max (see arbitrator_node.py's _cr_calibration_bounds).
+    # DEFAULT 5.0 (5th/95th percentile): C_R is NOT monotonic along the
+    # trajectory -- it peaks right after the start (all demos agree there),
+    # dips through the middle of the motion, then climbs again toward the
+    # goal but does not fully recover to the post-start peak. Under strict
+    # min/max (percentile=0.0) that single post-start sample sets the
+    # ceiling for the WHOLE trajectory, so even the goal region -- a
+    # genuinely high-confidence point -- never gets close to full robot
+    # authority (C_Rs stuck around +4 instead of +10 on the trained
+    # right-arm model). With percentile=5.0, that transient spike simply
+    # clamps to C_Rs=+10 instead of stretching the scale, and the bulk of
+    # the trajectory (the middle 90%) spans the full [-10, 10] range. Set to
+    # 0.0 to restore strict min/max. Must be in [0, 49].
+    cr_calibration_percentile: 5.0
+    # Weight of the orientation term (rad^2) added to position (m^2) in the
+    # nearest-point search. DEFAULT 0.0 = POSITION-ONLY, which is the geometric
+    # meaning of "nearest point on the path". A non-zero weight is dangerous:
+    # position (~1e-3 m^2) and orientation (up to several rad^2) are on wildly
+    # different scales, so even weight=1.0 makes orientation dominate ~1000x and
+    # the search ignores position -- it then snaps j* to wherever the wrist
+    # orientation matches (often the start), causing the "jump to start" bug.
+    # Only set a tiny value (~1e-3) if the position path self-intersects.
+    orientation_weight: 0.0
+    # Covariance floor for the human-confidence Mahalanobis distance: the
+    # minimum tube std the metric will trust. Sigma_eff = Sigma + floor^2 * I,
+    # so a razor-thin covariance at the start/goal (where all demos agree)
+    # cannot make Sigma^-1 explode and blow the Mahalanobis distance up on a
+    # tiny, physically-unavoidable deviation -- which would collapse C_H and
+    # spuriously saturate alpha. Set near the smallest tracking error a human
+    # can reasonably hold: ~1 cm for position, ~10 deg for orientation.
+    sigma_floor_m: 0.01
+    sigma_floor_rad: 0.175
+
+    # --- Assistive spring ---
+    # assistive_twist = spring_gain * (x_target - x_ref), a spring that pulls the
+    # reference toward the look-ahead point on the demonstrated path (see
+    # lookahead_steps). CONSTANT gain (alpha already modulates how much of it
+    # enters the blend). [1/s]
+    spring_gain_lin: 3.0
+    spring_gain_ang: 3.0
+    # Look-ahead, in trajectory samples (dt apart), added to the nearest index
+    # j* to get the spring TARGET mu_t[j* + lookahead_steps]. > 0 gives the
+    # assist a forward (along-path) component so it HELPS YOU MOVE FORWARD along
+    # the path toward the goal, not just correct cross-track error. 0 = pure
+    # nearest-point (cross-track-only) spring. Larger = stronger/farther-ahead
+    # forward pull (more autonomy on progress). At dt=0.1 s, 5 steps ~ 0.5 s
+    # ahead along the demonstrated motion.
+    lookahead_steps: 3 #or 5
+    # Half-width (trajectory samples) of the WINDOWED nearest-point search
+    # around the previous index. Restricting the search keeps j* from
+    # teleporting to a far part of the path (notably the start), which would
+    # otherwise let the look-ahead spring drag x_ref backward to the start.
+    # The first search after a (re)seed is global. Keep comfortably above the
+    # per-tick progress; 20 is generous at 200 Hz.
+    nearest_search_window: 20
+    # Per-sample motion below this [m] marks the trajectory as SETTLED. The
+    # nearest-point search only considers the ACTIVE portion (up to the last
+    # sample moving more than this); the converged settle tail (hundreds of
+    # near-identical goal points) is excluded. Including it made the search
+    # degenerate near the goal (many ~equidistant points) and let j* run away
+    # to an extreme -- the reported jump. Bidirectional tracking
+    # (phase_forward_only=false) is safe once the tail is excluded.
+    settle_motion_tol_m: 0.0001
+    # If true, clamp j* monotone non-decreasing (never rewinds). false allows
+    # the assist target to follow the operator backward along the path
+    # (bidirectional). This is now safe because the settle tail is excluded
+    # from the search (settle_motion_tol_m), so j* no longer runs away to 0
+    # near the goal. Set true if you want a hard forward-only guarantee.
+    phase_forward_only: false
+
+    # Maximum robot authority in [0, 1]. alpha is capped here so the operator
+    # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this
+    # cap the low-covariance start/goal regions (where all demos agree) drive
+    # alpha -> 1 (C_R high AND the tight covariance makes the Mahalanobis
+    # distance explode on any small deviation), locking the operator out and
+    # pinning x_ref in place. Set 1.0 to disable the cap.
+    alpha_max: 0.8
+
+    # --- Guidance / arbitration mode ---
+    # How the architecture runs (set from the launch file, or automatically by
+    # triago_teleop_arms' condition:=C|CF|CB|CFB selector). Applied identically
+    # to both arm contexts. Only the two blending modes forward the blend to
+    # the QP:
+    #   'blending_only'       : the QP follows the BLENDED reference (x_ref
+    #                           integrates v_blend). No haptic feedback.
+    #   'haptic_only'         : x_ref integrates the operator's twist ONLY (pure
+    #                           teleop reference); the QP follows that. Haptic
+    #                           guidance (haption_force_manager's W_guide) can
+    #                           still be felt on the handle in this mode -- see
+    #                           /arbitrator/guidance_target/<arm> below.
+    #   'haptic_and_blending' : the QP follows the blended reference AND the
+    #                           operator feels the guidance.
+    # See arbitrator_node.py's module docstring, "HAPTIC GUIDANCE PUBLISHERS",
+    # for the /arbitrator/guidance_target/<arm> +
+    # /arbitrator/<arm>/guidance_stiffness_scale_lin/_ang contract published
+    # on every valid tick regardless of guidance_mode (haption_force_manager
+    # decides whether to consume it via its own guidance_enabled parameter).
+    guidance_mode: "blending_only"
+
+    # --- Haptic trajectory-flow policy field (TRIAGo Trajectory-Flow
+    # Policy-Field Guidance handoff, Section 6.3) -------------------------
+    # Computed EXCLUSIVELY from the raw operator target pose+twist (never
+    # ctx.x_ref) and the learned trajectory, and published on
+    # /arbitrator/policy_field/<arm> for haption_force_manager's
+    # "vector_field" guidance renderer to render as a bounded force. This is
+    # a SEPARATE contract from /arbitrator/guidance_target/<arm> (used by
+    # the "impedance" renderer): guidance_target retains its existing
+    # pose+assistive-velocity semantics; policy_field carries the dedicated
+    # anisotropic TUNNEL cue. See shared_autonomy_arbitrator's README.md for
+    # the full field equation.
+    #
+    # Tunnel feel: FREE along the trajectory's twist direction at the
+    # current nearest point j* (NOT j*+lookahead), RESISTIVE perpendicular
+    # (lateral walls) and backward. The wall/damping/centering stiffness
+    # lives in the gains below; the renderer's linear_field_gain is now just
+    # a unitless master trim (see haption_feedback.yaml), and the renderer's
+    # max_force_n is the operative force cap.
+    policy_field:
+      # Half-width (trajectory samples) of the window used to estimate the
+      # local tangent (the tunnel's "free" direction) at j*. >= 1.
+      tangent_half_window: 2
+      # Resist LATERAL operator velocity (the tunnel walls) [N per m/s,
+      # before the renderer's linear_field_gain trim]. Primary "tunnelized"
+      # knob -- raise for firmer walls. NOT scaled by robot confidence, so
+      # the walls are felt regardless of covariance.
+      lateral_damping_gain: 40.0
+      # Resist BACKWARD operator velocity (motion against the twist at j*)
+      # [N per m/s]. Forward motion is always free regardless of this gain.
+      backward_damping_gain: 40.0
+      # The tunnel is PURE DAMPING -- there is NO centering position spring
+      # (a position spring rendered on the haptic device was the oscillation
+      # source the operator reported). The walls resist ONLY outward/backward
+      # motion; returning is always free; at steady state the field is zero,
+      # so W_sync dominates by construction. See compute_tunnel_field.
+      #
+      # Confidence-scale the walls with a FLOOR: conf_factor =
+      # confidence_floor + (1 - confidence_floor) * robot_confidence. A
+      # low-confidence region makes the walls SOFTER (down to this fraction
+      # of full strength) but never zero, so they stay feelable. Set 1.0 to
+      # disable confidence scaling (walls always full strength). Range [0,1].
+      confidence_floor: 0.3
+      # Safety cap on the field vector magnitude before the renderer [same
+      # units as the gains above]. Set generously above the renderer's
+      # max_force_n so the renderer's cap is the operative limit.
+      max_field_magnitude: 20.0
+      # For object-frame trajectories (left arm): when true, resist the
+      # operator's motion RELATIVE TO THE HELD OBJECT (subtract the object's
+      # tracked linear velocity before the object-frame transform), so
+      # moving along with a translating object feels free. Off by default.
+      # Independent of object_feedforward_enabled above (autonomous blending
+      # only), which never affects the haptic policy field.
+      include_anchor_feedforward: false
+      # Initial implementation is linear only: the angular policy field is
+      # always zero for now. A later extension may add an angular tunnel
+      # (resist wrist rotation not concordant with the trajectory's angular
+      # twist at j*).
+      angular_enabled: false
+      max_angular_speed_radps: 0.0
+
+    # --- Haptic guidance covariance-to-stiffness mapping (shared) ---
+    # Reference std [m/rad] at which the per-axis guidance stiffness scale
+    # (published on /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang)
+    # crosses 0.5: scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1).
+    # Tune to the covariance range of the loaded model. Smaller sigma_ref ->
+    # guidance stiffness falls off faster as covariance grows (more
+    # conservative, guidance only firm where demos agreed very tightly).
+    guidance_stiffness_sigma_ref_m: 0.02
+    guidance_stiffness_sigma_ref_rad: 0.2618  # ~15 deg
+
+    # Optional future extension: support per-arm tuning blocks (e.g.
+    # right.q_lin, left.spring_gain_lin) for q, spring gains, alpha_max,
+    # lookahead, and covariance floors. Do NOT add this unless the two
+    # learned skills demonstrably need different tuning (Section 6.3).

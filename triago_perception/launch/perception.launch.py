@@ -2,7 +2,7 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -20,6 +20,18 @@ def _setup_launch(context, *args, **kwargs):
     if environment not in ('simulation', 'real'):
         raise RuntimeError("environment must be either 'simulation' or 'real'")
 
+    # --- Single-source guard (engineering brief, Section 1.4). -------------
+    # Exactly one node may be the authoritative publisher on
+    # /perception/bounding_boxes at a time: either this package's real
+    # point-cloud pipeline ('rgbd'), the Gazebo ground-truth stand-in
+    # ('gazebo_groundtruth', started separately by
+    # triago_qp_controller/launch/simulation.launch.py), or neither ('none').
+    # This launch file only ever controls the 'rgbd' nodes; it is documented
+    # here so the same enum/convention is used on both sides.
+    perception_source = LaunchConfiguration('perception_source').perform(context)
+    if perception_source not in ('rgbd', 'gazebo_groundtruth', 'none'):
+        raise RuntimeError("perception_source must be one of: rgbd, gazebo_groundtruth, none")
+
     qp_controller_params = _load_qp_params(environment)
     camera_name = qp_controller_params['camera_name_prefix'].strip('/')
     use_sim_time = environment == 'simulation'
@@ -27,6 +39,16 @@ def _setup_launch(context, *args, **kwargs):
     publish_camera_tf = LaunchConfiguration('publish_camera_tf').perform(context).lower() in ('true', '1', 'yes')
 
     actions = []
+
+    if perception_source != 'rgbd':
+        actions.append(LogInfo(msg=(
+            f"perception_source='{perception_source}': tabletop_perception_node, "
+            "table_footprint_adapter, object_shape_adapter and "
+            "scene_contract_adapter will NOT be started by this launch file. "
+            "Ensure the intended source (e.g. gazebo_groundtruth_obstacles.py) "
+            "is the only node publishing on /perception/bounding_boxes."
+        )))
+        return actions
 
     if use_sim_time:
         actions.append(Node(
@@ -92,12 +114,60 @@ def _setup_launch(context, *args, **kwargs):
         ]
     )
 
+    perception_share = get_package_share_directory('triago_perception')
+    tabletop_perception_config_path = os.path.join(
+        perception_share, 'config', 'tabletop_perception.yaml')
+
+    # The existing C++ node keeps ownership of point-cloud preprocessing,
+    # support-plane selection, object extraction and persistent tracking. Its
+    # raw table geometry is corrected first, graspable OBBs are then classified,
+    # and the final adapter applies stable IDs and canonical convergence.
+    # /filtered_cloud and all upstream processing remain exactly unchanged.
     actions.append(Node(
         package='triago_perception',
         executable='tabletop_perception_node',
         name='tabletop_perception_node',
         output='screen',
-        parameters=[sim_time_param],
+        parameters=[tabletop_perception_config_path, sim_time_param],
+        remappings=[
+            ('perception/bounding_boxes', '/perception/internal/raw_bounding_boxes'),
+            ('perception/table_pose', '/perception/internal/table_pose'),
+            ('perception/tracked_scene', '/perception/internal/tracked_scene'),
+            ('perception/world_snapshot', '/perception/internal/world_snapshot'),
+        ],
+    ))
+
+    # Select one connected physical tabletop, fit its edge-aligned rectangle and
+    # filter graspable markers to that support surface. Output is still an
+    # internal conservative geometry stream; it is not yet canonical.
+    actions.append(Node(
+        package='triago_perception',
+        executable='table_footprint_adapter.py',
+        name='table_footprint_adapter',
+        output='screen',
+        parameters=[tabletop_perception_config_path, sim_time_param],
+    ))
+
+    # Fit upright box/cylinder hypotheses using /perception/objects_cloud and
+    # the corrected per-track OBBs. Ambiguous targets remain UNKNOWN CUBEs;
+    # under-table obstacles are intentionally passed through unchanged.
+    actions.append(Node(
+        package='triago_perception',
+        executable='object_shape_adapter.py',
+        name='object_shape_adapter',
+        output='screen',
+        parameters=[tabletop_perception_config_path, sim_time_param],
+    ))
+
+    # Apply the canonical downstream contract after table and object geometry
+    # refinement. This node rewrites object IDs, completes SupportSurface
+    # metadata and owns /perception/{bounding_boxes,tracked_scene,world_snapshot}.
+    actions.append(Node(
+        package='triago_perception',
+        executable='scene_contract_adapter.py',
+        name='scene_contract_adapter',
+        output='screen',
+        parameters=[tabletop_perception_config_path, sim_time_param],
     ))
 
     # Keep the OctoMap node defined but disabled, matching the previous launch behaviour.
@@ -133,10 +203,28 @@ def generate_launch_description():
         description='Publish the real camera mount and optical static TFs required by tabletop perception.'
     )
 
+    perception_source_arg = DeclareLaunchArgument(
+        'perception_source',
+        default_value='rgbd',
+        choices=['rgbd', 'gazebo_groundtruth', 'none'],
+        description=(
+            'Selects which node is authoritative on /perception/bounding_boxes. '
+            "'rgbd' starts tabletop_perception_node plus the table, shape and "
+            "scene-contract adapters. 'gazebo_groundtruth' and 'none' both SKIP "
+            "the RGB-D pipeline -- 'gazebo_groundtruth' assumes "
+            'triago_qp_controller/launch/simulation.launch.py (or another launch '
+            'file) is running gazebo_groundtruth_obstacles.py instead. Only one '
+            'source should ever be active at a time; running two nodes that '
+            'publish on /perception/bounding_boxes simultaneously produces '
+            'interleaved/conflicting obstacles in the CBF.'
+        )
+    )
+
     return LaunchDescription([
         environment_arg,
         throttle_rate_arg,
         start_octomap_arg,
         publish_camera_tf_arg,
+        perception_source_arg,
         OpaqueFunction(function=_setup_launch),
     ])
