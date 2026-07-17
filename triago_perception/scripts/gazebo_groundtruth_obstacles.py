@@ -1,33 +1,17 @@
 #!/usr/bin/env python3
-"""gazebo_groundtruth_obstacles.py - Simulation stand-in for real perception.
+"""Gazebo-backed implementation of the canonical perceived-scene contract.
 
-The CBF's obstacle interface is `/perception/bounding_boxes`
-(visualization_msgs/MarkerArray), populated in reality by
-`tabletop_perception_node` from a point cloud. That perception pipeline is
-still being developed, so this node injects the SAME message type but built
-from Gazebo ground truth (`/model_states`) instead of sensing: it looks up
-all objects in the world by their Gazebo model name, converts their pose into
-the QP/CBF reference frame, and publishes them as CUBE/CYLINDER markers.
+This node is the simulation counterpart of the RGB-D tabletop perception
+pipeline.  SDF supplies immutable primitive geometry and attachment metadata;
+``/model_states`` supplies live poses.  Both downstream products are derived
+from the same in-memory :class:`PerceivedScene`:
 
-This node's ONLY job is: publish what exists in the world. It has no
-knowledge of grasp phases or CBF collision pair management — that
-coordination is handled entirely between the grasp module and the CBF
-via the GraspStateUpdate message on a separate topic.
+* ``/perception/tracked_scene`` for semantic consumers such as grasp planning;
+* ``/perception/bounding_boxes`` for the existing CBF collision interface.
 
-This is a temporary, TOGGLEABLE crutch:
-    - Set `enabled:=false` to turn this node off entirely once the real
-      perception pipeline (or another obstacle source) is ready.
-    - Nothing else needs to change: the CBF only cares about the topic and
-      message shape, not who publishes it.
-
-Marker convention consumed by CBFConstructor::obstacleCallback
-(triago_cbf_constructor/src/cbf_optimizer.cpp):
-    - obstacle name = marker.ns (the gazebo_model name)
-    - obstacle shape = Box with FULL side lengths (marker.scale.x/y/z),
-      matching the CUBE marker convention (NOT half-extents).
-    - For CYLINDER: marker.scale.x = marker.scale.y = diameter, marker.scale.z = length
-    - obstacle pose = marker.pose, expressed in marker.header.frame_id,
-      which must match the CBF/QP reference frame (base_footprint).
+Only one external-scene provider may run at a time.  In particular, do not run
+this node together with the RGB-D ``scene_contract_adapter`` on the canonical
+scene/bounding-box topics.
 """
 from __future__ import annotations
 
@@ -38,13 +22,15 @@ import rclpy
 import yaml
 from gazebo_msgs.msg import ModelStates
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from scipy.spatial.transform import Rotation
 from triago_perception.sdf_world_parser import parse_world_sdf
+from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
 from visualization_msgs.msg import Marker, MarkerArray
 
 
 class GazeboGroundTruthObstacles(Node):
-    """Publishes Gazebo ground-truth obstacle poses on the perception topic."""
+    """Publish one authoritative Gazebo scene for both CBF and grasping."""
 
     def __init__(self) -> None:
         super().__init__('gazebo_groundtruth_obstacles')
@@ -53,13 +39,14 @@ class GazeboGroundTruthObstacles(Node):
         self.declare_parameter('robot_model', 'triago')
         self.declare_parameter('model_states_topic', '/model_states')
         self.declare_parameter('reference_frame', 'base_footprint')
+        self.declare_parameter('tracked_scene_topic', '/perception/tracked_scene')
+        self.declare_parameter('world_snapshot_topic', '/perception/world_snapshot')
         self.declare_parameter('bounding_boxes_topic', '/perception/bounding_boxes')
         self.declare_parameter('publish_rate_hz', 5.0)
         self.declare_parameter('model_to_base_translation', [0.0, 0.0, 0.0])
         self.declare_parameter('model_to_base_rpy', [0.0, 0.0, 0.0])
-        # Primary: parse the world SDF file to auto-discover all obstacles.
         self.declare_parameter('world_sdf_path', '')
-        # Fallback: YAML list of obstacles (deprecated, for backward compat).
+        # Deprecated fallback retained for old launch files.
         self.declare_parameter('obstacles_yaml', '')
 
         self.enabled = bool(self.get_parameter('enabled').value)
@@ -70,102 +57,122 @@ class GazeboGroundTruthObstacles(Node):
         self.model_to_base_rotation = Rotation.from_euler(
             'xyz', self.get_parameter('model_to_base_rpy').value).as_matrix()
 
-        self.obstacles = self._load_obstacles_auto()
+        self.objects = self._load_objects()
         self.model_states: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self.scene_version = 1
 
         if not self.enabled:
             self.get_logger().info(
-                'gazebo_groundtruth_obstacles: DISABLED. No obstacles will be '
-                'published. The CBF will only see obstacles from another source.')
+                'Gazebo scene provider disabled; no canonical scene or CBF '
+                'bounding boxes will be published by this node.')
             return
 
-        if not self.obstacles:
+        if not self.objects:
             self.get_logger().warn(
-                'gazebo_groundtruth_obstacles: enabled but no obstacles were '
+                'Gazebo scene provider enabled but no collision objects were '
                 'discovered (check world_sdf_path or obstacles_yaml).')
             return
 
-        model_states_topic = str(self.get_parameter('model_states_topic').value)
-        self.create_subscription(ModelStates, model_states_topic, self._model_states_cb, 10)
-
-        bbox_topic = str(self.get_parameter('bounding_boxes_topic').value)
-        self.bbox_pub = self.create_publisher(MarkerArray, bbox_topic, 10)
+        self.create_subscription(
+            ModelStates,
+            str(self.get_parameter('model_states_topic').value),
+            self._model_states_cb,
+            10,
+        )
+        self.scene_pub = self.create_publisher(
+            PerceivedScene,
+            str(self.get_parameter('tracked_scene_topic').value),
+            10,
+        )
+        snapshot_qos = QoSProfile(depth=1)
+        snapshot_qos.reliability = ReliabilityPolicy.RELIABLE
+        snapshot_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        self.snapshot_pub = self.create_publisher(
+            PerceivedScene,
+            str(self.get_parameter('world_snapshot_topic').value),
+            snapshot_qos,
+        )
+        self.bbox_pub = self.create_publisher(
+            MarkerArray,
+            str(self.get_parameter('bounding_boxes_topic').value),
+            10,
+        )
 
         rate_hz = max(0.1, float(self.get_parameter('publish_rate_hz').value))
-        self.timer = self.create_timer(1.0 / rate_hz, self._publish_obstacles)
-
+        self.timer = self.create_timer(1.0 / rate_hz, self._publish_scene)
         self.get_logger().info(
-            f'gazebo_groundtruth_obstacles: ENABLED. Publishing '
-            f'{len(self.obstacles)} obstacle(s) from Gazebo on '
-            f'"{bbox_topic}" at {rate_hz:.1f} Hz.')
+            'Gazebo canonical scene provider enabled: %d SDF object(s), '
+            'scene=%s, CBF boxes=%s, rate=%.1f Hz.'
+            % (
+                len(self.objects),
+                self.get_parameter('tracked_scene_topic').value,
+                self.get_parameter('bounding_boxes_topic').value,
+                rate_hz,
+            )
+        )
 
-    def _load_obstacles_auto(self) -> list[dict[str, Any]]:
-        """Load obstacles from SDF world file or fall back to obstacles_yaml."""
+    def _load_objects(self) -> list[dict[str, Any]]:
         world_sdf_path = str(self.get_parameter('world_sdf_path').value)
         if world_sdf_path:
             self.get_logger().info(
-                f'Loading obstacles from SDF world file: {world_sdf_path}')
-            return self._build_obstacles_from_sdf(world_sdf_path)
-        obstacles_yaml = str(self.get_parameter('obstacles_yaml').value)
-        if obstacles_yaml.strip():
-            return self._load_obstacles_from_yaml(obstacles_yaml)
-        return []
+                f'Loading canonical Gazebo scene geometry from: {world_sdf_path}')
+            try:
+                return parse_world_sdf(world_sdf_path)
+            except Exception as error:
+                self.get_logger().error(f'Failed to parse SDF world file: {error}')
+                return []
 
-    @staticmethod
-    def _load_obstacles_from_yaml(raw_yaml: str) -> list[dict[str, Any]]:
-        """Fallback: load obstacle list from YAML string parameter."""
+        raw_yaml = str(self.get_parameter('obstacles_yaml').value)
+        if not raw_yaml.strip():
+            return []
         try:
-            data = yaml.safe_load(raw_yaml)
-        except yaml.YAMLError:
+            entries = yaml.safe_load(raw_yaml)
+        except yaml.YAMLError as error:
+            self.get_logger().error(f'Invalid obstacles_yaml: {error}')
             return []
-        if not isinstance(data, list):
-            return []
-        return [entry for entry in data if isinstance(entry, dict)]
-
-    def _build_obstacles_from_sdf(self, sdf_path: str) -> list[dict[str, Any]]:
-        """Build obstacle list by parsing the SDF world file.
-
-        All models with collision geometry become obstacles. The SDF is the
-        single source of truth for shapes and dimensions.
-        """
-        try:
-            models = parse_world_sdf(sdf_path)
-        except Exception as e:
-            self.get_logger().error(f'Failed to parse SDF world file: {e}')
+        if not isinstance(entries, list):
             return []
 
-        obstacles = []
-        for model in models:
-            entry: dict[str, Any] = {
-                'gazebo_model': model['model_name'],
-                'ns': model['model_name'],
-            }
-
-            dims = model['dimensions']
-            if model['shape_type'] == 'cylinder':
-                entry['shape'] = 'cylinder'
-                entry['dimensions'] = [dims['radius'] * 2.0, dims['length']]
-            elif model['shape_type'] == 'box':
-                entry['shape'] = 'box'
-                entry['dimensions'] = [dims['x'], dims['y'], dims['z']]
+        converted = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            shape = str(entry.get('shape', 'box')).lower()
+            dimensions = entry.get('dimensions', [])
+            if shape == 'cylinder' and len(dimensions) >= 2:
+                dims = {'radius': 0.5 * float(dimensions[0]), 'length': float(dimensions[1])}
+            elif shape == 'sphere' and dimensions:
+                dims = {'radius': 0.5 * float(dimensions[0])}
+            elif len(dimensions) >= 3:
+                shape = 'box'
+                dims = {
+                    'x': float(dimensions[0]),
+                    'y': float(dimensions[1]),
+                    'z': float(dimensions[2]),
+                }
             else:
                 continue
-
-            obstacles.append(entry)
-
-        return obstacles
+            converted.append({
+                'model_name': str(entry.get('gazebo_model', entry.get('ns', ''))),
+                'link_name': str(entry.get('gazebo_link', 'link')),
+                'static': bool(entry.get('static', False)),
+                'shape_type': shape,
+                'dimensions': dims,
+                'material_name': None,
+            })
+        return [entry for entry in converted if entry['model_name']]
 
     def _model_states_cb(self, msg: ModelStates) -> None:
         self.model_states.clear()
         for name, pose in zip(msg.name, msg.pose):
-            position = np.array([pose.position.x, pose.position.y, pose.position.z], dtype=float)
+            position = np.array(
+                [pose.position.x, pose.position.y, pose.position.z], dtype=float)
             orientation = np.array(
-                [pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w],
-                dtype=float)
+                [pose.orientation.x, pose.orientation.y,
+                 pose.orientation.z, pose.orientation.w], dtype=float)
             self.model_states[name] = (position, orientation)
 
     def _world_to_base_pose(self, world_position, world_orientation):
-        """Convert a Gazebo world pose into the QP/CBF reference frame."""
         robot_state = self.model_states.get(self.robot_model)
         if robot_state is None:
             return None
@@ -173,24 +180,47 @@ class GazeboGroundTruthObstacles(Node):
         world_model_rotation = Rotation.from_quat(world_model_orientation).as_matrix()
         world_base_rotation = world_model_rotation @ self.model_to_base_rotation
         world_base_position = (
-            world_model_position + world_model_rotation @ self.model_to_base_translation)
+            world_model_position
+            + world_model_rotation @ self.model_to_base_translation)
         base_world_rotation = world_base_rotation.T
         base_position = base_world_rotation @ (world_position - world_base_position)
-        base_rotation = base_world_rotation @ Rotation.from_quat(world_orientation).as_matrix()
+        base_rotation = (
+            base_world_rotation
+            @ Rotation.from_quat(world_orientation).as_matrix())
         return base_position, Rotation.from_matrix(base_rotation).as_quat()
 
-    def _publish_obstacles(self) -> None:
-        if not self.obstacles:
-            return
+    @staticmethod
+    def _shape_and_dimensions(model: dict[str, Any]):
+        shape = str(model['shape_type']).lower()
+        dims = model['dimensions']
+        if shape == 'cylinder':
+            return (
+                PerceivedObject.SHAPE_CYLINDER,
+                [2.0 * float(dims['radius']), float(dims['length'])],
+            )
+        if shape == 'sphere':
+            return (
+                PerceivedObject.SHAPE_SPHERE,
+                [2.0 * float(dims['radius'])],
+            )
+        if shape == 'box':
+            return (
+                PerceivedObject.SHAPE_BOX,
+                [float(dims['x']), float(dims['y']), float(dims['z'])],
+            )
+        return PerceivedObject.SHAPE_UNKNOWN, []
 
-        markers = MarkerArray()
-        stamp = self.get_clock().now().to_msg()
+    def _build_scene(self) -> PerceivedScene:
+        scene = PerceivedScene()
+        scene.header.frame_id = self.reference_frame
+        scene.header.stamp = self.get_clock().now().to_msg()
+        scene.scene_version = self.scene_version
+        scene.converged = True
+        scene.stale = False
+        scene.source = 'gazebo_groundtruth'
 
-        for index, obstacle in enumerate(self.obstacles):
-            model_name = str(obstacle.get('gazebo_model', ''))
-            if not model_name:
-                continue
-
+        for track_id, model in enumerate(self.objects, start=1):
+            model_name = str(model['model_name'])
             state = self.model_states.get(model_name)
             if state is None:
                 continue
@@ -198,51 +228,88 @@ class GazeboGroundTruthObstacles(Node):
             if pose is None:
                 continue
             position, orientation = pose
-
-            shape = str(obstacle.get('shape', 'box')).lower()
-            dimensions = obstacle.get('dimensions', None)
-            if not dimensions:
+            shape_type, dimensions = self._shape_and_dimensions(model)
+            if shape_type == PerceivedObject.SHAPE_UNKNOWN or not dimensions:
                 continue
 
+            obj = PerceivedObject()
+            obj.object_id = model_name
+            obj.track_id = track_id
+            obj.role = (
+                PerceivedObject.ROLE_OBSTACLE
+                if bool(model.get('static', False))
+                else PerceivedObject.ROLE_GRASPABLE)
+            obj.shape_type = shape_type
+            obj.shape_confidence = 1.0
+            obj.shape_fit_rms = 0.0
+            obj.shape_inlier_ratio = 1.0
+            obj.pose.position.x = float(position[0])
+            obj.pose.position.y = float(position[1])
+            obj.pose.position.z = float(position[2])
+            obj.pose.orientation.x = float(orientation[0])
+            obj.pose.orientation.y = float(orientation[1])
+            obj.pose.orientation.z = float(orientation[2])
+            obj.pose.orientation.w = float(orientation[3])
+            obj.dimensions = dimensions
+            obj.confidence = 1.0
+            obj.dimension_variance = [0.0] * len(dimensions)
+            obj.last_seen = scene.header.stamp
+            obj.lifecycle_state = PerceivedObject.STATE_CONFIRMED
+            obj.attachment_model = model_name
+            obj.attachment_link = str(model.get('link_name', 'link'))
+            scene.objects.append(obj)
+
+        return scene
+
+    @staticmethod
+    def _scene_to_markers(scene: PerceivedScene) -> MarkerArray:
+        markers = MarkerArray()
+        for index, obj in enumerate(scene.objects):
             marker = Marker()
-            marker.header.frame_id = self.reference_frame
-            marker.header.stamp = stamp
-            marker.ns = str(obstacle.get('ns', model_name))
+            marker.header = scene.header
+            marker.ns = obj.object_id
             marker.id = index
             marker.action = Marker.ADD
-            marker.pose.position.x = float(position[0])
-            marker.pose.position.y = float(position[1])
-            marker.pose.position.z = float(position[2])
-            marker.pose.orientation.x = float(orientation[0])
-            marker.pose.orientation.y = float(orientation[1])
-            marker.pose.orientation.z = float(orientation[2])
-            marker.pose.orientation.w = float(orientation[3])
-            marker.color.r, marker.color.g, marker.color.b, marker.color.a = 0.6, 0.3, 0.0, 0.35
+            marker.pose = obj.pose
+            marker.color.r = 0.6
+            marker.color.g = 0.3
+            marker.color.b = 0.0
+            marker.color.a = 0.35
 
-            if shape == 'cylinder':
+            if obj.shape_type == PerceivedObject.SHAPE_CYLINDER:
+                if len(obj.dimensions) < 2:
+                    continue
                 marker.type = Marker.CYLINDER
-                if len(dimensions) >= 2:
-                    marker.scale.x = float(dimensions[0])
-                    marker.scale.y = float(dimensions[0])
-                    marker.scale.z = float(dimensions[1])
-                else:
+                marker.scale.x = float(obj.dimensions[0])
+                marker.scale.y = float(obj.dimensions[0])
+                marker.scale.z = float(obj.dimensions[1])
+            elif obj.shape_type == PerceivedObject.SHAPE_SPHERE:
+                if not obj.dimensions:
                     continue
+                marker.type = Marker.SPHERE
+                marker.scale.x = float(obj.dimensions[0])
+                marker.scale.y = float(obj.dimensions[0])
+                marker.scale.z = float(obj.dimensions[0])
             else:
-                marker.type = Marker.CUBE
-                if len(dimensions) >= 3:
-                    marker.scale.x = float(dimensions[0])
-                    marker.scale.y = float(dimensions[1])
-                    marker.scale.z = float(dimensions[2])
-                else:
+                if len(obj.dimensions) < 3:
                     continue
-
+                marker.type = Marker.CUBE
+                marker.scale.x = float(obj.dimensions[0])
+                marker.scale.y = float(obj.dimensions[1])
+                marker.scale.z = float(obj.dimensions[2])
             markers.markers.append(marker)
+        return markers
 
-        if markers.markers:
-            self.bbox_pub.publish(markers)
+    def _publish_scene(self) -> None:
+        scene = self._build_scene()
+        if not scene.objects:
+            return
+        self.scene_pub.publish(scene)
+        self.snapshot_pub.publish(scene)
+        self.bbox_pub.publish(self._scene_to_markers(scene))
 
 
-def main():
+def main() -> None:
     rclpy.init()
     node = GazeboGroundTruthObstacles()
     try:
