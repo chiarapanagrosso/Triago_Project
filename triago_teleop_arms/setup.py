@@ -29,7 +29,7 @@ setup(
         'console_scripts': [
             'target_manager = triago_teleop_arms.target_manager:main',
             'held_object_tracker = triago_teleop_arms.held_object_tracker:main',
-            'handover_task_coordinator = triago_teleop_arms.handover_task_coordinator:main',
+            'handover_task_coordinator = triago_teleop_arms.handover_task_coordinator_sdf_geometry:main',
         ],
     },
 )
