@@ -163,6 +163,12 @@ if(BUILD_TESTING)
     test/test_shape_synchronization.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
+
+  # Verify optical-frame viewpoints are converted into the TSID-controlled EE frame correctly.
+  ament_add_pytest_test(test_head_motion_geometry
+    test/test_head_motion_geometry.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
 endif()
 
 ament_package()
