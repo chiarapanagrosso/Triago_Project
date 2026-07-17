@@ -516,6 +516,50 @@ remains required before merging to a robot-facing branch -- this is an
 ADDITIONAL instance of the pre-existing "Known gaps" item, not a new
 category of gap.
 
+### Hardware-feedback refinement: flow field -> anisotropic TUNNEL
+
+After the first hardware test of the third-handoff `vector_field` renderer,
+the operator reported that (a) moving laterally away from the trajectory did
+NOT feel restrictive, and (b) what they actually want is a "tunnel": FREE
+along the trajectory's twist direction at `j*`, RESISTIVE in
+non-concordant (lateral / backward) directions -- keyed to the twist at the
+CURRENT nearest point `j*`, NOT `j*+lookahead`.
+
+The original third-handoff field (tangential progression + confidence-scaled
+normal recovery, described above) was a feed-forward VELOCITY PUSH, which is
+the wrong feel for this: it pushed forward (not "free") and its lateral
+term was scaled by robot confidence, so in wide-covariance regions the
+lateral component collapsed toward zero -- exactly why no lateral resistance
+was felt. `shared_autonomy_arbitrator`'s `policy_field.py` was therefore
+reworked from `compute_trajectory_flow_field` to `compute_tunnel_field`
+(anisotropic virtual fixture):
+
+```
+v_par, v_perp = decompose(operator_velocity, tangent_at_j_star)
+field = -lateral_damping_gain  * v_perp                    # lateral walls
+        - backward_damping_gain * min(0, v_par) * tangent  # backward wall
+        + centering_gain * robot_confidence * e_normal      # centering (only this is confidence-scaled)
+```
+
+This is a CONSTRUCTION change in `shared_autonomy_arbitrator`, not this
+package. In `haption_force_manager` the ONLY change was config
+(`config/haption_feedback.yaml`): `vector_field.linear_field_gain`
+`15.0 -> 1.0` (the wall stiffness now lives in the arbitrator's
+`policy_field.*` gains, which output force-shaped units; `linear_field_gain`
+is now a unitless master trim), `max_force_n` `2.0 -> 6.0` (a 2 N wall is
+imperceptible), and `lpf_alpha` `0.09 -> 0.2` (a damping/wall force needs
+low latency; heavy smoothing feels mushy). `PolicyFieldGuidanceComponent`
+itself is UNCHANGED by this refinement -- it still just
+direction-preservingly bounds whatever field it is handed, so its rewritten
+gtest/PBT tests still pass unchanged.
+
+Still deferred (flagged to the operator): the torque/angular channel. The
+`vector_field` renderer's angular field is still hard-zero, so no guidance
+torque is felt -- an angular tunnel (resist wrist rotation not concordant
+with the trajectory's angular twist at `j*`) is a natural follow-up once the
+linear tunnel feel is dialed in. (`W_sync` torque is a separate channel and
+is unaffected.)
+
 ## Field-testing note: torque is enabled by default
 
 All three `enable_torque` parameters (`sync`, `guidance.impedance`,

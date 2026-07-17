@@ -71,10 +71,10 @@ interchangeable implementations -- see "Guidance renderers" below.
   with per-axis covariance-derived stiffness scaling and optional authority
   scaling.
 - **`PolicyFieldGuidanceComponent` (`W_guide`, renderer `"vector_field"`)**: a
-  direction-preserving, norm-bounded rendering of a **dedicated
-  trajectory-flow haptic policy field** -- tangential progression along the
-  generalized ProDMP trajectory plus normal recovery toward the trajectory
-  corridor, computed entirely upstream in `shared_autonomy_arbitrator` and
+  direction-preserving, norm-bounded rendering of a **dedicated anisotropic
+  haptic tunnel field** -- FREE along the trajectory's twist direction at the
+  current nearest point, RESISTIVE perpendicular (lateral walls) and
+  backward -- computed entirely upstream in `shared_autonomy_arbitrator` and
   published on its own topic, `/arbitrator/policy_field/<arm>`
   (`geometry_msgs/msg/TwistStamped`). This component does not compare any
   pose/position error and does not reconstruct any trajectory geometry --
@@ -188,22 +188,24 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
 | `renderer` | Component | Input topic | What it renders | Nested config namespace |
 |---|---|---|---|---|
 | `impedance` (default) | `GuidanceFeedbackComponent` | `/arbitrator/guidance_target/<arm>` (pose) | operator raw pose vs. guidance target pose (spring-damper) | `feedback.clutch_shared_autonomy.guidance.impedance.*` |
-| `vector_field` | `PolicyFieldGuidanceComponent` | `/arbitrator/policy_field/<arm>` (twist) | the dedicated tangent-plus-normal policy field, direction-preservingly bounded | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
+| `vector_field` | `PolicyFieldGuidanceComponent` | `/arbitrator/policy_field/<arm>` (twist) | the dedicated anisotropic tunnel field (free along the trajectory tangent, resistive lateral/backward), direction-preservingly bounded | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
 
-`vector_field`'s numeric gain defaults (`linear_field_gain: 15.0`,
-`angular_field_gain: 0.5`, `max_force_n: 2.0`, `max_torque_nm: 0.10`,
-`lpf_alpha: 0.09`) are conservative starting points, not a validated tuning
-for this hardware -- start low and increase gradually. Unlike the previous
-spring-like `assist_lin`/`assist_ang` signal (which decayed to zero once
-the operator reached the target), the trajectory-flow policy field
-contains a *persistent* tangential term while the operator is anywhere near
-the trajectory, so conservative gains matter more here. `vector_field` no
-longer has `use_covariance_scaling`/`use_authority_scaling` options:
-confidence is already encoded in the field's normal-recovery term upstream
-(see `shared_autonomy_arbitrator`'s `policy_field.use_robot_confidence_
-for_normal`); a second, Cartesian elementwise scale here could distort the
-field's direction and would double-gate the same confidence signal.
-`impedance` keeps both options, off by default.
+`vector_field`'s tunnel STIFFNESS/DAMPING now lives upstream, in
+`shared_autonomy_arbitrator`'s `policy_field.*` gains (`lateral_damping_gain`,
+`backward_damping_gain`, `centering_gain`), which output the field already in
+force-shaped units. The renderer's `linear_field_gain` is therefore now a
+unitless **master trim** (default `1.0`), and `max_force_n` (default `6.0`)
+is the operative force cap -- raise it if the walls saturate too early.
+`lpf_alpha` (default `0.2`) is higher than the old value because a
+damping/wall force benefits from low latency (heavy smoothing makes the
+walls feel mushy). These are conservative starting points, not a validated
+tuning for this hardware. `vector_field` has no
+`use_covariance_scaling`/`use_authority_scaling` options: confidence is
+already encoded (on the centering term only) upstream (see
+`shared_autonomy_arbitrator`'s `policy_field.use_robot_confidence_for_centering`);
+a second, Cartesian elementwise scale here could distort the field's
+direction and would double-gate the same confidence signal. `impedance`
+keeps both options, off by default.
 
 `vector_field` intentionally never applies its own robot→Haption frame
 mapping -- like `impedance`, its output stays in the robot frame, and

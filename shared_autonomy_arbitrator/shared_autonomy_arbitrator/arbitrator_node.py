@@ -283,7 +283,7 @@ from prodmp_processing.prodmp_extractor import (
     rotvec_rate_to_angular_velocity, rotvec_to_quaternion)
 
 from shared_autonomy_arbitrator.policy_field import (
-    compute_trajectory_flow_field, normal_error, trajectory_tangent_and_speed)
+    compute_tunnel_field, normal_error, trajectory_tangent_and_speed)
 
 
 # Valid values for the guidance_mode parameter (see module docstring).
@@ -873,30 +873,55 @@ class SharedAutonomyArbitrator(Node):
         # Guidance mode (see module docstring). Set from the launch file.
         self.declare_parameter('guidance_mode', 'blending_only')
 
-        # --- Haptic trajectory-flow policy field (TRIAGo Trajectory-Flow
-        # Policy-Field Guidance handoff, Section 6.3). Computed from the raw
-        # operator target (never ctx.x_ref) and published on
+        # --- Haptic tunnel policy field. Computed from the RAW operator
+        # target pose+twist (never ctx.x_ref) and published on
         # /arbitrator/policy_field/<arm> for haption_force_manager's
-        # "vector_field" renderer -- see _publish_policy_field. Independent
-        # of guidance_mode/blending: this field is always computed from the
-        # raw operator input, so it satisfies W_guide^CF == W_guide^CFB by
-        # construction.
+        # "vector_field" renderer -- see _publish_policy_field and
+        # policy_field.py's compute_tunnel_field. Independent of
+        # guidance_mode/blending: always computed from the raw operator
+        # input, so it satisfies W_guide^CF == W_guide^CFB by construction.
+        #
+        # Anisotropic tunnel feel: FREE along the trajectory's twist
+        # direction at j* (the current nearest point, NOT j*+lookahead),
+        # RESISTIVE perpendicular (lateral walls) and backward. The
+        # wall/damping/centering stiffness lives HERE (these gains); the
+        # renderer's linear_field_gain is now just a unitless master trim
+        # (default 1.0), and the renderer's max_force_n is the operative
+        # force cap.
         self.declare_parameter('policy_field.tangent_half_window', 2)
-        self.declare_parameter('policy_field.progress_speed_scale', 1.0)
-        self.declare_parameter('policy_field.max_progress_speed_mps', 0.08)
-        self.declare_parameter('policy_field.normal_recovery_gain', 2.0)
-        self.declare_parameter('policy_field.capture_radius_m', 0.05)
-        self.declare_parameter('policy_field.max_linear_speed_mps', 0.10)
-        self.declare_parameter('policy_field.use_robot_confidence_for_normal', True)
-        # For object-frame trajectories (left arm), render motion relative
-        # to the object by default -- do not let the giver's own movement
-        # dominate the receiver's haptic cue (Section 6.8). Off by default;
-        # the autonomous blending path's object-motion feedforward is
-        # unaffected either way (see _object_feedforward_linear/_angular).
+        # Resist LATERAL operator velocity (the tunnel walls) [N per m/s,
+        # before the renderer's linear_field_gain trim]. This is the primary
+        # "tunnelized" knob -- raise it for firmer walls.
+        self.declare_parameter('policy_field.lateral_damping_gain', 40.0)
+        # Resist BACKWARD operator velocity (motion against the twist at j*)
+        # [N per m/s]. Forward motion is always free regardless of this gain.
+        self.declare_parameter('policy_field.backward_damping_gain', 40.0)
+        # Steady-state pull back toward the corridor centerline [N per m of
+        # lateral offset], so a static lateral deviation does not persist.
+        self.declare_parameter('policy_field.centering_gain', 60.0)
+        # Scale the centering term by robot confidence at j* (tighter
+        # corridor -> firmer centering). The lateral/backward WALLS are NOT
+        # confidence-scaled -- they must be felt regardless of covariance,
+        # which is a change from the previous field where a low-confidence
+        # region silently zeroed the lateral term.
+        self.declare_parameter('policy_field.use_robot_confidence_for_centering', True)
+        # Safety cap on the field vector magnitude before the renderer [same
+        # units as the gains above]. Set generously above the renderer's
+        # max_force_n so the renderer's cap is the operative limit; this only
+        # guards against pathological extremes.
+        self.declare_parameter('policy_field.max_field_magnitude', 20.0)
+        # For object-frame trajectories (left arm): when true, resist the
+        # operator's motion RELATIVE TO THE HELD OBJECT (subtract the
+        # object's tracked linear velocity before decomposing), so moving
+        # along with a translating object feels free. Off by default. The
+        # autonomous blending path's object-motion feedforward
+        # (object_feedforward_enabled) is a separate mechanism, unaffected
+        # either way.
         self.declare_parameter('policy_field.include_anchor_feedforward', False)
-        # Initial implementation is linear only (Section 6.10): do not reuse
-        # the angular spring correction as the angular policy field -- that
-        # would recreate rotational impedance under a different name.
+        # Initial implementation is linear only: the angular policy field is
+        # always zero for now (an angular tunnel would resist wrist rotation
+        # not concordant with the trajectory's angular twist at j* -- a
+        # follow-up).
         self.declare_parameter('policy_field.angular_enabled', False)
         self.declare_parameter('policy_field.max_angular_speed_radps', 0.0)
 
@@ -1048,23 +1073,16 @@ class SharedAutonomyArbitrator(Node):
                 f"policy_field.tangent_half_window={self.policy_tangent_half_window} "
                 "must be >= 1; clamping to 1.")
             self.policy_tangent_half_window = 1
-        self.policy_progress_speed_scale = max(0.0, float(
-            gp('policy_field.progress_speed_scale').get_parameter_value().double_value))
-        self.policy_max_progress_speed_mps = max(0.0, float(
-            gp('policy_field.max_progress_speed_mps').get_parameter_value().double_value))
-        self.policy_normal_recovery_gain = max(0.0, float(
-            gp('policy_field.normal_recovery_gain').get_parameter_value().double_value))
-        self.policy_capture_radius_m = float(
-            gp('policy_field.capture_radius_m').get_parameter_value().double_value)
-        if self.policy_capture_radius_m <= 0.0:
-            self.get_logger().warn(
-                f"policy_field.capture_radius_m={self.policy_capture_radius_m} must be "
-                "> 0; disabling capture weighting (treated as always-1.0) per "
-                "policy_field.py's convention.")
-        self.policy_max_linear_speed_mps = max(0.0, float(
-            gp('policy_field.max_linear_speed_mps').get_parameter_value().double_value))
-        self.policy_use_robot_confidence_for_normal = bool(
-            gp('policy_field.use_robot_confidence_for_normal').get_parameter_value().bool_value)
+        self.policy_lateral_damping_gain = max(0.0, float(
+            gp('policy_field.lateral_damping_gain').get_parameter_value().double_value))
+        self.policy_backward_damping_gain = max(0.0, float(
+            gp('policy_field.backward_damping_gain').get_parameter_value().double_value))
+        self.policy_centering_gain = max(0.0, float(
+            gp('policy_field.centering_gain').get_parameter_value().double_value))
+        self.policy_use_robot_confidence_for_centering = bool(
+            gp('policy_field.use_robot_confidence_for_centering').get_parameter_value().bool_value)
+        self.policy_max_field_magnitude = max(0.0, float(
+            gp('policy_field.max_field_magnitude').get_parameter_value().double_value))
         self.policy_include_anchor_feedforward = bool(
             gp('policy_field.include_anchor_feedforward').get_parameter_value().bool_value)
         self.policy_angular_enabled = bool(
@@ -2396,59 +2414,58 @@ class SharedAutonomyArbitrator(Node):
             self._publish_debug_markers(ctx, ctx.mu_t[j_star], ctx.mu_t[j_target], q_target)
 
     def _compute_and_publish_base_frame_policy_field(self, ctx: ArmContext) -> None:
-        """Compute and publish the dedicated haptic trajectory-flow policy
-        field for a BASE-FRAME context (TRIAGo Trajectory-Flow Policy-Field
-        Guidance handoff, Section 6.7). Called from
-        _run_base_frame_arbitration ONLY, i.e. only once every early-return
-        gate in _timer_callback (task assistance, active arm, tables ready,
-        grasp autonomy) has already passed for this tick -- matching
-        _publish_guidance_target's existing startup/invalid-state behavior
-        (Section 6.9): nothing is published for this arm on any tick where
-        this method is not reached.
+        """Compute and publish the haptic TUNNEL policy field for a
+        BASE-FRAME context. Called from _run_base_frame_arbitration ONLY,
+        i.e. only once every early-return gate in _timer_callback (task
+        assistance, active arm, tables ready, grasp autonomy) has already
+        passed for this tick -- matching _publish_guidance_target's existing
+        startup/invalid-state behavior: nothing is published for this arm on
+        any tick where this method is not reached.
 
-        Computed EXCLUSIVELY from ctx.human_target (the raw operator
-        target), never ctx.x_ref -- see policy_field.py's module docstring
-        for why this independence from the blending phase matters."""
+        Computed EXCLUSIVELY from ctx.human_target (the raw operator target
+        pose+twist), never ctx.x_ref -- see policy_field.py's module
+        docstring for why this independence from the blending phase matters.
+        The tunnel is FREE along the trajectory's twist direction at the
+        CURRENT nearest point j* (NOT j*+lookahead), and resistive
+        perpendicular/backward (see compute_tunnel_field)."""
         if ctx.human_target is None:
             return
         operator_position_base = np.array([
             ctx.human_target.pose.position.x,
             ctx.human_target.pose.position.y,
             ctx.human_target.pose.position.z])
+        operator_velocity_base = np.array([
+            ctx.human_target.twist.linear.x,
+            ctx.human_target.twist.linear.y,
+            ctx.human_target.twist.linear.z])
 
         j_policy = self._find_policy_nearest_point(ctx, operator_position_base, ctx.mu_t)
-        tangent, progress_speed = trajectory_tangent_and_speed(
+        # Tangent at the CURRENT nearest point j* (the direction of the
+        # trajectory's own twist here) -- deliberately NOT j*+lookahead: the
+        # tunnel's "free" direction is where the trajectory is going right
+        # now, not where the assistive spring pulls x_ref.
+        tangent, _progress_speed = trajectory_tangent_and_speed(
             ctx.mu_t, j_policy, self.dt, self.policy_tangent_half_window, ctx.n_active)
         near_position = ctx.mu_t[j_policy]
         normal_displacement = normal_error(operator_position_base, near_position, tangent)
 
-        if self.policy_use_robot_confidence_for_normal:
+        if self.policy_use_robot_confidence_for_centering:
             robot_confidence = self._robot_confidence_scalar(
                 ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
         else:
             robot_confidence = 1.0
 
-        # max_progress_speed_mps caps the RAW trajectory progress speed fed
-        # into the tangential term specifically (a property of the learned
-        # trajectory's own local speed); max_linear_speed_mps (applied
-        # inside compute_trajectory_flow_field) caps the FINAL combined
-        # tangent+normal field -- the two limits serve different purposes
-        # and are intentionally both configurable.
-        bounded_progress_speed = (
-            min(progress_speed, self.policy_max_progress_speed_mps)
-            if self.policy_max_progress_speed_mps > 1e-12 else progress_speed)
-
-        policy_linear_base = compute_trajectory_flow_field(
+        policy_linear_base = compute_tunnel_field(
             tangent=tangent,
-            progress_speed=bounded_progress_speed,
+            operator_velocity=operator_velocity_base,
             normal_displacement=normal_displacement,
-            normal_gain=self.policy_normal_recovery_gain,
-            capture_radius=self.policy_capture_radius_m,
+            lateral_damping_gain=self.policy_lateral_damping_gain,
+            backward_damping_gain=self.policy_backward_damping_gain,
+            centering_gain=self.policy_centering_gain,
             robot_confidence=robot_confidence,
-            progress_scale=self.policy_progress_speed_scale,
-            max_speed=self.policy_max_linear_speed_mps)
+            max_field_magnitude=self.policy_max_field_magnitude)
 
-        policy_angular_base = np.zeros(3)  # linear only for now (Section 6.10)
+        policy_angular_base = np.zeros(3)  # linear only for now
 
         ctx.policy_field_linear_base = policy_linear_base
         ctx.policy_field_angular_base = policy_angular_base
@@ -2642,70 +2659,64 @@ class SharedAutonomyArbitrator(Node):
         this context.
 
         Mirrors _compute_and_publish_base_frame_policy_field's structure,
-        but transforms the raw operator target from base into the LIVE
-        object frame first, computes the field entirely in object
-        coordinates against ctx.mu_t_object/sigma_t_object, then rotates the
-        resulting field vector back to base_footprint (R_BO.apply(...)) --
-        rotation-only, no anchor-position offset, since a field is a
-        direction/velocity, not a point.
+        but transforms the raw operator target pose AND velocity from base
+        into the LIVE object frame first, computes the tunnel field entirely
+        in object coordinates against ctx.mu_t_object/sigma_t_object, then
+        rotates the resulting field vector back to base_footprint
+        (R_BO.apply(...)) -- rotation-only, no anchor-position offset, since
+        a field is a direction/velocity, not a point.
 
-        By default this field describes DESIRED MOTION RELATIVE TO THE HELD
-        OBJECT: the object's own tracked linear/angular velocity
-        (object_linear_velocity/object_angular_velocity, i.e. the SAME
-        feedforward the autonomous blending path may add via
-        _object_feedforward_linear/_angular) is NOT added here unless
-        policy_field.include_anchor_feedforward is explicitly set true --
-        this keeps the giver arm's own movement from dominating the
-        receiver's haptic cue (Section 6.8). The autonomous blending path's
-        object-motion feedforward (object_feedforward_enabled) is completely
-        independent of this flag and is unaffected either way."""
+        policy_field.include_anchor_feedforward (default false): when true,
+        the operator's tracked motion RELATIVE TO THE HELD OBJECT is used
+        (the object's own linear velocity is subtracted before transforming
+        into the object frame), so moving along with a translating object
+        feels free rather than being resisted as lateral drift. The
+        autonomous blending path's object-motion feedforward
+        (object_feedforward_enabled) is a separate mechanism, unaffected
+        either way. NOTE: the object-frame path is not yet validated on
+        hardware (no trained left-arm model / live handover run to date)."""
         if ctx.human_target is None:
             return
         operator_position_base = np.array([
             ctx.human_target.pose.position.x,
             ctx.human_target.pose.position.y,
             ctx.human_target.pose.position.z])
+        operator_velocity_base = np.array([
+            ctx.human_target.twist.linear.x,
+            ctx.human_target.twist.linear.y,
+            ctx.human_target.twist.linear.z])
+        if self.policy_include_anchor_feedforward:
+            operator_velocity_base = operator_velocity_base - ctx.object_linear_velocity
+
         operator_position_object = R_BO.inv().apply(operator_position_base - p_BO)
+        operator_velocity_object = R_BO.inv().apply(operator_velocity_base)
 
         j_policy = self._find_policy_nearest_point(
             ctx, operator_position_object, ctx.mu_t_object)
-        tangent, progress_speed = trajectory_tangent_and_speed(
+        tangent, _progress_speed = trajectory_tangent_and_speed(
             ctx.mu_t_object, j_policy, self.dt, self.policy_tangent_half_window, ctx.n_active)
         near_position_object = ctx.mu_t_object[j_policy]
         normal_displacement_object = normal_error(
             operator_position_object, near_position_object, tangent)
 
-        if self.policy_use_robot_confidence_for_normal:
+        if self.policy_use_robot_confidence_for_centering:
             robot_confidence = self._robot_confidence_scalar(
                 ctx.sigma_t_object[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
         else:
             robot_confidence = 1.0
 
-        bounded_progress_speed = (
-            min(progress_speed, self.policy_max_progress_speed_mps)
-            if self.policy_max_progress_speed_mps > 1e-12 else progress_speed)
-
-        policy_relative_object = compute_trajectory_flow_field(
+        policy_relative_object = compute_tunnel_field(
             tangent=tangent,
-            progress_speed=bounded_progress_speed,
+            operator_velocity=operator_velocity_object,
             normal_displacement=normal_displacement_object,
-            normal_gain=self.policy_normal_recovery_gain,
-            capture_radius=self.policy_capture_radius_m,
+            lateral_damping_gain=self.policy_lateral_damping_gain,
+            backward_damping_gain=self.policy_backward_damping_gain,
+            centering_gain=self.policy_centering_gain,
             robot_confidence=robot_confidence,
-            progress_scale=self.policy_progress_speed_scale,
-            max_speed=self.policy_max_linear_speed_mps)
+            max_field_magnitude=self.policy_max_field_magnitude)
 
         policy_linear_base = R_BO.apply(policy_relative_object)
-
-        if self.policy_include_anchor_feedforward:
-            policy_linear_base = policy_linear_base + self._object_feedforward_linear(
-                ctx, p_BO + R_BO.apply(near_position_object), p_BO)
-            speed = float(np.linalg.norm(policy_linear_base))
-            if self.policy_max_linear_speed_mps > 1e-12 and speed > self.policy_max_linear_speed_mps:
-                policy_linear_base = policy_linear_base * (
-                    self.policy_max_linear_speed_mps / speed)
-
-        policy_angular_base = np.zeros(3)  # linear only for now (Section 6.10)
+        policy_angular_base = np.zeros(3)  # linear only for now
 
         ctx.policy_field_linear_base = policy_linear_base
         ctx.policy_field_angular_base = policy_angular_base

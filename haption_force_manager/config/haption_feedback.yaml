@@ -98,29 +98,34 @@
     feedback.clutch_shared_autonomy.guidance.impedance.use_authority_scaling: false
 
     # W_guide "vector_field" renderer: direction-preserving, norm-bounded
-    # rendering of the DEDICATED trajectory-flow policy field (tangential
-    # progression + normal recovery, computed entirely upstream in
-    # shared_autonomy_arbitrator's policy_field.py and published on
-    # feedback.topics.policy_field_left/_right above -- NOT
-    # assist_lin/assist_ang from guidance_target any more). See the "TRIAGo
-    # Trajectory-Flow Policy-Field Guidance" handoff.
+    # rendering of the DEDICATED anisotropic TUNNEL policy field, computed
+    # entirely upstream in shared_autonomy_arbitrator's policy_field.py
+    # (compute_tunnel_field) and published on
+    # feedback.topics.policy_field_left/_right above. The tunnel is FREE
+    # along the trajectory's twist direction at j* and RESISTIVE laterally /
+    # backward. See the "TRIAGo Trajectory-Flow Policy-Field Guidance"
+    # handoff.
     #
-    # Conservative defaults: unlike the old spring-like assist_lin signal
-    # (which decayed to zero once the operator reached the target), the new
-    # policy field contains a PERSISTENT tangential term while the operator
-    # is anywhere near the trajectory (handoff Section 7.3). Start low and
-    # tune upward on hardware. NOTE: an empirical hardware tuning pass
-    # (linear_field_gain=45.0, max_force_n=4.0, lpf_alpha=0.15) was
-    # previously applied to this renderer, but that tuning was validated
-    # against the OLD assist_lin-rendering behavior this refactor replaces
-    # -- it does not carry over to the new field's different character, so
-    # this section resets to conservative starting values and needs a fresh
-    # tuning pass on hardware.
-    feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 15.0
-    feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain: 0.5
-    feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 2.0
+    # IMPORTANT: the wall/damping/centering STIFFNESS now lives in the
+    # arbitrator's policy_field.* gains (lateral_damping_gain,
+    # backward_damping_gain, centering_gain -- see arbitrator_params.yaml),
+    # which output the field already in force-shaped units. linear_field_gain
+    # here is therefore now just a unitless MASTER TRIM (default 1.0 -- raise
+    # slightly to scale the whole tunnel up/down without re-tuning the
+    # individual arbitrator gains). max_force_n is the operative force cap:
+    # raise it if the walls saturate too early; it is the main knob for "how
+    # hard is the wall allowed to push". lpf_alpha is raised vs. the old
+    # value because a damping/wall force benefits from low latency (heavy
+    # smoothing makes the walls feel mushy/laggy).
+    #
+    # NOTE: any previous empirical hardware tuning of this section was for
+    # the OLD assist_lin-rendering behavior and does NOT carry over -- these
+    # are fresh conservative starting values; re-tune on hardware.
+    feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 1.0
+    feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain: 1.0
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 6.0
     feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 0.10
-    feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.09
+    feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.2
     feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: true
     # use_covariance_scaling/use_authority_scaling REMOVED from this
     # renderer (handoff Section 7.1): confidence is already encoded

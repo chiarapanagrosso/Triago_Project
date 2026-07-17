@@ -324,79 +324,87 @@ second ProDMP policy is computed anywhere:
 | Topic | Type | Contents | Consumed by renderer |
 | --- | --- | --- | --- |
 | `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | `pose` = the look-ahead attractor `mu_t[j_target]` (position) + look-ahead orientation; `twist` = `assist_lin`/`assist_ang`, the SAME assistive velocity used for `v_blend`; `duration` = the current generalized trajectory's `tau`. | `impedance` |
-| `/arbitrator/policy_field/<arm>` | `geometry_msgs/TwistStamped` | A DEDICATED trajectory-flow haptic policy field -- tangential progression along the generalized ProDMP trajectory plus normal recovery toward the trajectory corridor, computed from the RAW operator target (never `x_ref`). See "Trajectory-flow haptic policy field" below for the full equation. `header.frame_id = "base_footprint"`; `twist.angular` is currently always zero (linear-only initial implementation). | `vector_field` |
+| `/arbitrator/policy_field/<arm>` | `geometry_msgs/TwistStamped` | A DEDICATED anisotropic haptic TUNNEL field -- FREE along the trajectory's twist direction at the current nearest point `j*`, RESISTIVE perpendicular (lateral walls) and backward -- computed from the RAW operator target pose+twist (never `x_ref`). See "Haptic tunnel policy field" below for the full equation. `header.frame_id = "base_footprint"`; `twist.angular` is currently always zero (linear-only initial implementation). | `vector_field` |
 | `/arbitrator/<arm>/guidance_stiffness_scale_lin` | `geometry_msgs/Vector3` | Per-axis linear stiffness scale in `[0, 1]`, from the covariance at `j_target`. Namespaced per arm so two simultaneous instances (left + right) cannot clobber each other's value (see `haption_force_manager`'s `ClutchSharedAutonomyStrategy::ArmData`, which now subscribes to both arms' topics separately). Consumed by `impedance` ONLY -- `vector_field` no longer accepts a separate covariance-scaling input; see below. |
 | `/arbitrator/<arm>/guidance_stiffness_scale_ang` | `geometry_msgs/Vector3` | Per-axis angular stiffness scale in `[0, 1]`. Zero when no orientation model is loaded. Same per-arm namespacing and `impedance`-only consumption as above. |
 
 **`guidance_target` and `policy_field` are separate contracts, not
 interchangeable.** `guidance_target` retains its pre-existing
 pose-plus-assistive-velocity semantics (used only by `impedance`);
-`policy_field` carries only the dedicated tangent-plus-normal haptic cue
-described below (used only by `vector_field`). Neither renderer reads the
-other's topic.
+`policy_field` carries the dedicated anisotropic tunnel cue described below
+(used only by `vector_field`). Neither renderer reads the other's topic.
 
-### Trajectory-flow haptic policy field
+### Haptic tunnel policy field
 
 The `vector_field` renderer's field is built from `shared_autonomy_arbitrator/
 policy_field.py` (a pure, ROS-independent module -- no publishers,
-subscriptions, or node state; see its module docstring for the full
-derivation), evaluated at a phase index found by a DEDICATED nearest-point
-search (`_find_policy_nearest_point`, using `ctx.policy_j_prev`) against the
-RAW operator target position (`ctx.human_target`'s pose, NEVER `ctx.x_ref`).
-This independence from `x_ref`/`ctx.j_prev` (the blending phase) is
-deliberate: `ctx.x_ref` integrates different things depending on
-`guidance_mode` (the human command in `haptic_only`, the blended command in
-`haptic_and_blending`), so using it for the haptic policy would make the
-explicit haptic field depend on whether upstream blending is enabled --
-violating the requirement that `W_guide^CF == W_guide^CFB`.
+subscriptions, or node state; see `compute_tunnel_field`'s docstring for the
+full derivation), evaluated at a phase index found by a DEDICATED
+nearest-point search (`_find_policy_nearest_point`, using
+`ctx.policy_j_prev`) against the RAW operator target position
+(`ctx.human_target`'s pose, NEVER `ctx.x_ref`). This independence from
+`x_ref`/`ctx.j_prev` (the blending phase) is deliberate: `ctx.x_ref`
+integrates different things depending on `guidance_mode` (the human command
+in `haptic_only`, the blended command in `haptic_and_blending`), so using it
+for the haptic policy would make the explicit haptic field depend on
+whether upstream blending is enabled -- violating the requirement that
+`W_guide^CF == W_guide^CFB`.
 
-Given the raw operator position `x_h`, the nearest point on the trajectory
-mean `x_j`, the local unit tangent `t_j` there, and the displacement
-`e = x_j - x_h`:
+The field is an **anisotropic tunnel / virtual fixture**: free along the
+trajectory's own twist direction at `j*`, resistive perpendicular and
+backward. Given the raw operator position `x_h` and commanded linear
+velocity `v_h`, the nearest trajectory-mean point `x_j`, and the local unit
+tangent `t_j` at `j*` (the direction of the trajectory's twist at the
+**current nearest point**, NOT `j*+lookahead` -- the tunnel's "free"
+direction is where the trajectory is going right here, not where the
+assistive blending spring pulls `x_ref`):
 
 ```
-e_normal = e - t_j (t_j . e)                       # normal_error()
+v_par  = v_h . t_j                     # signed speed ALONG the trajectory
+v_perp = v_h - v_par * t_j             # lateral operator velocity
+e_normal = (x_j - x_h) - t_j (t_j . (x_j - x_h))   # normal_error()
 
-w_capture = exp(-||e_normal||^2 / (2 * capture_radius_m^2))
-
-v_field = w_capture * progress_speed_scale * progress_speed * t_j
-          + normal_recovery_gain * robot_confidence * e_normal
+field = -lateral_damping_gain  * v_perp                    # lateral walls
+        - backward_damping_gain * min(0, v_par) * t_j      # backward wall
+        + centering_gain * robot_confidence * e_normal      # centering pull
 ```
 
-`progress_speed` is the trajectory's own local speed at that phase index
-(estimated by `trajectory_tangent_and_speed` over a `tangent_half_window`
-window) -- it naturally approaches zero near the trajectory end, so the
-tangential term fades there without any special-case handling.
-`robot_confidence` is a SCALAR sigmoid of the calibrated `C_R` at that phase
-index (`_robot_confidence_scalar` -- deliberately a single scalar, not
-per-axis elementwise scaling like the impedance stiffness-scale mapping, so
-the tangent-plus-normal field's direction is never rotated by the
-confidence weighting). The combined field is then clipped to
-`max_linear_speed_mps`.
+Resulting feel:
+- **Forward, on-centerline motion** (`v_perp = 0`, `v_par > 0`,
+  `e_normal = 0`): the field is exactly zero -> **free**.
+- **Pushing laterally**: `-lateral_damping_gain * v_perp` opposes the
+  lateral velocity -> you feel **walls**. This is the primary "tunnelized"
+  term and is deliberately **NOT** scaled by robot confidence (so the walls
+  are felt regardless of covariance -- a fix versus the previous field,
+  whose lateral term silently vanished in low-confidence regions).
+- **Pushing backward** (against the twist): `-backward_damping_gain *
+  min(0, v_par) * t_j` opposes it; forward motion is untouched
+  (`min(0, v_par) = 0` when `v_par >= 0`).
+- **Static lateral offset**: `centering_gain * robot_confidence * e_normal`
+  gently pulls back to the centerline so a deviation does not simply
+  persist. Only this term is confidence-scaled (a SCALAR sigmoid of the
+  calibrated `C_R`, `_robot_confidence_scalar` -- a single scalar, never
+  per-axis, so the field direction is never rotated by it).
 
-Resulting behavior: on-path, the field is mostly a tangential forward cue;
-slightly off-path, both a tangential cue and lateral recovery are present;
-far off-path, the capture weight `w_capture` collapses toward zero and the
-tangential cue fades while the (unattenuated) normal-recovery term
-dominates, pulling the operator back toward the corridor instead of
-dragging them forward off it; near the trajectory end, the tangential term
-fades on its own as `progress_speed` drops.
+The combined field is clipped to `max_field_magnitude` as a safety cap; the
+operative force limit is the renderer's `max_force_n`. The wall/damping/
+centering stiffness lives in the arbitrator's `policy_field.*` gains, which
+output the field already in force-shaped units; the renderer's
+`linear_field_gain` is now just a unitless master trim (default `1.0`).
 
 For an object-frame context (left arm), the field is computed entirely in
-the LIVE object frame (operator position transformed via
+the LIVE object frame (operator position AND velocity transformed via
 `R_BO.inv().apply(...)`, against `ctx.mu_t_object`/`ctx.sigma_t_object`) and
 the resulting vector is rotated (not translated) back to `base_footprint`
-before publishing -- so the field is rotation-equivariant with the object's
-live orientation, without ever rebuilding the cached trajectory tables. By
-default this describes desired motion RELATIVE TO THE HELD OBJECT: the
-object's own tracked velocity (the SAME feedforward
-`_object_feedforward_linear`/`_angular` may add to the autonomous-blending
-assistive twist) is NOT folded into the haptic field unless
-`policy_field.include_anchor_feedforward` is explicitly set `true` -- this
-keeps the giver arm's own movement from dominating the receiver's haptic
-cue. `policy_field.include_anchor_feedforward` is completely independent of
+before publishing -- so the tunnel is rotation-equivariant with the object's
+live orientation, without ever rebuilding the cached trajectory tables. When
+`policy_field.include_anchor_feedforward` is `true`, the object's own tracked
+linear velocity is subtracted from the operator velocity first, so the
+tunnel resists motion **relative to the held object** (moving along with a
+translating object feels free). This flag is independent of
 `object_feedforward_enabled` (which only affects the autonomous BLENDING
-path's assistive twist).
+path's assistive twist). The object-frame path is not yet validated on
+hardware.
 
 `ctx.policy_j_prev` (the haptic policy's phase state) is reset alongside
 `ctx.j_prev` at every trajectory-invalidating event: a new ProDMP
@@ -434,8 +442,8 @@ README/CONTEXT.md). When no orientation model is loaded, the angular assist
 and angular stiffness scale (for `impedance`) are explicitly published as
 zero (not merely left stale); the policy field's angular component (for
 `vector_field`) is always explicitly zero regardless of orientation-model
-availability (linear-only initial implementation -- see "Trajectory-flow
-haptic policy field" above).
+availability (linear-only initial implementation -- see "Haptic tunnel
+policy field" above).
 
 ### Why the search is windowed, and why orientation is excluded from it
 
@@ -505,7 +513,7 @@ ownership and gating" above).
 | `left_skill_ready_topic` (`/handover/left_skill_ready`) | `triago_cbf_msgs/HandoverSkillReady`, TRANSIENT_LOCAL | out | Published once an object-frame context's tables are built/invalidated -- the readiness handshake consumed by `handover_task_coordinator`. |
 | `/qp/target_state/right`, `/qp/target_state/left` | `triago_qp_msgs/QpTarget` | out | The sole publisher on BOTH topics while `teleop.mode='shared'` is active, at all times, for both arms. |
 | `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | out | Explicit haptic guidance contract for `haption_force_manager`'s `impedance` renderer, per arm -- see "Haptic guidance publishers" below. |
-| `/arbitrator/policy_field/<arm>` | `geometry_msgs/TwistStamped` | out | Dedicated trajectory-flow haptic policy field for `haption_force_manager`'s `vector_field` renderer, per arm -- a SEPARATE contract from `guidance_target` above -- see "Trajectory-flow haptic policy field" below. |
+| `/arbitrator/policy_field/<arm>` | `geometry_msgs/TwistStamped` | out | Dedicated anisotropic haptic TUNNEL field for `haption_force_manager`'s `vector_field` renderer, per arm -- a SEPARATE contract from `guidance_target` above -- see "Haptic tunnel policy field" below. |
 | `/arbitrator/<arm>/guidance_stiffness_scale_{lin,ang}` | `geometry_msgs/Vector3` | out | Per-axis covariance-derived guidance stiffness scale in `[0,1]`, namespaced per arm. |
 | `/arbitrator/<arm>/alpha_{lin,ang}`, `/arbitrator/<arm>/j_star` | `std_msgs/Float64` | out | Per-arm authority/phase diagnostics -- the authoritative source for dual-arm-aware tooling. |
 | `/rviz/arbitrator_<arm>` | `visualization_msgs/MarkerArray` | out | Debug view, per arm — see below. |
@@ -585,15 +593,14 @@ ROS parameter -- see the launch file's inline comment).
 | `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
 | `guidance_mode` | `blending_only` | See table above. |
 | `guidance_stiffness_sigma_ref_m`, `_rad` | `0.02`, `0.2618` | Reference std [m/rad] at which the guidance stiffness scale crosses 0.5 -- see "Haptic guidance publishers" above. Consumed by `impedance` only. |
-| `policy_field.tangent_half_window` | `2` | Half-width (trajectory samples) of the window used to estimate the local tangent/progress-speed at the haptic-policy phase index. Must be `>= 1`. |
-| `policy_field.progress_speed_scale` | `1.0` | Scales the tangential-progression term's magnitude relative to the trajectory's own local progress speed. |
-| `policy_field.max_progress_speed_mps` | `0.08` | Cap on the RAW trajectory progress speed fed into the tangential term specifically (distinct from `max_linear_speed_mps` below, which caps the FINAL combined field). |
-| `policy_field.normal_recovery_gain` | `2.0` | Gain on the normal-recovery term (pulls the operator back toward the trajectory corridor). |
-| `policy_field.capture_radius_m` | `0.05` | Distance [m] at which the capture weight (fades the tangential term as the operator moves off-corridor) has decayed to `exp(-0.5) ~= 0.61` of its on-path value. Must be `> 0`. |
-| `policy_field.max_linear_speed_mps` | `0.10` | Final speed limit applied to the combined tangent-plus-normal field. |
-| `policy_field.use_robot_confidence_for_normal` | `true` | Scale the normal-recovery term by the SAME scalar robot-confidence metric the blending law uses (`_robot_confidence_scalar`). If `false`, normal recovery uses confidence `1.0` unconditionally. |
-| `policy_field.include_anchor_feedforward` | `false` | For object-frame trajectories (left arm), fold the object's own tracked velocity into the haptic policy field. Off by default so the giver arm's movement does not dominate the receiver's haptic cue -- see "Trajectory-flow haptic policy field" above. Independent of `object_feedforward_enabled` (autonomous blending only). |
-| `policy_field.angular_enabled`, `max_angular_speed_radps` | `false`, `0.0` | Initial implementation is linear only -- the angular policy field is always zero for now (deliberately NOT derived from the existing angular spring, which would recreate rotational impedance under a different name). |
+| `policy_field.tangent_half_window` | `2` | Half-width (trajectory samples) of the window used to estimate the local tangent (the tunnel's "free" direction) at `j*`. Must be `>= 1`. |
+| `policy_field.lateral_damping_gain` | `40.0` | Resist LATERAL operator velocity (the tunnel walls) [N per m/s, before the renderer's `linear_field_gain` trim]. Primary "tunnelized" knob -- raise for firmer walls. NOT confidence-scaled. |
+| `policy_field.backward_damping_gain` | `40.0` | Resist BACKWARD operator velocity (motion against the twist at `j*`) [N per m/s]. Forward motion is always free regardless. |
+| `policy_field.centering_gain` | `60.0` | Steady-state pull toward the corridor centerline [N per m of lateral offset], so a static deviation does not persist. |
+| `policy_field.use_robot_confidence_for_centering` | `true` | Scale ONLY the centering term by the scalar robot-confidence at `j*` (`_robot_confidence_scalar`). If `false`, centering uses confidence `1.0`. The lateral/backward walls are never confidence-scaled. |
+| `policy_field.max_field_magnitude` | `20.0` | Safety cap on the field vector magnitude before the renderer. Set generously above the renderer's `max_force_n` so the renderer's cap is the operative limit. |
+| `policy_field.include_anchor_feedforward` | `false` | For object-frame trajectories (left arm): when `true`, resist the operator's motion RELATIVE TO THE HELD OBJECT (subtract the object's tracked linear velocity first). Off by default. Independent of `object_feedforward_enabled` (autonomous blending only). |
+| `policy_field.angular_enabled`, `max_angular_speed_radps` | `false`, `0.0` | Initial implementation is linear only -- the angular policy field is always zero for now (an angular tunnel resisting wrist rotation not concordant with the trajectory's angular twist at `j*` is a follow-up). |
 | `right_trajectory_frame`, `left_trajectory_frame` | `"base"`, `"object"` | Per-arm `expected_trajectory_frame_by_arm` entry -- the frame each arm's `/prodmp/generalization/<arm>` messages are expected to declare (validated, not selected) -- see "Hybrid trajectory frames" above. |
 | `left_skill_ready_topic` | `"/handover/left_skill_ready"` | Readiness handshake publisher (object-frame arms only). |
 | `held_object_pose/twist/valid/id/owner_topic` | `/handover/held_object_*` | Live held-object anchor topics (object-frame arms only). |

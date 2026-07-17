@@ -268,53 +268,57 @@ shared_autonomy_arbitrator:
 
     # --- Haptic trajectory-flow policy field (TRIAGo Trajectory-Flow
     # Policy-Field Guidance handoff, Section 6.3) -------------------------
-    # Computed EXCLUSIVELY from the raw operator target (never ctx.x_ref)
-    # and the learned trajectory, and published on
+    # Computed EXCLUSIVELY from the raw operator target pose+twist (never
+    # ctx.x_ref) and the learned trajectory, and published on
     # /arbitrator/policy_field/<arm> for haption_force_manager's
     # "vector_field" guidance renderer to render as a bounded force. This is
     # a SEPARATE contract from /arbitrator/guidance_target/<arm> (used by
     # the "impedance" renderer): guidance_target retains its existing
-    # pose+assistive-velocity semantics; policy_field carries only the
-    # dedicated tangent-plus-normal haptic cue. See
-    # shared_autonomy_arbitrator's README.md for the full field equation.
+    # pose+assistive-velocity semantics; policy_field carries the dedicated
+    # anisotropic TUNNEL cue. See shared_autonomy_arbitrator's README.md for
+    # the full field equation.
+    #
+    # Tunnel feel: FREE along the trajectory's twist direction at the
+    # current nearest point j* (NOT j*+lookahead), RESISTIVE perpendicular
+    # (lateral walls) and backward. The wall/damping/centering stiffness
+    # lives in the gains below; the renderer's linear_field_gain is now just
+    # a unitless master trim (see haption_feedback.yaml), and the renderer's
+    # max_force_n is the operative force cap.
     policy_field:
       # Half-width (trajectory samples) of the window used to estimate the
-      # local tangent/progress-speed at the haptic-policy phase index. >= 1.
+      # local tangent (the tunnel's "free" direction) at j*. >= 1.
       tangent_half_window: 2
-      # Scales the tangential-progression term's magnitude relative to the
-      # trajectory's own local progress speed. >= 0.
-      progress_speed_scale: 1.0
-      # Hard cap on the tangential term's contribution before the final
-      # speed limit is applied [m/s]. >= 0.
-      max_progress_speed_mps: 0.08
-      # Gain on the normal-recovery term (pulls the operator back toward the
-      # trajectory corridor). >= 0.
-      normal_recovery_gain: 2.0
-      # Distance [m] at which the capture weight (which fades the tangential
-      # term as the operator moves off-corridor) has decayed to
-      # exp(-0.5) =~ 0.61 of its on-path value. Must be > 0.
-      capture_radius_m: 0.05
-      # Final speed limit applied to the combined tangent+normal field
-      # [m/s]. >= 0.
-      max_linear_speed_mps: 0.10
-      # Scale the normal-recovery term by robot confidence (tight corridor
-      # -> stronger recovery; wide/uncertain corridor -> weaker recovery),
-      # using the SAME confidence scalar the blending law computes
-      # (see _robot_confidence_scalar). If false, normal recovery uses
-      # confidence = 1.0 unconditionally.
-      use_robot_confidence_for_normal: true
-      # For object-frame trajectories (left arm), render motion relative to
-      # the object by default. Do not let the giver's own movement dominate
-      # the receiver's haptic cue -- see _run_object_frame_arbitration's
-      # policy-field call site. This is independent of
-      # object_feedforward_enabled above, which only affects the AUTONOMOUS
-      # BLENDING path's assistive twist, never the haptic policy field.
+      # Resist LATERAL operator velocity (the tunnel walls) [N per m/s,
+      # before the renderer's linear_field_gain trim]. Primary "tunnelized"
+      # knob -- raise for firmer walls. NOT scaled by robot confidence, so
+      # the walls are felt regardless of covariance.
+      lateral_damping_gain: 40.0
+      # Resist BACKWARD operator velocity (motion against the twist at j*)
+      # [N per m/s]. Forward motion is always free regardless of this gain.
+      backward_damping_gain: 40.0
+      # Steady-state pull toward the corridor centerline [N per m of lateral
+      # offset], so a static lateral deviation does not simply persist.
+      centering_gain: 60.0
+      # Scale ONLY the centering term by robot confidence at j* (tighter
+      # corridor -> firmer centering). If false, centering uses confidence
+      # = 1.0 unconditionally. The lateral/backward WALLS are never
+      # confidence-scaled.
+      use_robot_confidence_for_centering: true
+      # Safety cap on the field vector magnitude before the renderer [same
+      # units as the gains above]. Set generously above the renderer's
+      # max_force_n so the renderer's cap is the operative limit.
+      max_field_magnitude: 20.0
+      # For object-frame trajectories (left arm): when true, resist the
+      # operator's motion RELATIVE TO THE HELD OBJECT (subtract the object's
+      # tracked linear velocity before the object-frame transform), so
+      # moving along with a translating object feels free. Off by default.
+      # Independent of object_feedforward_enabled above (autonomous blending
+      # only), which never affects the haptic policy field.
       include_anchor_feedforward: false
-      # Initial implementation is linear only: do not derive an angular
-      # policy field from the current angular spring correction -- that
-      # would recreate rotational impedance under a different name. A later
-      # extension may derive a genuine angular field from the orientation
-      # ProDMP trajectory.
+      # Initial implementation is linear only: the angular policy field is
+      # always zero for now. A later extension may add an angular tunnel
+      # (resist wrist rotation not concordant with the trajectory's angular
+      # twist at j*).
       angular_enabled: false
       max_angular_speed_radps: 0.0
 
