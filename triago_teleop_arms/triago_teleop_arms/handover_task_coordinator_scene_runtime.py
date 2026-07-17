@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
 """Canonical-scene handover coordinator with an explicit receiver-phase sample.
 
-This is the executable coordinator used by the bimanual handover launch.  It
+This is the executable coordinator used by the bimanual handover launch. It
 extends :class:`SceneGeometryHandoverTaskCoordinator` with the final runtime
 ordering required by the task:
 
     giver HOLDING
       -> wait while the operator may still move the giver arm
       -> receiver arm selected
-      -> wait for the first held-object pose sample observed after that gate
+      -> wait for the first held-object pose callback after that gate
       -> lock the lateral candidate and publish HandoverSkillActivation
 
-Requiring a post-gate pose sample makes the activation boundary deterministic:
-the candidate cannot be built from a pose cached before the operator selected
-the receiver arm.  Detected dimensions still come directly from the canonical
-PerceivedScene through the parent class.
+Detected dimensions come directly from the canonical PerceivedScene through
+the parent class. The readiness timeout is deliberately longer than the base
+legacy default because both the generator and arbitrator build a complete
+trajectory distribution before HandoverSkillReady can be published.
 """
 
 from __future__ import annotations
 
+import numpy as np
 import rclpy
-from rclpy.time import Time
+from scipy.spatial.transform import Rotation
 from std_msgs.msg import String
 from triago_cbf_msgs.msg import GraspStateUpdate
 
@@ -36,24 +37,40 @@ class OperatorSynchronizedSceneHandoverTaskCoordinator(
     def __init__(self) -> None:
         self._receiver_phase_request_stamp = None
         self._post_receiver_selection_pose_seen = False
+        self._held_object_pose_sequence = 0
+        self._receiver_phase_pose_sequence = None
         super().__init__()
+
+        self.declare_parameter('preparation_timeout_floor_s', 30.0)
+        timeout_floor = max(
+            0.0, float(self.get_parameter('preparation_timeout_floor_s').value))
+        if self.preparation_timeout_s < timeout_floor:
+            self.get_logger().info(
+                f"Extending left-skill preparation timeout from "
+                f"{self.preparation_timeout_s:.1f}s to {timeout_floor:.1f}s. "
+                "The timeout covers both generator rollout construction and "
+                "arbitrator object-frame table reconstruction.")
+            self.preparation_timeout_s = timeout_floor
+
         self.get_logger().info(
             "Receiver activation synchronization enabled: after active_arm becomes "
-            f"'{self.receiver_arm}', candidate locking waits for the next fresh "
-            "held-object pose sample.")
+            f"'{self.receiver_arm}', candidate locking waits for the next "
+            "held-object pose callback.")
 
     def _clear_receiver_phase_request(self) -> None:
         self._receiver_phase_request_stamp = None
+        self._receiver_phase_pose_sequence = None
         self._post_receiver_selection_pose_seen = False
 
     def _arm_receiver_phase_request(self) -> None:
         now = self.get_clock().now()
         self._pending_stamp = now
         self._receiver_phase_request_stamp = now
+        self._receiver_phase_pose_sequence = self._held_object_pose_sequence
         self._post_receiver_selection_pose_seen = False
         self.get_logger().info(
             f"Receiver arm '{self.receiver_arm}' selected; waiting for the first "
-            "held-object pose sample after this selection before locking the "
+            "held-object pose callback after this selection before locking the "
             "handover candidate.")
 
     def _active_arm_callback(self, msg: String) -> None:
@@ -76,21 +93,19 @@ class OperatorSynchronizedSceneHandoverTaskCoordinator(
         if active_arm == self.receiver_arm:
             self._arm_receiver_phase_request()
         else:
-            # Do not consume the activation timeout while the operator is still
-            # positioning the giver arm, and invalidate any pre-switch pose gate.
             self._pending_stamp = None
             self._clear_receiver_phase_request()
 
     def _on_giver_event(self, msg: GraspStateUpdate) -> None:
-        # If the receiver arm was already selected before HOLDING arrived, the
-        # HOLDING transition itself becomes the receiver-phase request boundary.
-        # Set the boundary before delegating because the parent HOLDING handler
-        # immediately calls _try_activate_left_skill().
+        # If the receiver was already selected before HOLDING, HOLDING itself is
+        # the activation boundary. The next held-object pose callback is required.
         if (msg.grasp_phase == GraspStateUpdate.HOLDING
                 and (not self.target_object_id
                      or msg.object_id == self.target_object_id)
                 and self._active_arm == self.receiver_arm):
-            self._receiver_phase_request_stamp = self.get_clock().now()
+            now = self.get_clock().now()
+            self._receiver_phase_request_stamp = now
+            self._receiver_phase_pose_sequence = self._held_object_pose_sequence
             self._post_receiver_selection_pose_seen = False
 
         super()._on_giver_event(msg)
@@ -99,22 +114,41 @@ class OperatorSynchronizedSceneHandoverTaskCoordinator(
             self._clear_receiver_phase_request()
 
     def _held_object_pose_callback(self, msg) -> None:
-        # Validate the message's own timestamp before delegating.  Using callback
-        # receipt time alone could accept a queued pre-switch sample delivered
-        # just after the arm switch.  The held-object tracker stamps every pose;
-        # a zero stamp is tolerated only as a compatibility fallback.
-        now = self.get_clock().now()
-        sample_stamp = Time.from_msg(msg.header.stamp)
-        if sample_stamp.nanoseconds <= 0:
-            sample_stamp = now
-
-        request_stamp = self._receiver_phase_request_stamp
+        # Use callback sequence rather than comparing ROS timestamps from
+        # potentially different clock domains (Gazebo sim time vs system time).
+        self._held_object_pose_sequence += 1
+        boundary = self._receiver_phase_pose_sequence
         if (self._active_arm == self.receiver_arm
-                and request_stamp is not None
-                and sample_stamp.nanoseconds >= request_stamp.nanoseconds):
+                and boundary is not None
+                and self._held_object_pose_sequence > boundary):
             self._post_receiver_selection_pose_seen = True
 
         super()._held_object_pose_callback(msg)
+
+    def _select_lateral_candidate(
+        self, object_position, object_orientation, ee_position
+    ):
+        candidate = super()._select_lateral_candidate(
+            object_position, object_orientation, ee_position)
+        if candidate is None:
+            return None
+
+        object_id = self._pending_object_id or self._held_object_id
+        geometry = self._detected_geometry_by_object.get(object_id)
+        dimensions = list(geometry[1]) if geometry is not None else []
+        R_object = Rotation.from_quat(object_orientation)
+        world_pregrasp = (
+            np.asarray(object_position, dtype=float)
+            + R_object.apply(candidate['relative_position']))
+        self.get_logger().info(
+            f"Locked left lateral pregrasp for '{object_id}': "
+            f"object_center={np.round(object_position, 4).tolist()}, "
+            f"detected_full_dimensions={np.round(dimensions, 4).tolist()}, "
+            f"candidate_id={candidate['candidate_id']}, "
+            f"object_to_pregrasp={np.round(candidate['relative_position'], 4).tolist()}, "
+            f"world_pregrasp_goal={np.round(world_pregrasp, 4).tolist()}. "
+            "The ProDMP goal is this pregrasp pose, not the object center.")
+        return candidate
 
     def _try_activate_left_skill(self) -> None:
         if self._pending_object_id is None or self._left_skill_active:
@@ -129,7 +163,6 @@ class OperatorSynchronizedSceneHandoverTaskCoordinator(
         was_active = self._left_skill_active
         super()._try_activate_left_skill()
         if not was_active and self._left_skill_active:
-            # Candidate and activation are now immutable for this skill instance.
             self._clear_receiver_phase_request()
 
     def _abort(self, reason: str) -> None:
