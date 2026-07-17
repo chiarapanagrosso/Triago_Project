@@ -8,16 +8,16 @@ from typing import Optional
 import numpy as np
 import rclpy
 from controller_manager_msgs.srv import SwitchController
-from geometry_msgs.msg import Twist
 from rclpy.duration import Duration
 from rclpy.node import Node
+from std_msgs.msg import Float64MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from triago_perception.head_motion_geometry import desired_ee_pose, transform_matrix
 
 
 class HeadMotionManager:
-    """Track absolute EE targets using bounded twists expressed in the current EE frame."""
+    """Track absolute EE targets using bounded velocity vectors in the current EE frame."""
 
     def __init__(self, node: Node) -> None:
         self._node = node
@@ -68,7 +68,9 @@ class HeadMotionManager:
 
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, node, spin_thread=False)
-        self._velocity_pub = node.create_publisher(Twist, command_topic, 10)
+        self._velocity_pub = node.create_publisher(
+            Float64MultiArray, command_topic, 10
+        )
         self._switch_client = node.create_client(SwitchController, switch_service)
 
         self._ee_to_optical: Optional[np.ndarray] = None
@@ -82,7 +84,8 @@ class HeadMotionManager:
         node.get_logger().info(
             "Cartesian velocity interface: "
             f"controller='{self._cartesian_controller}', command_topic='{command_topic}', "
-            "type='geometry_msgs/msg/Twist', command_frame='current EE'."
+            "type='std_msgs/msg/Float64MultiArray', "
+            "layout='[vx, vy, vz, wx, wy, wz]', command_frame='current EE'."
         )
 
     def _parameter(self, name: str, default):
@@ -161,7 +164,7 @@ class HeadMotionManager:
             desired[:3, :3] @ rotation_world_ee.T
         )
 
-        # The selected controller consumes a body twist: rotate both world-frame
+        # The selected controller consumes a body velocity: rotate both world-frame
         # error vectors into the current arm_head_7_link frame before publishing.
         linear_error_ee = rotation_world_ee.T @ linear_error_world
         angular_error_ee = rotation_world_ee.T @ angular_error_world
@@ -194,7 +197,7 @@ class HeadMotionManager:
         return reached
 
     def stop(self) -> None:
-        """Publish zero velocity immediately and reset the acceleration limiter."""
+        """Publish a zero six-axis velocity command and reset acceleration limiting."""
         self._publish_velocity(np.zeros(6, dtype=float))
         self._last_command[:] = 0.0
         self._last_command_time = time.monotonic()
@@ -235,10 +238,15 @@ class HeadMotionManager:
         return result
 
     def _publish_velocity(self, values: np.ndarray) -> None:
-        twist = Twist()
-        twist.linear.x, twist.linear.y, twist.linear.z = [float(v) for v in values[:3]]
-        twist.angular.x, twist.angular.y, twist.angular.z = [float(v) for v in values[3:]]
-        self._velocity_pub.publish(twist)
+        command = np.asarray(values, dtype=float).reshape(-1)
+        if command.size != 6 or not np.all(np.isfinite(command)):
+            raise ValueError(
+                "Cartesian velocity command must contain six finite values "
+                "[vx, vy, vz, wx, wy, wz]"
+            )
+        message = Float64MultiArray()
+        message.data = [float(value) for value in command]
+        self._velocity_pub.publish(message)
 
     def _request_switch(self, activate: str, deactivate: str) -> bool:
         if self._switch_future is None:
