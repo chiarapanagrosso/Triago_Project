@@ -1,4 +1,4 @@
-"""Launch RGB-D perception with belief-driven Cartesian-velocity exploration."""
+"""Launch RGB-D perception with belief-driven QP head exploration."""
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
@@ -10,7 +10,7 @@ from launch_ros.substitutions import FindPackageShare
 
 
 def _create_explorer(context):
-    """Resolve environment-specific frames and Cartesian-velocity parameters."""
+    """Resolve environment-specific frames and the QP head-target topic."""
     environment = LaunchConfiguration("environment").perform(context)
     requested_frame = LaunchConfiguration("camera_optical_frame").perform(context)
     if requested_frame:
@@ -38,19 +38,8 @@ def _create_explorer(context):
                     "world_frame": LaunchConfiguration("world_frame"),
                     "controlled_ee_frame": "arm_head_7_link",
                     "camera_optical_frame": optical_frame,
-                    "cartesian_velocity_controller": LaunchConfiguration(
-                        "cartesian_velocity_controller"
-                    ),
-                    "cartesian_velocity_command_topic": LaunchConfiguration(
-                        "cartesian_velocity_command_topic"
-                    ),
-                    "maximum_linear_velocity_m_s": ParameterValue(
-                        LaunchConfiguration("maximum_linear_velocity_m_s"),
-                        value_type=float,
-                    ),
-                    "maximum_angular_velocity_rad_s": ParameterValue(
-                        LaunchConfiguration("maximum_angular_velocity_rad_s"),
-                        value_type=float,
+                    "qp_head_target_topic": LaunchConfiguration(
+                        "qp_head_target_topic"
                     ),
                 }
             ],
@@ -104,24 +93,11 @@ def generate_launch_description():
                 ),
             ),
             DeclareLaunchArgument(
-                "cartesian_velocity_controller",
-                default_value="arm_head_cartesian_vel_controller_ee_frame",
-            ),
-            DeclareLaunchArgument(
-                "cartesian_velocity_command_topic",
-                default_value="/arm_head_cartesian_vel_controller_ee_frame/vel_cmd",
+                "qp_head_target_topic",
+                default_value="/qp/head_tracking/target",
                 description=(
-                    "Float64MultiArray controller input ordered as "
-                    "[vx, vy, vz, wx, wy, wz] in the current EE frame."
+                    "PoseStamped optical-frame target consumed by the QP soft head task."
                 ),
-            ),
-            DeclareLaunchArgument(
-                "maximum_linear_velocity_m_s",
-                default_value="0.04",
-            ),
-            DeclareLaunchArgument(
-                "maximum_angular_velocity_rad_s",
-                default_value="0.15",
             ),
             perception,
             OpaqueFunction(function=_create_explorer),
