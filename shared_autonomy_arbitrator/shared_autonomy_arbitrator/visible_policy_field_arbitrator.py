@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from time import perf_counter
+
 import rclpy
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -12,11 +14,30 @@ from shared_autonomy_arbitrator.policy_field_arbitrator import (
 
 
 class VisiblePolicyFieldArbitrator(PolicyFieldSharedAutonomyArbitrator):
-    """Remove stale debug markers whenever an arm is not being arbitrated."""
+    """Remove stale debug markers and expose generalization build latency."""
 
     def __init__(self) -> None:
         super().__init__()
         self._rviz_markers_cleared = {arm: False for arm in self.contexts}
+
+    def _generalization_callback(self, arm, msg) -> None:
+        """Time the synchronous trajectory reconstruction preceding readiness."""
+        started = perf_counter()
+        self.get_logger().info(
+            f"[{arm}] Received ProDMPGeneralization generation_id="
+            f"{msg.generation_id}, trajectory_frame={msg.trajectory_frame}, "
+            f"anchor_id='{msg.anchor_id}', candidate_id={msg.candidate_id}, "
+            f"tau={msg.tau:.2f}s. Building trajectory tables synchronously.")
+        super()._generalization_callback(arm, msg)
+        elapsed = perf_counter() - started
+        ctx = self.contexts.get(arm)
+        ready = bool(ctx is not None and ctx.tables_ready)
+        object_ready = bool(ctx is not None and ctx.skill_ready)
+        self.get_logger().info(
+            f"[{arm}] ProDMP generalization callback completed in {elapsed:.3f}s: "
+            f"tables_ready={ready}, object_skill_ready={object_ready}. "
+            "A matching HandoverSkillReady is published only after this callback "
+            "successfully installs the object-frame tables.")
 
     def _arm_marker_is_current(self, arm, ctx) -> bool:
         if ctx.human_target is None or ctx.ee_position is None:
