@@ -1,4 +1,4 @@
-"""Regression tests for the build-time QP soft head-tracking patch."""
+"""Regression tests for the build-time QP head-CLF patch."""
 
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -14,7 +14,7 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(MODULE)
 
 
-def test_patch_adds_soft_head_tracking_without_suppressing_qp_output():
+def test_patch_adds_head_clfs_without_suppressing_qp_output():
     source = (ROOT / "src" / "qp_controller.cpp").read_text(encoding="utf-8")
     corrected = MODULE.patch_qp_source(source)
 
@@ -22,15 +22,25 @@ def test_patch_adds_soft_head_tracking_without_suppressing_qp_output():
     assert "/qp/head_tracking/target" in corrected
     assert "/qp_debug/head_tracking" in corrected
     assert "headTrackingActive()" in corrected
-    assert "J_head_tracking_sym" in corrected
-    assert "v_head_tracking_sym" in corrected
+    assert "J_head_clf_sym" in corrected
+    assert "e_head_clf_sym" in corrected
+    assert "delta_head_pos" in corrected
+    assert "delta_head_rot" in corrected
+    assert "V_dot_head_pos" in corrected
+    assert "V_dot_head_rot" in corrected
+    assert "gamma_clf(lambda_head_pos_sym" in corrected
+    assert "gamma_clf(lambda_head_rot_sym" in corrected
     assert "head_tracking_activation_sym" in corrected
-    assert "head_tracking_residual" in corrected
+    assert "current_head_slack_pos = sol[n_dof_ + 6]" in corrected
+    assert "current_head_slack_rot = sol[n_dof_ + 7]" in corrected
     assert "pinocchio::LOCAL_WORLD_ALIGNED" in corrected
     assert "geometry_msgs::msg::PoseStamped" in corrected
 
-    # The QP remains the sole head joint-command producer. The old exploration
-    # implementation suppressed these sites and drove a separate TSID controller.
+    # This is a CLF formulation, not the previous least-squares twist residual.
+    assert "head_tracking_residual" not in corrected
+    assert "v_head_tracking_sym" not in corrected
+
+    # The QP remains the sole head joint-command producer.
     assert corrected.count("cmd_pub_head->publish(") == source.count(
         "cmd_pub_head->publish("
     )
@@ -45,40 +55,54 @@ def test_patch_adds_soft_head_tracking_without_suppressing_qp_output():
     )
 
 
-def test_patch_disables_vision_cbf_for_complete_explorer_ownership():
+def test_patch_disables_vision_cbf_only_while_head_clf_is_active():
     source = (ROOT / "src" / "qp_controller.cpp").read_text(encoding="utf-8")
     corrected = MODULE.patch_qp_source(source)
 
     assert (
-        "if (use_vision_ && camera_info_received_ && !explorer_owns_head) {"
+        "if (use_vision_ && camera_info_received_ && !head_tracking_active) {"
         in corrected
     )
-    assert "const bool explorer_owns_head = explorerOwnsHead();" in corrected
+    assert "const bool head_tracking_active = headTrackingActive();" in corrected
     assert "A_vis_left_joint.setZero();" in corrected
     assert "A_vis_right_joint.setZero();" in corrected
     assert "b_vis_left_active = 0.0;" in corrected
     assert "b_vis_right_active = 0.0;" in corrected
+    assert "whenever the head CLF activation is one" in corrected
 
-    # The optical frame must be available even when the normal vision CBF feature
-    # is disabled, because the head objective tracks this frame directly.
+    # The optical frame must exist even when the normal vision-CBF feature is off.
     assert "ee_opt_id_ = model_.getFrameId(camera_optical_frame_name);" in corrected
     assert "therefore it must exist even when use_vision=false" in corrected
+
+
+def test_patch_preserves_legacy_slack_and_constraint_indices():
+    source = (ROOT / "src" / "qp_controller.cpp").read_text(encoding="utf-8")
+    corrected = MODULE.patch_qp_source(source)
+
+    # Head slacks are appended after the existing four arm and two vision slacks.
+    assert "delta_vis,\n        delta_head_pos, delta_head_rot" in corrected
+    assert "current_delta_vis(0) = sol[n_dof_ + 4]" in corrected
+    assert "current_delta_vis(1) = sol[n_dof_ + 5]" in corrected
+    assert "current_head_slack_pos = sol[n_dof_ + 6]" in corrected
+    assert "current_head_slack_rot = sol[n_dof_ + 7]" in corrected
+
+    # The head constraints are appended after the existing joint-limit rows, so
+    # existing multiplier offsets remain valid.
+    assert corrected.index("// D. Joint Limits constraints") < corrected.index(
+        "// E. Camera optical-frame CLFs"
+    )
 
 
 def test_patch_keeps_solver_parameter_order_consistent_with_runtime_packing():
     source = (ROOT / "src" / "qp_controller.cpp").read_text(encoding="utf-8")
     corrected = MODULE.patch_qp_source(source)
 
-    solver_order = corrected.index(
-        "reshape(J_head_tracking_sym, 6*n_dof_, 1)"
-    )
+    solver_head = corrected.index("reshape(J_head_clf_sym, 6*n_dof_, 1)")
     solver_vision = corrected.index("reshape(A_vis_left_sym, n_dof_, 1)")
-    runtime_order = corrected.index(
-        "// E. Soft head-tracking objective parameters"
-    )
+    runtime_head = corrected.index("// E. Head CLF parameters")
     runtime_vision = corrected.index("// E. Vision CBF Params")
-    assert solver_order < solver_vision
-    assert runtime_order < runtime_vision
+    assert solver_head < solver_vision
+    assert runtime_head < runtime_vision
 
 
 def test_patch_fails_fast_when_source_contract_changes():
