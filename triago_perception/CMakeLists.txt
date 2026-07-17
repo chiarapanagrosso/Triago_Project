@@ -105,6 +105,7 @@ ament_python_install_package(${PROJECT_NAME})
 # 8. Install Python scripts (executable nodes).
 install(PROGRAMS
   scripts/perception_diagnostics_plotter.py
+  scripts/perception_shape_debug_plotter.py
   scripts/target_pose_stability_plotter.py
   scripts/perception_groundtruth_plotter.py
   scripts/perception_convergence_plotter.py
@@ -164,6 +165,11 @@ if(BUILD_TESTING)
 
   ament_add_pytest_test(test_object_geometry
     test/test_object_geometry.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  ament_add_pytest_test(test_debug_plotting
+    test/test_debug_plotting.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
 
