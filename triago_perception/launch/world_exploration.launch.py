@@ -110,7 +110,10 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "cartesian_velocity_command_topic",
                 default_value="/arm_head_cartesian_vel_controller_ee_frame/vel_cmd",
-                description="Actual Twist command input subscribed by the EE-frame controller.",
+                description=(
+                    "Float64MultiArray controller input ordered as "
+                    "[vx, vy, vz, wx, wy, wz] in the current EE frame."
+                ),
             ),
             DeclareLaunchArgument(
                 "maximum_linear_velocity_m_s",
