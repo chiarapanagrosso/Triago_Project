@@ -33,9 +33,16 @@ add_custom_command(
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/qp_head_ownership_patch.py
     --input ${CMAKE_CURRENT_SOURCE_DIR}/src/qp_controller.cpp
     --output ${QP_GENERATED_SOURCE}
+  # ROS 2 Humble's CasADi exposes positional vertcat overloads for at most six
+  # arguments. Convert the eight-block head-CLF decision vector to the supported
+  # std::vector<MX> overload before compiling the generated source.
+  COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/qp_casadi_compat_patch.py
+    --path ${QP_GENERATED_SOURCE}
   DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qp_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/qp_head_ownership_patch.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/qp_casadi_compat_patch.py
   COMMENT "Generating QP controller with camera-viewpoint CLFs"
   VERBATIM
 )
@@ -100,6 +107,9 @@ if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_qp_head_ownership_patch
     test/test_qp_head_ownership_patch.py
+  )
+  ament_add_pytest_test(test_qp_casadi_compat_patch
+    test/test_qp_casadi_compat_patch.py
   )
 
   find_package(ament_lint_auto REQUIRED)
