@@ -22,13 +22,15 @@
 
   <depend>libpcl-all-dev</depend>
 
-  <!-- Runtime deps for Python diagnostic and RGB-D adapter nodes. -->
+  <!-- Runtime dependencies for Python perception and Cartesian exploration nodes. -->
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs_py</exec_depend>
+  <exec_depend>controller_manager_msgs</exec_depend>
+  <exec_depend>tsid_controller_msgs</exec_depend>
   <exec_depend>python3-matplotlib</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
 
-  <!-- Runtime deps for gazebo_groundtruth_obstacles.py (sim-only perception stand-in) -->
+  <!-- Runtime dependencies for gazebo_groundtruth_obstacles.py. -->
   <exec_depend>gazebo_msgs</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
