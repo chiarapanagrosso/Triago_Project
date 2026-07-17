@@ -20,6 +20,7 @@ PerceivedScene through the parent class.
 from __future__ import annotations
 
 import rclpy
+from rclpy.time import Time
 from std_msgs.msg import String
 from triago_cbf_msgs.msg import GraspStateUpdate
 
@@ -98,13 +99,19 @@ class OperatorSynchronizedSceneHandoverTaskCoordinator(
             self._clear_receiver_phase_request()
 
     def _held_object_pose_callback(self, msg) -> None:
-        # Mark the sample before delegating.  The parent callback updates the
-        # cached pose and immediately invokes this class's _try_activate method.
+        # Validate the message's own timestamp before delegating.  Using callback
+        # receipt time alone could accept a queued pre-switch sample delivered
+        # just after the arm switch.  The held-object tracker stamps every pose;
+        # a zero stamp is tolerated only as a compatibility fallback.
         now = self.get_clock().now()
+        sample_stamp = Time.from_msg(msg.header.stamp)
+        if sample_stamp.nanoseconds <= 0:
+            sample_stamp = now
+
         request_stamp = self._receiver_phase_request_stamp
         if (self._active_arm == self.receiver_arm
                 and request_stamp is not None
-                and now.nanoseconds >= request_stamp.nanoseconds):
+                and sample_stamp.nanoseconds >= request_stamp.nanoseconds):
             self._post_receiver_selection_pose_seen = True
 
         super()._held_object_pose_callback(msg)
