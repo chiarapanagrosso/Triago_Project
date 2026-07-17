@@ -169,6 +169,12 @@ if(BUILD_TESTING)
     test/test_head_motion_geometry.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
   )
+
+  # Verify table-belief filtering and safe robot-side viewpoint generation.
+  ament_add_pytest_test(test_table_explorer
+    test/test_table_explorer.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
+  )
 endif()
 
 ament_package()
