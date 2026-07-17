@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.8)
 project(triago_perception)
 
-# Default to C++14 or C++17 based on the ROS2 distribution
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -9,7 +8,6 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 1. Find ROS2 packages
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -22,18 +20,9 @@ find_package(pcl_conversions REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_sensor_msgs REQUIRED)
 find_package(triago_perception_msgs REQUIRED)
-
-# 2. Find Point Cloud Library (System-level dependency)
 find_package(PCL REQUIRED)
 
-# 3. Generate and compile the corrected tabletop-perception source.
-#
-# The source transformation keeps one authoritative object OBB. Strongly
-# rectangular upper footprints use a convex-hull minimum-area rectangle for
-# physical edge yaw; circular/irregular/sparse footprints retain the PCA
-# fallback. Orientation and dimensions are updated as one tuple, full denoised
-# extents replace percentile underfitting, and tracking cannot smooth a box
-# below the current observation.
+# Generate and compile the corrected tabletop-perception source.
 set(TABLETOP_PERCEPTION_GENERATED_DIR
   ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
@@ -64,7 +53,6 @@ target_include_directories(tabletop_perception_node PUBLIC
   ${PCL_INCLUDE_DIRS}
 )
 
-# 4. Link ROS2 dependencies
 ament_target_dependencies(tabletop_perception_node
   rclcpp
   sensor_msgs
@@ -77,10 +65,8 @@ ament_target_dependencies(tabletop_perception_node
   triago_perception_msgs
 )
 
-# 5. Link PCL compiled libraries
 target_link_libraries(tabletop_perception_node ${PCL_LIBRARIES})
 
-# 6. Install rules for ROS2 execution
 install(TARGETS
   tabletop_perception_node
   DESTINATION lib/${PROJECT_NAME}
@@ -98,11 +84,8 @@ install(DIRECTORY config
   DESTINATION share/${PROJECT_NAME}
 )
 
-# 7. Install Python modules. The pure modules contain no ROS-node startup side
-# effects, so runtime adapters and unit tests share the same implementation.
 ament_python_install_package(${PROJECT_NAME})
 
-# 8. Install Python scripts (executable nodes).
 install(PROGRAMS
   scripts/perception_diagnostics_plotter.py
   scripts/perception_shape_debug_plotter.py
@@ -112,27 +95,22 @@ install(PROGRAMS
   scripts/gazebo_groundtruth_obstacles.py
   scripts/table_footprint_adapter.py
   scripts/scene_contract_adapter.py
+  scripts/world_explorer.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
-# Keep the existing classifier implementation as an importable sibling runtime
-# module. The public wrapper adds exact-stamp synchronization before calling the
-# single classifier implementation. Source OBB correction is performed in C++.
 install(PROGRAMS
   scripts/object_shape_adapter.py
   DESTINATION lib/${PROJECT_NAME}
   RENAME object_shape_adapter_base.py
 )
 
-# Preserve the public executable name used by perception.launch.py.
 install(PROGRAMS
   scripts/object_shape_adapter_synchronized.py
   DESTINATION lib/${PROJECT_NAME}
   RENAME object_shape_adapter.py
 )
 
-# 9. Unit tests for shared perception types, conversions, convergence, support
-# geometry, source OBB patching, primitive recognition and synchronization.
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
@@ -146,8 +124,6 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_geometry_conventions ${PCL_LIBRARIES})
 
-  # Pure Python helpers contain no ROS-node startup side effects. Adding the
-  # source package root to PYTHONPATH lets pytest exercise them directly.
   ament_add_pytest_test(test_scene_contract
     test/test_scene_contract.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
