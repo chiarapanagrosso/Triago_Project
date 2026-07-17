@@ -1,4 +1,4 @@
-"""Launch RGB-D perception with Cartesian TSID world exploration."""
+"""Launch RGB-D perception with belief-driven Cartesian-velocity exploration."""
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
@@ -10,7 +10,7 @@ from launch_ros.substitutions import FindPackageShare
 
 
 def _create_explorer(context):
-    """Resolve the environment-specific camera optical frame at launch time."""
+    """Resolve environment-specific frames and Cartesian-velocity parameters."""
     environment = LaunchConfiguration("environment").perform(context)
     requested_frame = LaunchConfiguration("camera_optical_frame").perform(context)
     if requested_frame:
@@ -38,6 +38,20 @@ def _create_explorer(context):
                     "world_frame": LaunchConfiguration("world_frame"),
                     "controlled_ee_frame": "arm_head_7_link",
                     "camera_optical_frame": optical_frame,
+                    "cartesian_velocity_controller": LaunchConfiguration(
+                        "cartesian_velocity_controller"
+                    ),
+                    "cartesian_velocity_command_topic": LaunchConfiguration(
+                        "cartesian_velocity_command_topic"
+                    ),
+                    "maximum_linear_velocity_m_s": ParameterValue(
+                        LaunchConfiguration("maximum_linear_velocity_m_s"),
+                        value_type=float,
+                    ),
+                    "maximum_angular_velocity_rad_s": ParameterValue(
+                        LaunchConfiguration("maximum_angular_velocity_rad_s"),
+                        value_type=float,
+                    ),
                 }
             ],
         )
@@ -48,8 +62,6 @@ def generate_launch_description():
     environment = LaunchConfiguration("environment")
     publish_camera_tf = LaunchConfiguration("publish_camera_tf")
 
-    # Redirect the adapter's continuously converged candidate internally so the
-    # explorer remains the only authoritative /perception/world_snapshot publisher.
     perception = GroupAction(
         scoped=True,
         actions=[
@@ -90,6 +102,24 @@ def generate_launch_description():
                     "Optional optical-frame override. Empty selects camera_optical_frame "
                     "in simulation and head_arm_rgbd_color_optical_frame on the real robot."
                 ),
+            ),
+            DeclareLaunchArgument(
+                "cartesian_velocity_controller",
+                default_value="arm_head_cartesian_vel_controller_ee_frame",
+            ),
+            DeclareLaunchArgument(
+                "cartesian_velocity_command_topic",
+                default_value=(
+                    "/arm_head_cartesian_vel_controller_ee_frame/desired_velocity"
+                ),
+            ),
+            DeclareLaunchArgument(
+                "maximum_linear_velocity_m_s",
+                default_value="0.04",
+            ),
+            DeclareLaunchArgument(
+                "maximum_angular_velocity_rad_s",
+                default_value="0.15",
             ),
             perception,
             OpaqueFunction(function=_create_explorer),
