@@ -1,4 +1,4 @@
-"""Bounded Cartesian-velocity head motion with TF feedback and safe switching."""
+"""Bounded EE-frame Cartesian-velocity head motion with TF feedback."""
 from __future__ import annotations
 
 import math
@@ -11,14 +11,13 @@ from controller_manager_msgs.srv import SwitchController
 from geometry_msgs.msg import Twist
 from rclpy.duration import Duration
 from rclpy.node import Node
-from rosidl_runtime_py.utilities import get_message
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from triago_perception.head_motion_geometry import desired_ee_pose, transform_matrix
 
 
 class HeadMotionManager:
-    """Track absolute EE targets using bounded world-frame Cartesian velocities."""
+    """Track absolute EE targets using bounded twists expressed in the current EE frame."""
 
     def __init__(self, node: Node) -> None:
         self._node = node
@@ -30,39 +29,48 @@ class HeadMotionManager:
 
         self._cartesian_controller = str(self._parameter(
             "cartesian_velocity_controller",
-            "arm_head_cartesian_vel_controller_robot_frame",
+            "arm_head_cartesian_vel_controller_ee_frame",
         ))
         command_topic = str(self._parameter(
             "cartesian_velocity_command_topic",
-            "/arm_head_cartesian_vel_controller_robot_frame/velocity_cmd",
-        ))
-        message_type_name = str(self._parameter(
-            "cartesian_velocity_message_type", "tsid_controller_msgs/msg/EeVel"
+            "/arm_head_cartesian_vel_controller_ee_frame/desired_velocity",
         ))
         self._linear_gain = float(self._parameter("cartesian_linear_gain", 1.2))
         self._angular_gain = float(self._parameter("cartesian_angular_gain", 1.5))
-        self._max_linear_speed = float(self._parameter("maximum_linear_velocity_m_s", 0.04))
-        self._max_angular_speed = float(self._parameter("maximum_angular_velocity_rad_s", 0.15))
-        self._max_linear_acceleration = float(self._parameter("maximum_linear_acceleration_m_s2", 0.08))
-        self._max_angular_acceleration = float(self._parameter("maximum_angular_acceleration_rad_s2", 0.30))
-        self._position_tolerance = float(node.get_parameter("cartesian_position_tolerance_m").value)
-        self._orientation_tolerance = float(node.get_parameter("cartesian_orientation_tolerance_rad").value)
+        self._max_linear_speed = float(
+            self._parameter("maximum_linear_velocity_m_s", 0.04)
+        )
+        self._max_angular_speed = float(
+            self._parameter("maximum_angular_velocity_rad_s", 0.15)
+        )
+        self._max_linear_acceleration = float(
+            self._parameter("maximum_linear_acceleration_m_s2", 0.08)
+        )
+        self._max_angular_acceleration = float(
+            self._parameter("maximum_angular_acceleration_rad_s2", 0.30)
+        )
+        self._position_tolerance = float(
+            node.get_parameter("cartesian_position_tolerance_m").value
+        )
+        self._orientation_tolerance = float(
+            node.get_parameter("cartesian_orientation_tolerance_rad").value
+        )
 
-        if min(self._linear_gain, self._angular_gain, self._max_linear_speed,
-               self._max_angular_speed, self._max_linear_acceleration,
-               self._max_angular_acceleration) <= 0.0:
+        if min(
+            self._linear_gain,
+            self._angular_gain,
+            self._max_linear_speed,
+            self._max_angular_speed,
+            self._max_linear_acceleration,
+            self._max_angular_acceleration,
+        ) <= 0.0:
             raise ValueError("Cartesian velocity gains and limits must be positive")
 
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, node, spin_thread=False)
-        try:
-            self._velocity_message_type = get_message(message_type_name)
-        except (AttributeError, ModuleNotFoundError, ValueError) as error:
-            raise RuntimeError(
-                f"Cannot load Cartesian velocity message type '{message_type_name}': {error}"
-            ) from error
-        self._velocity_pub = node.create_publisher(self._velocity_message_type, command_topic, 10)
+        self._velocity_pub = node.create_publisher(Twist, command_topic, 10)
         self._switch_client = node.create_client(SwitchController, switch_service)
+
         self._ee_to_optical: Optional[np.ndarray] = None
         self._initial_world_ee: Optional[np.ndarray] = None
         self._desired_world_ee: Optional[np.ndarray] = None
@@ -72,8 +80,9 @@ class HeadMotionManager:
         self._switch_target: Optional[str] = None
 
         node.get_logger().info(
-            f"Cartesian velocity interface: controller='{self._cartesian_controller}', "
-            f"topic='{command_topic}', type='{message_type_name}'."
+            "Cartesian velocity interface: "
+            f"controller='{self._cartesian_controller}', topic='{command_topic}', "
+            "type='geometry_msgs/msg/Twist', command_frame='current EE'."
         )
 
     def _parameter(self, name: str, default):
@@ -94,23 +103,32 @@ class HeadMotionManager:
             return True
         try:
             ee_to_optical = self._tf_buffer.lookup_transform(
-                self._ee_frame, self._optical_frame, rclpy.time.Time(),
-                timeout=Duration(seconds=0.2))
+                self._ee_frame,
+                self._optical_frame,
+                rclpy.time.Time(),
+                timeout=Duration(seconds=0.2),
+            )
             world_to_ee = self._tf_buffer.lookup_transform(
-                self._world_frame, self._ee_frame, rclpy.time.Time(),
-                timeout=Duration(seconds=0.2))
+                self._world_frame,
+                self._ee_frame,
+                rclpy.time.Time(),
+                timeout=Duration(seconds=0.2),
+            )
         except TransformException as error:
             self._node.get_logger().warn(
                 f"Waiting for TF {self._ee_frame} -> {self._optical_frame} and "
                 f"{self._world_frame} -> {self._ee_frame}: {error}",
-                throttle_duration_sec=3.0)
+                throttle_duration_sec=3.0,
+            )
             return False
+
         self._ee_to_optical = self._transform_stamped_to_matrix(ee_to_optical)
         self._initial_world_ee = self._transform_stamped_to_matrix(world_to_ee)
         self._node.get_logger().info(
-            f"HeadMotionManager ready for Cartesian velocity control: "
+            "HeadMotionManager ready for bounded EE-frame Cartesian velocity control: "
             f"EE '{self._ee_frame}', optical '{self._optical_frame}', "
-            f"world '{self._world_frame}'.")
+            f"world '{self._world_frame}'."
+        )
         return True
 
     def request_cartesian_control(self) -> bool:
@@ -126,18 +144,31 @@ class HeadMotionManager:
         self.command_ee_pose(desired_ee_pose(desired_world_optical, self._ee_to_optical))
 
     def command_ee_pose(self, desired_world_ee: np.ndarray) -> None:
+        """Run one closed-loop velocity iteration toward an absolute world-frame target."""
         desired = np.asarray(desired_world_ee, dtype=float)
         if desired.shape != (4, 4) or not np.all(np.isfinite(desired)):
             raise ValueError("desired_world_ee must be a finite 4x4 transform")
         self._desired_world_ee = desired.copy()
+
         current = self._current_world_ee()
         if current is None:
             self.stop()
             return
-        linear_error = desired[:3, 3] - current[:3, 3]
-        angular_error = self._rotation_vector(desired[:3, :3] @ current[:3, :3].T)
-        command = np.concatenate((self._linear_gain * linear_error,
-                                  self._angular_gain * angular_error))
+
+        rotation_world_ee = current[:3, :3]
+        linear_error_world = desired[:3, 3] - current[:3, 3]
+        angular_error_world = self._rotation_vector(
+            desired[:3, :3] @ rotation_world_ee.T
+        )
+
+        # The selected controller consumes a body twist: rotate both world-frame
+        # error vectors into the current arm_head_7_link frame before publishing.
+        linear_error_ee = rotation_world_ee.T @ linear_error_world
+        angular_error_ee = rotation_world_ee.T @ angular_error_world
+        command = np.concatenate((
+            self._linear_gain * linear_error_ee,
+            self._angular_gain * angular_error_ee,
+        ))
         command[:3] = self._clamp_norm(command[:3], self._max_linear_speed)
         command[3:] = self._clamp_norm(command[3:], self._max_angular_speed)
         self._publish_velocity(self._acceleration_limit(command))
@@ -148,17 +179,22 @@ class HeadMotionManager:
         current = self._current_world_ee()
         if current is None:
             return False
-        position_error = float(np.linalg.norm(
-            current[:3, 3] - self._desired_world_ee[:3, 3]))
+        position_error = float(
+            np.linalg.norm(current[:3, 3] - self._desired_world_ee[:3, 3])
+        )
         angle_error = float(np.linalg.norm(self._rotation_vector(
-            self._desired_world_ee[:3, :3] @ current[:3, :3].T)))
-        reached = (position_error <= self._position_tolerance and
-                   angle_error <= self._orientation_tolerance)
+            self._desired_world_ee[:3, :3] @ current[:3, :3].T
+        )))
+        reached = (
+            position_error <= self._position_tolerance
+            and angle_error <= self._orientation_tolerance
+        )
         if reached:
             self.stop()
         return reached
 
     def stop(self) -> None:
+        """Publish zero velocity immediately and reset the acceleration limiter."""
         self._publish_velocity(np.zeros(6, dtype=float))
         self._last_command[:] = 0.0
         self._last_command_time = time.monotonic()
@@ -166,12 +202,16 @@ class HeadMotionManager:
     def _current_world_ee(self) -> Optional[np.ndarray]:
         try:
             transform = self._tf_buffer.lookup_transform(
-                self._world_frame, self._ee_frame, rclpy.time.Time(),
-                timeout=Duration(seconds=0.05))
+                self._world_frame,
+                self._ee_frame,
+                rclpy.time.Time(),
+                timeout=Duration(seconds=0.05),
+            )
         except TransformException as error:
             self._node.get_logger().warn(
                 f"Waiting for live TF {self._world_frame} -> {self._ee_frame}: {error}",
-                throttle_duration_sec=3.0)
+                throttle_duration_sec=3.0,
+            )
             return None
         return self._transform_stamped_to_matrix(transform)
 
@@ -183,9 +223,13 @@ class HeadMotionManager:
         dt = max(1.0e-3, min(0.2, now - self._last_command_time))
         result = requested.copy()
         result[:3] = self._last_command[:3] + self._clamp_norm(
-            result[:3] - self._last_command[:3], self._max_linear_acceleration * dt)
+            result[:3] - self._last_command[:3],
+            self._max_linear_acceleration * dt,
+        )
         result[3:] = self._last_command[3:] + self._clamp_norm(
-            result[3:] - self._last_command[3:], self._max_angular_acceleration * dt)
+            result[3:] - self._last_command[3:],
+            self._max_angular_acceleration * dt,
+        )
         self._last_command = result.copy()
         self._last_command_time = now
         return result
@@ -194,20 +238,7 @@ class HeadMotionManager:
         twist = Twist()
         twist.linear.x, twist.linear.y, twist.linear.z = [float(v) for v in values[:3]]
         twist.angular.x, twist.angular.y, twist.angular.z = [float(v) for v in values[3:]]
-        message = self._velocity_message_type()
-        if hasattr(message, "ee_name"):
-            message.ee_name = [self._ee_frame]
-        elif hasattr(message, "end_effector_names"):
-            message.end_effector_names = [self._ee_frame]
-        else:
-            raise RuntimeError("Cartesian velocity message has no EE-name field")
-        for field in ("desired_velocity", "desired_twist", "desired_vel", "twist"):
-            if hasattr(message, field):
-                current = getattr(message, field)
-                setattr(message, field, [twist] if isinstance(current, (list, tuple)) else twist)
-                self._velocity_pub.publish(message)
-                return
-        raise RuntimeError("Cartesian velocity message has no supported Twist field")
+        self._velocity_pub.publish(twist)
 
     def _request_switch(self, activate: str, deactivate: str) -> bool:
         if self._switch_future is None:
@@ -223,7 +254,8 @@ class HeadMotionManager:
             self._switch_future = self._switch_client.call_async(request)
             self._switch_target = activate
             self._node.get_logger().info(
-                f"Switching head control: deactivate '{deactivate}', activate '{activate}'.")
+                f"Switching head control: deactivate '{deactivate}', activate '{activate}'."
+            )
             return False
         if not self._switch_future.done():
             return False
@@ -241,7 +273,9 @@ class HeadMotionManager:
     @staticmethod
     def _clamp_norm(vector: np.ndarray, maximum: float) -> np.ndarray:
         norm = float(np.linalg.norm(vector))
-        return vector if norm <= maximum or norm <= 1.0e-12 else vector * (maximum / norm)
+        if norm <= maximum or norm <= 1.0e-12:
+            return vector
+        return vector * (maximum / norm)
 
     @staticmethod
     def _rotation_vector(rotation: np.ndarray) -> np.ndarray:
@@ -257,12 +291,23 @@ class HeadMotionManager:
         axis = np.asarray([
             rotation[2, 1] - rotation[1, 2],
             rotation[0, 2] - rotation[2, 0],
-            rotation[1, 0] - rotation[0, 1]], dtype=float) / (2.0 * math.sin(angle))
+            rotation[1, 0] - rotation[0, 1],
+        ], dtype=float) / (2.0 * math.sin(angle))
         return axis * angle
 
     @staticmethod
     def _transform_stamped_to_matrix(message) -> np.ndarray:
-        t = message.transform
+        transform = message.transform
         return transform_matrix(
-            [t.translation.x, t.translation.y, t.translation.z],
-            [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])
+            [
+                transform.translation.x,
+                transform.translation.y,
+                transform.translation.z,
+            ],
+            [
+                transform.rotation.x,
+                transform.rotation.y,
+                transform.rotation.z,
+                transform.rotation.w,
+            ],
+        )
