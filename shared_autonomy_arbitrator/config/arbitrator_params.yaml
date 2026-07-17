@@ -296,14 +296,18 @@ shared_autonomy_arbitrator:
       # Resist BACKWARD operator velocity (motion against the twist at j*)
       # [N per m/s]. Forward motion is always free regardless of this gain.
       backward_damping_gain: 40.0
-      # Steady-state pull toward the corridor centerline [N per m of lateral
-      # offset], so a static lateral deviation does not simply persist.
-      centering_gain: 60.0
-      # Scale ONLY the centering term by robot confidence at j* (tighter
-      # corridor -> firmer centering). If false, centering uses confidence
-      # = 1.0 unconditionally. The lateral/backward WALLS are never
-      # confidence-scaled.
-      use_robot_confidence_for_centering: true
+      # The tunnel is PURE DAMPING -- there is NO centering position spring
+      # (a position spring rendered on the haptic device was the oscillation
+      # source the operator reported). The walls resist ONLY outward/backward
+      # motion; returning is always free; at steady state the field is zero,
+      # so W_sync dominates by construction. See compute_tunnel_field.
+      #
+      # Confidence-scale the walls with a FLOOR: conf_factor =
+      # confidence_floor + (1 - confidence_floor) * robot_confidence. A
+      # low-confidence region makes the walls SOFTER (down to this fraction
+      # of full strength) but never zero, so they stay feelable. Set 1.0 to
+      # disable confidence scaling (walls always full strength). Range [0,1].
+      confidence_floor: 0.3
       # Safety cap on the field vector magnitude before the renderer [same
       # units as the gains above]. Set generously above the renderer's
       # max_force_n so the renderer's cap is the operative limit.

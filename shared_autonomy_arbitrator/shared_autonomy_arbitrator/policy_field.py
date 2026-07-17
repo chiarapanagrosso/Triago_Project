@@ -44,30 +44,43 @@ Decompose the operator's velocity relative to that tangent:
   v_par  = (v_h . t_j)          # signed speed ALONG the trajectory
   v_perp = v_h - v_par * t_j    # LATERAL velocity (off the tunnel axis)
 
-The field is the sum of three terms (see compute_tunnel_field):
-  1. LATERAL WALL: resist lateral velocity.
-       -lateral_damping_gain * v_perp
-  2. BACKWARD WALL: resist ONLY backward motion (motion against the twist);
-     forward motion is free, because min(0, v_par) == 0 when v_par >= 0.
-       -backward_damping_gain * min(0, v_par) * t_j
-  3. CENTERING: a steady-state pull back toward the corridor centerline
-     (so a static lateral offset does not simply persist), optionally scaled
-     by robot confidence.
-       +centering_gain * robot_confidence * e_normal
-     where e_normal = (I - t_j t_j^T)(x_j - x_h) points from the operator
-     toward the corridor (normal_error()).
+The field is PURELY DISSIPATIVE (velocity damping only -- NO position
+spring). It is the sum of two asymmetric wall terms (see
+compute_tunnel_field), each scaled by a confidence factor
+conf_factor = confidence_floor + (1 - confidence_floor) * robot_confidence:
 
-  field = -lateral_damping_gain * v_perp
-          - backward_damping_gain * min(0, v_par) * t_j
-          + centering_gain * robot_confidence * e_normal
+  1. LATERAL WALL: resist ONLY the OUTWARD (leaving) component of the lateral
+     velocity. With e_normal = (I - t_j t_j^T)(x_j - x_h) pointing from the
+     operator TOWARD the centerline (normal_error()) and outward = -e_normal/
+     ||e_normal||:
+         leaving_speed = v_perp . outward
+         lateral = -lateral_damping_gain * conf_factor * max(0, leaving_speed) * outward
+     Inward (returning) and along-wall motion are NOT resisted. Exactly on
+     the centerline (||e_normal|| ~ 0, no defined outward direction), any
+     lateral motion is treated as leaving and fully resisted.
+  2. BACKWARD WALL: resist ONLY backward motion (against the twist); forward
+     is free (min(0, v_par) == 0 when v_par >= 0):
+         backward = -backward_damping_gain * conf_factor * min(0, v_par) * t_j
+
+  field = lateral + backward
+
+WHY NO CENTERING SPRING: a position spring rendered against a haptic device
+is a virtual wall that stores energy and oscillates (buzzes) under the
+discrete-time + filter + device-dynamics loop -- it was the source of the
+reported oscillation. A velocity damper is purely dissipative (can only
+remove energy), so it is far more stable.
 
 Resulting behavior:
-  * Purely forward, on-centerline motion (v_perp = 0, v_par > 0, e_normal =
-    0): field = 0 -> FREE.
-  * Off-centerline: a centering pull toward the corridor (terms 3), growing
-    with lateral offset.
-  * Pushing laterally: term 1 opposes the lateral velocity -> "walls".
-  * Pushing backward: term 2 opposes it -> resistance; forward stays free.
+  * Forward, on-centerline, returning, or AT REST: field = 0 -> FREE, and
+    since the field is zero whenever the operator is not actively leaving,
+    W_sync is the ONLY external force at steady state (W_sync dominant by
+    construction).
+  * Actively pushing laterally OUTWARD: resisted -> "walls" (softer where
+    robot confidence is low, but never below confidence_floor -> still
+    feelable).
+  * Moving laterally INWARD (returning toward the path): FREE (never
+    resisted, and no spring fighting the return).
+  * Pushing backward (against the twist): resisted; forward stays free.
 
 The final field is magnitude-limited (max_field_magnitude) as a safety cap;
 the operative force limit is the renderer's max_force_n downstream.
@@ -188,38 +201,85 @@ def compute_tunnel_field(
     normal_displacement: np.ndarray,
     lateral_damping_gain: float,
     backward_damping_gain: float,
-    centering_gain: float,
     robot_confidence: float,
+    confidence_floor: float,
     max_field_magnitude: float,
 ) -> np.ndarray:
-    """Anisotropic "tunnel" haptic field (see module docstring for the full
-    derivation and behavior).
+    """Anisotropic "tunnel" haptic field -- PURE DISSIPATIVE DAMPING, no
+    position spring (see module docstring for the full derivation and
+    behavior).
 
         v_par, v_perp = decompose_velocity(operator_velocity, tangent)
+        conf_factor   = confidence_floor + (1 - confidence_floor) * robot_confidence
 
-        field = -lateral_damping_gain  * v_perp                    # lateral wall
-                - backward_damping_gain * min(0, v_par) * tangent  # backward wall
-                + centering_gain * robot_confidence * normal_displacement  # centering
+        # LATERAL WALL -- resist ONLY the outward (leaving) component of the
+        # lateral velocity; inward (returning) and along-wall motion are free:
+        outward       = -normal_displacement / ||normal_displacement||   (away from centerline)
+        leaving_speed = v_perp . outward
+        lateral       = -lateral_damping_gain * conf_factor * max(0, leaving_speed) * outward
+                        (or, exactly on the centerline, -k * conf_factor * v_perp)
 
-    Free along +tangent by construction: a purely forward, on-centerline
-    operator motion has v_perp == 0, min(0, v_par) == 0, and
-    normal_displacement == 0, so the field is exactly zero.
+        # BACKWARD WALL -- resist ONLY backward motion (forward is free):
+        backward      = -backward_damping_gain * conf_factor * min(0, v_par) * tangent
+
+        field = lateral + backward
+
+    Why no centering/position spring: a position spring rendered against a
+    haptic device is a virtual wall that stores energy and oscillates
+    (buzzes) under the discrete-time + filter + device-dynamics loop -- it
+    was the source of the reported oscillation. This field is PURELY
+    DISSIPATIVE (a velocity damper can only remove energy), which is far more
+    stable. It also means:
+      * When the operator is not actively moving in a "bad" direction
+        (forward, returning, or at rest), the field is EXACTLY ZERO -- so
+        W_sync is the only external force at steady state (W_sync dominant by
+        construction).
+      * "Returning is always easy": inward lateral motion is never resisted
+        (no spring fighting it, and the lateral damper is gated to outward
+        motion only).
+
+    conf_factor scales the walls with robot confidence but never below
+    confidence_floor (so the walls stay feelable even in low-confidence
+    regions -- confidence_floor == 1.0 disables confidence scaling entirely).
 
     All scalar gains are assumed already validated non-negative by the caller
-    (arbitrator_node.py's _declare_and_read_parameters).
-    max_field_magnitude <= 0 disables the (safety) magnitude cap; the real
-    force limit is applied downstream by the renderer's max_force_n.
+    (arbitrator_node.py's _declare_and_read_parameters), and confidence_floor
+    is assumed already clamped to [0, 1]. max_field_magnitude <= 0 disables
+    the (safety) magnitude cap; the real force limit is applied downstream by
+    the renderer's max_force_n.
     """
     tangent = np.asarray(tangent, dtype=float)
     normal_displacement = np.asarray(normal_displacement, dtype=float)
 
     v_par, v_perp = decompose_velocity(operator_velocity, tangent)
 
-    lateral_term = -lateral_damping_gain * v_perp
-    backward_term = -backward_damping_gain * min(0.0, v_par) * tangent
-    centering_term = centering_gain * robot_confidence * normal_displacement
+    confidence = min(1.0, max(0.0, float(robot_confidence)))
+    conf_factor = confidence_floor + (1.0 - confidence_floor) * confidence
 
-    field = lateral_term + backward_term + centering_term
+    # LATERAL WALL: resist ONLY the outward (leaving) component of the
+    # lateral velocity. normal_displacement points FROM the operator TOWARD
+    # the centerline (see normal_error), so "outward" is its negation.
+    e_norm = float(np.linalg.norm(normal_displacement))
+    if e_norm > 1e-9:
+        outward = -normal_displacement / e_norm
+        leaving_speed = float(np.dot(v_perp, outward))
+        if leaving_speed > 0.0:
+            # max(0, .) makes this continuous through zero: as the operator
+            # stops leaving, the wall force smoothly vanishes (no on/off
+            # chatter), and returning (leaving_speed < 0) is exactly free.
+            lateral_term = (-lateral_damping_gain * conf_factor * leaving_speed) * outward
+        else:
+            lateral_term = np.zeros(3)
+    else:
+        # Exactly on the centerline: there is no defined outward direction,
+        # so ANY lateral motion is "leaving" -> resist all of it.
+        lateral_term = -lateral_damping_gain * conf_factor * v_perp
+
+    # BACKWARD WALL: resist ONLY backward motion; forward is free
+    # (min(0, v_par) == 0 when v_par >= 0). Already asymmetric.
+    backward_term = -backward_damping_gain * conf_factor * min(0.0, v_par) * tangent
+
+    field = lateral_term + backward_term
 
     if max_field_magnitude > 1e-12:
         magnitude = float(np.linalg.norm(field))

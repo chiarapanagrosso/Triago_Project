@@ -190,22 +190,25 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
 | `impedance` (default) | `GuidanceFeedbackComponent` | `/arbitrator/guidance_target/<arm>` (pose) | operator raw pose vs. guidance target pose (spring-damper) | `feedback.clutch_shared_autonomy.guidance.impedance.*` |
 | `vector_field` | `PolicyFieldGuidanceComponent` | `/arbitrator/policy_field/<arm>` (twist) | the dedicated anisotropic tunnel field (free along the trajectory tangent, resistive lateral/backward), direction-preservingly bounded | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
 
-`vector_field`'s tunnel STIFFNESS/DAMPING now lives upstream, in
-`shared_autonomy_arbitrator`'s `policy_field.*` gains (`lateral_damping_gain`,
-`backward_damping_gain`, `centering_gain`), which output the field already in
-force-shaped units. The renderer's `linear_field_gain` is therefore now a
-unitless **master trim** (default `1.0`), and `max_force_n` (default `6.0`)
-is the operative force cap -- raise it if the walls saturate too early.
-`lpf_alpha` (default `0.2`) is higher than the old value because a
-damping/wall force benefits from low latency (heavy smoothing makes the
-walls feel mushy). These are conservative starting points, not a validated
-tuning for this hardware. `vector_field` has no
+The tunnel is **pure dissipative damping** (no position spring), so the
+field is zero whenever the operator is not actively leaving the corridor --
+at steady state W_sync is the only external force. The wall DAMPING lives
+upstream, in `shared_autonomy_arbitrator`'s `policy_field.*` gains
+(`lateral_damping_gain`, `backward_damping_gain`, confidence-scaled with a
+`confidence_floor`), which output the field already in force-shaped units.
+The renderer's `linear_field_gain` is therefore now a unitless **master
+trim** (default `1.0`), and `max_force_n` (default `4.0`) is the operative
+force cap -- keep it comfortably below the peak `W_sync` magnitude so
+`W_sync` stays dominant. `lpf_alpha` (default `0.15`) smooths the rendered
+force; if you see oscillation, first lower `max_force_n` and the upstream
+`lateral_damping_gain` (the position-spring oscillation source was removed
+upstream). These are conservative starting points, not a validated tuning
+for this hardware. `vector_field` has no
 `use_covariance_scaling`/`use_authority_scaling` options: confidence is
-already encoded (on the centering term only) upstream (see
-`shared_autonomy_arbitrator`'s `policy_field.use_robot_confidence_for_centering`);
-a second, Cartesian elementwise scale here could distort the field's
-direction and would double-gate the same confidence signal. `impedance`
-keeps both options, off by default.
+already applied upstream (it scales the wall damping, with a floor); a
+second, Cartesian elementwise scale here could distort the field's direction
+and would double-gate the same confidence signal. `impedance` keeps both
+options, off by default.
 
 `vector_field` intentionally never applies its own robot→Haption frame
 mapping -- like `impedance`, its output stays in the robot frame, and

@@ -359,38 +359,52 @@ tangent `t_j` at `j*` (the direction of the trajectory's twist at the
 direction is where the trajectory is going right here, not where the
 assistive blending spring pulls `x_ref`):
 
+The field is **PURE DISSIPATIVE DAMPING -- there is NO position/centering
+spring.** A position spring rendered against a haptic device is a virtual
+wall that stores energy and oscillates (buzzes) under the discrete-time +
+filter + device-dynamics loop; it was the source of the reported
+oscillation. A velocity damper can only remove energy, so it is far more
+stable. The two wall terms are each scaled by
+`conf_factor = confidence_floor + (1 - confidence_floor) * robot_confidence`:
+
 ```
 v_par  = v_h . t_j                     # signed speed ALONG the trajectory
 v_perp = v_h - v_par * t_j             # lateral operator velocity
-e_normal = (x_j - x_h) - t_j (t_j . (x_j - x_h))   # normal_error()
+e_normal = (x_j - x_h) - t_j (t_j . (x_j - x_h))   # normal_error(), toward centerline
+outward  = -e_normal / ||e_normal||    # away from centerline (undefined at center)
+leaving_speed = v_perp . outward       # > 0 == moving away from the path
 
-field = -lateral_damping_gain  * v_perp                    # lateral walls
-        - backward_damping_gain * min(0, v_par) * t_j      # backward wall
-        + centering_gain * robot_confidence * e_normal      # centering pull
+# LATERAL WALL -- resist ONLY outward (leaving) lateral motion:
+lateral  = -lateral_damping_gain  * conf_factor * max(0, leaving_speed) * outward
+           (or, exactly on the centerline, -lateral_damping_gain * conf_factor * v_perp)
+# BACKWARD WALL -- resist ONLY backward motion:
+backward = -backward_damping_gain * conf_factor * min(0, v_par) * t_j
+
+field = lateral + backward
 ```
 
 Resulting feel:
-- **Forward, on-centerline motion** (`v_perp = 0`, `v_par > 0`,
-  `e_normal = 0`): the field is exactly zero -> **free**.
-- **Pushing laterally**: `-lateral_damping_gain * v_perp` opposes the
-  lateral velocity -> you feel **walls**. This is the primary "tunnelized"
-  term and is deliberately **NOT** scaled by robot confidence (so the walls
-  are felt regardless of covariance -- a fix versus the previous field,
-  whose lateral term silently vanished in low-confidence regions).
-- **Pushing backward** (against the twist): `-backward_damping_gain *
-  min(0, v_par) * t_j` opposes it; forward motion is untouched
+- **Forward, returning, or at rest**: the field is exactly zero -> **free**.
+  Because the field is zero whenever the operator is not actively leaving,
+  **W_sync is the only external force at steady state** (W_sync dominant by
+  construction).
+- **Pushing laterally OUTWARD** (away from the path): resisted -> you feel
+  the **walls**. Softer where robot confidence is low, but never below
+  `confidence_floor` of full strength, so the walls stay feelable
+  (`robot_confidence` is a SCALAR sigmoid of the calibrated `C_R`,
+  `_robot_confidence_scalar` -- a single scalar, never per-axis, so it never
+  rotates the field direction).
+- **Moving laterally INWARD** (returning toward the path): **free** -- never
+  resisted (the lateral damper is gated to outward motion only, and there is
+  no spring to fight the return).
+- **Pushing backward** (against the twist): resisted; forward is untouched
   (`min(0, v_par) = 0` when `v_par >= 0`).
-- **Static lateral offset**: `centering_gain * robot_confidence * e_normal`
-  gently pulls back to the centerline so a deviation does not simply
-  persist. Only this term is confidence-scaled (a SCALAR sigmoid of the
-  calibrated `C_R`, `_robot_confidence_scalar` -- a single scalar, never
-  per-axis, so the field direction is never rotated by it).
 
 The combined field is clipped to `max_field_magnitude` as a safety cap; the
-operative force limit is the renderer's `max_force_n`. The wall/damping/
-centering stiffness lives in the arbitrator's `policy_field.*` gains, which
-output the field already in force-shaped units; the renderer's
-`linear_field_gain` is now just a unitless master trim (default `1.0`).
+operative force limit is the renderer's `max_force_n`. The wall damping
+stiffness lives in the arbitrator's `policy_field.*` gains, which output the
+field already in force-shaped units; the renderer's `linear_field_gain` is
+now just a unitless master trim (default `1.0`).
 
 For an object-frame context (left arm), the field is computed entirely in
 the LIVE object frame (operator position AND velocity transformed via
@@ -596,8 +610,7 @@ ROS parameter -- see the launch file's inline comment).
 | `policy_field.tangent_half_window` | `2` | Half-width (trajectory samples) of the window used to estimate the local tangent (the tunnel's "free" direction) at `j*`. Must be `>= 1`. |
 | `policy_field.lateral_damping_gain` | `40.0` | Resist LATERAL operator velocity (the tunnel walls) [N per m/s, before the renderer's `linear_field_gain` trim]. Primary "tunnelized" knob -- raise for firmer walls. NOT confidence-scaled. |
 | `policy_field.backward_damping_gain` | `40.0` | Resist BACKWARD operator velocity (motion against the twist at `j*`) [N per m/s]. Forward motion is always free regardless. |
-| `policy_field.centering_gain` | `60.0` | Steady-state pull toward the corridor centerline [N per m of lateral offset], so a static deviation does not persist. |
-| `policy_field.use_robot_confidence_for_centering` | `true` | Scale ONLY the centering term by the scalar robot-confidence at `j*` (`_robot_confidence_scalar`). If `false`, centering uses confidence `1.0`. The lateral/backward walls are never confidence-scaled. |
+| `policy_field.confidence_floor` | `0.3` | The tunnel is pure damping (no centering spring). Wall strength = `confidence_floor + (1 - confidence_floor) * robot_confidence`, so low-confidence regions make the walls softer but never below this fraction of full strength (still feelable). Set `1.0` to disable confidence scaling entirely. Range `[0, 1]`. |
 | `policy_field.max_field_magnitude` | `20.0` | Safety cap on the field vector magnitude before the renderer. Set generously above the renderer's `max_force_n` so the renderer's cap is the operative limit. |
 | `policy_field.include_anchor_feedforward` | `false` | For object-frame trajectories (left arm): when `true`, resist the operator's motion RELATIVE TO THE HELD OBJECT (subtract the object's tracked linear velocity first). Off by default. Independent of `object_feedforward_enabled` (autonomous blending only). |
 | `policy_field.angular_enabled`, `max_angular_speed_radps` | `false`, `0.0` | Initial implementation is linear only -- the angular policy field is always zero for now (an angular tunnel resisting wrist rotation not concordant with the trajectory's angular twist at `j*` is a follow-up). |

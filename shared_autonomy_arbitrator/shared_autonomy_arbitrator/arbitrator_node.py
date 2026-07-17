@@ -896,15 +896,19 @@ class SharedAutonomyArbitrator(Node):
         # Resist BACKWARD operator velocity (motion against the twist at j*)
         # [N per m/s]. Forward motion is always free regardless of this gain.
         self.declare_parameter('policy_field.backward_damping_gain', 40.0)
-        # Steady-state pull back toward the corridor centerline [N per m of
-        # lateral offset], so a static lateral deviation does not persist.
-        self.declare_parameter('policy_field.centering_gain', 60.0)
-        # Scale the centering term by robot confidence at j* (tighter
-        # corridor -> firmer centering). The lateral/backward WALLS are NOT
-        # confidence-scaled -- they must be felt regardless of covariance,
-        # which is a change from the previous field where a low-confidence
-        # region silently zeroed the lateral term.
-        self.declare_parameter('policy_field.use_robot_confidence_for_centering', True)
+        # The tunnel is PURE DAMPING now -- there is no centering position
+        # spring (a position spring rendered on the haptic device was the
+        # oscillation source). The walls resist ONLY outward/backward motion;
+        # returning is always free; at steady state the field is zero, so
+        # W_sync dominates by construction. See compute_tunnel_field.
+        #
+        # Confidence-scale the walls with a FLOOR: conf_factor =
+        # confidence_floor + (1 - confidence_floor) * robot_confidence. So a
+        # low-confidence region makes the walls SOFTER (down to
+        # confidence_floor of full strength) but never zero -- they stay
+        # feelable. Set confidence_floor = 1.0 to disable confidence scaling
+        # entirely (walls always full strength).
+        self.declare_parameter('policy_field.confidence_floor', 0.3)
         # Safety cap on the field vector magnitude before the renderer [same
         # units as the gains above]. Set generously above the renderer's
         # max_force_n so the renderer's cap is the operative limit; this only
@@ -1077,10 +1081,8 @@ class SharedAutonomyArbitrator(Node):
             gp('policy_field.lateral_damping_gain').get_parameter_value().double_value))
         self.policy_backward_damping_gain = max(0.0, float(
             gp('policy_field.backward_damping_gain').get_parameter_value().double_value))
-        self.policy_centering_gain = max(0.0, float(
-            gp('policy_field.centering_gain').get_parameter_value().double_value))
-        self.policy_use_robot_confidence_for_centering = bool(
-            gp('policy_field.use_robot_confidence_for_centering').get_parameter_value().bool_value)
+        self.policy_confidence_floor = float(max(0.0, min(1.0,
+            gp('policy_field.confidence_floor').get_parameter_value().double_value)))
         self.policy_max_field_magnitude = max(0.0, float(
             gp('policy_field.max_field_magnitude').get_parameter_value().double_value))
         self.policy_include_anchor_feedforward = bool(
@@ -2449,11 +2451,11 @@ class SharedAutonomyArbitrator(Node):
         near_position = ctx.mu_t[j_policy]
         normal_displacement = normal_error(operator_position_base, near_position, tangent)
 
-        if self.policy_use_robot_confidence_for_centering:
-            robot_confidence = self._robot_confidence_scalar(
-                ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
-        else:
-            robot_confidence = 1.0
+        # Confidence scales the wall strength (with a floor -- see
+        # compute_tunnel_field); always computed now that the walls
+        # themselves are confidence-modulated.
+        robot_confidence = self._robot_confidence_scalar(
+            ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
 
         policy_linear_base = compute_tunnel_field(
             tangent=tangent,
@@ -2461,8 +2463,8 @@ class SharedAutonomyArbitrator(Node):
             normal_displacement=normal_displacement,
             lateral_damping_gain=self.policy_lateral_damping_gain,
             backward_damping_gain=self.policy_backward_damping_gain,
-            centering_gain=self.policy_centering_gain,
             robot_confidence=robot_confidence,
+            confidence_floor=self.policy_confidence_floor,
             max_field_magnitude=self.policy_max_field_magnitude)
 
         policy_angular_base = np.zeros(3)  # linear only for now
@@ -2699,11 +2701,8 @@ class SharedAutonomyArbitrator(Node):
         normal_displacement_object = normal_error(
             operator_position_object, near_position_object, tangent)
 
-        if self.policy_use_robot_confidence_for_centering:
-            robot_confidence = self._robot_confidence_scalar(
-                ctx.sigma_t_object[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
-        else:
-            robot_confidence = 1.0
+        robot_confidence = self._robot_confidence_scalar(
+            ctx.sigma_t_object[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
 
         policy_relative_object = compute_tunnel_field(
             tangent=tangent,
@@ -2711,8 +2710,8 @@ class SharedAutonomyArbitrator(Node):
             normal_displacement=normal_displacement_object,
             lateral_damping_gain=self.policy_lateral_damping_gain,
             backward_damping_gain=self.policy_backward_damping_gain,
-            centering_gain=self.policy_centering_gain,
             robot_confidence=robot_confidence,
+            confidence_floor=self.policy_confidence_floor,
             max_field_magnitude=self.policy_max_field_magnitude)
 
         policy_linear_base = R_BO.apply(policy_relative_object)

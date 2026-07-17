@@ -525,40 +525,58 @@ along the trajectory's twist direction at `j*`, RESISTIVE in
 non-concordant (lateral / backward) directions -- keyed to the twist at the
 CURRENT nearest point `j*`, NOT `j*+lookahead`.
 
-The original third-handoff field (tangential progression + confidence-scaled
-normal recovery, described above) was a feed-forward VELOCITY PUSH, which is
-the wrong feel for this: it pushed forward (not "free") and its lateral
-term was scaled by robot confidence, so in wide-covariance regions the
-lateral component collapsed toward zero -- exactly why no lateral resistance
-was felt. `shared_autonomy_arbitrator`'s `policy_field.py` was therefore
-reworked from `compute_trajectory_flow_field` to `compute_tunnel_field`
-(anisotropic virtual fixture):
+`shared_autonomy_arbitrator`'s `policy_field.py` was reworked from
+`compute_trajectory_flow_field` to `compute_tunnel_field` (anisotropic
+virtual fixture).
+
+FIRST tunnel iteration (still had issues) used three terms, including a
+`centering_gain * robot_confidence * e_normal` position-spring pull toward
+the centerline. On hardware that oscillated: a POSITION SPRING rendered
+against a haptic device is a virtual wall that stores energy and buzzes
+under the discrete-time + filter + device-dynamics loop. The operator also
+asked for (i) walls that resist ONLY leaving (returning always free), and
+(ii) walls that soften with low confidence but stay feelable, with W_sync
+always the dominant term.
+
+CURRENT design (`compute_tunnel_field`) is therefore PURE DISSIPATIVE
+DAMPING -- no position spring at all -- with asymmetric, confidence-floored
+walls:
 
 ```
 v_par, v_perp = decompose(operator_velocity, tangent_at_j_star)
-field = -lateral_damping_gain  * v_perp                    # lateral walls
-        - backward_damping_gain * min(0, v_par) * tangent  # backward wall
-        + centering_gain * robot_confidence * e_normal      # centering (only this is confidence-scaled)
+conf_factor   = confidence_floor + (1 - confidence_floor) * robot_confidence
+outward       = -e_normal / ||e_normal||          # away from centerline
+leaving_speed = v_perp . outward                  # > 0 == moving away
+lateral  = -lateral_damping_gain  * conf_factor * max(0, leaving_speed) * outward   # resist ONLY leaving
+backward = -backward_damping_gain * conf_factor * min(0, v_par) * tangent           # resist ONLY backward
+field    = lateral + backward
 ```
 
-This is a CONSTRUCTION change in `shared_autonomy_arbitrator`, not this
-package. In `haption_force_manager` the ONLY change was config
-(`config/haption_feedback.yaml`): `vector_field.linear_field_gain`
-`15.0 -> 1.0` (the wall stiffness now lives in the arbitrator's
-`policy_field.*` gains, which output force-shaped units; `linear_field_gain`
-is now a unitless master trim), `max_force_n` `2.0 -> 6.0` (a 2 N wall is
-imperceptible), and `lpf_alpha` `0.09 -> 0.2` (a damping/wall force needs
-low latency; heavy smoothing feels mushy). `PolicyFieldGuidanceComponent`
-itself is UNCHANGED by this refinement -- it still just
-direction-preservingly bounds whatever field it is handed, so its rewritten
-gtest/PBT tests still pass unchanged.
+Consequences: (a) no position spring -> the reported oscillation source is
+gone; (b) the field is EXACTLY ZERO whenever the operator is not actively
+leaving (forward / returning / at rest) -> W_sync is the only external force
+at steady state, i.e. W_sync dominant by construction; (c) returning toward
+the path (inward lateral motion) is never resisted; (d) the walls scale with
+confidence but never below `confidence_floor` (default 0.3) of full strength.
 
-Still deferred (flagged to the operator): the torque/angular channel. The
-`vector_field` renderer's angular field is still hard-zero, so no guidance
-torque is felt -- an angular tunnel (resist wrist rotation not concordant
-with the trajectory's angular twist at `j*`) is a natural follow-up once the
-linear tunnel feel is dialed in. (`W_sync` torque is a separate channel and
-is unaffected.)
+This is a CONSTRUCTION change in `shared_autonomy_arbitrator`, not this
+package. In `haption_force_manager` the ONLY changes were config
+(`config/haption_feedback.yaml`): `vector_field.linear_field_gain`
+`15.0 -> 1.0` (the wall damping now lives in the arbitrator's
+`policy_field.*` gains, which output force-shaped units; `linear_field_gain`
+is now a unitless master trim), `max_force_n` `2.0 -> 4.0` (a 2 N wall is
+imperceptible; kept below peak W_sync so W_sync dominates), and `lpf_alpha`
+`0.09 -> 0.15`. `PolicyFieldGuidanceComponent` itself is UNCHANGED across
+both tunnel iterations -- it still just direction-preservingly bounds
+whatever field it is handed, so its rewritten gtest/PBT tests still pass
+unchanged.
+
+Still deferred (flagged to the operator, who asked for it but wanted the
+linear behavior fixed first): the torque/angular channel. The `vector_field`
+renderer's angular field is still hard-zero, so no guidance torque is felt
+-- an angular tunnel (resist wrist rotation not concordant with the
+trajectory's angular twist at `j*`) is the natural next step. (`W_sync`
+torque is a separate channel and is unaffected.)
 
 ## Field-testing note: torque is enabled by default
 
