@@ -1,20 +1,21 @@
-# ROS 2 parameters for gazebo_groundtruth_obstacles.py.
-# Object discovery is now handled by SDF parsing (world_sdf_path parameter
-# passed from the launch file). This file only contains non-world-specific settings.
+# ROS 2 parameters for the Gazebo canonical scene provider.
 #
-# The CBF registers each obstacle using marker.ns as the obstacle name.
-# The grasp module uses the same gazebo_model name as object_id.
-# -> Both systems use the same name -> direct match, no bridging.
+# The active world SDF path is injected by simulation.launch.py. The provider
+# combines that immutable primitive geometry with live /model_states poses and
+# derives BOTH downstream contracts from one in-memory PerceivedScene:
+#   - /perception/tracked_scene for grasping and semantic consumers;
+#   - /perception/bounding_boxes for the existing CBF collision interface.
 #
-# Set enabled:=false to turn off entirely once real perception covers these.
+# Set enabled:=false when the RGB-D scene-contract pipeline is authoritative.
 /**:
   ros__parameters:
     enabled: true
     robot_model: triago
     model_states_topic: /model_states
     reference_frame: base_footprint
+    tracked_scene_topic: /perception/tracked_scene
+    world_snapshot_topic: /perception/world_snapshot
     bounding_boxes_topic: /perception/bounding_boxes
-    grasp_state_topic: /grasp_module/grasp_state
     publish_rate_hz: 5.0
     model_to_base_translation: [0.0, 0.0, 0.0]
     model_to_base_rpy: [0.0, 0.0, 0.0]
