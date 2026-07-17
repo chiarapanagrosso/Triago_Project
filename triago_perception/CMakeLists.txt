@@ -92,6 +92,7 @@ install(PROGRAMS
   scripts/target_pose_stability_plotter.py
   scripts/perception_groundtruth_plotter.py
   scripts/perception_convergence_plotter.py
+  scripts/world_exploration_debug_plotter.py
   scripts/gazebo_groundtruth_obstacles.py
   scripts/table_footprint_adapter.py
   scripts/scene_contract_adapter.py

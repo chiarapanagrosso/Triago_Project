@@ -63,6 +63,22 @@ def test_patch_keeps_circular_and_degenerate_fallback():
     assert "top_xy.size()) >= object_obb_min_rectangle_points_" in corrected
 
 
+def test_patch_preserves_active_observation_integration_gate():
+    corrected = patch_tabletop_source(_source_text())
+
+    assert '"active_observation.integration_enabled_topic"' in corrected
+    assert '"active_observation.integration_gate_lease_s"' in corrected
+    assert "if (!integration_enabled_)" in corrected
+    assert "integration gate lease expired" in corrected
+
+
+def test_tracker_filters_real_depth_position_jitter():
+    corrected = patch_tabletop_source(_source_text())
+
+    assert '"tracking.position_ema_alpha", 0.3' in corrected
+    assert "trk.position = position_alpha_ * obs.position" in corrected
+
+
 def test_patch_is_fail_fast_instead_of_silently_drifting():
     source = _source_text().replace(
         "// Compute Z-Aligned PCA (2D)",

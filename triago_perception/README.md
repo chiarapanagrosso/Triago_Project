@@ -170,6 +170,7 @@ The source generator also guarantees that:
 
 - X/Y axes and dimensions are reordered together;
 - full denoised-cluster extents are used instead of percentile underfitting;
+- object centres use `tracking.position_ema_alpha` to suppress fixed-view depth jitter;
 - dimensions grow immediately when the current observation is larger;
 - dimension shrinkage remains EMA-filtered;
 - equivalent 0/90/180/270-degree rectangle representations are selected
@@ -418,6 +419,100 @@ ros2 launch triago_perception perception.launch.py \
 This deliberately skips the RGB-D nodes. The Gazebo ground-truth publisher is
 normally started by the QP simulation launch.
 
+### Active table exploration
+
+The explorer does not start the QP controller. In simulation, start the QP/Gazebo
+stack first and disable its ground-truth obstacle source:
+
+```bash
+ros2 launch triago_qp_controller simulation.launch.py \
+  start_groundtruth_obstacles:=false
+```
+
+Then, from another sourced terminal, launch RGB-D perception and the explorer:
+
+```bash
+ros2 launch triago_perception world_exploration.launch.py \
+  environment:=simulation \
+  expected_objects:=3
+```
+
+This launch is the RGB-D authority. If the QP simulation launch is running too,
+start it with `start_groundtruth_obstacles:=false`; otherwise the ground-truth
+and RGB-D nodes both publish `/perception/bounding_boxes` and the CBF receives
+conflicting scenes.
+
+For real hardware, `use_sim_time` is selected automatically. Head velocity is
+reconstructed from joint positions and EMA-filtered (the hardware velocity
+field is not trusted) before point-cloud integration is re-enabled:
+
+```bash
+ros2 launch triago_perception world_exploration.launch.py environment:=real
+```
+
+During motion, `/perception/integration_enabled` is false. The C++ node keeps
+its cloud watchdog alive but does not update its table belief, object tracks, or
+convergence state. A scene can only be accepted after the requested camera pose
+is reached, the head is stationary, and a new scene has arrived.
+
+The default `close_inspect` strategy follows the real-hardware path in the
+uploaded `main_head.py`, generalized to a configurable object count. Phase 1
+keeps perception active at the initial framing until `expected_objects` confirmed
+graspables are available. Phase 2 ranks them by confidence, fixates their 3D
+centroid, and makes one permanent move to an elevated robot-side camera pose. It
+does not scan or return to the broad view after the move.
+
+The centroid-to-camera standoff is computed from the largest selected-object
+distance from the centroid and the live focal lengths/image dimensions from `CameraInfo`. The
+coverage calculation reserves a configurable margin on both image axes. If
+camera intrinsics are unavailable, the configured maximum standoff is used,
+matching the reference fallback. `fixed_current` remains available as a
+no-motion diagnostic.
+
+Within that stationary dwell, the explorer applies a per-track/per-table EMA;
+it does not average incompatible views or accumulate raw clouds. It requires 15
+consecutive settled updates with at most 5 mm position drift, 3 mm dimension
+drift, and 0.05 rad orientation drift for anisotropic boxes, table normal, and
+anisotropic table footprint axes. Motion, shape reclassification, or an invalid
+scene resets the run. The final snapshot is frozen and live perception
+integration remains closed while the explorer is active.
+
+When the number of tabletop objects is known, include it in the completion
+gate so a temporarily occluded object cannot be mistaken for a complete world:
+
+```bash
+ros2 launch triago_perception world_exploration.launch.py \
+  expected_objects:=3 \
+  require_known_graspable_shapes:=true
+```
+
+`minimum_object_confidence` remains configurable because confidence values are
+pipeline-specific; the reference's cylinder-only threshold should not be copied
+blindly to boxes and UNKNOWN objects.
+
+Only confirmed tabletop graspables satisfy this count; an under-table obstacle
+does not. `minimum_shape_confidence` can add a primitive-fit gate.
+
+Temporary missing table/object observations make the explorer wait; they do not
+consume a viewpoint. If the close-inspection QP motion fails, the initial camera
+pose is commanded before integration is reopened. If that recovery also fails,
+integration remains closed so the last good estimate is not overwritten.
+
+The old multi-pose lateral arc has been removed. Its full-pose targets were not
+preflighted and repeatedly produced unreachable, near-base camera positions.
+Close-inspection tuning is exposed directly:
+
+```bash
+ros2 launch triago_perception world_exploration.launch.py \
+  viewpoint_strategy:=close_inspect \
+  expected_objects:=3 \
+  close_inspect_elevation_deg:=35.0 \
+  close_inspect_min_standoff_m:=0.45 \
+  close_inspect_max_standoff_m:=0.70 \
+  close_inspect_overhang_margin_m:=0.05 \
+  close_inspect_fov_margin_fraction:=0.75
+```
+
 ### Optional OctoMap
 
 ```bash
@@ -446,6 +541,14 @@ Or use the debug launch:
 
 ```bash
 ros2 launch triago_perception perception_debug.launch.py
+```
+
+The debug launch starts both the shape/reconstruction dashboard and the
+world-exploration dashboard. Disable the latter when only inspecting shapes:
+
+```bash
+ros2 launch triago_perception perception_debug.launch.py \
+  start_exploration_debugger:=false
 ```
 
 Start the existing throughput/latency dashboard at the same time:
@@ -523,6 +626,7 @@ All subscribed topic names are parameters and can be remapped for bag replay.
 | Script | Purpose |
 |---|---|
 | `perception_shape_debug_plotter.py` | Recognition evidence, shape scores, and 3-view canonical reconstruction. |
+| `world_exploration_debug_plotter.py` | Planned vs actual camera poses, QP errors/slacks, head settling, and accepted/failed views. |
 | `perception_diagnostics_plotter.py` | Throughput, segmentation counts, object/delete counts, and latency. |
 | `perception_convergence_plotter.py` | Object confidence/lifecycle and snapshot convergence. |
 | `target_pose_stability_plotter.py` | Target position/yaw stability and orientation flips. |
@@ -661,28 +765,41 @@ They must contain matching non-zero sensor stamps.
 ## 11. What is still missing compared with the reference head pipeline
 
 The uploaded head reference combines perception with active head observation.
-This package currently consumes an already produced `PointCloud2` and does not
-control the head.
+This package now has a separate `world_explorer` that publishes optical-frame
+targets to the QP and gates perception integration while the camera moves.
 
 Still missing:
 
-1. **Settled-head integration gate**  
-   The reference suppresses map integration while head joint velocity is high.
-   This package currently has no camera-motion or head-velocity gate.
+1. **Kinematic preflight for the close-inspection pose**
+   The closer elevated phase and camera-FOV calculation are implemented, and the
+   explorer stays at that pose after success. The uploaded reference calls an IK
+   helper before moving, but that helper is absent from the supplied dependency
+   revision. This package therefore still relies on the QP progress/stall gate
+   and return-home recovery instead of a pre-command IK proof.
 
-2. **Multi-view temporal cloud fusion**  
-   The reference accumulates settled observations to improve partially visible
-   objects. Current object geometry is estimated frame-by-frame and then tracked.
+2. **Reference-equivalent cylinder geometry fitting**
+   The reference extracts the visible outer rim and applies a bias-corrected
+   circle fit. This package currently uses circle evidence for classification
+   but publishes conservative OBB-derived cylinder dimensions. Stationary EMA
+   improves repeatability, but exact cylinder-size parity requires a validated
+   geometry estimator rather than additional viewpoints.
 
-3. **Perception-led viewpoint manager**  
-   The reference can sweep/refine/hold the head according to coverage and
-   convergence. This package does not command a viewpoint.
+3. **Task-specific completeness policy**
+   The explorer now compares consecutive settled object and table geometry for
+   15 frames. `expected_objects` lets a known scene require its expected count,
+   but there is no task description that can express requirements such
+   as “one box and two cylinders” or reject an unexpected extra object.
 
-4. **Operator-gated world load for real hardware**  
+4. **Coverage-driven next-best-view scoring**
+   Close inspection selects the configured number of strongest objects and its
+   camera distance from FOV coverage, but it does not score cylinder arc coverage, visible box faces,
+   uncertainty reduction, occlusion, or QP reachability cost.
+
+5. **Operator-gated world load for real hardware**
    The package publishes a converged snapshot automatically. It does not yet
    implement the reference ENTER/topic manual load gate.
 
-5. **Dedicated below-table obstacle modelling**  
+6. **Dedicated below-table obstacle modelling**
    Brown/orange obstacle boxes are still inherited from the generic clustering
    path and may include unwanted geometry.
 
@@ -695,8 +812,13 @@ observability needed to implement and validate them incrementally.
 
 - The primitive classifier currently targets upright boxes and cylinders.
 - Under-table obstacles are not shape-refined.
-- No multi-view object fusion is active.
-- No settled-camera convergence gate is active.
+- Historic cross-view averaging is disabled; convergence uses consecutive
+  settled EMA-filtered table/object outputs.
+- `close_inspect` has camera-FOV preflight and runtime stall rejection, but no
+  pre-command IK service; `fixed_current` remains a no-motion diagnostic.
+- The `main_head.py` comparison is source-level only: the uploaded standalone
+  file and its dependency checkout are from mismatched revisions and were not
+  executable together as supplied.
 - `/filtered_cloud` update rate bounds the whole RGB-D pipeline.
 - The C++ source correction is generated during CMake configuration, so stale
   build directories can hide source-generator changes.

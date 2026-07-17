@@ -36,29 +36,77 @@ def test_table_belief_rejects_large_center_jump():
     assert not estimator.ready
 
 
-def test_table_views_stay_on_robot_side_and_clear_table_footprint():
+def test_close_inspection_is_elevated_robot_side_and_looks_at_object_centroid():
     estimator = TableBeliefEstimator(minimum_observations=1)
     assert estimator.update([_surface()])
     table = estimator.lock()
     planner = TableExplorerPlanner(
-        [0.0, 24.0, -24.0],
-        table_edge_clearance_m=0.12,
-        camera_standoff_m=0.30,
-        camera_height_above_table_m=0.42,
-        minimum_camera_table_distance_m=0.65,
-        maximum_camera_table_distance_m=1.10,
+        close_inspect_elevation_deg=35.0,
+        close_inspect_min_standoff_m=0.45,
+        close_inspect_max_standoff_m=0.70,
+        close_inspect_overhang_margin_m=0.05,
+        close_inspect_fov_margin_fraction=0.75,
     )
-    views = planner.plan(table)
-    assert len(views) == 3
-    for pose in views:
-        camera = pose[:3, 3]
-        # The table is in front of the base, so robot-side cameras must remain
-        # closer to the base than the table centre.
-        assert camera[0] < table.center[0]
-        assert camera[2] > table.center[2] + 0.35
-        horizontal_distance = np.linalg.norm(camera[:2] - table.center[:2])
-        assert 0.65 <= horizontal_distance <= 1.10
-        optical_z = pose[:3, 2]
-        target_direction = table.center + np.array([0.0, 0.0, 0.08]) - camera
-        target_direction /= np.linalg.norm(target_direction)
-        assert np.dot(optical_z, target_direction) > 0.999
+    centers = np.asarray(
+        [[0.75, -0.20, 0.80], [0.80, 0.20, 0.82], [0.95, 0.05, 0.78]]
+    )
+    pose, focus, standoff = planner.close_inspect_view(
+        centers,
+        table.rotation[:, 2],
+        camera_intrinsics=(600.0, 600.0, 1280, 720),
+    )
+    camera = pose[:3, 3]
+    np.testing.assert_allclose(focus, np.mean(centers, axis=0))
+    assert 0.45 <= standoff <= 0.70
+    assert camera[0] < focus[0]
+    assert camera[2] > focus[2]
+    np.testing.assert_allclose(np.linalg.norm(camera - focus), standoff)
+    target_direction = (focus - camera) / np.linalg.norm(focus - camera)
+    assert np.dot(pose[:3, 2], target_direction) > 0.999
+
+
+def test_close_inspection_uses_max_standoff_without_camera_info():
+    planner = TableExplorerPlanner(
+        close_inspect_min_standoff_m=0.45,
+        close_inspect_max_standoff_m=0.70,
+    )
+    _, _, standoff = planner.close_inspect_view(
+        [[0.8, -0.1, 0.8], [0.8, 0.1, 0.8]],
+        [0.0, 0.0, 1.0],
+    )
+    assert standoff == 0.70
+
+
+def test_close_inspection_accepts_one_object_as_cli_minimum():
+    planner = TableExplorerPlanner()
+    pose, focus, _ = planner.close_inspect_view(
+        [[0.8, 0.1, 0.8]],
+        [0.0, 0.0, 1.0],
+    )
+    np.testing.assert_allclose(focus, [0.8, 0.1, 0.8])
+    assert pose[0, 3] < focus[0]
+
+
+def test_ninety_degree_elevation_places_camera_directly_above_centroid():
+    planner = TableExplorerPlanner(close_inspect_elevation_deg=90.0)
+    pose, focus, _ = planner.close_inspect_view(
+        [[0.7, -0.2, 0.8], [0.9, 0.2, 0.8]],
+        [0.0, 0.0, 1.0],
+    )
+    np.testing.assert_allclose(pose[:2, 3], focus[:2], atol=1.0e-12)
+    assert pose[2, 3] > focus[2]
+
+
+def test_fixed_current_view_preserves_complete_reachable_transform():
+    planner = TableExplorerPlanner()
+    current = np.eye(4, dtype=float)
+    current[:3, 3] = [0.42, -0.03, 1.18]
+    current[:3, :3] = np.asarray(
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=float,
+    )
+
+    view = planner.fixed_current_view(current)
+
+    np.testing.assert_allclose(view, current)
+    assert view is not current

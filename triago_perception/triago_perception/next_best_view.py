@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -165,78 +165,108 @@ class TableBeliefEstimator:
 
 
 class TableExplorerPlanner:
-    """Generate robot-side views around the perceived table footprint."""
+    """Generate the stationary and reference-style close-inspection views."""
 
     def __init__(
         self,
-        view_angles_deg: Iterable[float],
-        table_edge_clearance_m: float = 0.12,
-        camera_standoff_m: float = 0.30,
-        camera_height_above_table_m: float = 0.42,
-        look_target_height_m: float = 0.08,
-        minimum_camera_table_distance_m: float = 0.65,
-        maximum_camera_table_distance_m: float = 1.10,
+        close_inspect_elevation_deg: float = 35.0,
+        close_inspect_min_standoff_m: float = 0.45,
+        close_inspect_max_standoff_m: float = 0.70,
+        close_inspect_overhang_margin_m: float = 0.05,
+        close_inspect_fov_margin_fraction: float = 0.75,
     ) -> None:
-        angles = np.asarray(list(view_angles_deg), dtype=float)
-        if angles.size == 0 or not np.all(np.isfinite(angles)):
-            raise ValueError("table_view_angles_deg must contain finite values")
-        self._angles = np.deg2rad(angles)
-        self._edge_clearance = float(table_edge_clearance_m)
-        self._standoff = float(camera_standoff_m)
-        self._height = float(camera_height_above_table_m)
-        self._look_height = float(look_target_height_m)
-        self._minimum_distance = float(minimum_camera_table_distance_m)
-        self._maximum_distance = float(maximum_camera_table_distance_m)
+        self._elevation = np.deg2rad(float(close_inspect_elevation_deg))
+        self._minimum_distance = float(close_inspect_min_standoff_m)
+        self._maximum_distance = float(close_inspect_max_standoff_m)
+        self._overhang_margin = float(close_inspect_overhang_margin_m)
+        self._fov_margin_fraction = float(close_inspect_fov_margin_fraction)
+        if not 0.0 < self._elevation <= 0.5 * np.pi:
+            raise ValueError("close_inspect_elevation_deg must be in (0, 90]")
+        if not 0.0 < self._minimum_distance <= self._maximum_distance:
+            raise ValueError("close-inspect standoff limits are invalid")
+        if self._overhang_margin < 0.0:
+            raise ValueError("close_inspect_overhang_margin_m must be non-negative")
+        if not 0.0 < self._fov_margin_fraction <= 1.0:
+            raise ValueError("close_inspect_fov_margin_fraction must be in (0, 1]")
 
-    @property
-    def view_count(self) -> int:
-        return int(self._angles.size)
+    def fixed_current_view(self, current_world_optical: np.ndarray) -> np.ndarray:
+        """Return the exact live camera transform as a no-motion dwell view.
 
-    def plan(self, table: TableBelief) -> List[np.ndarray]:
-        center = table.center
-        normal = table.rotation[:, 2]
-        normal = normal / float(np.linalg.norm(normal))
+        This remains useful as a no-motion diagnostic/fallback strategy.
+        """
 
-        # Robot base origin is the origin of the configured world frame. Start
-        # from the horizontal direction from the table toward the robot.
-        base_direction = np.asarray([-center[0], -center[1], 0.0], dtype=float)
-        if float(np.linalg.norm(base_direction)) < 1.0e-6:
-            base_direction = -table.rotation[:, 0].copy()
-            base_direction[2] = 0.0
-        base_direction /= float(np.linalg.norm(base_direction))
+        current = np.asarray(current_world_optical, dtype=float)
+        if current.shape != (4, 4) or not np.all(np.isfinite(current)):
+            raise ValueError("current_world_optical must be a finite 4x4 transform")
+        return current.copy()
 
-        table_u = table.rotation[:, 0].copy()
-        table_v = table.rotation[:, 1].copy()
-        table_u[2] = 0.0
-        table_v[2] = 0.0
-        if float(np.linalg.norm(table_u)) > 1.0e-6:
-            table_u /= float(np.linalg.norm(table_u))
-        if float(np.linalg.norm(table_v)) > 1.0e-6:
-            table_v /= float(np.linalg.norm(table_v))
+    def close_inspect_view(
+        self,
+        object_centers: Sequence[Sequence[float]],
+        table_normal: Sequence[float],
+        camera_intrinsics: Optional[tuple[float, float, int, int]] = None,
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Return the permanent elevated view used by ``main_head.py``.
 
-        target = center + self._look_height * normal
-        viewpoints: List[np.ndarray] = []
-        for angle in self._angles:
-            cosine = float(np.cos(angle))
-            sine = float(np.sin(angle))
-            direction = np.asarray(
-                [
-                    cosine * base_direction[0] - sine * base_direction[1],
-                    sine * base_direction[0] + cosine * base_direction[1],
-                    0.0,
-                ],
-                dtype=float,
-            )
-            direction /= float(np.linalg.norm(direction))
+        The selected object centres define one fixation centroid. Camera
+        distance is chosen so their full spread (plus an overhang margin) fits inside a
+        conservative fraction of both image axes.  Without intrinsics, the
+        configured maximum standoff is used, matching the reference fallback.
+        """
 
-            footprint_radius = (
-                abs(float(np.dot(direction, table_u))) * table.half_extent_u
-                + abs(float(np.dot(direction, table_v))) * table.half_extent_v
-            )
-            radial_distance = footprint_radius + self._edge_clearance + self._standoff
-            radial_distance = float(
-                np.clip(radial_distance, self._minimum_distance, self._maximum_distance)
-            )
-            camera = center + radial_distance * direction + self._height * normal
-            viewpoints.append(look_at_optical_pose(camera, target, world_up=normal))
-        return viewpoints
+        centers = np.asarray(object_centers, dtype=float)
+        normal = np.asarray(table_normal, dtype=float)
+        if (
+            centers.ndim != 2
+            or centers.shape[0] < 1
+            or centers.shape[1] != 3
+            or not np.all(np.isfinite(centers))
+        ):
+            raise ValueError("close inspection requires one or more finite object centres")
+        if normal.shape != (3,) or not np.all(np.isfinite(normal)):
+            raise ValueError("table_normal must be a finite 3-vector")
+        normal_norm = float(np.linalg.norm(normal))
+        if normal_norm <= 1.0e-9:
+            raise ValueError("table_normal must be non-zero")
+        normal /= normal_norm
+
+        focus = np.mean(centers, axis=0)
+        half_extent = (
+            float(np.max(np.linalg.norm(centers - focus, axis=1)))
+            + self._overhang_margin
+        )
+        standoff = self._maximum_distance
+        if camera_intrinsics is not None:
+            fx, fy, width, height = camera_intrinsics
+            if fx > 0.0 and fy > 0.0 and width > 0 and height > 0:
+                required_x = (
+                    2.0 * float(fx) * half_extent
+                    / (self._fov_margin_fraction * int(width))
+                )
+                required_y = (
+                    2.0 * float(fy) * half_extent
+                    / (self._fov_margin_fraction * int(height))
+                )
+                standoff = float(
+                    np.clip(
+                        max(required_x, required_y),
+                        self._minimum_distance,
+                        self._maximum_distance,
+                    )
+                )
+
+        # Generalized form of main_head's [-cos(elev), 0, sin(elev)]: move
+        # from the object centroid horizontally toward base_footprint and up
+        # along the observed table normal.
+        robot_side = np.asarray([-focus[0], -focus[1], 0.0], dtype=float)
+        if float(np.linalg.norm(robot_side)) <= 1.0e-9:
+            robot_side = np.asarray([-1.0, 0.0, 0.0], dtype=float)
+        robot_side /= float(np.linalg.norm(robot_side))
+        camera_direction = (
+            np.cos(self._elevation) * robot_side
+            + np.sin(self._elevation) * normal
+        )
+        camera_direction /= float(np.linalg.norm(camera_direction))
+        camera = focus + standoff * camera_direction
+        pose = look_at_optical_pose(camera, focus, world_up=normal)
+        return pose, focus, standoff

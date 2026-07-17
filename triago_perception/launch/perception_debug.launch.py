@@ -8,6 +8,14 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
+    start_exploration_debugger = DeclareLaunchArgument(
+        "start_exploration_debugger",
+        default_value="true",
+        choices=["true", "false"],
+        description=(
+            "Open the world-exploration desired-vs-actual pose and QP debugger."
+        ),
+    )
     start_pipeline_health = DeclareLaunchArgument(
         "start_pipeline_health",
         default_value="false",
@@ -32,10 +40,20 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration("start_pipeline_health")),
     )
 
+    exploration_plotter = Node(
+        package="triago_perception",
+        executable="world_exploration_debug_plotter.py",
+        name="world_exploration_debug_plotter",
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("start_exploration_debugger")),
+    )
+
     return LaunchDescription(
         [
+            start_exploration_debugger,
             start_pipeline_health,
             shape_plotter,
+            exploration_plotter,
             health_plotter,
         ]
     )

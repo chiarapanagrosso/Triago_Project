@@ -8,6 +8,14 @@ tabletop_perception_node:
     target_frame: base_footprint
     cloud_topic: /filtered_cloud
 
+    # world_explorer publishes false while the camera is moving. The C++ node
+    # still receives clouds for watchdog purposes, but does not update table,
+    # tracks, or convergence until the camera is settled.
+    active_observation:
+      integration_enabled_topic: /perception/integration_enabled
+      # Fail open if world_explorer exits while it has integration paused.
+      integration_gate_lease_s: 1.0
+
     # Input preprocessing.
     range:
       min_m: 0.25
@@ -88,6 +96,7 @@ tabletop_perception_node:
       max_missed_seconds: 1.0
       # Shrinkage is EMA filtered; growth is immediate so the one published OBB
       # cannot remain smaller than the current observation.
+      position_ema_alpha: 0.3
       dimension_ema_alpha: 0.3
       velocity_ema_alpha: 0.2
       # Edge-aligned rectangle yaw is reliable for the orange square despite

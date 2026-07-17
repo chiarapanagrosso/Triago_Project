@@ -404,7 +404,9 @@ class PerceptionShapeDebugPlotter(Node):
                     f"B={debug_track.get('box_score', 0.0):.2f} "
                     f"C={debug_track.get('cylinder_score', 0.0):.2f}\n"
                     f"rect={debug_track.get('top_rectangularity', 0.0):.2f} "
-                    f"circ={debug_track.get('top_circularity', 0.0):.2f}"
+                    f"circ={debug_track.get('top_circularity', 0.0):.2f}\n"
+                    f"box rms={debug_track.get('box_rms', 0.0):.3f} "
+                    f"in={debug_track.get('box_inliers', 0.0):.2f}"
                 )
             evidence_axis.annotate(
                 annotation,
@@ -485,7 +487,8 @@ class PerceptionShapeDebugPlotter(Node):
                     f"{track.get('observed_shape', '?')}→"
                     f"{track.get('committed_shape', '?')}\n"
                     f"pts={track.get('assigned_points', 0)} "
-                    f"margin={track.get('score_margin', 0.0):.2f}"
+                    f"margin={track.get('score_margin', 0.0):.2f}\n"
+                    f"{self._shape_gate_reason(track)}"
                 )
                 for track_id, track in ordered
             ],
@@ -505,6 +508,19 @@ class PerceptionShapeDebugPlotter(Node):
         )
         axis.grid(True, axis="x", alpha=0.3)
         axis.legend(loc="lower right", fontsize=8)
+
+    def _shape_gate_reason(self, track: dict) -> str:
+        if track.get("status") != "fit":
+            return str(track.get("status", "no fit"))
+        box_score = float(track.get("box_score", 0.0))
+        cylinder_score = float(track.get("cylinder_score", 0.0))
+        winner = max(box_score, cylinder_score)
+        margin = float(track.get("score_margin", 0.0))
+        if winner < self._shape_min_confidence:
+            return f"REJECT score<{self._shape_min_confidence:.2f}"
+        if margin < self._shape_min_score_margin:
+            return f"REJECT ambiguous<{self._shape_min_score_margin:.2f}"
+        return "PASS; waiting hysteresis" if track.get("observed_shape") != track.get("committed_shape") else "PASS"
 
     def _draw_reconstruction(self) -> None:
         top_axis, side_axis, front_axis = self._reconstruction_axes

@@ -31,6 +31,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <chrono>
 #include <optional>
 #include <numeric>
 #include <iterator>
@@ -192,6 +193,8 @@ public:
         max_unseen_frames_ = this->declare_parameter<int>("tracking.max_missed_frames", 10);
         max_unseen_seconds_ = this->declare_parameter<double>("tracking.max_missed_seconds", 1.0);
         confirmation_hits_ = this->declare_parameter<int>("tracking.confirmation_hits", 3);
+        position_alpha_ = static_cast<float>(
+            this->declare_parameter<double>("tracking.position_ema_alpha", 0.3));
         dimension_alpha_ = static_cast<float>(
             this->declare_parameter<double>("tracking.dimension_ema_alpha", 0.3));
         orientation_degeneracy_threshold_ = static_cast<float>(
@@ -207,6 +210,17 @@ public:
             rclcpp::SensorDataQoS(),
             std::bind(&TabletopPerceptionNode::cloudCallback, this, std::placeholders::_1)
         );
+        integration_enabled_topic_ = this->declare_parameter<std::string>(
+            "active_observation.integration_enabled_topic",
+            "/perception/integration_enabled");
+        integration_gate_lease_s_ = this->declare_parameter<double>(
+            "active_observation.integration_gate_lease_s", 1.0);
+        integration_enabled_subscriber_ = this->create_subscription<std_msgs::msg::Bool>(
+            integration_enabled_topic_, 10,
+            [this](const std_msgs::msg::Bool::SharedPtr msg) {
+                integration_enabled_ = msg->data;
+                integration_gate_last_update_ = std::chrono::steady_clock::now();
+            });
 
         table_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("perception/table_cloud", 10);
         objects_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("perception/objects_cloud", 10);
@@ -314,6 +328,7 @@ private:
     double max_unseen_seconds_ = 1.0;
     float matching_distance_threshold_ = 0.12f;
     int confirmation_hits_ = 3;
+    float position_alpha_ = 0.3f;   // EMA smoothing for object centres
     float dimension_alpha_ = 0.3f;  // EMA smoothing for dimensions
     float orientation_degeneracy_threshold_ = 0.15f; // |length-width|/max(l,w) below this -> yaw unobservable
     float velocity_alpha_ = 0.2f;   // EMA smoothing for velocity estimation
@@ -339,6 +354,11 @@ private:
     bool received_any_cloud_ = false;
     bool was_stale_ = false;
     rclcpp::Time last_cloud_time_;
+    bool integration_enabled_ = true;
+    std::string integration_enabled_topic_;
+    double integration_gate_lease_s_ = 1.0;
+    std::chrono::steady_clock::time_point integration_gate_last_update_ =
+        std::chrono::steady_clock::now();
 
     // Previous accepted support-surface state, used for the "temporal
     // consistency" scoring bonus (Section 5) and to keep the in-plane (u,v)
@@ -908,6 +928,23 @@ private:
         received_any_cloud_ = true;
         last_cloud_time_ = this->now();
 
+        // Active observation must never integrate a cloud while the camera is
+        // moving.  Keep the transport watchdog alive, but leave the table,
+        // object tracks and convergence state untouched until the explorer
+        // reports that the camera has reached and settled at a viewpoint.
+        if (!integration_enabled_) {
+            const double gate_age_s = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - integration_gate_last_update_).count();
+            if (gate_age_s <= integration_gate_lease_s_) {
+                return;
+            }
+            integration_enabled_ = true;
+            RCLCPP_WARN(this->get_logger(),
+                "Active-observation integration gate lease expired after %.2fs; "
+                "re-enabling perception updates because the explorer heartbeat stopped.",
+                gate_age_s);
+        }
+
         sensor_msgs::msg::PointCloud2 transformed_msg;
         geometry_msgs::msg::TransformStamped transform;
         try {
@@ -1201,8 +1238,10 @@ private:
             Eigen::Vector3f obs_velocity = (obs.position - trk.position) / static_cast<float>(dt);
             trk.velocity = velocity_alpha_ * obs_velocity + (1.0f - velocity_alpha_) * trk.velocity;
 
-            // --- Update position ---
-            trk.position = obs.position;
+            // --- EMA-filtered position. Real depth centroids fluctuate even
+            // at a fixed view; do not freeze the scene on one noisy sample.
+            trk.position = position_alpha_ * obs.position
+                + (1.0f - position_alpha_) * trk.position;
 
             // --- EMA-filtered dimensions (Section 11, replaces grow-only). ---
             trk.dimensions = dimension_alpha_ * obs.dimensions + (1.0f - dimension_alpha_) * trk.dimensions;
@@ -1507,6 +1546,7 @@ private:
     }
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_subscriber_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr integration_enabled_subscriber_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr table_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr objects_publisher_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr bbox_publisher_;

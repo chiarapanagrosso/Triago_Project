@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Optional
 
 import numpy as np
@@ -10,6 +11,7 @@ import rclpy
 from geometry_msgs.msg import PoseStamped
 from rclpy.duration import Duration
 from rclpy.node import Node
+from std_msgs.msg import Float64MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from triago_perception.head_motion_geometry import pose_components, transform_matrix
@@ -44,8 +46,34 @@ class HeadMotionManager:
 
         self._initial_world_optical: Optional[np.ndarray] = None
         self._desired_world_optical: Optional[np.ndarray] = None
+        self._last_current_world_optical: Optional[np.ndarray] = None
+        self._last_position_error_m = math.nan
+        self._last_orientation_error_rad = math.nan
+        self._qp_debug = [math.nan] * 7
+        self._qp_debug_receipt_s: Optional[float] = None
+        self._qp_head_command_norm = math.nan
+        self._qp_head_command_receipt_s: Optional[float] = None
         self._waiting_for_qp_reported = False
         self._tracking_reported = False
+
+        qp_debug_topic = str(
+            self._parameter("qp_head_debug_topic", "/qp_debug/head_tracking")
+        )
+        self._qp_debug_subscription = node.create_subscription(
+            Float64MultiArray, qp_debug_topic, self._qp_debug_callback, 10
+        )
+        qp_command_topic = str(
+            self._parameter(
+                "qp_head_command_topic",
+                "/arm_head_joint_space_controller_vel/joint_velocity_cmd",
+            )
+        )
+        self._qp_head_command_subscription = node.create_subscription(
+            Float64MultiArray,
+            qp_command_topic,
+            self._qp_head_command_callback,
+            10,
+        )
 
         node.get_logger().info(
             "QP head-target interface: "
@@ -79,6 +107,7 @@ class HeadMotionManager:
         if current is None:
             return False
         self._initial_world_optical = current
+        self._last_current_world_optical = current.copy()
         self._node.get_logger().info(
             "HeadMotionManager ready for QP soft optical-frame tracking: "
             f"'{self._world_frame}' -> '{self._optical_frame}'."
@@ -125,12 +154,15 @@ class HeadMotionManager:
         if current is None:
             return False
 
+        self._last_current_world_optical = current.copy()
         position_error = float(np.linalg.norm(current[:3, 3] - desired[:3, 3]))
         relative_rotation = desired[:3, :3] @ current[:3, :3].T
         cosine = float(
             np.clip((np.trace(relative_rotation) - 1.0) * 0.5, -1.0, 1.0)
         )
         orientation_error = abs(math.acos(cosine))
+        self._last_position_error_m = position_error
+        self._last_orientation_error_rad = orientation_error
         return (
             position_error <= self._position_tolerance
             and orientation_error <= self._orientation_tolerance
@@ -139,6 +171,65 @@ class HeadMotionManager:
     def stop(self) -> None:
         """Clear the local target; QP deactivation follows the owner heartbeat."""
         self._desired_world_optical = None
+
+    def diagnostics(self) -> dict:
+        """Return JSON-serializable motion/QP state for the explorer plotter."""
+
+        qp_age = (
+            None
+            if self._qp_debug_receipt_s is None
+            else max(0.0, time.monotonic() - self._qp_debug_receipt_s)
+        )
+        command_age = (
+            None
+            if self._qp_head_command_receipt_s is None
+            else max(0.0, time.monotonic() - self._qp_head_command_receipt_s)
+        )
+        return {
+            "desired_pose": self._matrix_or_none(self._desired_world_optical),
+            "current_pose": self._matrix_or_none(self._last_current_world_optical),
+            "position_error_m": self._finite_or_none(self._last_position_error_m),
+            "orientation_error_rad": self._finite_or_none(
+                self._last_orientation_error_rad
+            ),
+            "qp": {
+                "active": self._finite_or_none(self._qp_debug[0]),
+                "position_error_m": self._finite_or_none(self._qp_debug[1]),
+                "orientation_error_rad": self._finite_or_none(self._qp_debug[2]),
+                "position_slack": self._finite_or_none(self._qp_debug[3]),
+                "orientation_slack": self._finite_or_none(self._qp_debug[4]),
+                "explorer_owns_head": self._finite_or_none(self._qp_debug[5]),
+                "vision_cbf_active": self._finite_or_none(self._qp_debug[6]),
+                "age_s": qp_age,
+                "head_command_norm": self._finite_or_none(
+                    self._qp_head_command_norm
+                ),
+                "head_command_age_s": command_age,
+            },
+        }
+
+    def _qp_debug_callback(self, message: Float64MultiArray) -> None:
+        values = list(message.data[:7])
+        values.extend([math.nan] * (7 - len(values)))
+        self._qp_debug = [float(value) for value in values]
+        self._qp_debug_receipt_s = time.monotonic()
+
+    def _qp_head_command_callback(self, message: Float64MultiArray) -> None:
+        values = np.asarray(message.data, dtype=float)
+        self._qp_head_command_norm = (
+            float(np.linalg.norm(values))
+            if values.size > 0 and np.all(np.isfinite(values))
+            else math.nan
+        )
+        self._qp_head_command_receipt_s = time.monotonic()
+
+    @staticmethod
+    def _finite_or_none(value: float):
+        return float(value) if math.isfinite(float(value)) else None
+
+    @staticmethod
+    def _matrix_or_none(matrix: Optional[np.ndarray]):
+        return None if matrix is None else np.asarray(matrix, dtype=float).tolist()
 
     def _publish_target(self, desired_world_optical: np.ndarray) -> None:
         desired = np.asarray(desired_world_optical, dtype=float)

@@ -6,10 +6,70 @@
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/spatial/explog.hpp>
 #include <stdexcept>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <mutex>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 
 using namespace casadi;
 
 namespace triago_qp_controller {
+
+namespace {
+// Explorer/QP hand-off uses steady-clock leases. A crashed explorer therefore
+// cannot leave the head CLFs or the vision-CBF suppression latched forever.
+std::atomic<bool> g_explorer_requests_head{false};
+std::atomic<int64_t> g_explorer_heartbeat_ns{0};
+std::atomic<int64_t> g_head_target_heartbeat_ns{0};
+std::mutex g_head_target_mutex;
+Eigen::Vector3d g_head_target_position = Eigen::Vector3d::Zero();
+Eigen::Matrix3d g_head_target_rotation = Eigen::Matrix3d::Identity();
+std::string g_head_tracking_world_frame = "base_footprint";
+
+double g_head_clf_gamma_pos = 1.0;
+double g_head_clf_gamma_rot = 1.0;
+double g_head_position_error_saturation = 0.20;
+double g_head_orientation_error_saturation = 0.35;
+double g_head_slack_weight_pos = 10000.0;
+double g_head_slack_weight_rot = 5000.0;
+double g_head_lease_seconds = 1.0;
+
+rclcpp::Subscription<std_msgs::msg::String>::SharedPtr g_head_owner_subscription;
+rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr g_head_target_subscription;
+rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr g_head_tracking_debug_publisher;
+
+int64_t steadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool leaseFresh(const std::atomic<int64_t>& heartbeat) {
+    const int64_t lease_ns = static_cast<int64_t>(g_head_lease_seconds * 1.0e9);
+    const int64_t age = steadyNowNs() - heartbeat.load();
+    return age >= 0 && age < lease_ns;
+}
+
+bool explorerOwnsHead() {
+    return g_explorer_requests_head.load() && leaseFresh(g_explorer_heartbeat_ns);
+}
+
+bool headTrackingActive() {
+    return explorerOwnsHead() && leaseFresh(g_head_target_heartbeat_ns);
+}
+
+Eigen::Vector3d saturateError(
+    const Eigen::Vector3d& error,
+    double saturation)
+{
+    Eigen::Vector3d result;
+    for (int i = 0; i < 3; ++i) {
+        result(i) = std::tanh(error(i) / saturation) * saturation;
+    }
+    return result;
+}
+}  // namespace
 
 QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
 
@@ -46,6 +106,16 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<bool>("use_vision", false);
     this->declare_parameter<double>("vision_alpha", 0.5);
     this->declare_parameter<double>("vision_max_rate", 0.3);
+
+    // Camera-viewpoint CLFs used by world_explorer while it owns the head task.
+    this->declare_parameter<std::string>("head_tracking_world_frame", "base_footprint");
+    this->declare_parameter<double>("head_tracking_clf_gamma_pos", 1.0);
+    this->declare_parameter<double>("head_tracking_clf_gamma_rot", 1.0);
+    this->declare_parameter<double>("head_tracking_position_error_saturation", 0.20);
+    this->declare_parameter<double>("head_tracking_orientation_error_saturation", 0.35);
+    this->declare_parameter<double>("head_tracking_slack_weight_pos", 10000.0);
+    this->declare_parameter<double>("head_tracking_slack_weight_rot", 5000.0);
+    this->declare_parameter<double>("head_tracking_lease_seconds", 1.0);
 
     // --- CLF gamma function configuration ---
     // type: "constant" -> gamma(V) = k_gamma * V  (original behaviour)
@@ -112,6 +182,36 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     use_vision_ = this->get_parameter("use_vision").as_bool();
     alpha_vis_ = this->get_parameter("vision_alpha").as_double();
     vision_max_rate_ = this->get_parameter("vision_max_rate").as_double();
+
+    g_head_tracking_world_frame = this->get_parameter("head_tracking_world_frame").as_string();
+    g_head_clf_gamma_pos = this->get_parameter("head_tracking_clf_gamma_pos").as_double();
+    g_head_clf_gamma_rot = this->get_parameter("head_tracking_clf_gamma_rot").as_double();
+    g_head_position_error_saturation =
+        this->get_parameter("head_tracking_position_error_saturation").as_double();
+    g_head_orientation_error_saturation =
+        this->get_parameter("head_tracking_orientation_error_saturation").as_double();
+    g_head_slack_weight_pos =
+        this->get_parameter("head_tracking_slack_weight_pos").as_double();
+    g_head_slack_weight_rot =
+        this->get_parameter("head_tracking_slack_weight_rot").as_double();
+    g_head_lease_seconds = this->get_parameter("head_tracking_lease_seconds").as_double();
+    if (g_head_tracking_world_frame.empty() || g_head_clf_gamma_pos <= 0.0 ||
+        g_head_clf_gamma_rot <= 0.0 || g_head_position_error_saturation <= 0.0 ||
+        g_head_orientation_error_saturation <= 0.0 ||
+        g_head_slack_weight_pos <= 0.0 || g_head_slack_weight_rot <= 0.0 ||
+        g_head_lease_seconds <= 0.0) {
+        throw std::runtime_error(
+            "Head-CLF frame must be non-empty and all gains, saturation values, "
+            "slack weights and lease values must be positive.");
+    }
+    RCLCPP_INFO(this->get_logger(),
+        "QP head CLFs: target=/qp/head_tracking/target frame=%s, "
+        "gamma=[%.2f, %.2f], saturation=[%.3f m, %.3f rad], "
+        "slack_weights=[%.1f, %.1f]",
+        g_head_tracking_world_frame.c_str(), g_head_clf_gamma_pos,
+        g_head_clf_gamma_rot, g_head_position_error_saturation,
+        g_head_orientation_error_saturation, g_head_slack_weight_pos,
+        g_head_slack_weight_rot);
     if (vision_max_rate_ <= 0.0) {
         RCLCPP_WARN(this->get_logger(), "vision_max_rate must be > 0; got %.4f. Using 0.3.", vision_max_rate_);
         vision_max_rate_ = 0.3;
@@ -168,19 +268,18 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
 
     pinocchio::urdf::buildModelFromXML(urdf_string_, model_);
 
-    // --- INJECT CUSTOM OPTICAL FRAME ---
-    if (use_vision_) {
-        if (!model_.existFrame(camera_link_name)) {
-            injectFrameWithRotation(
-                camera_mount_parent_frame,
-                camera_link_name,
-                camera_mount_translation,
-                camera_mount_quaternion.toRotationMatrix()
-            );
-        }
-        if (!model_.existFrame(camera_optical_frame_name)) {
-            injectFrame(camera_link_name, camera_optical_frame_name, optical_translation, optical_rpy);
-        }
+    // The optical frame is required by both vision CBFs and head CLFs,
+    // therefore it must exist even when use_vision=false.
+    if (!model_.existFrame(camera_link_name)) {
+        injectFrameWithRotation(
+            camera_mount_parent_frame,
+            camera_link_name,
+            camera_mount_translation,
+            camera_mount_quaternion.toRotationMatrix()
+        );
+    }
+    if (!model_.existFrame(camera_optical_frame_name)) {
+        injectFrame(camera_link_name, camera_optical_frame_name, optical_translation, optical_rpy);
     }
 
     if (!model_.existFrame(left_ee_frame_name)) {
@@ -191,9 +290,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         injectFrame(right_gripper_base_link_name, right_ee_frame_name, grasp_translation, grasp_rpy);
     }
 
-    if (use_vision_) {
-        ee_opt_id_ = model_.getFrameId(camera_optical_frame_name);
-    }
+    ee_opt_id_ = model_.getFrameId(camera_optical_frame_name);
 
 
     ee_left_id_ = model_.getFrameId(left_ee_frame_name);
@@ -284,6 +381,51 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     // 2. Init ROS Communication
     joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
         "/joint_states", 10, std::bind(&QPControllerNode::jointStateCallback, this, std::placeholders::_1));
+
+    g_head_owner_subscription = this->create_subscription<std_msgs::msg::String>(
+        "/perception/head_control_owner", 10,
+        [this](const std_msgs::msg::String::SharedPtr msg) {
+            const bool exploring = msg->data == "EXPLORING";
+            g_explorer_requests_head.store(exploring);
+            g_explorer_heartbeat_ns.store(steadyNowNs());
+            if (!exploring) {
+                // Do not let a target from the completed exploration reactivate
+                // during a later ownership transition before a new target arrives.
+                g_head_target_heartbeat_ns.store(0);
+            }
+        });
+
+    g_head_target_subscription = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+        "/qp/head_tracking/target", 10,
+        [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+            if (!msg->header.frame_id.empty() &&
+                msg->header.frame_id != g_head_tracking_world_frame) {
+                RCLCPP_ERROR(this->get_logger(),
+                    "Rejected head target in frame '%s'; expected '%s'.",
+                    msg->header.frame_id.c_str(), g_head_tracking_world_frame.c_str());
+                return;
+            }
+            const auto& p = msg->pose.position;
+            const auto& o = msg->pose.orientation;
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                !std::isfinite(o.x) || !std::isfinite(o.y) ||
+                !std::isfinite(o.z) || !std::isfinite(o.w)) {
+                RCLCPP_ERROR(this->get_logger(), "Rejected non-finite head target.");
+                return;
+            }
+            Eigen::Quaterniond quaternion(o.w, o.x, o.y, o.z);
+            if (quaternion.norm() <= 1.0e-9) {
+                RCLCPP_ERROR(this->get_logger(), "Rejected zero-norm head target quaternion.");
+                return;
+            }
+            quaternion.normalize();
+            {
+                std::lock_guard<std::mutex> lock(g_head_target_mutex);
+                g_head_target_position = Eigen::Vector3d(p.x, p.y, p.z);
+                g_head_target_rotation = quaternion.toRotationMatrix();
+            }
+            g_head_target_heartbeat_ns.store(steadyNowNs());
+        });
     
     cbf_sub_ = this->create_subscription<triago_cbf_msgs::msg::CBFParams>(
         "/triago/cbf_results", 10, std::bind(&QPControllerNode::cbfCallback, this, std::placeholders::_1));
@@ -311,6 +453,8 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     lagrange_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_cbf_multipliers", 10);
     lagrange_joints_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/lagrange_joints_multipliers", 10);
     freq_qp_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/freq_qp", 10);
+    g_head_tracking_debug_publisher = this->create_publisher<std_msgs::msg::Float64MultiArray>(
+        "/qp_debug/head_tracking", 10);
     
     if (use_vision_) {
         camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
@@ -355,8 +499,14 @@ void QPControllerNode::initCasadiSolver() {
     MX delta_pos_right = MX::sym("delta_pos_right", 1);
     MX delta_rot_right = MX::sym("delta_rot_right", 1);
     
-    MX delta_vis = MX::sym("delta_vis", 2); 
-    MX x_opt = vertcat(u, delta_pos_left, delta_rot_left, delta_pos_right, delta_rot_right, delta_vis); 
+    MX delta_vis = MX::sym("delta_vis", 2);
+    MX delta_head_pos = MX::sym("delta_head_pos", 1);
+    MX delta_head_rot = MX::sym("delta_head_rot", 1);
+    MX x_opt = vertcat(std::vector<MX>{
+        u,
+        delta_pos_left, delta_rot_left, delta_pos_right, delta_rot_right,
+        delta_vis,
+        delta_head_pos, delta_head_rot});
 
     MX H_cbf_sym = MX::sym("H_cbf", MAX_CBF_CONSTRAINTS, n_dof_); 
     MX d_cbf_sym = MX::sym("d_cbf", MAX_CBF_CONSTRAINTS);
@@ -382,6 +532,11 @@ void QPControllerNode::initCasadiSolver() {
     MX b_vis_right_sym = MX::sym("b_vis_right", 1);
     MX q_local_sym = MX::sym("q_local", n_dof_);      
     MX alpha_joints = MX::sym("alpha_joints", 1); 
+    MX J_head_clf_sym = MX::sym("J_head_clf", 6, n_dof_);
+    MX e_head_clf_sym = MX::sym("e_head_clf", 6);
+    MX lambda_head_pos_sym = MX::sym("lambda_head_pos", 1);
+    MX lambda_head_rot_sym = MX::sym("lambda_head_rot", 1);
+    MX head_tracking_activation_sym = MX::sym("head_tracking_activation", 1);
 
     // --- 1. Cost Function ---
     std::vector<double> weight_vel_vec(n_dof_, 1.0); 
@@ -406,6 +561,10 @@ void QPControllerNode::initCasadiSolver() {
            + 0.5 * weight_slack_rot * (pow(delta_rot_left, 2) + pow(delta_rot_right, 2))
            + 0.5 * weight_vis_slack * mtimes(delta_vis.T(), delta_vis)
            + 0.5 * weight_damping * mtimes((u - u_previous_cmd).T(), (u - u_previous_cmd));
+    // Large weights keep the optimized slack values small. Motion gentleness is
+    // controlled by the head CLF gamma values, not by weakening these penalties.
+    obj += 0.5 * g_head_slack_weight_pos * pow(delta_head_pos, 2)
+         + 0.5 * g_head_slack_weight_rot * pow(delta_head_rot, 2);
            
     // --- 2. Constraints ---
     std::vector<MX> g; 
@@ -493,30 +652,6 @@ void QPControllerNode::initCasadiSolver() {
     g.push_back(V_dot_rot_right - delta_rot_right + gamma_clf(lambda_rot_right, V_rot_right, k2_rot));
     lbg_values.push_back(-inf); ubg_values.push_back(0.0);
 
-    // // CLF 1: Left Position
-    // MX V_pos_left = 0.5 * mtimes(e_pos_left.T(), e_pos_left);
-    // MX V_dot_pos_left = mtimes(e_pos_left.T(), mtimes(J_pos_left, u) - v_des_pos_left + K_i_pos_sym * e_int_pos_left);
-    // g.push_back(V_dot_pos_left - delta_pos_left + lambda_pos_left * V_pos_left);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
-
-    // // CLF 2: Left Rotation
-    // MX V_rot_left = 0.5 * mtimes(e_rot_left.T(), e_rot_left);
-    // MX V_dot_rot_left = mtimes(e_rot_left.T(), mtimes(J_rot_left, u) - v_des_rot_left + K_i_rot_sym * e_int_rot_left);
-    // g.push_back(V_dot_rot_left - delta_rot_left + lambda_rot_left * V_rot_left);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
-
-    // // CLF 3: Right Position
-    // MX V_pos_right = 0.5 * mtimes(e_pos_right.T(), e_pos_right);
-    // MX V_dot_pos_right = mtimes(e_pos_right.T(), mtimes(J_pos_right, u) - v_des_pos_right + K_i_pos_sym * e_int_pos_right);
-    // g.push_back(V_dot_pos_right - delta_pos_right + lambda_pos_right * V_pos_right);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
-
-    // // CLF 4: Right Rotation
-    // MX V_rot_right = 0.5 * mtimes(e_rot_right.T(), e_rot_right);
-    // MX V_dot_rot_right = mtimes(e_rot_right.T(), mtimes(J_rot_right, u) - v_des_rot_right + K_i_rot_sym * e_int_rot_right);
-    // g.push_back(V_dot_rot_right - delta_rot_right + lambda_rot_right * V_rot_right);
-    // lbg_values.push_back(-inf); ubg_values.push_back(0.0);
-
     // C. Vision CBF Constraints
     g.push_back(-mtimes(A_vis_left_sym, u) + b_vis_left_sym - delta_vis(0));
     lbg_values.push_back(-inf);
@@ -539,6 +674,35 @@ void QPControllerNode::initCasadiSolver() {
         ubx_values.push_back(v_max_lims_[i]);  
     }
 
+    // E. Camera optical-frame CLFs. Error convention matches the hand
+    // CLFs: current minus desired, so V_dot = e^T J u for a static target.
+    MX e_head_pos = e_head_clf_sym(casadi::Slice(0, 3));
+    MX e_head_rot = e_head_clf_sym(casadi::Slice(3, 6));
+    MX J_head_pos = J_head_clf_sym(
+        casadi::Slice(0, 3), casadi::Slice(0, n_dof_));
+    MX J_head_rot = J_head_clf_sym(
+        casadi::Slice(3, 6), casadi::Slice(0, n_dof_));
+
+    MX V_head_pos = 0.5 * mtimes(e_head_pos.T(), e_head_pos);
+    MX V_dot_head_pos = mtimes(e_head_pos.T(), mtimes(J_head_pos, u));
+    g.push_back(
+        head_tracking_activation_sym *
+            (V_dot_head_pos +
+             gamma_clf(lambda_head_pos_sym, V_head_pos, clf_k_gamma2_pos_))
+        - delta_head_pos);
+    lbg_values.push_back(-inf);
+    ubg_values.push_back(0.0);
+
+    MX V_head_rot = 0.5 * mtimes(e_head_rot.T(), e_head_rot);
+    MX V_dot_head_rot = mtimes(e_head_rot.T(), mtimes(J_head_rot, u));
+    g.push_back(
+        head_tracking_activation_sym *
+            (V_dot_head_rot +
+             gamma_clf(lambda_head_rot_sym, V_head_rot, clf_k_gamma2_rot_))
+        - delta_head_rot);
+    lbg_values.push_back(-inf);
+    ubg_values.push_back(0.0);
+
     // Bounds for 4 CLF slacks (delta >= 0)
     for(int i = 0; i < 4; ++i) {
         lbx_values.push_back(0.0); 
@@ -551,6 +715,12 @@ void QPControllerNode::initCasadiSolver() {
         ubx_values.push_back(inf);
     }
 
+    // Bounds for the two head CLF slacks.
+    lbx_values.push_back(0.0);
+    ubx_values.push_back(inf);
+    lbx_values.push_back(0.0);
+    ubx_values.push_back(inf);
+
     // --- 3. QP Solver ---
     MXDict qp = {{"x", x_opt}, {"f", obj}, {"g", vertcat(g)}, 
                  {"p", vertcat(std::vector<MX>{
@@ -559,15 +729,17 @@ void QPControllerNode::initCasadiSolver() {
                        reshape(J_clf_sym, 12*n_dof_, 1),  
                        e_clf_sym, 
                        v_des_sym, 
-                    //    e_int_sym,        // <-- ADDED
-                    //     K_i_pos_sym,      // <-- ADDED
-                    //     K_i_rot_sym,      // <-- ADDED
                        lambda_pos_left,
                        lambda_rot_left,
                        lambda_pos_right,
                        lambda_rot_right,
                        u_posture_ref,   
                        u_previous_cmd,
+                       reshape(J_head_clf_sym, 6*n_dof_, 1),
+                       e_head_clf_sym,
+                       lambda_head_pos_sym,
+                       lambda_head_rot_sym,
+                       head_tracking_activation_sym,
                        reshape(A_vis_left_sym, n_dof_, 1),
                        b_vis_left_sym,
                        reshape(A_vis_right_sym, n_dof_, 1),
@@ -590,19 +762,6 @@ void QPControllerNode::initCasadiSolver() {
     };
 
     solver_ = qpsol("solver", "osqp", qp, opts);
-
-    // Dict opts;
-    // opts["print_time"] = false;
-    // opts["error_on_fail"] = false; // Prevent CasADi from throwing a hard C++ exception on infeasibility
-    
-    // // Configure qpOASES
-    // opts["qpoases"] = Dict{
-    //     {"printLevel", "none"}, // Silence the massive console spam qpOASES generates
-    //     {"nWSR", 1000}          // Maximum number of Working Set Recalculations (Iterations)
-    // };
-
-    // // Instantiate the solver using the "qpoases" plugin instead of "osqp"
-    // solver_ = qpsol("solver", "qpoases", qp, opts);
 
 
     args_["lbg"] = lbg_values;
@@ -857,10 +1016,53 @@ void QPControllerNode::controlLoop() {
     pinocchio::computeJointJacobians(model_, data_, q_local);
     pinocchio::updateFramePlacements(model_, data_);
 
+    // ======================================================================
+    // CAMERA OPTICAL-FRAME CLF TRACKING
+    // ======================================================================
+    const bool explorer_owns_head = explorerOwnsHead();
+    const bool head_tracking_active = headTrackingActive();
+    Eigen::MatrixXd J_head_clf = Eigen::MatrixXd::Zero(6, n_dof_);
+    Eigen::VectorXd e_head_clf = Eigen::VectorXd::Zero(6);
+    double head_tracking_activation = 0.0;
+    double head_position_error_norm = 0.0;
+    double head_orientation_error_norm = 0.0;
+
+    if (head_tracking_active) {
+        Eigen::Vector3d target_position;
+        Eigen::Matrix3d target_rotation;
+        {
+            std::lock_guard<std::mutex> lock(g_head_target_mutex);
+            target_position = g_head_target_position;
+            target_rotation = g_head_target_rotation;
+        }
+
+        Eigen::MatrixXd J_head_full = Eigen::MatrixXd::Zero(6, model_.nv);
+        pinocchio::getFrameJacobian(
+            model_, data_, ee_opt_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_head_full);
+        for (size_t i = 0; i < head_arm_indices_v_.size(); ++i) {
+            J_head_clf.col(i) = J_head_full.col(head_arm_indices_v_[i]);
+        }
+
+        const Eigen::Vector3d current_position = data_.oMf[ee_opt_id_].translation();
+        const Eigen::Matrix3d current_rotation = data_.oMf[ee_opt_id_].rotation();
+        const Eigen::Vector3d raw_position_error =
+            current_position - target_position;
+        const Eigen::Vector3d raw_orientation_error =
+            pinocchio::log3(current_rotation * target_rotation.transpose());
+
+        head_position_error_norm = raw_position_error.norm();
+        head_orientation_error_norm = raw_orientation_error.norm();
+        e_head_clf.head<3>() = saturateError(
+            raw_position_error, g_head_position_error_saturation);
+        e_head_clf.tail<3>() = saturateError(
+            raw_orientation_error, g_head_orientation_error_saturation);
+        head_tracking_activation = 1.0;
+    }
+
     // ==============================================================================
     // VISION CONSTRAINT COMPUTATION
     // ==============================================================================
-    if (use_vision_ && camera_info_received_) {
+    if (use_vision_ && camera_info_received_ && !head_tracking_active) {
         J_head_optical_local_.setZero();
         J_head_optical_local_red_.setZero();
         J_left_red_.setZero();
@@ -888,8 +1090,12 @@ void QPControllerNode::controlLoop() {
         computeVisionConstraint("Left", ee_left_id_, J_left_red_, v_left_red, A_vis_left_joint, b_vis_left_active);
         computeVisionConstraint("Right", ee_right_id_, J_right_red_, v_right_red, A_vis_right_joint, b_vis_right_active);
     } else {
-        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, 
-            "[VISION DEBUG] Camera info NOT received. Vision constraints inactive!");
+        if (use_vision_ && !head_tracking_active && !camera_info_received_) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "[VISION DEBUG] Camera info NOT received. Vision constraints inactive!");
+        }
+        // Zero A and b make both soft vision-CBF rows vacuous. This is mandatory
+        // whenever the head CLF activation is one, including viewpoint settling.
         A_vis_left_joint.setZero();
         A_vis_right_joint.setZero();
         b_vis_left_active = 0.0;
@@ -943,13 +1149,6 @@ void QPControllerNode::controlLoop() {
 
     for (int i=0; i<twist_des.size(); ++i)
         p_values.push_back(twist_des(i));   
-    
-    // //Integral Error
-    // for (int i=0; i<12; ++i)
-    //     p_values.push_back(e_int_(i));
-        
-    // p_values.push_back(k_i_pos_);
-    // p_values.push_back(k_i_rot_);
 
     p_values.push_back(lambda_pos_left);  
     p_values.push_back(lambda_rot_left); 
@@ -965,6 +1164,24 @@ void QPControllerNode::controlLoop() {
     for (int i=0; i<n_dof_; ++i) { 
         p_values.push_back(u_prev_cmd_(i)); 
     }
+
+    // E. Head CLF parameters (column-major Jacobian).
+    for (int c = 0; c < n_dof_; ++c) {
+        for (int r = 0; r < 6; ++r) {
+            p_values.push_back(J_head_clf(r, c));
+        }
+    }
+    for (int i = 0; i < 6; ++i) p_values.push_back(e_head_clf(i));
+    p_values.push_back(g_head_clf_gamma_pos);
+    p_values.push_back(g_head_clf_gamma_rot);
+    p_values.push_back(head_tracking_activation);
+
+    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+        "Head CLF: active=%.0f pos_err=%.4f m rot_err=%.4f rad; vision CBF=%s",
+        head_tracking_activation, head_position_error_norm,
+        head_orientation_error_norm,
+        (use_vision_ && camera_info_received_ && !head_tracking_active)
+            ? "ACTIVE" : "INACTIVE");
 
     // E. Vision CBF Params
     for(int i=0; i<n_dof_; ++i) p_values.push_back(A_vis_left_joint(0, i));
@@ -1079,35 +1296,6 @@ void QPControllerNode::controlLoop() {
 
         auto end_time = std::chrono::steady_clock::now();   
         std::chrono::duration<double> elapsed_compute = end_time - start_time;
-
-        // // // ==========================================
-        // // // TEST (QP vs TSID)
-        // // // ==========================================
-        // if (num_constraints_cbf_ > 0) {
-        //     int cbf_rows = std::min((int)Hb_cbf_.rows(), MAX_CBF_CONSTRAINTS);
-        //     Eigen::MatrixXd H_check = Hb_cbf_.topRows(cbf_rows);
-        //     Eigen::VectorXd d_check = db_cbf_.head(cbf_rows);
-            
-        //     Eigen::VectorXd cbf_evaluation = H_check * u_cmd;
-            
-        //     bool qp_is_safe = true;
-        //     for (int i = 0; i < cbf_rows; ++i) {
-        //         if (cbf_evaluation(i) > d_check(i) + 1e-4) {
-        //             qp_is_safe = false;
-        //             RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-        //                 "🚨 QP MATH FAILURE! Constraint %d violated by QP. H*u = %.4f, allowed d = %.4f", 
-        //                 i, cbf_evaluation(i), d_check(i));
-        //         }
-        //     }
-        
-        //     if (qp_is_safe) {
-        //         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "✅ QP Math is strictly safe. If collision happens, TSID is the culprit.");
-        //     }
-        // }
-
-        // =========================================================
-        // Convergence / Stabilization Logic & Dashboard
-        // =========================================================
         
         const double VEL_TOLERANCE = 0.08;  
         const double ERROR_TOLERANCE = 1e-3; 
@@ -1130,6 +1318,25 @@ void QPControllerNode::controlLoop() {
         Eigen::VectorXd current_delta_vis(2);
         current_delta_vis(0) = sol[n_dof_ + 4]; // Vis Left
         current_delta_vis(1) = sol[n_dof_ + 5]; // Vis Right
+
+        // Head CLF slacks are appended after the existing arm and vision slacks,
+        // preserving all legacy indices.
+        const double current_head_slack_pos = sol[n_dof_ + 6];
+        const double current_head_slack_rot = sol[n_dof_ + 7];
+
+        if (g_head_tracking_debug_publisher) {
+            std_msgs::msg::Float64MultiArray head_debug;
+            head_debug.data = {
+                head_tracking_activation,
+                head_position_error_norm,
+                head_orientation_error_norm,
+                current_head_slack_pos,
+                current_head_slack_rot,
+                explorer_owns_head ? 1.0 : 0.0,
+                (use_vision_ && camera_info_received_ && !head_tracking_active)
+                    ? 1.0 : 0.0};
+            g_head_tracking_debug_publisher->publish(head_debug);
+        }
 
         double current_slack_norm = current_slack.norm(); 
         
@@ -1193,8 +1400,6 @@ void QPControllerNode::controlLoop() {
         if (publish_debug) {
 
             std_msgs::msg::Float64MultiArray slack_msg;
-            //std_msgs::msg::Float64MultiArray slack_vis_msg;
-            
             // Publish the 4 slacks
             for(int i=0; i<current_slack.size(); ++i) slack_msg.data.push_back(current_slack(i));
             slack_pub_->publish(slack_msg);
