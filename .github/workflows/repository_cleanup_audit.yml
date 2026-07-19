@@ -1,0 +1,146 @@
+name: Repository cleanup audit
+
+on:
+  push:
+    branches:
+      - agent/repository-cleanup-dual-runtime-docs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install static-analysis tools
+        run: python -m pip install --disable-pip-version-check ruff vulture
+
+      - name: Build repository audit report
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p audit
+          git ls-files | sort > audit/tracked_files.txt
+          git ls-files '*.png' '*.PNG' '*.pdf' '*.PDF' | sort > audit/binary_assets.txt
+          git ls-files '*/README.md' 'README.md' '*/README.txt' 'README.txt' | sort > audit/readmes.txt
+          git ls-files '*/package.xml' | sort > audit/ros_packages.txt
+          git ls-files '*.launch.py' | sort > audit/launch_files.txt
+          git ls-files '*.npz' | sort > audit/npz_files.txt
+          git ls-files '*.py' | sort > audit/python_files.txt
+          git ls-files '*.cpp' '*.cc' '*.cxx' '*.hpp' '*.h' | sort > audit/cpp_files.txt
+          git ls-files '*.md' '*.txt' | sort > audit/text_docs.txt
+
+          ruff check . --select F401,F841 --output-format=concise > audit/ruff_unused.txt 2>&1 || true
+          vulture . --min-confidence 80 > audit/vulture.txt 2>&1 || true
+
+          python - <<'PY'
+          from __future__ import annotations
+
+          import ast
+          import json
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path('.')
+          tracked = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
+          tracked_set = set(tracked)
+
+          italian_terms = re.compile(
+              r"\b(questo|questa|questi|queste|quindi|perché|perche|inoltre|attenzione|"
+              r"vecchio|vecchia|precedente|rimuovere|usato|usata|utile|inutile|"
+              r"calcolo|controllo|messaggio|parametro|funzione|variabile|nodo)\b",
+              re.IGNORECASE,
+          )
+          old_terms = re.compile(
+              r"\b(legacy|old implementation|previous implementation|deprecated|obsolete|"
+              r"temporary|workaround|todo|fixme|hack|was\s+\d|engineering brief|batch\s*\d)\b",
+              re.IGNORECASE,
+          )
+
+          italian_hits = []
+          old_comment_hits = []
+          syntax_errors = []
+          for rel in tracked:
+              path = root / rel
+              if path.suffix not in {'.py', '.cpp', '.cc', '.cxx', '.hpp', '.h', '.launch.py'}:
+                  continue
+              try:
+                  text = path.read_text(encoding='utf-8')
+              except (UnicodeDecodeError, OSError):
+                  continue
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  stripped = line.strip()
+                  is_comment = stripped.startswith(('#', '//', '/*', '*')) or ' #' in line or ' //' in line
+                  if is_comment and italian_terms.search(line):
+                      italian_hits.append({'path': rel, 'line': lineno, 'text': stripped[:240]})
+                  if is_comment and old_terms.search(line):
+                      old_comment_hits.append({'path': rel, 'line': lineno, 'text': stripped[:240]})
+              if path.suffix == '.py' or rel.endswith('.launch.py'):
+                  try:
+                      ast.parse(text, filename=rel)
+                  except SyntaxError as exc:
+                      syntax_errors.append({'path': rel, 'line': exc.lineno, 'error': exc.msg})
+
+          # Source files that are not mentioned in their package build/entry-point metadata.
+          unregistered = []
+          for rel in tracked:
+              path = Path(rel)
+              if path.suffix not in {'.py', '.cpp', '.cc', '.cxx'}:
+                  continue
+              parts = path.parts
+              if len(parts) < 2:
+                  continue
+              package = parts[0]
+              if not (root / package / 'package.xml').exists():
+                  continue
+              metadata_parts = []
+              for candidate in ('CMakeLists.txt', 'setup.py', 'setup.cfg'):
+                  meta = root / package / candidate
+                  if meta.exists():
+                      metadata_parts.append(meta.read_text(encoding='utf-8', errors='ignore'))
+              metadata = '\n'.join(metadata_parts)
+              name = path.name
+              stem = path.stem
+              # Package library modules and __init__.py are imported rather than registered.
+              inside_python_pkg = len(parts) >= 3 and parts[1] == package
+              if inside_python_pkg or name == '__init__.py':
+                  continue
+              if name not in metadata and stem not in metadata:
+                  unregistered.append(rel)
+
+          # Markdown planning/debug documents outside README-style user documentation.
+          stale_doc_patterns = (
+              'CONTEXT.md', 'IMPLEMENTATION_', 'HANDOFF', 'PROGRESS', 'DEBUG',
+              '.kiro/specs/',
+          )
+          stale_docs = [
+              rel for rel in tracked
+              if rel.lower().endswith(('.md', '.txt'))
+              and any(pattern.lower() in rel.lower() for pattern in stale_doc_patterns)
+          ]
+
+          report = {
+              'tracked_file_count': len(tracked),
+              'binary_assets': [p for p in tracked if p.lower().endswith(('.png', '.pdf'))],
+              'npz_files': [p for p in tracked if p.lower().endswith('.npz')],
+              'italian_comment_hits': italian_hits,
+              'old_comment_hits': old_comment_hits,
+              'python_syntax_errors': syntax_errors,
+              'unregistered_source_candidates': unregistered,
+              'stale_document_candidates': stale_docs,
+          }
+          Path('audit/audit.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+          PY
+
+      - name: Upload audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-cleanup-audit
+          path: audit
+          if-no-files-found: error
+          retention-days: 1
