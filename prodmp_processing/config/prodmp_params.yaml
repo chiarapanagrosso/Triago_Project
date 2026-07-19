@@ -154,23 +154,24 @@ prodmp_reference_generator:
     # below). Right always publishes trajectory_frame=BASE.
     generalization.trajectory_frame: "base"
     generalization.skill_name: "right_pick_top_down"
-    # --- Startup grasp-derived ProDMP goal -----------------------------------
-    # Compute one top-down pre-grasp for the black box at startup and use that as
-    # the ProDMP final target. This reuses the grasp manager's box solver but
-    # deliberately bypasses its action-radius gate because this is goal selection,
-    # not GRASP READY tracking.
+    # --- Startup perception-derived ProDMP goal ------------------------------
+    # Select the only graspable SHAPE_BOX in the converged canonical scene and
+    # compute a top-down pre-grasp from its detected pose and full dimensions.
+    # The same contract is published by RGB-D and Gazebo ground truth, so no SDF
+    # registry, Gazebo model name or /model_states pose is involved.
+    grasp_goal.source: "scene_box"
     grasp_goal.enabled: true
+    grasp_goal.scene_topic: "/perception/world_snapshot"
+    grasp_goal.reference_frame: "base_footprint"
+    grasp_goal.require_converged_scene: true
+    # Simulation-compatible defaults. The real parent launch explicitly
+    # overrides these with single_box + empty ID so RGB-D track IDs may vary.
+    grasp_goal.selection_mode: "object_id"
     grasp_goal.object_id: "black_box"
-    grasp_goal.world_sdf_path: ""
-    grasp_goal.model_states_topic: "/model_states"
-    grasp_goal.robot_model: "triago"
-    grasp_goal.model_to_base_translation: [0.0, 0.0, 0.0]
-    grasp_goal.model_to_base_rpy: [0.0, 0.0, 0.0]
     grasp_goal.pregrasp_distance_m: 0.18
     grasp_goal.top_down_pregrasp_distance_m: 0.10
     grasp_goal.top_down_candidate_index: 0
     grasp_goal.use_orientation: true
-    grasp_goal.fallback_world_equals_base: true
 
 # --- Left-arm handover extractor/reference-generator overrides -------------
 # DOCUMENTED REFERENCE VALUES, not auto-loaded: extractor_node.py and

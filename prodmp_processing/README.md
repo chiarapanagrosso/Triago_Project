@@ -280,21 +280,20 @@ Key launch arguments:
 | `use_sim_time` | `true` | Must match the QP controller / `target_manager` / arbitrator clock policy. |
 | `top_down_pregrasp_distance_m` | `0.10` | Forwarded to `grasp_goal.top_down_pregrasp_distance_m`; keep this equal to `triago_teleop_arms`'s `grasp_module.top_down_pregrasp_distance_m` (single source of truth — see below). |
 
-### Grasp-derived goal
+### Perception-derived box goal
 
-With `grasp_goal.enabled: true` (the current default in
-`config/prodmp_params.yaml`), the reference generator waits for the
-configured `grasp_goal.object_id` (default `black_box`) to appear on
-`grasp_goal.model_states_topic` (`/model_states`), computes a top-down
-pre-grasp pose for it using the same box-grasp solver
-(`DiscreteBoxGraspSolver`) used by `triago_teleop_arms`'s grasp module, and
-uses that pose (and, if `grasp_goal.use_orientation` is true, its
-orientation) as the ProDMP goal instead of the trained nominal `g_nom`. This
-only fires if the configured object actually exists in the running Gazebo
-world (e.g. the `handover` world) — otherwise it waits indefinitely instead
-of falling back to the nominal goal; check the node's log for
-`"Waiting for '<object_id>' in /model_states..."` if the goal does not look
-grasp-derived.
+With `grasp_goal.enabled: true`, the reference generator waits for a
+converged canonical `PerceivedScene` on `grasp_goal.scene_topic`
+(`/perception/world_snapshot`). It selects exactly one graspable
+`SHAPE_BOX`, computes a top-down pre-grasp from its detected pose and full
+dimensions using `DiscreteBoxGraspSolver`, and uses that pose as the ProDMP
+goal instead of the trained nominal `g_nom`. The real launch uses
+`pick_selection_mode:=single_box` because RGB-D `object_<id>` track IDs can
+change between trials. The simulation launch and the standalone ProDMP
+launch default use
+`pick_selection_mode:=object_id pick_object_id:=black_box`, preserving its
+deterministic world-specific target. Both modes consume the canonical scene;
+neither depends on SDF geometry or `/model_states` inside the ProDMP.
 
 `DiscreteBoxGraspSolver.solve()` returns 8 lateral candidates (4 faces × 2
 Z-signs) followed by 4 top-down candidates; `grasp_goal.top_down_candidate_index`

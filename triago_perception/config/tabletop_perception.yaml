@@ -1,22 +1,14 @@
-# ROS 2 parameters for tabletop_perception_node (triago_perception).
-#
-# Phase 1 made previously hard-coded constants tunable without changing
-# behaviour. Phase 2 introduces preprocessing and constrained support-plane
-# detection. Later batches add connected-table selection and primitive shapes.
+# One configuration for the complete RGB-D perception and close-inspection path.
+
 tabletop_perception_node:
   ros__parameters:
     target_frame: base_footprint
     cloud_topic: /filtered_cloud
 
-    # world_explorer publishes false while the camera is moving. The C++ node
-    # still receives clouds for watchdog purposes, but does not update table,
-    # tracks, or convergence until the camera is settled.
     active_observation:
       integration_enabled_topic: /perception/integration_enabled
-      # Fail open if world_explorer exits while it has integration paused.
       integration_gate_lease_s: 1.0
 
-    # Input preprocessing.
     range:
       min_m: 0.25
       max_m: 2.5
@@ -39,7 +31,6 @@ tabletop_perception_node:
       mean_k: 20
       stddev_multiplier: 1.0
 
-    # Constrained support-plane detection.
     plane:
       max_iterations: 200
       distance_threshold_m: 0.01
@@ -51,8 +42,6 @@ tabletop_perception_node:
       max_height_m: 1.3
       min_area_m2: 0.08
       max_candidates: 4
-      # Legacy raw footprint used inside the monolithic extraction stage.
-      # Canonical output is corrected by table_footprint_adapter below.
       footprint_trim_percentile: 2.0
       footprint_outward_margin_m: 0.02
       score_weights:
@@ -63,24 +52,13 @@ tabletop_perception_node:
         distance_from_robot: 0.5
         temporal_consistency: 1.0
 
-    # Above-plane object filtering and source-level object OBB estimation.
     objects:
       min_height_above_plane_m: 0.008
       max_height_above_plane_m: 0.50
       footprint_margin_m: 0.03
-
-      # Hybrid horizontal orientation estimator:
-      #   rectangular upper hull -> minimum-area rectangle edge yaw
-      #   circular/irregular/sparse hull -> PCA fallback
       obb:
-        # Use the upper 20% of the measured object height to reduce the sampling
-        # bias from camera-facing vertical surfaces.
         top_band_fraction: 0.20
-        # Fewer samples are considered too weak for an edge-aligned rectangle.
         min_rectangle_points: 20
-        # In the recorded scene, box upper hulls are approximately 0.88-0.95,
-        # while cylinders are approximately 0.78-0.81. This gate protects the
-        # cylinders from arbitrary rectangle yaw.
         min_rectangularity: 0.86
 
     clustering:
@@ -88,81 +66,29 @@ tabletop_perception_node:
       min_points: 30
       max_points: 100000
 
-    # Tracking. Observation orientation and dimensions remain one coherent tuple.
     tracking:
       assignment_position_gate_m: 0.12
       confirmation_hits: 3
       max_missed_frames: 10
       max_missed_seconds: 1.0
-      # Shrinkage is EMA filtered; growth is immediate so the one published OBB
-      # cannot remain smaller than the current observation.
       position_ema_alpha: 0.3
       dimension_ema_alpha: 0.3
       velocity_ema_alpha: 0.2
-      # Edge-aligned rectangle yaw is reliable for the orange square despite
-      # small sampling-induced X/Y size differences. Only extremely isotropic
-      # observations freeze yaw.
       orientation_degeneracy_threshold: 0.02
 
     watchdog:
       max_cloud_timeout_s: 4.5
       check_rate_hz: 2.0
 
-    convergence:
-      enabled: true
-      min_object_confidence: 0.60
-      max_position_drift_m: 0.01
-      max_dimension_drift_m: 0.01
-      stable_frames_required: 5
-      max_cloud_age_s: 3.0
-
-# Select one connected RGB-D support-surface patch before fitting the table.
-table_footprint_adapter:
-  ros__parameters:
-    input:
-      table_cloud_topic: /perception/table_cloud
-      table_pose_topic: /perception/internal/table_pose
-      bounding_boxes_topic: /perception/internal/raw_bounding_boxes
-
-    output:
-      table_pose_topic: /perception/table_pose
-      bounding_boxes_topic: /perception/internal/geometry_bounding_boxes
-      selected_table_cloud_topic: /perception/selected_table_cloud
-
-    component_selection:
-      enabled: true
-      cluster_tolerance_m: 0.05
-      min_points: 100
-      min_area_m2: 0.08
-      max_center_jump_m: 0.35
-
-    association:
-      filter_graspable_markers: true
-      footprint_margin_m: 0.03
-
-    fit:
-      enabled: true
-      min_points: 100
-      max_points: 12000
-      trim_percentile: 1.0
-      outward_margin_m: 0.01
-
-    synchronization:
-      cache_size: 8
-      max_sync_age_wall_s: 1.0
-      fallback_delay_wall_s: 0.25
-
-# Classify upright graspables without replacing the C++ geometry.
-object_shape_adapter:
+primitive_classifier:
   ros__parameters:
     input:
       objects_cloud_topic: /perception/objects_cloud
-      bounding_boxes_topic: /perception/internal/geometry_bounding_boxes
-      tracked_scene_topic: /perception/internal/tracked_scene
-
-    output:
       bounding_boxes_topic: /perception/internal/bounding_boxes
-      tracked_scene_topic: /perception/internal/shaped_tracked_scene
+      tracked_scene_topic: /perception/internal/tracked_scene
+    output:
+      bounding_boxes_topic: /perception/bounding_boxes
+      tracked_scene_topic: /perception/tracked_scene
 
     fit:
       crop_padding_m: 0.006
@@ -181,39 +107,76 @@ object_shape_adapter:
 
     marker:
       additional_padding_m: 0.0
-
-    # The corrected C++ tracker provides the one authoritative OBB.
-    geometry_correction:
-      enabled: false
-
     diagnostics:
       enabled: true
       topic: /perception/shape_debug
-
     synchronization:
       cache_size: 24
       incomplete_frame_timeout_wall_s: 10.0
       maintenance_period_wall_s: 0.5
 
-# Canonical RGB-D scene contract.
-scene_contract_adapter:
+world_explorer:
   ros__parameters:
-    internal:
-      tracked_scene_topic: /perception/internal/shaped_tracked_scene
-      bounding_boxes_topic: /perception/internal/bounding_boxes
+    input_scene_topic: /perception/tracked_scene
+    snapshot_topic: /perception/world_snapshot
+    owner_topic: /perception/head_control_owner
+    state_topic: /perception/world_state
+    integration_enabled_topic: /perception/integration_enabled
+    debug_topic: /perception/world_exploration_debug
 
-    scene_stale_topic: /perception/scene_stale
-    tracked_scene_topic: /perception/tracked_scene
-    world_snapshot_topic: /perception/world_snapshot
-    bounding_boxes_topic: /perception/bounding_boxes
+    control_rate_hz: 20.0
+    scene_timeout_s: 3.0
+    world_frame: base_footprint
+    camera_optical_frame: camera_optical_frame
+    camera_info_topic: /camera/color/camera_info
+    joint_state_topic: /joint_states
+    head_joint_names: [arm_head_1_joint, arm_head_2_joint, arm_head_3_joint,
+                       arm_head_4_joint, arm_head_5_joint, arm_head_6_joint,
+                       arm_head_7_joint]
 
-    association:
-      filter_graspables_outside_surface: true
-      footprint_margin_m: 0.03
+    cartesian_position_tolerance_m: 0.03
+    cartesian_orientation_tolerance_rad: 0.10
+    motion_timeout_s: 35.0
+    viewpoint_stall_timeout_s: 6.0
+    minimum_position_progress_m: 0.005
+    minimum_orientation_progress_rad: 0.035
+    settle_time_s: 0.7
 
-    convergence:
-      min_confirmed_objects: 1
-      min_object_confidence: 0.60
-      max_position_drift_m: 0.01
-      max_dimension_drift_m: 0.01
-      stable_frames_required: 5
+    require_head_velocity_feedback: false
+    maximum_head_velocity_norm: 0.03
+    maximum_head_velocity_age_s: 1.0
+    head_velocity_ema_alpha: 0.15
+
+    minimum_table_confidence: 0.65
+    minimum_table_half_extent_m: 0.20
+    maximum_table_half_extent_m: 1.50
+    minimum_table_observations: 3
+    maximum_table_center_jump_m: 0.15
+    maximum_locked_table_center_error_m: 0.25
+    table_belief_filter_alpha: 0.35
+    minimum_table_normal_z: 0.75
+
+    close_inspect_phase1_duration_s: 3.0
+    expected_objects: 2
+    close_inspect_elevation_deg: 65.0
+    close_inspect_min_standoff_m: 0.45
+    close_inspect_max_standoff_m: 0.60
+    close_inspect_overhang_margin_m: 0.05
+    close_inspect_fov_margin_fraction: 0.90
+
+    minimum_object_confidence: 0.60
+    minimum_shape_confidence: 0.55
+    # If the preferred view stalls or times out, hold the actual camera pose
+    # and accept a shorter, lower-confidence settled observation window.
+    degraded_minimum_object_confidence: 0.45
+    degraded_minimum_shape_confidence: 0.40
+    degraded_required_stable_fused_updates: 5
+    settled_scene_ema_alpha: 0.30
+    required_stable_fused_updates: 15
+    max_fused_position_drift_m: 0.005
+    max_fused_dimension_drift_m: 0.003
+    max_fused_orientation_drift_rad: 0.05
+
+    qp_head_target_topic: /qp/head_tracking/target
+    qp_head_debug_topic: /qp_debug/head_tracking
+    qp_head_command_topic: /arm_head_joint_space_controller_vel/joint_velocity_cmd

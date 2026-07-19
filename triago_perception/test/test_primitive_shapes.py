@@ -11,7 +11,6 @@ from triago_perception.primitive_shapes import (
     SHAPE_UNKNOWN,
     ShapeHysteresisState,
     assign_points_to_oriented_boxes,
-    crop_points_to_oriented_box,
     fit_upright_primitives,
     select_candidate,
     update_shape_hysteresis,
@@ -90,7 +89,6 @@ def test_upright_cylinder_uses_circle_and_top_hull_evidence():
 
     # Classification must not shrink or translate collision geometry from a
     # partial visible arc. The stable OBB remains the geometry reference.
-    assert fit.cylinder.center_local == pytest.approx([0.0, 0.0, 0.0])
     assert fit.cylinder.full_dimensions == pytest.approx(reference)
 
 
@@ -105,7 +103,6 @@ def test_elongated_box_is_selected():
     assert fit.box.confidence > fit.cylinder.confidence
     assert select_candidate(fit) == SHAPE_BOX
     assert fit.top_rectangularity > 0.90
-    assert fit.box.center_local == pytest.approx([0.0, 0.0, 0.0])
     assert fit.box.full_dimensions == pytest.approx(reference)
 
 
@@ -127,31 +124,6 @@ def test_sparse_cluster_remains_unknown():
 
     assert select_candidate(fit) == SHAPE_UNKNOWN
     assert fit.point_count < 20
-
-
-def test_oriented_box_crop_returns_local_points():
-    angle = math.radians(35.0)
-    rotation = np.asarray(
-        [
-            [math.cos(angle), -math.sin(angle), 0.0],
-            [math.sin(angle), math.cos(angle), 0.0],
-            [0.0, 0.0, 1.0],
-        ]
-    )
-    local = np.asarray([[0.02, -0.01, 0.03], [-0.03, 0.01, -0.02]])
-    center = np.asarray([0.8, -0.2, 0.75])
-    world = local @ rotation.T + center
-    world = np.vstack((world, np.asarray([[2.0, 2.0, 2.0]])))
-
-    cropped = crop_points_to_oriented_box(
-        world,
-        center_world=center,
-        rotation_world_from_local=rotation,
-        full_dimensions=[0.12, 0.08, 0.12],
-    )
-
-    assert cropped.shape == (2, 3)
-    assert np.sort(cropped, axis=0) == pytest.approx(np.sort(local, axis=0))
 
 
 def test_overlapping_crops_assign_each_point_to_one_track():

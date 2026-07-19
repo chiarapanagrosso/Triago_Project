@@ -23,6 +23,11 @@ Build and source the workspace, then start teleoperation on the real robot:
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py
 ```
 
+The robot launch declares `use_sim_time:=false` and forwards that clock policy
+to the target manager, grasp/held-object tracking, ProDMP generator,
+arbitrator, Haption feedback nodes and optional input nodes. The simulation
+launch forwards `use_sim_time:=true` to the same coordinated components.
+
 For the Gazebo grasp simulation, use its dedicated entry point instead:
 
 ```bash
@@ -64,13 +69,17 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=keyboard
 The keyboard strategy needs a terminal. Launch it in a terminal which accepts
 keyboard input; its existing bindings are unchanged.
 
+For experiment bags covering RGB-D perception, QP/CBF, Haption, arbitration,
+grasp and handover, see [`EXPERIMENT_RECORDING.md`](EXPERIMENT_RECORDING.md) and
+launch `experiment_record.launch.py`.
+
 ## Configuration
 
 The shipped files are deliberately small and editable:
 
 | File | Purpose |
 | --- | --- |
-| `config/teleop_robot.yaml` | Standalone real-hardware TargetManager profile: robot endpoints, Haption calibration, grippers (incremental contact-stopped closure), safety, and joystick tuning. |
+| `config/teleop_robot.yaml` | Real-hardware TargetManager profile: robot endpoints, RGB-D scene grasping, calibrated gripper positions, safety, and joystick tuning. |
 | `config/teleop_sim.yaml` | Standalone simulation TargetManager profile: grasp module, object registry, and all teleoperation settings for any Gazebo world. This is also the single source of truth for grasp *execution* distances (`grasp_module.pregrasp_distance_m`, `grasp_module.top_down_pregrasp_distance_m`); `prodmp_processing`'s grasp-derived goal reads the top-down one via a forwarded launch argument rather than its own copy. |
 | `config/grasp_strategies.yaml` | Per-shape grasp generator selection (`cylinder_lateral`, `top_down_only`, `discrete_box`, ...), applied to every dynamic object of that shape discovered in the SDF world, plus default visualization colors. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
@@ -266,12 +275,19 @@ default. Configure distinct indices if your device layout is more convenient.
 
 ## Grasp module (`grasp_module_manager`)
 
-In the Gazebo grasp simulation, `GraspModuleManager` turns a single "close the
-gripper" request into a full autonomous grasp (and, between the two arms, a
-hand-to-hand handover). It is **owned by `TargetManager`**: it is the only
+`GraspModuleManager` turns a single "close the gripper" request into a full
+autonomous grasp (and, between the two arms, a hand-to-hand handover). It is
+**owned by `TargetManager`**: it is the only
 component allowed to publish QP targets and gripper trajectories while a grasp
 is running. Input strategies (Haption, keyboard, ...) only ever call
 `request_gripper(arm, 'open'|'close')`; the manager decides what that means.
+
+Both backends consume the same `PerceivedScene` geometry. Simulation commits
+`ATTACH`/`DETACH` through Gazebo link-attacher services. The physical backend
+assumes the calibrated close command grasped the selected `object_<id>` and
+keeps the same approach, lift, hold, release, QP-ownership and CBF lifecycle.
+It consumes both live `/perception/tracked_scene` and transient-local
+`/perception/world_snapshot`, so it may start after exploration has frozen.
 
 ### Continuous grasp tracking ("GRASP READY")
 
@@ -293,12 +309,12 @@ Each arm runs an independent state machine, advanced every control tick by
 | `IDLE` | Teleop. A `close` request that is GRASP READY starts a grasp. |
 | `PREGRASP` | Move to the standoff pose (only used when a grasp/handover is started from farther out). Exits when the pose is reached. |
 | `GRASP_ALIGN` | Center precisely on the object's approach axis (null the lateral miss-distance, square up orientation) at a small standoff, so the fingers straddle the object instead of sweeping into it. Exits when centered. |
-| `FINAL_APPROACH` | Straight-line insertion to the grasp pose. Exits on pose-reached **or** contact-stall (loss of forward progress = physical contact). |
+| `FINAL_APPROACH` | Straight-line insertion to the grasp pose. Exits when the configured position and orientation tolerances are reached. |
 | `CLOSE` | Arm frozen at its achieved pose; fingers close. Exits after the close duration. |
-| `ATTACH` | `AttachLink` welds the object to the gripper (in-flight). |
+| `ATTACH` | Commit ownership: Gazebo calls `AttachLink`; hardware assumes the completed close command succeeded. |
 | `LIFT` | Raise the object clear of the surface. Exits at the lift pose. |
 | `HOLD` | Object held; the arm is returned to teleop (the operator can move it). |
-| `DETACH` | `DetachLink` releases the object (in-flight). |
+| `DETACH` | Release ownership: Gazebo calls `DetachLink`; hardware opens the fingers. |
 | `HANDOVER_DEPART` | The giver backs out along its approach axis after a handover, then restores its CBF pairs. |
 | `ABORT_RETREAT` | A phase timed out; back out to the pregrasp pose, then restore the CBF and return to `IDLE`. |
 
@@ -340,10 +356,6 @@ collision pairs at each stage:
 
 - **Fingers open before approaching**, so the object passes between them rather
   than colliding with the gripper body in Gazebo.
-- **Contact by loss of progress** (`contact_stall_progress_m` /
-  `contact_stall_time_s`): the final approach stops as soon as the EE stalls on
-  the object, instead of the QP pushing into it (fighting physics, lagging, and
-  nudging the object) until a timeout.
 - **Freeze on close**: the arm is re-commanded to its achieved pose before the
   fingers close, so the QP holds a reachable target and stays quiet.
 - **Abort-retreat** on any phase timeout, keeping the object-collision relaxed
@@ -359,10 +371,10 @@ collision pairs at each stage:
 | `grasp_module.grasp_orientation_threshold_rad` / `_stay_rad` | GRASP READY enter/stay orientation thresholds. |
 | `grasp_module.handover_trigger_radius_m` | How close the receiver must be to arm a handover (before GRASP READY). |
 | `grasp_module.align_centering_tol_m` / `align_orientation_tol_rad` / `align_standoff_m` | `GRASP_ALIGN` centering tolerances and standoff. |
-| `grasp_module.contact_stall_progress_m` / `contact_stall_time_s` | Final-approach contact detection. |
 | `grasp_module.pregrasp_distance_m`, `lift_distance_m` | Approach standoff and lift height. |
 | `grasp_module.*_duration_s`, `*_timeout_s`, `timeout_scale` | Phase trajectory durations and deadlines. |
-| `grasp_module.attach_service` / `detach_service` | Gazebo link-attacher service names. |
+| `grasp_module.scene_topic` / `snapshot_topic` | Live and frozen perceived-scene inputs. |
+| `grasp_module.attach_service` / `detach_service` | Gazebo-only link-attacher service names. |
 | `grasp_module.grasp_state_topic` | Topic for `GraspStateUpdate` to the CBF. |
 
 ## Design boundary

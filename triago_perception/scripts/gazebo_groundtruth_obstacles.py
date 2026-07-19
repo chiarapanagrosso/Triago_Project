@@ -10,23 +10,97 @@ from the same in-memory :class:`PerceivedScene`:
 * ``/perception/bounding_boxes`` for the existing CBF collision interface.
 
 Only one external-scene provider may run at a time.  In particular, do not run
-this node together with the RGB-D ``scene_contract_adapter`` on the canonical
+this node together with the RGB-D classifier on the canonical
 scene/bounding-box topics.
 """
 from __future__ import annotations
 
-from typing import Any
+import xml.etree.ElementTree as ET
+from typing import Any, Optional
 
 import numpy as np
 import rclpy
-import yaml
 from gazebo_msgs.msg import ModelStates
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from scipy.spatial.transform import Rotation
-from triago_perception.sdf_world_parser import parse_world_sdf
+from triago_perception.head_motion_geometry import (
+    matrix_to_quaternion_xyzw,
+    quaternion_xyzw_to_matrix,
+)
 from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
 from visualization_msgs.msg import Marker, MarkerArray
+
+
+_SKIP_MODEL_NAMES = {"ground_plane", "sun"}
+
+
+def _geometry_dimensions(
+    geometry: ET.Element,
+) -> tuple[Optional[str], Optional[dict[str, float]]]:
+    """Extract the primitive type and dimensions from one SDF geometry."""
+
+    cylinder = geometry.find("cylinder")
+    if cylinder is not None:
+        radius = cylinder.find("radius")
+        length = cylinder.find("length")
+        if radius is not None and length is not None:
+            return "cylinder", {
+                "radius": float(radius.text.strip()),
+                "length": float(length.text.strip()),
+            }
+
+    box = geometry.find("box")
+    if box is not None:
+        size = box.find("size")
+        values = size.text.strip().split() if size is not None else []
+        if len(values) == 3:
+            return "box", dict(zip(("x", "y", "z"), map(float, values)))
+
+    sphere = geometry.find("sphere")
+    if sphere is not None:
+        radius = sphere.find("radius")
+        if radius is not None:
+            return "sphere", {"radius": float(radius.text.strip())}
+
+    return None, None
+
+
+def parse_world_sdf(sdf_path: str) -> list[dict[str, Any]]:
+    """Read local collision primitives from a Gazebo SDF world."""
+
+    root = ET.parse(sdf_path).getroot()
+    world = root if root.tag == "world" else root.find("world")
+    if world is None:
+        return []
+
+    objects = []
+    for model in world.findall("model"):
+        model_name = model.get("name", "")
+        link = model.find("link")
+        if model_name in _SKIP_MODEL_NAMES or link is None:
+            continue
+        collision = link.find("collision")
+        geometry = collision.find("geometry") if collision is not None else None
+        if geometry is None:
+            continue
+        shape_type, dimensions = _geometry_dimensions(geometry)
+        if shape_type is None:
+            continue
+        static_element = model.find("static")
+        objects.append(
+            {
+                "model_name": model_name,
+                "static": (
+                    static_element is not None
+                    and static_element.text is not None
+                    and static_element.text.strip().lower() == "true"
+                ),
+                "link_name": link.get("name", ""),
+                "shape_type": shape_type,
+                "dimensions": dimensions,
+            }
+        )
+    return objects
 
 
 class GazeboGroundTruthObstacles(Node):
@@ -46,16 +120,14 @@ class GazeboGroundTruthObstacles(Node):
         self.declare_parameter('model_to_base_translation', [0.0, 0.0, 0.0])
         self.declare_parameter('model_to_base_rpy', [0.0, 0.0, 0.0])
         self.declare_parameter('world_sdf_path', '')
-        # Deprecated fallback retained for old launch files.
-        self.declare_parameter('obstacles_yaml', '')
 
         self.enabled = bool(self.get_parameter('enabled').value)
         self.robot_model = str(self.get_parameter('robot_model').value)
         self.reference_frame = str(self.get_parameter('reference_frame').value)
         self.model_to_base_translation = np.asarray(
             self.get_parameter('model_to_base_translation').value, dtype=float)
-        self.model_to_base_rotation = Rotation.from_euler(
-            'xyz', self.get_parameter('model_to_base_rpy').value).as_matrix()
+        self.model_to_base_rotation = self._rotation_from_rpy(
+            self.get_parameter('model_to_base_rpy').value)
 
         self.objects = self._load_objects()
         self.model_states: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -70,7 +142,7 @@ class GazeboGroundTruthObstacles(Node):
         if not self.objects:
             self.get_logger().warn(
                 'Gazebo scene provider enabled but no collision objects were '
-                'discovered (check world_sdf_path or obstacles_yaml).')
+                'discovered (check world_sdf_path).')
             return
 
         self.create_subscription(
@@ -122,45 +194,7 @@ class GazeboGroundTruthObstacles(Node):
                 self.get_logger().error(f'Failed to parse SDF world file: {error}')
                 return []
 
-        raw_yaml = str(self.get_parameter('obstacles_yaml').value)
-        if not raw_yaml.strip():
-            return []
-        try:
-            entries = yaml.safe_load(raw_yaml)
-        except yaml.YAMLError as error:
-            self.get_logger().error(f'Invalid obstacles_yaml: {error}')
-            return []
-        if not isinstance(entries, list):
-            return []
-
-        converted = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            shape = str(entry.get('shape', 'box')).lower()
-            dimensions = entry.get('dimensions', [])
-            if shape == 'cylinder' and len(dimensions) >= 2:
-                dims = {'radius': 0.5 * float(dimensions[0]), 'length': float(dimensions[1])}
-            elif shape == 'sphere' and dimensions:
-                dims = {'radius': 0.5 * float(dimensions[0])}
-            elif len(dimensions) >= 3:
-                shape = 'box'
-                dims = {
-                    'x': float(dimensions[0]),
-                    'y': float(dimensions[1]),
-                    'z': float(dimensions[2]),
-                }
-            else:
-                continue
-            converted.append({
-                'model_name': str(entry.get('gazebo_model', entry.get('ns', ''))),
-                'link_name': str(entry.get('gazebo_link', 'link')),
-                'static': bool(entry.get('static', False)),
-                'shape_type': shape,
-                'dimensions': dims,
-                'material_name': None,
-            })
-        return [entry for entry in converted if entry['model_name']]
+        return []
 
     def _model_states_cb(self, msg: ModelStates) -> None:
         self.model_states.clear()
@@ -172,22 +206,37 @@ class GazeboGroundTruthObstacles(Node):
                  pose.orientation.z, pose.orientation.w], dtype=float)
             self.model_states[name] = (position, orientation)
 
+    @staticmethod
+    def _rotation_from_rpy(rpy) -> np.ndarray:
+        roll, pitch, yaw = np.asarray(rpy, dtype=float)
+        cr, sr = np.cos(roll), np.sin(roll)
+        cp, sp = np.cos(pitch), np.sin(pitch)
+        cy, sy = np.cos(yaw), np.sin(yaw)
+        return np.asarray(
+            [
+                [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                [-sp, cp * sr, cp * cr],
+            ],
+            dtype=float,
+        )
+
     def _world_to_base_pose(self, world_position, world_orientation):
         robot_state = self.model_states.get(self.robot_model)
         if robot_state is None:
             return None
         world_model_position, world_model_orientation = robot_state
-        world_model_rotation = Rotation.from_quat(world_model_orientation).as_matrix()
+        world_model_rotation = quaternion_xyzw_to_matrix(world_model_orientation)
         world_base_rotation = world_model_rotation @ self.model_to_base_rotation
         world_base_position = (
             world_model_position
             + world_model_rotation @ self.model_to_base_translation)
         base_world_rotation = world_base_rotation.T
         base_position = base_world_rotation @ (world_position - world_base_position)
-        base_rotation = (
-            base_world_rotation
-            @ Rotation.from_quat(world_orientation).as_matrix())
-        return base_position, Rotation.from_matrix(base_rotation).as_quat()
+        base_rotation = base_world_rotation @ quaternion_xyzw_to_matrix(
+            world_orientation
+        )
+        return base_position, matrix_to_quaternion_xyzw(base_rotation)
 
     @staticmethod
     def _shape_and_dimensions(model: dict[str, Any]):

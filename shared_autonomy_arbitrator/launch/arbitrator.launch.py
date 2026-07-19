@@ -124,7 +124,8 @@ def generate_launch_description() -> LaunchDescription:
              "guidance_mode": LaunchConfiguration("guidance_mode"),
              "policy_field.angular_enabled": ParameterValue(
                  LaunchConfiguration("angular_tunnel_enabled"), value_type=bool),
-             "use_sim_time": LaunchConfiguration("use_sim_time")},
+             "use_sim_time": ParameterValue(
+                 LaunchConfiguration("use_sim_time"), value_type=bool)},
         ],
     )
 

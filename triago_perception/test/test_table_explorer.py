@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from triago_perception.next_best_view import TableBeliefEstimator, TableExplorerPlanner
+from triago_perception.table_explorer import TableBeliefEstimator, TableExplorerPlanner
 
 
 def _surface(x=0.75, y=0.0, z=0.72, confidence=0.9, half_u=0.45, half_v=0.35):
@@ -95,18 +95,3 @@ def test_ninety_degree_elevation_places_camera_directly_above_centroid():
     )
     np.testing.assert_allclose(pose[:2, 3], focus[:2], atol=1.0e-12)
     assert pose[2, 3] > focus[2]
-
-
-def test_fixed_current_view_preserves_complete_reachable_transform():
-    planner = TableExplorerPlanner()
-    current = np.eye(4, dtype=float)
-    current[:3, 3] = [0.42, -0.03, 1.18]
-    current[:3, :3] = np.asarray(
-        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-        dtype=float,
-    )
-
-    view = planner.fixed_current_view(current)
-
-    np.testing.assert_allclose(view, current)
-    assert view is not current

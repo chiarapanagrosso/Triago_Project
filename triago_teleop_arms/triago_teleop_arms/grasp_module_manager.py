@@ -1,8 +1,11 @@
-"""Simulation grasp transaction manager shared by every teleoperation strategy.
+"""Grasp transaction manager shared by every teleoperation strategy.
 
 The manager is deliberately owned by :class:`TargetManager`: it is the only
 component allowed to publish QP targets and gripper trajectories.  Input
 strategies merely request ``open`` or ``close`` for an arm.
+
+The base backend uses Gazebo link-attacher services. The physical-robot
+backend subclasses the same state machine and replaces only attach/detach.
 """
 
 from __future__ import annotations
@@ -19,9 +22,6 @@ from scipy.spatial.transform import Rotation
 from tf2_ros import TransformBroadcaster
 from triago_cbf_msgs.msg import GraspStateUpdate
 from visualization_msgs.msg import Marker, MarkerArray
-
-from triago_perception.sdf_world_parser import parse_world_sdf
-
 
 @dataclass
 class GraspCandidate:
@@ -560,6 +560,7 @@ class GraspModuleManager:
     # discipline as ABORT_RETREAT / HANDOVER_DEPART.
     RELEASE_RETREAT = 'RELEASE_RETREAT'
     ERROR = 'ERROR'
+    attachment_backend_name = 'Gazebo link-attacher'
 
     def __init__(self, manager):
         self.manager = manager
@@ -658,7 +659,8 @@ class GraspModuleManager:
 
         if self.enabled:
             manager.get_logger().info(
-                'Grasp module enabled: awaiting Gazebo model states and link-attacher services.')
+                'Grasp module enabled (attachment backend: %s).'
+                % self.attachment_backend_name)
 
         # --- Continuous grasp manifold tracking state. -----------------------
         # Pre-filter: only compute grasp poses for objects within this radius
@@ -699,15 +701,6 @@ class GraspModuleManager:
         # before GRASP READY (see request_gripper).
         self.handover_trigger_radius = float(
             manager.param('grasp_module.handover_trigger_radius_m'))
-        # Contact-stall detection thresholds for the final approach.
-        self.contact_stall_progress = float(
-            manager.param('grasp_module.contact_stall_progress_m'))
-        self.contact_stall_time = float(
-            manager.param('grasp_module.contact_stall_time_s'))
-        # Per-arm reference pose/time used to detect a stalled (contact) final
-        # approach. Reset each time an arm enters FINAL_APPROACH.
-        self._final_approach_ref_pos: dict[str, np.ndarray | None] = {'left': None, 'right': None}
-        self._final_approach_ref_time: dict[str, float] = {'left': 0.0, 'right': 0.0}
         # GRASP_ALIGN centering thresholds.
         self.align_centering_tol = float(manager.param('grasp_module.align_centering_tol_m'))
         self.align_orientation_tol = float(manager.param('grasp_module.align_orientation_tol_rad'))
@@ -876,6 +869,7 @@ class GraspModuleManager:
     def _build_registry_from_sdf(self, sdf_path: str, strategies_yaml: str) -> dict[str, dict]:
         """Build the grasp registry from SDF world file + shape-type strategies."""
         try:
+            from triago_perception.sdf_world_parser import parse_world_sdf
             models = parse_world_sdf(sdf_path)
         except Exception as e:
             self.manager.get_logger().error(f'Failed to parse SDF: {e}')
@@ -995,6 +989,7 @@ class GraspModuleManager:
     def _build_scene_from_sdf(self, sdf_path: str) -> dict[str, dict]:
         """Build scene registry (static objects) from SDF world file."""
         try:
+            from triago_perception.sdf_world_parser import parse_world_sdf
             models = parse_world_sdf(sdf_path)
         except Exception as e:
             self.manager.get_logger().error(f'Failed to parse SDF for scene: {e}')
@@ -1230,11 +1225,6 @@ class GraspModuleManager:
             return
         self.state[arm] = state
         self.deadline[arm] = self.manager.now_seconds() + self._phase_timeout(timeout, duration)
-        if state == self.FINAL_APPROACH:
-            # Arm contact-stall tracking for the new final approach.
-            p_real = getattr(self.manager, f'p_real_{arm}')
-            self._final_approach_ref_pos[arm] = None if p_real is None else p_real.copy()
-            self._final_approach_ref_time[arm] = self.manager.now_seconds()
 
     def _phase_timeout(self, timeout, duration=0.0) -> float:
         """Return a timeout with one global scale and a trajectory-time floor."""
@@ -1306,13 +1296,8 @@ class GraspModuleManager:
                 # to the cylinder axis; for a top-down grasp the EE approach axis
                 # is parallel to the object vertical -- both are baked into
                 # candidate.grasp_orientation.
-                #
-                # The contact-stall trigger (_final_approach_contact) is
-                # intentionally NOT used: a QP lagging behind the insertion
-                # reference produces a p_real plateau that gets misread as a
-                # Gazebo contact, closing the gripper while still mis-positioned.
-                # If the grasp pose cannot be reached, FINAL_APPROACH now times
-                # out and aborts (retreat) instead of closing on a false contact.
+                # If the grasp pose cannot be reached, FINAL_APPROACH times out
+                # and retreats instead of closing while mis-positioned.
                 self._begin_close(arm, candidate, 'grasp pose reached')
             elif state == self.CLOSE and self.manager.now_seconds() >= self.close_ready_time[arm]:
                 self._attach(arm, candidate)
@@ -1398,38 +1383,6 @@ class GraspModuleManager:
             Rotation.from_quat(candidate.grasp_orientation).inv()
             * Rotation.from_quat(q_real)).magnitude()
         return orientation_error <= self.align_orientation_tol
-
-    def _final_approach_contact(self, arm) -> bool:
-        """DISABLED / currently unused. Closure is now triggered only by precision
-        positioning over the grasp pose (see tick(): the FINAL_APPROACH ->
-        _begin_close transition uses _pose_reached, not this). Kept for reference
-        / possible re-enable behind a flag.
-
-        Detect contact during FINAL_APPROACH by loss of forward progress.
-
-        When the gripper meets the object (or, in a handover, the other
-        gripper) the QP can no longer advance and the EE position plateaus.
-        Rather than keep commanding the grasp pose -- which the QP then pushes
-        into the object, fighting Gazebo physics, lagging the controller and
-        nudging the object -- treat a sustained lack of progress as "contact
-        reached" and let the caller freeze and close.
-        """
-        p_real = getattr(self.manager, f'p_real_{arm}')
-        if p_real is None:
-            return False
-        now = self.manager.now_seconds()
-        ref = self._final_approach_ref_pos[arm]
-        if ref is None:
-            self._final_approach_ref_pos[arm] = p_real.copy()
-            self._final_approach_ref_time[arm] = now
-            return False
-        if float(np.linalg.norm(p_real - ref)) > self.contact_stall_progress:
-            # Still advancing -> reset the stall reference and keep approaching.
-            self._final_approach_ref_pos[arm] = p_real.copy()
-            self._final_approach_ref_time[arm] = now
-            return False
-        # No meaningful progress since the reference -> contact once sustained.
-        return (now - self._final_approach_ref_time[arm]) >= self.contact_stall_time
 
     def _begin_close(self, arm, candidate, reason: str) -> None:
         """Freeze the arm where it is, then command the fingers to close.
@@ -2279,6 +2232,10 @@ class GraspModuleManager:
             self._fail(arm, f'Attach rejected: {response.message}')
             return
         candidate = self.context[arm]
+        self._complete_attachment(arm, candidate)
+
+    def _complete_attachment(self, arm: str, candidate: GraspCandidate) -> None:
+        """Finish a successful attachment independently of its backend."""
         self.attached[arm] = candidate
         # Capture the rigid EE<->object transform at this exact instant, so the
         # held-object pose can be reconstructed from live EE feedback for the

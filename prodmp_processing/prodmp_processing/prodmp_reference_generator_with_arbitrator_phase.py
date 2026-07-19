@@ -5,10 +5,14 @@ The executable name remains ``prodmp_reference_generator``.  This module reuses
 ``ProDMPReferenceGenerator`` for rollout, target publication and the existing RViz
 look, and adds three groups of behavior on top of it:
 
-* optionally replace the ProDMP final goal with one top-down pre-grasp pose for a
-  configured STATIC object (black_box by default), computed with the same
-  box-grasp solver used by ``triago_teleop_arms.grasp_module_manager``
-  (``grasp_goal.source == 'sdf_object'``, the pre-existing/default behavior);
+* optionally replace the ProDMP final goal with one top-down pre-grasp pose for
+  a selected graspable box in the canonical frozen perception scene. Real
+  trials select the single box by shape; simulation requires ``black_box`` by
+  ID. Its pose and full dimensions come from
+  ``/perception/world_snapshot`` and are fed to
+  the same box-grasp solver used by
+  ``triago_teleop_arms.grasp_module_manager``
+  (``grasp_goal.source == 'scene_box'``);
 * OR track a MOVING held-object handover goal
   (``grasp_goal.source == 'held_object'``): wait for an explicit
   ``HandoverSkillActivation`` before initializing at all, then generalize the
@@ -45,12 +49,13 @@ import numpy as np
 import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
-from gazebo_msgs.msg import ModelStates
 from geometry_msgs.msg import Point, Pose, PoseStamped
-from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
+from rclpy.qos import (
+    DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
 from scipy.spatial.transform import Rotation
 from std_msgs.msg import Bool, Float64
 from triago_cbf_msgs.msg import HandoverSkillActivation
+from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
 from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -58,7 +63,6 @@ from prodmp_processing.prodmp_reference_generator import ProDMPReferenceGenerato
 from prodmp_processing.prodmp_core import required_settle_time
 from prodmp_processing.prodmp_extractor import (
     _quat_conjugate, _quat_multiply, _quat_to_rotvec, rotvec_to_quaternion)
-from triago_perception.sdf_world_parser import parse_world_sdf
 from triago_teleop_arms.grasp_module_manager import DiscreteBoxGraspSolver
 
 
@@ -71,23 +75,19 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         -0.003, -0.04, 0.0, 0.06, 0.01, 0.02,
     ]
 
-    DEFAULT_BLACK_BOX_DIMS = {'x': 0.03, 'y': 0.05, 'z': 0.10}
-
     def __init__(self):
         self._arbitrator_j_star = None
         self._rviz_pos_plan = None
         self._rviz_quat_plan = None
-        self._latest_model_states: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._grasp_goal_wait_logged = False
-        self._grasp_goal_box_dims = self.DEFAULT_BLACK_BOX_DIMS.copy()
+        self._scene_box = None
+        self._scene_box_count_logged = None
 
         # Super() builds the normal reference generator: it loads the model,
         # captures EE state later, and publishes the standard ProDMP targets.
         super().__init__()
 
         defaults = self._load_reference_default_params()
-        default_world_path = self._default_handover_world_path()
-
         # Extra RViz-only parameters. They are intentionally local to the
         # reference generator, because this is the node that owns the actual
         # startup-generalized rollout shown in RViz.
@@ -115,10 +115,10 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             defaults.get('rviz_gripper_parts', self.DEFAULT_GRIPPER_PARTS))
 
         # Which goal source drives this instance's ProDMP generalisation:
-        #   'sdf_object'   (default) -- the pre-existing behavior below: one
-        #                   static top-down pre-grasp target for a configured
-        #                   SDF-registry object, resolved once at startup from
-        #                   /model_states. Gated by grasp_goal.enabled.
+        #   'scene_box'    (default) -- one static top-down pre-grasp target
+        #                   derived from a graspable box in the canonical
+        #                   frozen PerceivedScene. selection_mode determines
+        #                   whether shape-only or object-ID selection is used.
         #   'held_object'  -- the left-handover behavior (handoff Section 7):
         #                   wait for an explicit HandoverSkillActivation, then
         #                   track a MOVING goal derived from the live
@@ -126,36 +126,35 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         #                   locked object-relative pregrasp transform. See
         #                   _setup_held_object_goal_source below.
         self.declare_parameter(
-            'grasp_goal.source', defaults.get('grasp_goal.source', 'sdf_object'))
-        self.grasp_goal_source = str(self.get_parameter('grasp_goal.source').value).strip().lower()
-        if self.grasp_goal_source not in ('sdf_object', 'held_object'):
+            'grasp_goal.source', defaults.get('grasp_goal.source', 'scene_box'))
+        self.grasp_goal_source = str(
+            self.get_parameter('grasp_goal.source').value).strip().lower()
+        if self.grasp_goal_source not in ('scene_box', 'held_object'):
             self.get_logger().warn(
                 f"Unknown grasp_goal.source '{self.grasp_goal_source}'; expected "
-                "'sdf_object' or 'held_object'. Falling back to 'sdf_object'.")
-            self.grasp_goal_source = 'sdf_object'
+                "'scene_box' or 'held_object'. Falling back to 'scene_box'.")
+            self.grasp_goal_source = 'scene_box'
 
         # Optional grasp-derived goal.  This deliberately bypasses the grasp
         # module's action/activation-radius gate: at startup we compute a single
-        # top-down pre-grasp target for the configured object and use it as the
+        # top-down pre-grasp target for the detected box and use it as the
         # ProDMP generalisation goal.
         self.declare_parameter(
             'grasp_goal.enabled', bool(defaults.get('grasp_goal.enabled', False)))
         self.declare_parameter(
-            'grasp_goal.object_id', defaults.get('grasp_goal.object_id', 'black_box'))
+            'grasp_goal.scene_topic',
+            defaults.get('grasp_goal.scene_topic', '/perception/world_snapshot'))
         self.declare_parameter(
-            'grasp_goal.world_sdf_path',
-            defaults.get('grasp_goal.world_sdf_path', default_world_path))
+            'grasp_goal.reference_frame',
+            defaults.get('grasp_goal.reference_frame', 'base_footprint'))
         self.declare_parameter(
-            'grasp_goal.model_states_topic',
-            defaults.get('grasp_goal.model_states_topic', '/model_states'))
+            'grasp_goal.require_converged_scene',
+            bool(defaults.get('grasp_goal.require_converged_scene', True)))
         self.declare_parameter(
-            'grasp_goal.robot_model', defaults.get('grasp_goal.robot_model', 'triago'))
+            'grasp_goal.selection_mode',
+            defaults.get('grasp_goal.selection_mode', 'single_box'))
         self.declare_parameter(
-            'grasp_goal.model_to_base_translation',
-            defaults.get('grasp_goal.model_to_base_translation', [0.0, 0.0, 0.0]))
-        self.declare_parameter(
-            'grasp_goal.model_to_base_rpy',
-            defaults.get('grasp_goal.model_to_base_rpy', [0.0, 0.0, 0.0]))
+            'grasp_goal.object_id', defaults.get('grasp_goal.object_id', ''))
         self.declare_parameter(
             'grasp_goal.pregrasp_distance_m',
             float(defaults.get('grasp_goal.pregrasp_distance_m', 0.18)))
@@ -168,10 +167,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.declare_parameter(
             'grasp_goal.use_orientation',
             bool(defaults.get('grasp_goal.use_orientation', True)))
-        self.declare_parameter(
-            'grasp_goal.fallback_world_equals_base',
-            bool(defaults.get('grasp_goal.fallback_world_equals_base', True)))
-
         # --- held_object goal-source parameters (Option A hybrid-frame) -----
         self.declare_parameter(
             'grasp_goal.skill_command_topic',
@@ -267,18 +262,28 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             self.get_parameter('rviz_gripper_parts').value)
 
         self.grasp_goal_enabled = bool(self.get_parameter('grasp_goal.enabled').value)
-        self.grasp_goal_object_id = str(self.get_parameter('grasp_goal.object_id').value)
-        raw_world_path = str(self.get_parameter('grasp_goal.world_sdf_path').value)
-        if not raw_world_path.strip():
-            raw_world_path = default_world_path
-        self.grasp_goal_world_sdf_path = os.path.expanduser(raw_world_path)
-        self.grasp_goal_model_states_topic = str(
-            self.get_parameter('grasp_goal.model_states_topic').value)
-        self.grasp_goal_robot_model = str(self.get_parameter('grasp_goal.robot_model').value)
-        self.grasp_goal_model_to_base_translation = np.asarray(
-            self.get_parameter('grasp_goal.model_to_base_translation').value, dtype=float)
-        self.grasp_goal_model_to_base_rotation = Rotation.from_euler(
-            'xyz', self.get_parameter('grasp_goal.model_to_base_rpy').value).as_matrix()
+        self.grasp_goal_object_id = ''
+        self.grasp_goal_scene_topic = str(
+            self.get_parameter('grasp_goal.scene_topic').value)
+        self.grasp_goal_reference_frame = str(
+            self.get_parameter('grasp_goal.reference_frame').value)
+        self.grasp_goal_require_converged_scene = bool(
+            self.get_parameter('grasp_goal.require_converged_scene').value)
+        self.grasp_goal_selection_mode = str(
+            self.get_parameter('grasp_goal.selection_mode').value).strip().lower()
+        self.grasp_goal_configured_object_id = str(
+            self.get_parameter('grasp_goal.object_id').value).strip()
+        if self.grasp_goal_selection_mode not in ('single_box', 'object_id'):
+            self.get_logger().warn(
+                f"Unknown grasp_goal.selection_mode "
+                f"'{self.grasp_goal_selection_mode}'; expected 'single_box' or "
+                "'object_id'. Falling back to 'single_box'.")
+            self.grasp_goal_selection_mode = 'single_box'
+        if (self.grasp_goal_selection_mode == 'object_id'
+                and not self.grasp_goal_configured_object_id):
+            raise ValueError(
+                "grasp_goal.object_id must be non-empty when "
+                "grasp_goal.selection_mode='object_id'")
         self.grasp_goal_pregrasp_distance = float(
             self.get_parameter('grasp_goal.pregrasp_distance_m').value)
         self.grasp_goal_top_down_pregrasp_distance = float(
@@ -287,20 +292,25 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             self.get_parameter('grasp_goal.top_down_candidate_index').value)
         self.grasp_goal_use_orientation = bool(
             self.get_parameter('grasp_goal.use_orientation').value)
-        self.grasp_goal_fallback_world_equals_base = bool(
-            self.get_parameter('grasp_goal.fallback_world_equals_base').value)
-
         if self.grasp_goal_source == 'held_object':
             self._setup_held_object_goal_source()
         elif self.grasp_goal_enabled:
-            self._grasp_goal_box_dims = self._load_grasp_goal_box_dims()
-            self.sub_model_states_for_goal = self.create_subscription(
-                ModelStates, self.grasp_goal_model_states_topic,
-                self._model_states_for_goal_callback, 10)
+            scene_qos = QoSProfile(
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.sub_scene_for_goal = self.create_subscription(
+                PerceivedScene, self.grasp_goal_scene_topic,
+                self._scene_for_goal_callback, scene_qos)
             self.get_logger().info(
-                f"Grasp-derived ProDMP goal enabled: object='{self.grasp_goal_object_id}', "
+                "Perception-derived ProDMP goal enabled: "
+                f"selection_mode='{self.grasp_goal_selection_mode}', "
+                f"object_id='{self.grasp_goal_configured_object_id}', "
+                f"scene='{self.grasp_goal_scene_topic}', "
                 f"top_down_candidate={self.grasp_goal_top_down_candidate_index}, "
-                f"model_states={self.grasp_goal_model_states_topic}")
+                f"reference_frame='{self.grasp_goal_reference_frame}'.")
 
         if self.rviz_show_arbitrator_phase_gripper:
             # Only use the arbitrator's phase, not its guidance pose.  The
@@ -346,15 +356,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
                     "RViz expected gripper enabled on generalized ProDMP rollout; "
                     f"listening to {self.arbitrator_phase_topic}")
 
-    @staticmethod
-    def _default_handover_world_path() -> str:
-        try:
-            return os.path.join(
-                get_package_share_directory('triago_qp_controller'),
-                'worlds', 'handover.world')
-        except Exception:
-            return ''
-
     def _load_reference_default_params(self) -> dict:
         try:
             package_share_dir = get_package_share_directory('prodmp_processing')
@@ -387,89 +388,118 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.get_logger().warn('Invalid rviz_gripper_parts; using default gripper marker shape.')
         return np.asarray(self.DEFAULT_GRIPPER_PARTS, dtype=float).reshape(-1, 6)
 
-    def _model_states_for_goal_callback(self, msg: ModelStates):
-        self._latest_model_states.clear()
-        for name, pose in zip(msg.name, msg.pose):
-            position = np.array([pose.position.x, pose.position.y, pose.position.z], dtype=float)
+    def _scene_for_goal_callback(self, scene: PerceivedScene) -> None:
+        """Cache the selected valid graspable box from the frozen scene.
+
+        Real trials use semantic/geometric selection because RGB-D track IDs are
+        not stable across runs. Simulation can instead require the deterministic
+        ``black_box`` ID. The snapshot already uses the QP/grasp reference frame,
+        so no Gazebo world-to-base transform is involved in either mode.
+        """
+        if self.initialized:
+            return
+        if (scene.header.frame_id
+                and scene.header.frame_id != self.grasp_goal_reference_frame):
+            self.get_logger().error(
+                f"Ignoring PerceivedScene in frame '{scene.header.frame_id}'; "
+                f"expected '{self.grasp_goal_reference_frame}'.")
+            self._scene_box = None
+            return
+        if scene.stale:
+            self.get_logger().warn(
+                "Ignoring stale PerceivedScene while resolving the pick goal.")
+            self._scene_box = None
+            return
+        if self.grasp_goal_require_converged_scene and not scene.converged:
+            self.get_logger().info(
+                "Waiting for a converged PerceivedScene before resolving the pick goal.")
+            self._scene_box = None
+            return
+
+        boxes = []
+        for obj in scene.objects:
+            if obj.role != PerceivedObject.ROLE_GRASPABLE:
+                continue
+            if obj.shape_type != PerceivedObject.SHAPE_BOX:
+                continue
+            if (self.grasp_goal_selection_mode == 'object_id'
+                    and obj.object_id != self.grasp_goal_configured_object_id):
+                continue
+            if obj.lifecycle_state in (
+                    PerceivedObject.STATE_TENTATIVE, PerceivedObject.STATE_STALE):
+                continue
+
+            dimensions = np.asarray(obj.dimensions, dtype=float)
+            position = np.array([
+                obj.pose.position.x, obj.pose.position.y, obj.pose.position.z],
+                dtype=float)
             orientation = np.array([
-                pose.orientation.x, pose.orientation.y,
-                pose.orientation.z, pose.orientation.w], dtype=float)
-            self._latest_model_states[name] = (position, orientation)
-
-    def _load_grasp_goal_box_dims(self) -> dict[str, float]:
-        if self.grasp_goal_world_sdf_path and os.path.exists(self.grasp_goal_world_sdf_path):
-            try:
-                for model in parse_world_sdf(self.grasp_goal_world_sdf_path):
-                    if (model.get('model_name') == self.grasp_goal_object_id
-                            and model.get('shape_type') == 'box'):
-                        dims = model.get('dimensions', {})
-                        return {
-                            'x': float(dims.get('x', self.DEFAULT_BLACK_BOX_DIMS['x'])),
-                            'y': float(dims.get('y', self.DEFAULT_BLACK_BOX_DIMS['y'])),
-                            'z': float(dims.get('z', self.DEFAULT_BLACK_BOX_DIMS['z'])),
-                        }
-            except Exception as exc:
+                obj.pose.orientation.x, obj.pose.orientation.y,
+                obj.pose.orientation.z, obj.pose.orientation.w], dtype=float)
+            if (dimensions.shape[0] < 3
+                    or not np.all(np.isfinite(dimensions[:3]))
+                    or np.any(dimensions[:3] <= 0.0)
+                    or not np.all(np.isfinite(position))
+                    or not np.all(np.isfinite(orientation))
+                    or np.linalg.norm(orientation) < 1e-6):
                 self.get_logger().warn(
-                    f"Could not parse grasp goal dimensions from "
-                    f"{self.grasp_goal_world_sdf_path}: {exc}")
-        self.get_logger().warn(
-            f"Using fallback box dimensions for {self.grasp_goal_object_id}: "
-            f"{self.DEFAULT_BLACK_BOX_DIMS}")
-        return self.DEFAULT_BLACK_BOX_DIMS.copy()
+                    f"Ignoring invalid box geometry for '{obj.object_id}'.")
+                continue
 
-    def _world_to_base_goal_pose(self, world_position: np.ndarray, world_orientation: np.ndarray):
-        robot_state = self._latest_model_states.get(self.grasp_goal_robot_model)
-        if robot_state is None:
-            if self.grasp_goal_fallback_world_equals_base:
-                if not self._grasp_goal_wait_logged:
-                    self.get_logger().warn(
-                        f"Robot model '{self.grasp_goal_robot_model}' not found in model states; "
-                        "using Gazebo world pose as base pose for grasp-derived goal.")
-                return world_position, world_orientation
-            return None
+            orientation /= np.linalg.norm(orientation)
+            boxes.append((
+                str(obj.object_id), position, orientation,
+                {'x': float(dimensions[0]),
+                 'y': float(dimensions[1]),
+                 'z': float(dimensions[2])},
+            ))
 
-        world_model_position, world_model_orientation = robot_state
-        world_model_rotation = Rotation.from_quat(world_model_orientation).as_matrix()
-        world_base_rotation = world_model_rotation @ self.grasp_goal_model_to_base_rotation
-        world_base_position = (
-            world_model_position
-            + world_model_rotation @ self.grasp_goal_model_to_base_translation)
-        base_world_rotation = world_base_rotation.T
-        base_position = base_world_rotation @ (world_position - world_base_position)
-        base_rotation = base_world_rotation @ Rotation.from_quat(world_orientation).as_matrix()
-        return base_position, Rotation.from_matrix(base_rotation).as_quat()
+        if len(boxes) != 1:
+            self._scene_box = None
+            if self._scene_box_count_logged != len(boxes):
+                selector = (
+                    f"object_id='{self.grasp_goal_configured_object_id}'"
+                    if self.grasp_goal_selection_mode == 'object_id'
+                    else 'the single graspable SHAPE_BOX')
+                self.get_logger().error(
+                    f"Pick-goal selection for {selector} resolved to "
+                    f"{len(boxes)} boxes. The ProDMP remains uninitialized.")
+                self._scene_box_count_logged = len(boxes)
+            return
+
+        previous_id = None if self._scene_box is None else self._scene_box[0]
+        self._scene_box = boxes[0]
+        self._scene_box_count_logged = None
+        self.grasp_goal_object_id = boxes[0][0]
+        self._grasp_goal_wait_logged = False
+        if previous_id != self.grasp_goal_object_id:
+            self.get_logger().info(
+                f"Selected perceived parallelepiped '{self.grasp_goal_object_id}' "
+                f"with full dimensions {list(boxes[0][3].values())} m as the "
+                "pick target.")
 
     def _resolve_grasp_goal_pose(self):
-        state = self._latest_model_states.get(self.grasp_goal_object_id)
-        if state is None:
+        if self._scene_box is None:
             if not self._grasp_goal_wait_logged:
                 self.get_logger().info(
-                    f"Waiting for '{self.grasp_goal_object_id}' in "
-                    f"{self.grasp_goal_model_states_topic} before initializing ProDMP goal.")
+                    "Waiting for one perceived graspable box on "
+                    f"'{self.grasp_goal_scene_topic}' before initializing the ProDMP goal.")
                 self._grasp_goal_wait_logged = True
             return None
 
-        pose = self._world_to_base_goal_pose(*state)
-        if pose is None:
-            if not self._grasp_goal_wait_logged:
-                self.get_logger().info(
-                    f"Waiting for robot model '{self.grasp_goal_robot_model}' in "
-                    f"{self.grasp_goal_model_states_topic} before transforming grasp goal.")
-                self._grasp_goal_wait_logged = True
-            return None
-
-        object_position, object_orientation = pose
+        object_id, object_position, object_orientation, box_dimensions = (
+            self._scene_box)
         solver = DiscreteBoxGraspSolver(
             pregrasp_distance=self.grasp_goal_pregrasp_distance,
             top_down_pregrasp_distance=self.grasp_goal_top_down_pregrasp_distance)
         candidates = solver.solve(
-            object_position, object_orientation, self._grasp_goal_box_dims)
+            object_position, object_orientation, box_dimensions)
         # DiscreteBoxGraspSolver: 8 lateral candidates (4 faces × 2 z-signs)
         # followed by 4 top-down candidates. Slice at [8:] to get top-down only.
         top_down_candidates = candidates[8:]
         if not top_down_candidates:
             self.get_logger().error(
-                f"No top-down box grasp candidates computed for {self.grasp_goal_object_id}.")
+                f"No top-down box grasp candidates computed for {object_id}.")
             return None
 
         idx = max(0, min(len(top_down_candidates) - 1, self.grasp_goal_top_down_candidate_index))
@@ -672,7 +702,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         candidate's object_id/candidate_id and the anchor pose cached by
         ee_callback just before calling super().ee_callback() (which is what
         triggers this hook, via _publish_generalization()). For every other
-        goal source (sdf_object), defer entirely to the base class's
+        goal source (scene_box), defer entirely to the base class's
         implementation (base-frame, no object anchor) -- this is exactly the
         same behavior as before this migration for the right arm."""
         if self.grasp_goal_source != 'held_object':

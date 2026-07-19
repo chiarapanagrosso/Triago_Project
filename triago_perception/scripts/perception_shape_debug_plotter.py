@@ -4,7 +4,7 @@
 The perception pipeline remains display-free. This optional node subscribes to
 existing debug/output topics and opens two live matplotlib windows:
 
-* Recognition: selected-table and object candidate clouds, incoming tracked OBBs,
+* Recognition: table and object candidate clouds, incoming tracked OBBs,
   final BOX/CYLINDER markers, and per-track classifier scores.
 * Reconstruction: top, side, and front orthographic views of the canonical
   table/object geometry consumed downstream.
@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import re
 import time
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 import matplotlib
 
@@ -42,6 +44,7 @@ import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2
@@ -49,22 +52,86 @@ from sensor_msgs_py import point_cloud2
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
-from triago_perception.debug_plotting import (
-    projected_half_extent_xy,
-    quaternion_to_yaw_xyzw,
-    rotated_rectangle_xy,
-    stable_subsample,
-    track_id_from_namespace,
-)
-
-
 _DEFAULT_SAVE_DIR = "/tmp/triago_perception_debug"
+_TRACK_NAMESPACE = re.compile(r"^object_(\d+)$")
 _SHAPE_COLOR = {
     "BOX": "#d62728",
     "CYLINDER": "#1f77b4",
     "UNKNOWN": "#7f7f7f",
     "OBSTACLE": "#8c564b",
 }
+
+
+def track_id_from_namespace(namespace: str) -> Optional[int]:
+    """Return the persistent track ID encoded by ``object_<id>``."""
+
+    match = _TRACK_NAMESPACE.match(str(namespace))
+    return None if match is None else int(match.group(1))
+
+
+def quaternion_to_yaw_xyzw(quaternion: Sequence[float]) -> float:
+    """Return Z yaw from an ``[x, y, z, w]`` quaternion."""
+
+    q = np.asarray(quaternion, dtype=float).reshape(4)
+    norm = float(np.linalg.norm(q))
+    if not np.isfinite(norm) or norm <= 1e-12:
+        raise ValueError("quaternion must be finite and non-zero")
+    x, y, z, w = q / norm
+    return math.atan2(
+        2.0 * (w * z + x * y),
+        1.0 - 2.0 * (y * y + z * z),
+    )
+
+
+def rotated_rectangle_xy(
+    center_xy: Sequence[float],
+    size_xy: Sequence[float],
+    yaw: float,
+    *,
+    close: bool = True,
+) -> np.ndarray:
+    """Return world-frame corners of a Z-aligned rectangle."""
+
+    center = np.asarray(center_xy, dtype=float).reshape(2)
+    size = np.asarray(size_xy, dtype=float).reshape(2)
+    half_x, half_y = 0.5 * size
+    local = np.asarray(
+        [
+            [-half_x, -half_y],
+            [half_x, -half_y],
+            [half_x, half_y],
+            [-half_x, half_y],
+        ],
+        dtype=float,
+    )
+    cosine = math.cos(float(yaw))
+    sine = math.sin(float(yaw))
+    world = local @ np.asarray(
+        [[cosine, -sine], [sine, cosine]], dtype=float
+    ).T + center
+    return np.vstack((world, world[0])) if close else world
+
+
+def projected_half_extent_xy(
+    size_xy: Sequence[float], yaw: float, axis_index: int
+) -> float:
+    """Project a rotated rectangle's half extent onto world X or Y."""
+
+    size = np.asarray(size_xy, dtype=float).reshape(2)
+    cosine = abs(math.cos(float(yaw)))
+    sine = abs(math.sin(float(yaw)))
+    if axis_index == 0:
+        return 0.5 * (cosine * size[0] + sine * size[1])
+    return 0.5 * (sine * size[0] + cosine * size[1])
+
+
+def stable_subsample(points: np.ndarray, max_points: int) -> np.ndarray:
+    """Return a deterministic, approximately uniform point subset."""
+
+    if len(points) <= max_points:
+        return points
+    indices = np.linspace(0, len(points) - 1, max_points, dtype=np.int64)
+    return points[indices]
 _SHAPE_LABEL = {
     Marker.CUBE: "BOX",
     Marker.CYLINDER: "CYLINDER",
@@ -145,12 +212,12 @@ class PerceptionShapeDebugPlotter(Node):
         super().__init__("perception_shape_debug_plotter")
 
         self.declare_parameter(
-            "selected_table_cloud_topic", "/perception/selected_table_cloud"
+            "table_cloud_topic", "/perception/table_cloud"
         )
         self.declare_parameter("objects_cloud_topic", "/perception/objects_cloud")
         self.declare_parameter(
-            "geometry_boxes_topic",
-            "/perception/internal/geometry_bounding_boxes",
+            "detector_boxes_topic",
+            "/perception/internal/bounding_boxes",
         )
         self.declare_parameter(
             "canonical_boxes_topic", "/perception/bounding_boxes"
@@ -158,8 +225,6 @@ class PerceptionShapeDebugPlotter(Node):
         self.declare_parameter("shape_debug_topic", "/perception/shape_debug")
         self.declare_parameter("redraw_period_s", 0.5)
         self.declare_parameter("max_cloud_points", 5000)
-        self.declare_parameter("shape_min_confidence", 0.55)
-        self.declare_parameter("shape_min_score_margin", 0.12)
 
         self._redraw_period_s = max(
             0.05, float(self.get_parameter("redraw_period_s").value)
@@ -167,13 +232,6 @@ class PerceptionShapeDebugPlotter(Node):
         self._max_cloud_points = max(
             100, int(self.get_parameter("max_cloud_points").value)
         )
-        self._shape_min_confidence = float(
-            self.get_parameter("shape_min_confidence").value
-        )
-        self._shape_min_score_margin = float(
-            self.get_parameter("shape_min_score_margin").value
-        )
-
         self._table_points: Optional[np.ndarray] = None
         self._object_points: Optional[np.ndarray] = None
         self._geometry_markers: Dict[Tuple[str, int], Marker] = {}
@@ -181,10 +239,17 @@ class PerceptionShapeDebugPlotter(Node):
         self._debug: Optional[dict] = None
         self._last_redraw_wall_s = 0.0
         self._last_receipt: Dict[str, float] = {}
+        self._input_topics = {
+            "table_cloud": str(self.get_parameter("table_cloud_topic").value),
+            "objects_cloud": str(self.get_parameter("objects_cloud_topic").value),
+            "detector_boxes": str(self.get_parameter("detector_boxes_topic").value),
+            "canonical_boxes": str(self.get_parameter("canonical_boxes_topic").value),
+            "shape_debug": str(self.get_parameter("shape_debug_topic").value),
+        }
 
         self.create_subscription(
             PointCloud2,
-            str(self.get_parameter("selected_table_cloud_topic").value),
+            str(self.get_parameter("table_cloud_topic").value),
             self._table_cloud_callback,
             qos_profile_sensor_data,
         )
@@ -196,7 +261,7 @@ class PerceptionShapeDebugPlotter(Node):
         )
         self.create_subscription(
             MarkerArray,
-            str(self.get_parameter("geometry_boxes_topic").value),
+            str(self.get_parameter("detector_boxes_topic").value),
             self._geometry_boxes_callback,
             10,
         )
@@ -236,7 +301,7 @@ class PerceptionShapeDebugPlotter(Node):
             self._save_dir.mkdir(parents=True, exist_ok=True)
 
         self.get_logger().info(
-            "Perception shape debug plotter ready. Recognition uses selected table "
+            "Perception shape debug plotter ready. Recognition uses table "
             "and object candidate clouds; reconstruction uses canonical markers. "
             + (
                 "Live matplotlib windows enabled."
@@ -251,9 +316,9 @@ class PerceptionShapeDebugPlotter(Node):
     def _table_cloud_callback(self, message: PointCloud2) -> None:
         try:
             self._table_points = _cloud_to_xyz(message)
-            self._remember_receipt("selected_table_cloud")
+            self._remember_receipt("table_cloud")
         except Exception as error:
-            self.get_logger().warning(f"Could not decode selected table cloud: {error}")
+            self.get_logger().warning(f"Could not decode table cloud: {error}")
 
     def _objects_cloud_callback(self, message: PointCloud2) -> None:
         try:
@@ -264,7 +329,7 @@ class PerceptionShapeDebugPlotter(Node):
 
     def _geometry_boxes_callback(self, message: MarkerArray) -> None:
         _update_marker_store(self._geometry_markers, message)
-        self._remember_receipt("geometry_boxes")
+        self._remember_receipt("detector_boxes")
 
     def _canonical_boxes_callback(self, message: MarkerArray) -> None:
         _update_marker_store(self._canonical_markers, message)
@@ -296,7 +361,7 @@ class PerceptionShapeDebugPlotter(Node):
     def _object_markers(markers: Iterable[Marker]) -> Dict[int, Marker]:
         objects: Dict[int, Marker] = {}
         for marker in markers:
-            track_id = track_id_from_namespace(marker.ns, int(marker.id))
+            track_id = track_id_from_namespace(marker.ns)
             if track_id is not None and marker.action == Marker.ADD:
                 objects[track_id] = marker
         return objects
@@ -349,7 +414,7 @@ class PerceptionShapeDebugPlotter(Node):
                 s=2,
                 alpha=0.18,
                 c="#2ca02c",
-                label="selected table component",
+                label="table inliers",
             )
 
         if self._object_points is not None and len(self._object_points):
@@ -369,6 +434,12 @@ class PerceptionShapeDebugPlotter(Node):
         debug_tracks = self._debug_tracks()
         geometry_objects = self._object_markers(self._geometry_markers.values())
         canonical_objects = self._object_markers(self._canonical_markers.values())
+        has_evidence = bool(
+            (self._table_points is not None and len(self._table_points))
+            or (self._object_points is not None and len(self._object_points))
+            or geometry_objects
+            or canonical_objects
+        )
 
         for track_id, marker in sorted(geometry_objects.items()):
             self._draw_top_marker(
@@ -430,6 +501,15 @@ class PerceptionShapeDebugPlotter(Node):
             evidence_axis.legend(loc="best", fontsize=8)
         evidence_axis.relim()
         evidence_axis.autoscale_view()
+        if not has_evidence:
+            evidence_axis.text(
+                0.03,
+                0.95,
+                "No recognition evidence received.\n" + self._topic_age_summary(),
+                va="top",
+                family="monospace",
+                transform=evidence_axis.transAxes,
+            )
 
         self._draw_score_panel(score_axis, debug_tracks)
         self._figure_recognition.tight_layout()
@@ -471,12 +551,13 @@ class PerceptionShapeDebugPlotter(Node):
             color="#1f77b4",
             alpha=0.78,
         )
+        min_confidence, min_score_margin = self._shape_gates()
         axis.axvline(
-            self._shape_min_confidence,
+            min_confidence,
             color="black",
             linestyle="--",
             linewidth=1,
-            label=f"confidence gate {self._shape_min_confidence:.2f}",
+            label=f"confidence gate {min_confidence:.2f}",
         )
         axis.set_xlim(0.0, 1.05)
         axis.set_yticks(positions)
@@ -504,7 +585,7 @@ class PerceptionShapeDebugPlotter(Node):
         axis.set_title(
             "Per-track primitive decision\n"
             f"source points={source_count}, required score margin="
-            f"{self._shape_min_score_margin:.2f}"
+            f"{min_score_margin:.2f}"
         )
         axis.grid(True, axis="x", alpha=0.3)
         axis.legend(loc="lower right", fontsize=8)
@@ -516,11 +597,19 @@ class PerceptionShapeDebugPlotter(Node):
         cylinder_score = float(track.get("cylinder_score", 0.0))
         winner = max(box_score, cylinder_score)
         margin = float(track.get("score_margin", 0.0))
-        if winner < self._shape_min_confidence:
-            return f"REJECT score<{self._shape_min_confidence:.2f}"
-        if margin < self._shape_min_score_margin:
-            return f"REJECT ambiguous<{self._shape_min_score_margin:.2f}"
+        min_confidence, min_score_margin = self._shape_gates()
+        if winner < min_confidence:
+            return f"REJECT score<{min_confidence:.2f}"
+        if margin < min_score_margin:
+            return f"REJECT ambiguous<{min_score_margin:.2f}"
         return "PASS; waiting hysteresis" if track.get("observed_shape") != track.get("committed_shape") else "PASS"
+
+    def _shape_gates(self) -> Tuple[float, float]:
+        gates = {} if self._debug is None else self._debug.get("gates", {})
+        return (
+            float(gates.get("min_confidence", 0.55)),
+            float(gates.get("min_score_margin", 0.12)),
+        )
 
     def _draw_reconstruction(self) -> None:
         top_axis, side_axis, front_axis = self._reconstruction_axes
@@ -607,15 +696,16 @@ class PerceptionShapeDebugPlotter(Node):
             axis.autoscale_view()
 
         if table_marker is None and not objects:
-            top_axis.text(
-                0.03,
-                0.95,
-                "Waiting for /perception/bounding_boxes ...\n"
-                + self._topic_age_summary(),
-                va="top",
-                family="monospace",
-                transform=top_axis.transAxes,
-            )
+            for index, axis in enumerate(self._reconstruction_axes):
+                detail = self._topic_age_summary() if index == 0 else "No canonical geometry"
+                axis.text(
+                    0.03,
+                    0.95,
+                    "Waiting for /perception/bounding_boxes ...\n" + detail,
+                    va="top",
+                    family="monospace",
+                    transform=axis.transAxes,
+                )
         self._figure_reconstruction.tight_layout()
 
     @staticmethod
@@ -700,13 +790,6 @@ class PerceptionShapeDebugPlotter(Node):
 
     def _topic_age_summary(self) -> str:
         now = time.monotonic()
-        names = (
-            "selected_table_cloud",
-            "objects_cloud",
-            "geometry_boxes",
-            "canonical_boxes",
-            "shape_debug",
-        )
         return "\n".join(
             f"{name:22s}: "
             + (
@@ -714,7 +797,8 @@ class PerceptionShapeDebugPlotter(Node):
                 if name in self._last_receipt
                 else "never"
             )
-            for name in names
+            + f"  pub={self.count_publishers(topic)}"
+            for name, topic in self._input_topics.items()
         )
 
     def close_figures(self) -> None:
@@ -729,12 +813,13 @@ def main(args=None) -> None:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.1)
             node.maybe_redraw()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.close_figures()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

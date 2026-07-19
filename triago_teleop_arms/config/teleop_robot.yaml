@@ -40,67 +40,37 @@
     grippers.right.closed_position: 0.803
     grippers.command_duration_s: 1.0
 
-    # --- Real-hardware grasping (incremental, contact-stopped) ---------------
-    # On the physical robot there are no end-effector force sensors AND the
-    # TIAGo gripper publishes no effort (controller_state effort is empty), so
-    # closing is stopped by detecting a stall: while the fingers keep being
-    # commanded closed, the measured position (controller_state feedback) can no
-    # longer follow once they press on a rigid object, and/or the following
-    # error (controller_state error.positions) rises. This replaces the Gazebo
-    # link-attacher path (do NOT enable both).
-    grippers.real.enabled: true
-    # close_mode is set by the launch file from the 'strategy' arg so it always
-    # matches the input device (keyboard/joypad -> hold, haption/rviz -> latched).
-    # TIAGo exposes no effort -> use the stall (position) signal.
-    grippers.real.contact_mode: stall
-    grippers.left.controller_state_topic: gripper_left_controller/controller_state
-    grippers.right.controller_state_topic: gripper_right_controller/controller_state
-    grippers.real.status_topic: gripper_grasp/status
-    # Closure speed in finger-joint units per second. Kept SLOW so the commanded
-    # reference rises gently and the position controller can track it smoothly
-    # (no jumps/spikes). It only has to close until contact, so a slow ramp is
-    # fine. Raise gradually if closing feels too sluggish.
-    grippers.real.close_speed_mps: 0.02
-    # Fully-closed joint value (the LARGER number on this robot, see above).
-    grippers.real.closed_position_m: 0.803
-    # Lookahead for each streamed trajectory point. Set >= the publish interval
-    # below so the controller is always interpolating toward the next goal
-    # (smooth motion) rather than reaching it and holding.
-    grippers.real.point_time_s: 0.25
-    # Publish the gripper goal at most this often (NOT every 100 Hz loop tick).
-    # This controller restarts its trajectory on every received message, so
-    # streaming at the loop rate continuously preempts it and the finger does
-    # not move until the stream stops. A few Hz lets the controller execute.
-    grippers.real.command_publish_interval_s: 0.2
-    grippers.real.hold_timeout_s: 0.25
-    grippers.real.hold_margin_m: 0.005
-    # Max the command may lead the measured finger. Small -> the reference stays
-    # just ahead of the finger and rises smoothly with it (no spike on press),
-    # while still providing a gentle, bounded push.
-    grippers.real.max_command_lead_m: 0.02
-    # TUNE ON HARDWARE: following-error (joint units) that marks contact. At
-    # rest the error is ~0.0005; during free closing it grows with speed. Watch
-    # gripper_grasp/status (commanded vs measured vs following_error) on air vs
-    # an object and set this above the free-motion error, below what stresses
-    # the drive.
-    # Object blocking from the very start: following error (joint units) the
-    # pinned command must exceed while the finger never moves.
-    grippers.real.stall_position_error_m: 0.02
-    # The finger must move at least this far before a no-progress stall counts
-    # (tolerates the actuator's startup dead-time).
-    grippers.real.startup_progress_m: 0.004
-    # If the finger still has not started after this long while pushing, treat it
-    # as blocked from the start. MUST be larger than the actuator's startup
-    # delay: this gripper was observed to take ~3 s to begin moving, so 6 s
-    # leaves margin. Raise it further if you still see premature latching.
-    grippers.real.startup_timeout_s: 6.0
-    # Once moving, contact = it advances less than stall_min_measured_progress
-    # over stall_window (the finger has effectively stopped).
-    grippers.real.stall_window_s: 0.4
-    grippers.real.stall_min_measured_progress_m: 0.001
-    grippers.real.contact_debounce_s: 0.08
-    grippers.real.contact_grace_s: 0.25
-    grippers.real.contact_effort: 5.0
+    # Map the perceived object width to the calibrated finger-joint command.
+    # These jaw gaps must be checked on the physical grippers before grasping.
+    grippers.width_close.enabled: true
+    grippers.left.jaw_gap_open_m: 0.09
+    grippers.right.jaw_gap_open_m: 0.09
+    grippers.left.jaw_gap_closed_m: 0.0
+    grippers.right.jaw_gap_closed_m: 0.0
+    grippers.grasp_squeeze_m: 0.005
+
+    # Real grasping uses the same scene-driven approach/close/lift transaction
+    # as simulation. The real backend replaces only Gazebo attach/detach calls
+    # and assumes the commanded finger closure successfully holds the object.
+    grasp_module.enabled: true
+    grasp_module.scene_topic: /perception/tracked_scene
+    grasp_module.snapshot_topic: /perception/world_snapshot
+    grasp_module.reference_frame: base_footprint
+    grasp_module.grasp_state_topic: /grasp_module/grasp_state
+    grasp_module.pregrasp_distance_m: 0.18
+    grasp_module.release_retreat_distance_m: 0.22
+    grasp_module.top_down_pregrasp_distance_m: 0.18
+    grasp_module.grasp_strategies_yaml: |
+      grasp_strategies:
+        cylinder:
+          - generator: cylinder_lateral
+            cylinder_axis_object: [0.0, 0.0, 1.0]
+            ee_z_direction_object: [0.0, 0.0, -1.0]
+            approach_axis_grasp: [1.0, 0.0, 0.0]
+            grasp_offset_radius_scale: 0.0
+          - generator: top_down_only
+        box:
+          - generator: discrete_box
 
     safety.target_policy: disabled  # disabled or hold
     safety.max_position_error_m: 0.10

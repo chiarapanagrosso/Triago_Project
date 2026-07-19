@@ -6,7 +6,7 @@
 #   - /perception/tracked_scene for grasping and semantic consumers;
 #   - /perception/bounding_boxes for the existing CBF collision interface.
 #
-# Set enabled:=false when the RGB-D scene-contract pipeline is authoritative.
+# Set enabled:=false when the RGB-D classifier is authoritative.
 /**:
   ros__parameters:
     enabled: true

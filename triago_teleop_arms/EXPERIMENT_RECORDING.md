@@ -1,0 +1,55 @@
+# Perception, shared autonomy, grasp and handover recording
+
+Build and source the workspace, then start the recorder before scene
+exploration. Stop it with `Ctrl-C` only after the handover is complete.
+
+```bash
+ros2 launch triago_teleop_arms experiment_record.launch.py \
+  participant_id:=P001 trial_id:=T001 condition:=CF \
+  include_rgbd:=true notes:="right pick then left handover"
+```
+
+For the blended trial use `condition:=CFB`. The output defaults to
+`~/triago_bags/<timestamp>_<participant>_<condition>_<trial>` and a neighboring
+`*_trial.yaml` records the trial labels and exact topic list.
+
+`include_rgbd:=false` keeps the control/perception-result bag relatively small.
+Use `true` for perception validation: it adds raw RGB-D, throttled/filtered
+clouds, segmented table/object clouds, and internal detector messages. Check
+free disk space first. For simulation, pass
+`camera_prefix:=camera_head_camera_rgbd`.
+
+## Trial interpretation
+
+For the requested experiment, both conditions provide trajectory haptics:
+
+| Trial | Launch condition | Robot command | Haptic signal |
+| --- | --- | --- | --- |
+| Human-only motion + feedback | `CF` | operator target passes through the arbitrator | synchronization + learned-trajectory guidance |
+| Blended motion + feedback | `CFB` | operator and learned targets are blended | the same synchronization + learned-trajectory guidance law |
+
+This is preferable to comparing `mode:=pure` against `mode:=shared`: the
+trajectory-guidance haptics consume arbitrator outputs, so `CF` keeps the
+arbitrator running but makes the robot motion human-only. That isolates the
+effect of blending while retaining haptic feedback in both trials.
+
+## Topic groups
+
+- **Scene recognition:** canonical boxes, tracked scene, frozen snapshot,
+  classifier diagnostics, exploration state, integration gate and head owner.
+- **Robot/control:** TF, joints, controller commands, raw teleop targets,
+  executed QP targets, measured end-effector state, CLF/CBF slacks,
+  multipliers and rates.
+- **Shared autonomy:** both ProDMP generalizations and targets, per-arm phase,
+  authority, confidence, guidance target, policy field and stiffness scaling.
+- **Haption:** pose, velocity, buttons, deadman, active arm, enable gates,
+  synchronization/guidance/composed debug wrenches and final device wrench.
+- **Pick/handover:** grasp phases, grasp errors, held-object pose/twist/identity,
+  assistance-arm selection and left-skill activation/readiness handshake.
+
+After recording:
+
+```bash
+ros2 bag info ~/triago_bags/<bag-directory>
+ros2 bag play ~/triago_bags/<bag-directory> --clock
+```

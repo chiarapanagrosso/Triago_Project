@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Classify upright graspable objects without corrupting tracked geometry.
+"""Classify upright graspable objects from synchronized detector outputs.
 
-The legacy C++ node keeps ownership of preprocessing, clustering, persistent
-tracking and conservative OBB generation.  This RGB-D-only adapter combines:
+The C++ node owns preprocessing, clustering, persistent tracking and conservative
+OBB generation. This node combines three exact-timestamp outputs:
 
 * ``/perception/objects_cloud`` for visible geometric evidence;
-* table-corrected internal markers for per-track crop geometry;
+* internal markers for per-track crop geometry;
 * the internal tracked scene for unpadded dimensions and persistent metadata.
 
 The classifier is deliberately separated from geometry estimation.  A partial
@@ -43,7 +43,8 @@ from triago_perception.primitive_shapes import (
     select_candidate,
     update_shape_hysteresis,
 )
-from triago_perception.table_footprint import quaternion_to_rotation_matrix
+from triago_perception.head_motion_geometry import quaternion_xyzw_to_matrix
+from triago_perception.shape_synchronization import plan_synchronization_maintenance
 from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
 
 
@@ -54,13 +55,8 @@ def _stamp_key(header) -> int:
 
 
 def _marker_array_stamp(message: MarkerArray) -> int:
-    """Read the corrected table marker stamp used to synchronize one frame."""
+    """Read the first non-zero marker stamp used to synchronize one frame."""
 
-    for marker in message.markers:
-        if marker.ns == "table_bbox":
-            key = _stamp_key(marker.header)
-            if key != 0:
-                return key
     for marker in message.markers:
         key = _stamp_key(marker.header)
         if key != 0:
@@ -80,7 +76,7 @@ def _marker_rotation(marker: Marker) -> np.ndarray:
         ],
         dtype=float,
     )
-    return quaternion_to_rotation_matrix(quaternion)
+    return quaternion_xyzw_to_matrix(quaternion)
 
 
 def _marker_center(marker: Marker) -> np.ndarray:
@@ -109,30 +105,30 @@ def _shape_name(shape: int) -> str:
     return "UNKNOWN"
 
 
-class ObjectShapeAdapter(Node):
+class PrimitiveClassifier(Node):
     """Classify persistent graspable tracks as BOX, CYLINDER, or UNKNOWN."""
 
     def __init__(self) -> None:
-        super().__init__("object_shape_adapter")
+        super().__init__("primitive_classifier")
 
-        # Topic parameters keep the adapter usable for bag replay and isolated
+        # Topic parameters keep the classifier usable for bag replay and isolated
         # component tests without changing its implementation.
         self.declare_parameter(
             "input.objects_cloud_topic", "/perception/objects_cloud"
         )
         self.declare_parameter(
             "input.bounding_boxes_topic",
-            "/perception/internal/geometry_bounding_boxes",
+            "/perception/internal/bounding_boxes",
         )
         self.declare_parameter(
             "input.tracked_scene_topic", "/perception/internal/tracked_scene"
         )
         self.declare_parameter(
-            "output.bounding_boxes_topic", "/perception/internal/bounding_boxes"
+            "output.bounding_boxes_topic", "/perception/bounding_boxes"
         )
         self.declare_parameter(
             "output.tracked_scene_topic",
-            "/perception/internal/shaped_tracked_scene",
+            "/perception/tracked_scene",
         )
         self.declare_parameter(
             "diagnostics.topic", "/perception/shape_debug"
@@ -189,21 +185,21 @@ class ObjectShapeAdapter(Node):
         )
 
         self._cache_size = int(
-            self.declare_parameter("synchronization.cache_size", 8).value
+            self.declare_parameter("synchronization.cache_size", 24).value
         )
-        self._max_sync_age_wall_s = float(
+        self._incomplete_frame_timeout_wall_s = float(
             self.declare_parameter(
-                "synchronization.max_sync_age_wall_s", 1.5
+                "synchronization.incomplete_frame_timeout_wall_s", 10.0
             ).value
         )
-        self._fallback_delay_wall_s = float(
+        self._maintenance_period_wall_s = float(
             self.declare_parameter(
-                "synchronization.fallback_delay_wall_s", 0.35
+                "synchronization.maintenance_period_wall_s", 0.5
             ).value
         )
 
         if self._crop_padding_m < 0.0 or self._marker_padding_m < 0.0:
-            raise ValueError("shape adapter padding values must be non-negative")
+            raise ValueError("classifier padding values must be non-negative")
         if self._min_points < 20:
             raise ValueError("fit.min_points must be at least 20")
         if (
@@ -214,6 +210,14 @@ class ObjectShapeAdapter(Node):
             raise ValueError("shape hysteresis frame counts must be positive")
         if self._cache_size < 1:
             raise ValueError("synchronization.cache_size must be positive")
+        if self._incomplete_frame_timeout_wall_s <= 0.0:
+            raise ValueError(
+                "synchronization.incomplete_frame_timeout_wall_s must be positive"
+            )
+        if self._maintenance_period_wall_s <= 0.0:
+            raise ValueError(
+                "synchronization.maintenance_period_wall_s must be positive"
+            )
 
         cloud_topic = str(self.get_parameter("input.objects_cloud_topic").value)
         boxes_topic = str(self.get_parameter("input.bounding_boxes_topic").value)
@@ -221,6 +225,7 @@ class ObjectShapeAdapter(Node):
         output_boxes_topic = str(
             self.get_parameter("output.bounding_boxes_topic").value
         )
+        self._output_boxes_topic = output_boxes_topic
         output_scene_topic = str(
             self.get_parameter("output.tracked_scene_topic").value
         )
@@ -253,9 +258,7 @@ class ObjectShapeAdapter(Node):
             10,
         )
 
-        # All three streams refer to one sensor frame.  The corrected table marker
-        # supplies a non-zero MarkerArray stamp even though legacy object markers
-        # may not carry useful timestamps individually.
+        # All three streams refer to one sensor frame and use the cloud stamp.
         self._clouds: OrderedDict[int, Tuple[np.ndarray, float]] = OrderedDict()
         self._boxes: OrderedDict[int, Tuple[MarkerArray, float]] = OrderedDict()
         self._scenes: OrderedDict[int, Tuple[PerceivedScene, float]] = OrderedDict()
@@ -265,12 +268,16 @@ class ObjectShapeAdapter(Node):
 
         self._last_warning_wall_s = 0.0
         self._fallback_timer = self.create_timer(
-            max(0.05, self._fallback_delay_wall_s),
+            self._maintenance_period_wall_s,
             self._flush_expired_frames,
+        )
+        self._source_guard_timer = self.create_timer(
+            2.0,
+            self._check_canonical_source,
         )
 
         self.get_logger().info(
-            "Object shape adapter active: min_points=%d confidence>=%.2f "
+            "Object shape classifier active: min_points=%d confidence>=%.2f "
             "margin>=%.2f confirmation=%d switch=%d unknown_reset=%d"
             % (
                 self._min_points,
@@ -370,27 +377,14 @@ class ObjectShapeAdapter(Node):
         self._try_process_key(key)
 
     def _try_process_key(self, key: int) -> None:
-        """Process a frame only after cloud, markers, and scene are available."""
+        """Process every complete exact-timestamp triple, regardless of latency."""
 
         if key not in self._clouds or key not in self._boxes or key not in self._scenes:
             return
 
-        points, cloud_arrival = self._clouds.pop(key)
-        boxes, boxes_arrival = self._boxes.pop(key)
-        scene, scene_arrival = self._scenes.pop(key)
-        now = time.monotonic()
-        if max(
-            now - cloud_arrival,
-            now - boxes_arrival,
-            now - scene_arrival,
-        ) > self._max_sync_age_wall_s:
-            self._publish_fallback(
-                boxes,
-                scene,
-                "synchronized shape inputs exceeded max age",
-                key,
-            )
-            return
+        points, _ = self._clouds.pop(key)
+        boxes, _ = self._boxes.pop(key)
+        scene, _ = self._scenes.pop(key)
 
         try:
             shaped_boxes, shaped_scene, diagnostics = self._classify_frame(
@@ -448,11 +442,11 @@ class ObjectShapeAdapter(Node):
         contexts = {}
         boxes_for_assignment = []
         for marker in output_boxes.markers:
-            if marker.action != Marker.ADD or not marker.ns.startswith("target_"):
+            if marker.action != Marker.ADD:
                 continue
             track_id = int(marker.id)
             obj = objects_by_track.get(track_id)
-            if obj is None:
+            if obj is None or obj.role != PerceivedObject.ROLE_GRASPABLE:
                 continue
 
             center = _marker_center(marker)
@@ -479,6 +473,10 @@ class ObjectShapeAdapter(Node):
         diagnostics = {
             "stamp_ns": int(frame_key),
             "source_point_count": int(points_world.shape[0]),
+            "gates": {
+                "min_confidence": self._min_shape_confidence,
+                "min_score_margin": self._min_score_margin,
+            },
             "tracks": [],
         }
         seen_target_ids = set(contexts)
@@ -549,7 +547,7 @@ class ObjectShapeAdapter(Node):
             )
 
         # A structured target without a corresponding filtered marker must not
-        # retain the legacy hard-coded BOX label.
+        # retain an unsupported shape label.
         for obj in output_scene.objects:
             if (
                 obj.role == PerceivedObject.ROLE_GRASPABLE
@@ -728,12 +726,17 @@ class ObjectShapeAdapter(Node):
         reason: str,
         frame_key: int = 0,
     ) -> None:
-        """Keep output alive while refusing the legacy forced BOX label."""
+        """Keep output alive while refusing an unsupported forced shape."""
 
         fallback_boxes = copy.deepcopy(boxes)
         fallback_scene = copy.deepcopy(scene)
+        graspable_ids = {
+            int(obj.track_id)
+            for obj in fallback_scene.objects
+            if obj.role == PerceivedObject.ROLE_GRASPABLE
+        }
         for marker in fallback_boxes.markers:
-            if marker.action == Marker.ADD and marker.ns.startswith("target_"):
+            if marker.action == Marker.ADD and int(marker.id) in graspable_ids:
                 marker.type = Marker.CUBE
         for obj in fallback_scene.objects:
             if obj.role == PerceivedObject.ROLE_GRASPABLE:
@@ -745,40 +748,61 @@ class ObjectShapeAdapter(Node):
                 "stamp_ns": int(frame_key),
                 "status": "fallback",
                 "reason": reason,
+                "gates": {
+                    "min_confidence": self._min_shape_confidence,
+                    "min_score_margin": self._min_score_margin,
+                },
                 "tracks": [],
             }
         )
         self._warn(f"Publishing UNKNOWN OBB shape fallback: {reason}")
 
     def _flush_expired_frames(self) -> None:
-        """Publish safe fallback once boxes+scene wait too long for a cloud."""
+        """Expire incomplete timestamp groups without rejecting complete frames."""
 
         now = time.monotonic()
-        common = set(self._boxes.keys()).intersection(self._scenes.keys())
-        for key in sorted(common):
-            boxes, boxes_arrival = self._boxes[key]
-            scene, scene_arrival = self._scenes[key]
-            if now - min(boxes_arrival, scene_arrival) < self._fallback_delay_wall_s:
+        plan = plan_synchronization_maintenance(
+            cloud_arrivals=self._arrival_map(self._clouds),
+            box_arrivals=self._arrival_map(self._boxes),
+            scene_arrivals=self._arrival_map(self._scenes),
+            now_wall_s=now,
+            incomplete_timeout_wall_s=self._incomplete_frame_timeout_wall_s,
+        )
+
+        for key in sorted(plan.complete_keys):
+            self._try_process_key(key)
+
+        for key in sorted(plan.fallback_keys):
+            boxes_entry = self._boxes.pop(key, None)
+            scene_entry = self._scenes.pop(key, None)
+            cloud_entry = self._clouds.pop(key, None)
+            if boxes_entry is None or scene_entry is None:
                 continue
-            self._boxes.pop(key, None)
-            self._scenes.pop(key, None)
-            self._clouds.pop(key, None)
+            missing = "objects_cloud" if cloud_entry is None else "input"
             self._publish_fallback(
-                boxes,
-                scene,
-                "objects_cloud synchronization timeout",
+                boxes_entry[0],
+                scene_entry[0],
+                f"incomplete exact-stamp frame timeout: missing {missing}",
                 key,
             )
 
-        # Bound stale single-stream entries even when no complete pair forms.
-        for cache in (self._clouds, self._boxes, self._scenes):
-            stale_keys = [
-                key
-                for key, (_, arrival) in cache.items()
-                if now - arrival > 2.0 * self._max_sync_age_wall_s
-            ]
-            for key in stale_keys:
-                cache.pop(key, None)
+        for key in sorted(plan.drop_keys):
+            self._clouds.pop(key, None)
+            self._boxes.pop(key, None)
+            self._scenes.pop(key, None)
+
+    @staticmethod
+    def _arrival_map(cache: OrderedDict) -> Dict[int, float]:
+        return {int(key): float(value[1]) for key, value in cache.items()}
+
+    def _check_canonical_source(self) -> None:
+        count = self.count_publishers(self._output_boxes_topic)
+        if count > 1:
+            self._warn(
+                "MULTIPLE PERCEPTION SOURCES: %d publishers on "
+                "%s; stop duplicate perception or Gazebo ground-truth launches"
+                % (count, self._output_boxes_topic)
+            )
 
     def _warn(self, message: str) -> None:
         """Wall-clock throttle repeated fallback warnings."""
@@ -791,7 +815,7 @@ class ObjectShapeAdapter(Node):
 
 def main(args=None) -> None:
     rclpy.init(args=args)
-    node = ObjectShapeAdapter()
+    node = PrimitiveClassifier()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -1,4 +1,4 @@
-"""Estimate a stable table belief and generate safe table-centric optical viewpoints."""
+"""Estimate a stable table belief and plan one elevated inspection view."""
 
 from __future__ import annotations
 
@@ -169,11 +169,11 @@ class TableExplorerPlanner:
 
     def __init__(
         self,
-        close_inspect_elevation_deg: float = 35.0,
+        close_inspect_elevation_deg: float = 65.0,
         close_inspect_min_standoff_m: float = 0.45,
-        close_inspect_max_standoff_m: float = 0.70,
+        close_inspect_max_standoff_m: float = 0.60,
         close_inspect_overhang_margin_m: float = 0.05,
-        close_inspect_fov_margin_fraction: float = 0.75,
+        close_inspect_fov_margin_fraction: float = 0.90,
     ) -> None:
         self._elevation = np.deg2rad(float(close_inspect_elevation_deg))
         self._minimum_distance = float(close_inspect_min_standoff_m)
@@ -188,17 +188,6 @@ class TableExplorerPlanner:
             raise ValueError("close_inspect_overhang_margin_m must be non-negative")
         if not 0.0 < self._fov_margin_fraction <= 1.0:
             raise ValueError("close_inspect_fov_margin_fraction must be in (0, 1]")
-
-    def fixed_current_view(self, current_world_optical: np.ndarray) -> np.ndarray:
-        """Return the exact live camera transform as a no-motion dwell view.
-
-        This remains useful as a no-motion diagnostic/fallback strategy.
-        """
-
-        current = np.asarray(current_world_optical, dtype=float)
-        if current.shape != (4, 4) or not np.all(np.isfinite(current)):
-            raise ValueError("current_world_optical must be a finite 4x4 transform")
-        return current.copy()
 
     def close_inspect_view(
         self,

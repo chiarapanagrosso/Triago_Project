@@ -9,7 +9,6 @@ from triago_qp_msgs.msg import QpState, QpTarget, WorkspaceBoundaryEvent
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .grasp_module_manager import GraspModuleManager
-from .real_gripper_controller import RealGripperController
 from .strategies import HaptionStrategyFactory
 from .strategies.joypad_strategy import JoypadStrategy
 from .strategies.keyboard_strategy import KeyboardStrategy
@@ -131,7 +130,6 @@ class TargetManager(Node):
         self.target_publishing_enabled = True
         self.traj_duration_right = self.traj_duration_left = self.traj_duration
         self.grasp_module = GraspModuleManager(self)
-        self.real_gripper = RealGripperController(self)
         self.timer = self.create_timer(self.dt, self.control_loop)
 
     def _declare_parameters(self):
@@ -192,64 +190,6 @@ class TargetManager(Node):
             # Close this far past the object width (total) so the fingers press
             # firmly on the surface rather than resting exactly at it.
             'grippers.grasp_squeeze_m': 0.005,
-            # --- Real-hardware grasping (incremental, contact-stopped). ------
-            # Disabled by default; enable only on the physical robot.  When on,
-            # open/close requests are handled by RealGripperController instead
-            # of the Gazebo link-attacher grasp module.
-            'grippers.real.enabled': False,
-            # 'hold'    : close while the button is held (joypad/keyboard);
-            # 'latched' : one close request closes until contact/closed limit
-            #             (toggle devices such as the Haption gripper button).
-            'grippers.real.close_mode': 'hold',
-            # Contact signal used to stop closing:
-            # 'stall'  : position following error (TIAGo has no effort on
-            #            /joint_states, so this is the default);
-            # 'effort' : |effort| from controller_state feedback, if exposed;
-            # 'auto'   : effort when available, else stall.
-            'grippers.real.contact_mode': 'stall',
-            # Per-controller state topic (control_msgs/JointTrajectoryControllerState)
-            # that reports the measured finger position (and effort if available).
-            'grippers.left.controller_state_topic': 'gripper_left_controller/controller_state',
-            'grippers.right.controller_state_topic': 'gripper_right_controller/controller_state',
-            'grippers.real.status_topic': 'gripper_grasp/status',
-            'grippers.real.close_speed_mps': 0.02,
-            # Fully-closed joint value / closing clamp. NOTE: on the real robot
-            # the gripper convention may be inverted vs sim (e.g. open~0.0,
-            # closed~0.8), so this can be LARGER than open_position; the closing
-            # direction is inferred from open_position vs this value.
-            'grippers.real.closed_position_m': 0.0,
-            'grippers.real.point_time_s': 0.25,
-            # Publish the gripper goal at most this often. The controller
-            # restarts its trajectory on every message, so publishing at the
-            # 100 Hz loop rate preempts it and the finger never moves; a few Hz
-            # lets it execute. point_time_s should be >= this for smooth motion.
-            'grippers.real.command_publish_interval_s': 0.2,
-            'grippers.real.hold_timeout_s': 0.25,
-            # How far past the contact point to keep pushing, to hold grip force.
-            'grippers.real.hold_margin_m': 0.003,
-            # TUNE ON HARDWARE: following-error magnitude (joint units) used only
-            # to detect an object blocking from the very start (finger never
-            # moves while the command stays pinned this far ahead of it).
-            'grippers.real.stall_position_error_m': 0.02,
-            # The command is never allowed to lead the measured finger position
-            # by more than this (paces the command to a possibly slow finger and
-            # bounds the holding force).
-            'grippers.real.max_command_lead_m': 0.03,
-            # The finger must travel at least this far from the close-start
-            # position before a no-progress stall can be declared (tolerates
-            # actuator startup dead-time so it does not false-trigger).
-            'grippers.real.startup_progress_m': 0.004,
-            # If the finger still has not started after this long while pushing,
-            # treat it as blocked from the start.
-            'grippers.real.startup_timeout_s': 2.0,
-            # Once moving, contact = the finger advances less than this over
-            # stall_window (i.e. it has effectively stopped).
-            'grippers.real.stall_window_s': 0.4,
-            'grippers.real.stall_min_measured_progress_m': 0.001,
-            # Used only in 'effort'/'auto' mode if controller_state exposes effort.
-            'grippers.real.contact_effort': 5.0,
-            'grippers.real.contact_debounce_s': 0.08,
-            'grippers.real.contact_grace_s': 0.25,
             'grasp_module.enabled': False,
             'grasp_module.robot_model': 'triago',
             'grasp_module.model_states_topic': '/model_states',
@@ -335,17 +275,6 @@ class TargetManager(Node):
             # READY (its gripper cannot approach the held object / other gripper
             # until the handover collision pairs are relaxed on APPROACHING).
             'grasp_module.handover_trigger_radius_m': 0.30,
-            # Contact detection during the final approach. If the end-effector
-            # advances less than contact_stall_progress_m over contact_stall_time_s,
-            # the gripper is treated as having reached (been blocked by) the object:
-            # the arm freezes and the fingers close, instead of the QP pushing into
-            # the object until the phase times out (which fights Gazebo physics,
-            # lags the controller, and nudges the object over).
-            # Require a LONGER sustained stall so a transient QP lag during the
-            # insertion is not misread as a Gazebo contact (Triago-specific
-            # heuristic; the reference detects contact geometrically instead).
-            'grasp_module.contact_stall_progress_m': 0.004,
-            'grasp_module.contact_stall_time_s': 1.2,
             # GRASP_ALIGN centering (before the straight-line insertion). The
             # gripper is first driven onto the object's approach axis at a small
             # standoff so the insertion is a pure straight push and the fingers
@@ -760,9 +689,6 @@ class TargetManager(Node):
         return result
 
     def control_loop(self):
-        # The real-hardware gripper closure runs independently of QP targeting
-        # so it keeps working even while target publishing is suppressed.
-        self.real_gripper.update()
         if not self.is_initialized or not self.target_publishing_enabled:
             return
         now = self.now_seconds()
@@ -777,10 +703,6 @@ class TargetManager(Node):
 
     def request_gripper(self, side, action, source='unknown'):
         """Submit a generic open/close intent from any input peripheral."""
-        # On real hardware the effort-limited incremental controller owns the
-        # grippers; in simulation the Gazebo link-attacher grasp module does.
-        if self.real_gripper.enabled:
-            return self.real_gripper.request(side, action, source)
         return self.grasp_module.request_gripper(side, action, source)
 
     def is_gripper_closed(self, side):
@@ -790,20 +712,17 @@ class TargetManager(Node):
         before toggling their open/close intent, instead of maintaining a
         locally-cached flag. A flag that flips unconditionally on every button
         press desynchronizes from reality whenever a grasp/close attempt fails
-        partway through (e.g. a PREGRASP/FINAL_APPROACH timeout in simulation,
-        or a real-gripper close that never made contact) -- the fingers never
-        actually closed, so the next press must send 'close' again, not 'open'.
+        partway through (for example, a PREGRASP/FINAL_APPROACH timeout). The
+        fingers never actually closed, so the next press must send 'close'
+        again, not 'open'.
         """
-        if self.real_gripper.enabled:
-            return self.real_gripper.is_gripper_closed(side)
         return self.grasp_module.is_gripper_closed(side)
 
     def _command_gripper_position(self, side, position, duration_s):
         """Publish a low-level finger trajectory to an arbitrary joint position.
 
         This is the single point through which any gripper setpoint reaches the
-        controller; both the discrete open/close helper and the real-hardware
-        incremental controller route their commands here.
+        controller; all grasp backends route their commands here.
         """
         if side not in ('left', 'right'):
             self.get_logger().error(f"Invalid gripper side: {side}.")

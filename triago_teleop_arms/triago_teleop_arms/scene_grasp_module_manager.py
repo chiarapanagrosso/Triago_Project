@@ -1,13 +1,13 @@
 """Perceived-scene-backed grasp geometry for TRIAGo.
 
-The legacy :mod:`grasp_module_manager` still owns the grasp transaction state
-machine, Gazebo link-attacher calls and pose solvers. This focused extension
-replaces only its external geometry source:
+The base :mod:`grasp_module_manager` owns the grasp transaction state machine,
+attachment backend and pose solvers. This focused extension replaces only its
+external geometry source:
 
 * no SDF parsing inside grasping;
 * no direct ``/model_states`` geometry subscription;
-* one subscription to the canonical ``PerceivedScene`` contract used by both
-  Gazebo ground truth and RGB-D perception.
+* subscriptions to the live and frozen canonical ``PerceivedScene`` contract
+  used by both Gazebo ground truth and RGB-D perception.
 
 Per-shape grasp strategy YAML remains local configuration because it describes
 *how* to grasp a primitive, not the primitive geometry itself.
@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 import yaml
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
 
@@ -58,16 +59,27 @@ class SceneGraspModuleManager(GraspModuleManager):
             self._scene_callback,
             10,
         )
+        snapshot_qos = QoSProfile(depth=1)
+        snapshot_qos.reliability = ReliabilityPolicy.RELIABLE
+        snapshot_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        self.snapshot_subscription = manager.create_subscription(
+            PerceivedScene,
+            str(manager.get_parameter('grasp_module.snapshot_topic').value),
+            self._scene_callback,
+            snapshot_qos,
+        )
         manager.get_logger().info(
-            "Grasp geometry source: canonical PerceivedScene on '%s'. "
-            'Legacy SDF parsing and /model_states geometry are disabled.'
-            % manager.get_parameter('grasp_module.scene_topic').value
+            "Grasp geometry sources: live '%s', frozen '%s'. Legacy SDF "
+            'parsing and /model_states geometry are disabled.'
+            % (manager.get_parameter('grasp_module.scene_topic').value,
+               manager.get_parameter('grasp_module.snapshot_topic').value)
         )
 
     @staticmethod
     def _declare_scene_parameters(manager) -> None:
         defaults = {
             'grasp_module.scene_topic': '/perception/tracked_scene',
+            'grasp_module.snapshot_topic': '/perception/world_snapshot',
             # Zero preserves compatibility with the current RGB-D tracker while
             # its primitive-confidence estimator is still being tuned.
             'grasp_module.scene_min_object_confidence': 0.0,

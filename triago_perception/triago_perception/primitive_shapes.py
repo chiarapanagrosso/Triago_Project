@@ -1,6 +1,6 @@
 """Pure upright box/cylinder classification with conservative geometry.
 
-This module intentionally has no ROS dependencies.  The runtime adapter and unit
+This module intentionally has no ROS dependencies. The runtime classifier and unit
 suite therefore execute exactly the same association, scoring and hysteresis
 rules.
 
@@ -33,7 +33,6 @@ import numpy as np
 # Numeric values intentionally match triago_perception_msgs/PerceivedObject.
 SHAPE_BOX = 0
 SHAPE_CYLINDER = 1
-SHAPE_SPHERE = 2
 SHAPE_UNKNOWN = 3
 
 _EPS = 1.0e-9
@@ -44,9 +43,6 @@ class PrimitiveHypothesis:
     """One shape-specific explanation of a tracked object's visible points."""
 
     shape: int
-    # Geometry stays centered in the tracked OBB.  The classifier does not move
-    # collision objects from partial observations.
-    center_local: np.ndarray
     # Full dimensions use the stable tracked OBB dimensions.  For cylinders the
     # two horizontal extents are conservatively collapsed to one diameter.
     full_dimensions: np.ndarray
@@ -91,33 +87,6 @@ def _points(points: Iterable[Sequence[float]]) -> np.ndarray:
     if value.ndim != 2 or value.shape[1] != 3:
         raise ValueError("points must be an N x 3 array")
     return value[np.all(np.isfinite(value), axis=1)]
-
-
-def crop_points_to_oriented_box(
-    points_world: Iterable[Sequence[float]],
-    center_world: Sequence[float],
-    rotation_world_from_local: Iterable[Sequence[float]],
-    full_dimensions: Sequence[float],
-    padding_m: float = 0.0,
-) -> np.ndarray:
-    """Return points inside one OBB, expressed in that OBB's local frame.
-
-    ``rotation_world_from_local`` stores local axes as matrix columns.  For
-    row-vector points the world-to-local transform is ``(point-center) @ R``.
-    """
-
-    points = _points(points_world)
-    center = np.asarray(center_world, dtype=float)
-    rotation = np.asarray(rotation_world_from_local, dtype=float)
-    dimensions = np.asarray(full_dimensions, dtype=float)
-    if center.shape != (3,) or rotation.shape != (3, 3) or dimensions.shape != (3,):
-        raise ValueError("invalid oriented-box geometry")
-    if np.any(dimensions <= 0.0) or padding_m < 0.0:
-        raise ValueError("box dimensions must be positive and padding non-negative")
-
-    local = (points - center) @ rotation
-    half = 0.5 * dimensions + float(padding_m)
-    return local[np.all(np.abs(local) <= half, axis=1)]
 
 
 def assign_points_to_oriented_boxes(
@@ -286,7 +255,6 @@ def _top_shape_metrics(points_xy: np.ndarray) -> tuple[float, float]:
 def _invalid_fit(point_count: int = 0) -> PrimitiveFit:
     invalid = PrimitiveHypothesis(
         shape=SHAPE_UNKNOWN,
-        center_local=np.zeros(3),
         full_dimensions=np.zeros(3),
         fit_rms=-1.0,
         inlier_ratio=0.0,
@@ -415,7 +383,6 @@ def fit_upright_primitives(
     )
     box = PrimitiveHypothesis(
         shape=SHAPE_BOX,
-        center_local=np.zeros(3),
         full_dimensions=reference.copy(),
         fit_rms=box_rms,
         inlier_ratio=box_inlier_ratio,
@@ -479,7 +446,6 @@ def fit_upright_primitives(
             conservative_diameter = float(np.max(reference[:2]))
             cylinder = PrimitiveHypothesis(
                 shape=SHAPE_CYLINDER,
-                center_local=np.zeros(3),
                 full_dimensions=np.asarray(
                     [conservative_diameter, conservative_diameter, reference[2]],
                     dtype=float,

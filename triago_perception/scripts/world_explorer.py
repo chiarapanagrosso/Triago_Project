@@ -7,7 +7,7 @@ import copy
 import json
 import math
 import time
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional
 
 import numpy as np
 import rclpy
@@ -18,7 +18,7 @@ from std_msgs.msg import Bool, String
 
 from triago_perception.head_motion_manager import HeadMotionManager
 from triago_perception.head_motion_geometry import quaternion_xyzw_to_matrix
-from triago_perception.next_best_view import (
+from triago_perception.table_explorer import (
     TableBelief,
     TableBeliefEstimator,
     TableExplorerPlanner,
@@ -32,11 +32,9 @@ class WorldExplorer(Node):
     def __init__(self) -> None:
         super().__init__("world_explorer")
 
-        self.declare_parameter("enabled", True)
         self.declare_parameter("input_scene_topic", "/perception/tracked_scene")
         self.declare_parameter("owner_topic", "/perception/head_control_owner")
         self.declare_parameter("state_topic", "/perception/world_state")
-        self.declare_parameter("fused_scene_topic", "/perception/fused_tracked_scene")
         self.declare_parameter("snapshot_topic", "/perception/world_snapshot")
         self.declare_parameter(
             "integration_enabled_topic", "/perception/integration_enabled"
@@ -45,28 +43,17 @@ class WorldExplorer(Node):
             "debug_topic", "/perception/world_exploration_debug"
         )
         self.declare_parameter("control_rate_hz", 20.0)
+        self.declare_parameter("scene_timeout_s", 3.0)
 
         self.declare_parameter("world_frame", "base_footprint")
-        self.declare_parameter("controlled_ee_frame", "arm_head_7_link")
         self.declare_parameter("camera_optical_frame", "camera_optical_frame")
-        self.declare_parameter("cartesian_controller", "arm_head_cartesian_space_controller_ee_frame")
-        self.declare_parameter("joint_velocity_controller", "arm_head_joint_space_controller_vel")
-        self.declare_parameter("switch_controller_service", "/controller_manager/switch_controller")
-        self.declare_parameter(
-            "cartesian_pose_command_topic",
-            "/arm_head_cartesian_space_controller_ee_frame/pose_cmd",
-        )
-        self.declare_parameter(
-            "cartesian_pose_feedback_topic",
-            "/arm_head_cartesian_space_controller_ee_frame/current_position",
-        )
         # Exploration needs a useful observation pose, not exact Cartesian
         # regulation. These tolerances intentionally allow a gentle QP motion to
         # finish once the remaining optical-pose error is perceptually negligible.
         self.declare_parameter("cartesian_position_tolerance_m", 0.03)
         self.declare_parameter("cartesian_orientation_tolerance_rad", 0.10)
         self.declare_parameter("settle_time_s", 0.7)
-        self.declare_parameter("motion_timeout_s", 20.0)
+        self.declare_parameter("motion_timeout_s", 35.0)
         self.declare_parameter("viewpoint_stall_timeout_s", 6.0)
         self.declare_parameter("minimum_position_progress_m", 0.005)
         self.declare_parameter("minimum_orientation_progress_rad", 0.035)
@@ -89,30 +76,32 @@ class WorldExplorer(Node):
         self.declare_parameter("table_belief_filter_alpha", 0.35)
         self.declare_parameter("minimum_table_normal_z", 0.75)
         self.declare_parameter("maximum_locked_table_center_error_m", 0.25)
-        # main_head.py's real-hardware policy: use the initial view to localize
-        # the expected objects, then make one permanent elevated move aimed at
-        # their centroid. fixed_current remains a no-motion diagnostic.
-        self.declare_parameter("viewpoint_strategy", "close_inspect")
+        # main_head.py's real-hardware policy: localize the expected objects,
+        # then make one permanent elevated move aimed at their centroid.
         self.declare_parameter("camera_info_topic", "/camera/color/camera_info")
         self.declare_parameter("close_inspect_phase1_duration_s", 3.0)
         self.declare_parameter("expected_objects", 2)
-        self.declare_parameter("close_inspect_elevation_deg", 35.0)
+        self.declare_parameter("close_inspect_elevation_deg", 65.0)
         self.declare_parameter("close_inspect_min_standoff_m", 0.45)
-        self.declare_parameter("close_inspect_max_standoff_m", 0.70)
+        self.declare_parameter("close_inspect_max_standoff_m", 0.60)
         self.declare_parameter("close_inspect_overhang_margin_m", 0.05)
-        self.declare_parameter("close_inspect_fov_margin_fraction", 0.75)
+        self.declare_parameter("close_inspect_fov_margin_fraction", 0.90)
 
         self.declare_parameter("minimum_object_confidence", 0.60)
-        self.declare_parameter("minimum_shape_confidence", 0.0)
-        self.declare_parameter("require_known_graspable_shapes", False)
+        self.declare_parameter("minimum_shape_confidence", 0.55)
+        self.declare_parameter("degraded_minimum_object_confidence", 0.45)
+        self.declare_parameter("degraded_minimum_shape_confidence", 0.40)
+        self.declare_parameter("degraded_required_stable_fused_updates", 5)
         self.declare_parameter("settled_scene_ema_alpha", 0.30)
         self.declare_parameter("required_stable_fused_updates", 15)
         self.declare_parameter("max_fused_position_drift_m", 0.005)
         self.declare_parameter("max_fused_dimension_drift_m", 0.003)
         self.declare_parameter("max_fused_orientation_drift_rad", 0.05)
 
-        self._enabled = bool(self.get_parameter("enabled").value)
         self._world_frame = str(self.get_parameter("world_frame").value)
+        self._scene_timeout_s = float(self.get_parameter("scene_timeout_s").value)
+        if self._scene_timeout_s <= 0.0:
+            raise ValueError("scene_timeout_s must be positive")
         self._settle_time_s = float(self.get_parameter("settle_time_s").value)
         self._motion_timeout_s = float(self.get_parameter("motion_timeout_s").value)
         self._viewpoint_stall_timeout_s = float(
@@ -145,16 +134,6 @@ class WorldExplorer(Node):
         self._maximum_locked_table_center_error = float(
             self.get_parameter("maximum_locked_table_center_error_m").value
         )
-        self._viewpoint_strategy = str(
-            self.get_parameter("viewpoint_strategy").value
-        )
-        if self._viewpoint_strategy not in (
-            "fixed_current",
-            "close_inspect",
-        ):
-            raise ValueError(
-                "viewpoint_strategy must be 'fixed_current' or 'close_inspect'"
-            )
         self._close_phase1_duration_s = float(
             self.get_parameter("close_inspect_phase1_duration_s").value
         )
@@ -172,9 +151,33 @@ class WorldExplorer(Node):
         self._minimum_shape_confidence = float(
             self.get_parameter("minimum_shape_confidence").value
         )
-        self._require_known_shapes = bool(
-            self.get_parameter("require_known_graspable_shapes").value
+        self._degraded_minimum_confidence = float(
+            self.get_parameter("degraded_minimum_object_confidence").value
         )
+        self._degraded_minimum_shape_confidence = float(
+            self.get_parameter("degraded_minimum_shape_confidence").value
+        )
+        self._degraded_stable_required = int(
+            self.get_parameter("degraded_required_stable_fused_updates").value
+        )
+        if not 0.0 <= self._degraded_minimum_confidence <= self._minimum_confidence:
+            raise ValueError(
+                "degraded_minimum_object_confidence must be between 0 and "
+                "minimum_object_confidence"
+            )
+        if not (
+            0.0
+            <= self._degraded_minimum_shape_confidence
+            <= self._minimum_shape_confidence
+        ):
+            raise ValueError(
+                "degraded_minimum_shape_confidence must be between 0 and "
+                "minimum_shape_confidence"
+            )
+        if self._degraded_stable_required < 1:
+            raise ValueError(
+                "degraded_required_stable_fused_updates must be at least 1"
+            )
         self._settled_scene_ema_alpha = float(
             self.get_parameter("settled_scene_ema_alpha").value
         )
@@ -231,18 +234,18 @@ class WorldExplorer(Node):
                 self.get_parameter("close_inspect_fov_margin_fraction").value
             ),
         )
-        available_view_count = 1
         self._head_motion = HeadMotionManager(self)
 
-        self._state = "WAITING_FOR_TABLE_BELIEF" if self._enabled else "FROZEN"
+        self._state = "WAITING_FOR_TABLE_BELIEF"
         self._latest_scene: Optional[PerceivedScene] = None
         self._latest_scene_receipt_s: Optional[float] = None
         self._locked_table: Optional[TableBelief] = None
-        self._optical_viewpoints: List[np.ndarray] = []
-        self._view_index = 0
-        self._accepted_view_indices: Set[int] = set()
-        self._failed_view_indices: Set[int] = set()
-        self._accepted_observation_count = 0
+        self._planned_viewpoint: Optional[np.ndarray] = None
+        self._viewpoint: Optional[np.ndarray] = None
+        self._view_reached = False
+        self._view_failed = False
+        self._degraded_observation = False
+        self._viewpoint_failure_reason: Optional[str] = None
         self._last_qualifying_object_count = 0
         self._settled_since: Optional[float] = None
         self._motion_started_at: Optional[float] = None
@@ -266,6 +269,7 @@ class WorldExplorer(Node):
         self._last_fused: Optional[PerceivedScene] = None
         self._stable_fused_updates = 0
         self._pending_snapshot: Optional[PerceivedScene] = None
+        self._snapshot_published = False
         self._error_message: Optional[str] = None
         self._error_home_restored = False
 
@@ -281,10 +285,6 @@ class WorldExplorer(Node):
         self._debug_pub = self.create_publisher(
             String, str(self.get_parameter("debug_topic").value), 10
         )
-        self._fused_pub = self.create_publisher(
-            PerceivedScene, str(self.get_parameter("fused_scene_topic").value), 10
-        )
-
         snapshot_qos = QoSProfile(depth=1)
         snapshot_qos.reliability = ReliabilityPolicy.RELIABLE
         snapshot_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
@@ -316,9 +316,7 @@ class WorldExplorer(Node):
         rate = max(1.0, float(self.get_parameter("control_rate_hz").value))
         self.create_timer(1.0 / rate, self._control_tick)
         self.get_logger().info(
-            "Belief-driven Table Explorer configured: "
-            f"strategy={self._viewpoint_strategy}, "
-            f"candidate_views={available_view_count}, "
+            "Reference-style close inspection configured: "
             f"minimum_objects={self._minimum_confirmed_objects}, "
             f"stable_frames={self._stable_required}."
         )
@@ -423,14 +421,16 @@ class WorldExplorer(Node):
         try:
             if self._state == "WAITING_FOR_TABLE_BELIEF":
                 self._wait_for_table_belief_and_tf()
-            elif self._state == "SWITCHING_TO_CARTESIAN":
-                self._switch_to_cartesian()
+            elif self._state == "WAITING_FOR_QP":
+                self._wait_for_qp()
             elif self._state == "MOVING_TO_VIEW":
                 self._move_to_view()
             elif self._state == "SETTLING_AT_VIEW":
                 self._settle_at_view()
-            elif self._state == "SWITCHING_TO_JOINT":
-                self._switch_to_joint()
+            elif self._state == "FREEZING":
+                self._freeze_world()
+            elif self._state == "RETURNING_HOME":
+                self._return_home_after_freeze()
             elif self._state == "ERROR_RETURNING_HOME":
                 self._return_home_after_error()
         except (RuntimeError, ValueError) as error:
@@ -447,69 +447,59 @@ class WorldExplorer(Node):
         if not self._head_motion.initialize_from_tf():
             return
         candidate_table = self._table_estimator.lock()
-        if self._viewpoint_strategy == "fixed_current":
-            initial_pose = self._head_motion.initial_world_ee
-            if initial_pose is None:
-                return
-            self._optical_viewpoints = [
-                self._planner.fixed_current_view(initial_pose)
-            ]
-        else:
-            if time.monotonic() - self._phase1_started_at < self._close_phase1_duration_s:
-                return
-            selected = self._close_inspect_objects()
-            if selected is None:
-                if not self._waiting_for_close_objects_reported:
-                    self.get_logger().info(
-                        "Close-inspection Phase 1: waiting for "
-                        f"{self._close_required_objects} confirmed graspable "
-                        "object(s) before moving the camera."
-                    )
-                    self._waiting_for_close_objects_reported = True
-                return
-            self._waiting_for_close_objects_reported = False
-            centers = [
-                [obj.pose.position.x, obj.pose.position.y, obj.pose.position.z]
-                for obj in selected
-            ]
-            if self._camera_intrinsics is None and not self._missing_intrinsics_reported:
-                self.get_logger().warn(
-                    "CameraInfo has not arrived; close inspection will use the "
-                    "configured maximum standoff, matching main_head's fallback."
+        if time.monotonic() - self._phase1_started_at < self._close_phase1_duration_s:
+            return
+        selected = self._close_inspect_objects()
+        if selected is None:
+            if not self._waiting_for_close_objects_reported:
+                self.get_logger().info(
+                    "Close-inspection Phase 1: waiting for "
+                    f"{self._close_required_objects} confirmed, classified "
+                    "graspable object(s)."
                 )
-                self._missing_intrinsics_reported = True
-            pose, focus, standoff = self._planner.close_inspect_view(
-                centers,
-                candidate_table.rotation[:, 2],
-                self._camera_intrinsics,
+                self._waiting_for_close_objects_reported = True
+            return
+        self._waiting_for_close_objects_reported = False
+        centers = [
+            [obj.pose.position.x, obj.pose.position.y, obj.pose.position.z]
+            for obj in selected
+        ]
+        if self._camera_intrinsics is None and not self._missing_intrinsics_reported:
+            self.get_logger().warn(
+                "CameraInfo has not arrived; close inspection will use the "
+                "configured maximum standoff, matching main_head's fallback."
             )
-            self._optical_viewpoints = [pose]
-            self._close_focus = focus
-            self._close_standoff_m = standoff
-            self.get_logger().info(
-                "Close-inspection Phase 2 planned from object tracks "
-                f"{[int(obj.track_id) for obj in selected]}: focus="
-                f"[{focus[0]:.3f}, {focus[1]:.3f}, {focus[2]:.3f}], "
-                f"standoff={standoff:.3f} m. This is the one permanent "
-                "elevated view; no lateral scan will follow."
-            )
+            self._missing_intrinsics_reported = True
+        pose, focus, standoff = self._planner.close_inspect_view(
+            centers,
+            candidate_table.rotation[:, 2],
+            self._camera_intrinsics,
+        )
+        self._planned_viewpoint = pose.copy()
+        self._viewpoint = pose
+        self._close_focus = focus
+        self._close_standoff_m = standoff
+        self.get_logger().info(
+            "Close-inspection Phase 2 planned from object tracks "
+            f"{[int(obj.track_id) for obj in selected]}: focus="
+            f"[{focus[0]:.3f}, {focus[1]:.3f}, {focus[2]:.3f}], "
+            f"standoff={standoff:.3f} m. This is the permanent elevated view."
+        )
         self._locked_table = candidate_table
-        self._state = "SWITCHING_TO_CARTESIAN"
+        self._state = "WAITING_FOR_QP"
         table = self._locked_table
         self.get_logger().info(
             "Table belief locked: center="
             f"[{table.center[0]:.3f}, {table.center[1]:.3f}, {table.center[2]:.3f}], "
             f"half-extents=[{table.half_extent_u:.3f}, {table.half_extent_v:.3f}], "
-            f"observations={table.observation_count}. Planned "
-            f"{len(self._optical_viewpoints)} view(s) with strategy "
-            f"'{self._viewpoint_strategy}'."
+            f"observations={table.observation_count}."
         )
 
     def _close_inspect_objects(self) -> Optional[List[PerceivedObject]]:
         """Select the expected objects confidence-first, generalizing main_head."""
 
         scene = self._latest_scene
-        if scene is None or scene.stale:
+        if not self._scene_is_current() or scene is None or scene.stale:
             return None
         candidates = [
             obj
@@ -517,14 +507,16 @@ class WorldExplorer(Node):
             if obj.lifecycle_state == PerceivedObject.STATE_CONFIRMED
             and obj.role == PerceivedObject.ROLE_GRASPABLE
             and float(obj.confidence) >= self._minimum_confidence
+            and obj.shape_type != PerceivedObject.SHAPE_UNKNOWN
+            and float(obj.shape_confidence) >= self._minimum_shape_confidence
         ]
         if len(candidates) < self._close_required_objects:
             return None
         candidates.sort(key=lambda obj: float(obj.confidence), reverse=True)
         return candidates[: self._close_required_objects]
 
-    def _switch_to_cartesian(self) -> None:
-        if not self._head_motion.request_cartesian_control():
+    def _wait_for_qp(self) -> None:
+        if not self._head_motion.wait_for_qp():
             return
         self._start_motion("MOVING_TO_VIEW")
 
@@ -534,7 +526,9 @@ class WorldExplorer(Node):
                 f"QP target was not reached within {self._motion_timeout_s:.1f}s"
             )
             return
-        self._head_motion.command_optical_pose(self._optical_viewpoints[self._view_index])
+        if self._viewpoint is None:
+            raise RuntimeError("Close-inspection viewpoint is unavailable")
+        self._head_motion.command_optical_pose(self._viewpoint)
         if not self._head_motion.target_reached():
             self._settled_since = None
             if self._viewpoint_motion_stalled():
@@ -544,15 +538,21 @@ class WorldExplorer(Node):
                 )
             return
         self._state = "SETTLING_AT_VIEW"
+        self._view_reached = True
         self._settled_since = time.monotonic()
 
     def _settle_at_view(self) -> None:
-        self._head_motion.command_optical_pose(self._optical_viewpoints[self._view_index])
+        if self._viewpoint is None:
+            raise RuntimeError("Close-inspection viewpoint is unavailable")
+        self._head_motion.command_optical_pose(self._viewpoint)
         if not self._head_motion.target_reached():
-            # Once a previously reached pose is lost, give the QP a fresh
-            # motion window. The fixed-current strategy may then keep waiting at
-            # the proven observation position instead of consuming its only
-            # view because scene convergence took longer than motion_timeout_s.
+            if self._degraded_observation:
+                held_pose = self._head_motion.hold_current_pose()
+                if held_pose is not None:
+                    self._viewpoint = held_pose
+                self._settled_since = None
+                return
+            # Once a previously reached pose is lost, give the QP a fresh window.
             self._start_motion("MOVING_TO_VIEW")
             return
         if not self._head_is_stationary():
@@ -567,7 +567,7 @@ class WorldExplorer(Node):
         if settled_duration < self._settle_time_s:
             return
         # Control runs faster than the point cloud. Waiting for the next scene
-        # is not a failed observation and must not consume a lateral viewpoint.
+        # is normal and must not reset the settled-observation window.
         if not self._latest_scene_is_unevaluated():
             return
         if not self._locked_table_visible():
@@ -575,14 +575,6 @@ class WorldExplorer(Node):
             return
         if not self._accept_latest_scene():
             return
-
-        self._accepted_view_indices.add(self._view_index)
-        self._accepted_observation_count += 1
-        self.get_logger().info(
-            f"Accepted table view {self._view_index + 1}/{len(self._optical_viewpoints)}; "
-            f"distinct views={len(self._accepted_view_indices)}, "
-            f"observations={self._accepted_observation_count}."
-        )
 
         if self._should_freeze():
             self._prepare_snapshot_at_final_view()
@@ -607,20 +599,23 @@ class WorldExplorer(Node):
         )
 
     def _skip_current_view(self, reason: str) -> None:
-        self._failed_view_indices.add(self._view_index)
+        self._view_failed = True
+        self._degraded_observation = True
+        self._viewpoint_failure_reason = reason
+        current_pose = self._head_motion.hold_current_pose()
+        if current_pose is None:
+            raise RuntimeError(
+                "Close-inspection viewpoint failed and the current optical pose "
+                "could not be recovered from TF"
+            )
+        self._viewpoint = current_pose
+        self._state = "SETTLING_AT_VIEW"
+        self._settled_since = None
+        self._reset_stable_run()
         self.get_logger().warn(
-            f"Skipping table view {self._view_index + 1}/{len(self._optical_viewpoints)}: "
-            f"{reason}. Failed views={len(self._failed_view_indices)}."
-        )
-        strategy_description = (
-            "captured fixed observation pose"
-            if self._viewpoint_strategy == "fixed_current"
-            else "reference-style close-inspection pose"
-        )
-        raise RuntimeError(
-            f"The {strategy_description} could not be reached or maintained; "
-            "returning to the initial camera pose before reopening perception. "
-            f"{reason}"
+            "Preferred close-inspection viewpoint was not reachable: "
+            f"{reason}. Holding the best current camera pose and collecting a "
+            "degraded-confidence world instead of aborting exploration."
         )
 
     def _prepare_snapshot_at_final_view(self) -> None:
@@ -629,32 +624,61 @@ class WorldExplorer(Node):
         snapshot.stale = False
         snapshot.scene_version += 1
         self._pending_snapshot = snapshot
-        self._state = "SWITCHING_TO_JOINT"
+        self._state = "FREEZING"
+        quality = "degraded-confidence" if self._degraded_observation else "nominal"
         self.get_logger().info(
-            "World converged from consecutive settled observations. Freezing the "
-            "estimate at the final view instead of integrating a return motion "
-            "that could degrade it."
+            f"World converged from consecutive settled {quality} observations. "
+            "Freezing the estimate before the return motion so that moving-head "
+            "frames cannot degrade it."
         )
 
-    def _switch_to_joint(self) -> None:
-        if not self._head_motion.request_joint_control():
-            return
+    def _freeze_world(self) -> None:
         if self._pending_snapshot is None:
             raise RuntimeError("No frozen world snapshot is available after exploration")
-        self._snapshot_pub.publish(self._pending_snapshot)
-        self._fused_pub.publish(self._pending_snapshot)
-        self._state = "FROZEN"
-        self._publish_lifecycle()
+        if not self._snapshot_published:
+            self._snapshot_pub.publish(self._pending_snapshot)
+            self._snapshot_published = True
+        self._start_motion("RETURNING_HOME", reset_fusion=False)
         self.get_logger().info(
-            f"World FROZEN after {len(self._accepted_view_indices)} table views with "
+            f"World snapshot frozen with "
             f"{len(self._pending_snapshot.objects)} settled objects. "
-            "Joint-velocity control and head ownership returned to QP."
+            "Returning the camera to its initial pose before releasing head "
+            "ownership to the normal QP."
+        )
+
+    def _return_home_after_freeze(self) -> None:
+        """Return home with integration closed, then release QP ownership."""
+
+        initial_pose = self._head_motion.initial_world_optical
+        if initial_pose is None:
+            raise RuntimeError("initial optical pose is unavailable after freezing")
+        self._head_motion.command_optical_pose(initial_pose)
+        if not self._head_motion.target_reached() or not self._head_is_stationary():
+            self._settled_since = None
+            if self._motion_timed_out():
+                self.get_logger().warn(
+                    "Return to the initial camera pose is taking longer than "
+                    f"{self._motion_timeout_s:.1f}s; continuing safely with "
+                    "exploration ownership and perception integration disabled.",
+                    throttle_duration_sec=5.0,
+                )
+            return
+        if self._settled_since is None:
+            self._settled_since = time.monotonic()
+            return
+        if time.monotonic() - self._settled_since < self._settle_time_s:
+            return
+        self._head_motion.release()
+        self._state = "FROZEN"
+        self.get_logger().info(
+            "World FROZEN and camera restored to its initial pose. Head "
+            "ownership returned to the normal QP behavior."
         )
 
     def _return_home_after_error(self) -> None:
         """Return to the pre-exploration pose before reopening integration."""
 
-        initial_pose = self._head_motion.initial_world_ee
+        initial_pose = self._head_motion.initial_world_optical
         if initial_pose is None:
             self._finish_failed_recovery("initial optical pose is unavailable")
             return
@@ -663,7 +687,7 @@ class WorldExplorer(Node):
                 f"return-home target was not reached within {self._motion_timeout_s:.1f}s"
             )
             return
-        self._head_motion.command_ee_pose(initial_pose)
+        self._head_motion.command_optical_pose(initial_pose)
         if not self._head_motion.target_reached():
             self._settled_since = None
             self._reset_stable_run()
@@ -677,8 +701,7 @@ class WorldExplorer(Node):
             return
         if time.monotonic() - self._settled_since < self._settle_time_s:
             return
-        if not self._head_motion.request_joint_control():
-            return
+        self._head_motion.release()
         self._error_home_restored = True
         self._state = "ERROR"
         self.get_logger().error(
@@ -688,7 +711,7 @@ class WorldExplorer(Node):
         )
 
     def _finish_failed_recovery(self, reason: str) -> None:
-        self._head_motion.request_joint_control()
+        self._head_motion.release()
         self._error_home_restored = False
         self._state = "ERROR"
         self.get_logger().error(
@@ -709,17 +732,27 @@ class WorldExplorer(Node):
             obj
             for obj in scene.objects
             if obj.lifecycle_state == PerceivedObject.STATE_CONFIRMED
-            and obj.confidence >= self._minimum_confidence
+            and obj.confidence >= self._effective_minimum_confidence()
         ]
-        qualifying = [obj for obj in confirmed if self._qualifies_for_convergence(obj)]
-        self._last_qualifying_object_count = len(qualifying)
-        if len(qualifying) < self._minimum_confirmed_objects:
+        graspable = [
+            obj for obj in confirmed if self._qualifies_for_convergence(obj)
+        ]
+        graspable.sort(key=lambda obj: float(obj.confidence), reverse=True)
+        if len(graspable) < self._minimum_confirmed_objects:
             self._reset_stable_run()
             return False
-        fused = self._build_fused_scene(scene, confirmed)
+        selected_graspable = graspable[: self._minimum_confirmed_objects]
+        selected_ids = {int(obj.track_id) for obj in selected_graspable}
+        selected_world = [
+            obj
+            for obj in confirmed
+            if obj.role == PerceivedObject.ROLE_OBSTACLE
+            or int(obj.track_id) in selected_ids
+        ]
+        self._last_qualifying_object_count = len(selected_graspable)
+        fused = self._build_fused_scene(scene, selected_world)
         self._update_fused_stability(fused)
         self._last_fused = fused
-        self._fused_pub.publish(fused)
         return True
 
     def _build_fused_scene(
@@ -901,11 +934,31 @@ class WorldExplorer(Node):
     def _qualifies_for_convergence(self, obj: PerceivedObject) -> bool:
         if obj.role != PerceivedObject.ROLE_GRASPABLE:
             return False
-        if obj.shape_confidence < self._minimum_shape_confidence:
+        if obj.shape_type == PerceivedObject.SHAPE_UNKNOWN:
             return False
-        return not (
-            self._require_known_shapes
-            and obj.shape_type == PerceivedObject.SHAPE_UNKNOWN
+        if obj.shape_confidence < self._effective_minimum_shape_confidence():
+            return False
+        return True
+
+    def _effective_minimum_confidence(self) -> float:
+        return (
+            self._degraded_minimum_confidence
+            if self._degraded_observation
+            else self._minimum_confidence
+        )
+
+    def _effective_minimum_shape_confidence(self) -> float:
+        return (
+            self._degraded_minimum_shape_confidence
+            if self._degraded_observation
+            else self._minimum_shape_confidence
+        )
+
+    def _effective_stable_required(self) -> int:
+        return (
+            self._degraded_stable_required
+            if self._degraded_observation
+            else self._stable_required
         )
 
     def _convergence_objects(self, scene: PerceivedScene) -> List[PerceivedObject]:
@@ -1095,15 +1148,16 @@ class WorldExplorer(Node):
 
     def _should_freeze(self) -> bool:
         return (
-            len(self._accepted_view_indices) >= 1
+            (self._view_reached or self._degraded_observation)
             and self._last_fused is not None
             and self._last_qualifying_object_count
             >= self._minimum_confirmed_objects
-            and self._stable_fused_updates >= self._stable_required
+            and self._stable_fused_updates >= self._effective_stable_required()
         )
 
-    def _start_motion(self, state: str) -> None:
-        self._reset_stable_run()
+    def _start_motion(self, state: str, *, reset_fusion: bool = True) -> None:
+        if reset_fusion:
+            self._reset_stable_run()
         self._state = state
         self._settled_since = None
         self._motion_started_at = time.monotonic()
@@ -1153,9 +1207,17 @@ class WorldExplorer(Node):
 
     def _scene_is_newer_than_integration_gate(self) -> bool:
         return (
-            self._integration_opened_at is not None
+            self._scene_is_current()
+            and self._integration_opened_at is not None
             and self._latest_scene_receipt_s is not None
             and self._latest_scene_receipt_s >= self._integration_opened_at
+        )
+
+    def _scene_is_current(self) -> bool:
+        return (
+            self._latest_scene_receipt_s is not None
+            and time.monotonic() - self._latest_scene_receipt_s
+            <= self._scene_timeout_s
         )
 
     def _latest_scene_is_unevaluated(self) -> bool:
@@ -1205,7 +1267,7 @@ class WorldExplorer(Node):
         if self._state == "WAITING_FOR_TABLE_BELIEF":
             return self._head_is_stationary()
         if self._state == "FROZEN":
-            return not self._enabled
+            return False
         if self._state == "ERROR":
             return self._error_home_restored
         return self._state == "SETTLING_AT_VIEW" and self._head_is_stationary()
@@ -1216,22 +1278,26 @@ class WorldExplorer(Node):
         scene = self._latest_scene
         motion = self._head_motion.diagnostics()
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "stamp": self.get_clock().now().nanoseconds * 1.0e-9,
             "state": self._state,
-            "viewpoint_strategy": self._viewpoint_strategy,
             "owner": "QP" if self._state in ("FROZEN", "ERROR") else "EXPLORING",
             "integration_enabled": self._integration_enabled,
             "post_settle_scene_available": self._scene_is_newer_than_integration_gate(),
-            "view_index": self._view_index,
-            "view_count": len(self._optical_viewpoints),
-            "accepted_view_indices": sorted(self._accepted_view_indices),
-            "failed_view_indices": sorted(self._failed_view_indices),
-            "accepted_observation_count": self._accepted_observation_count,
+            "view_reached": self._view_reached,
+            "view_failed": self._view_failed,
+            "degraded_observation": self._degraded_observation,
+            "viewpoint_failure_reason": self._viewpoint_failure_reason,
             "minimum_confirmed_objects": self._minimum_confirmed_objects,
+            "effective_minimum_object_confidence": (
+                self._effective_minimum_confidence()
+            ),
+            "effective_minimum_shape_confidence": (
+                self._effective_minimum_shape_confidence()
+            ),
             "qualifying_graspable_count": self._last_qualifying_object_count,
             "stable_fused_updates": self._stable_fused_updates,
-            "required_stable_fused_updates": self._stable_required,
+            "required_stable_fused_updates": self._effective_stable_required(),
             "motion_elapsed_s": (
                 None
                 if self._motion_started_at is None
@@ -1253,7 +1319,12 @@ class WorldExplorer(Node):
             ),
             "close_inspect_standoff_m": self._close_standoff_m,
             "camera_intrinsics_available": self._camera_intrinsics is not None,
-            "viewpoints": [pose.tolist() for pose in self._optical_viewpoints],
+            "viewpoint": None if self._viewpoint is None else self._viewpoint.tolist(),
+            "planned_viewpoint": (
+                None
+                if self._planned_viewpoint is None
+                else self._planned_viewpoint.tolist()
+            ),
             "scene": {
                 "available": scene is not None,
                 "stale": None if scene is None else bool(scene.stale),
@@ -1301,7 +1372,7 @@ def main(args=None) -> None:
     finally:
         node._owner_pub.publish(String(data="QP"))
         node._integration_pub.publish(Bool(data=True))
-        node._head_motion.stop()
+        node._head_motion.release()
         node.destroy_node()
         rclpy.shutdown()
 

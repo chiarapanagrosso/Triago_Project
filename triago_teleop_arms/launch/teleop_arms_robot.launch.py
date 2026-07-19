@@ -88,7 +88,12 @@ def _maybe_start_haption_server(context, *args, **kwargs):
         Node(
             package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
             output='screen', emulate_tty=True,
-            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
+            parameters=[
+                LaunchConfiguration('virtuose_config'),
+                {'virtuose.debug_mode': False,
+                 'use_sim_time': ParameterValue(
+                     LaunchConfiguration('use_sim_time'), value_type=bool)},
+            ],
         )
     ]
 
@@ -110,6 +115,8 @@ def _create_haption_manager_node(context, *args, **kwargs):
         LaunchConfiguration('feedback_config'),
         {'feedback.strategy': feedback},
         {'feedback.pulse.enabled': pulse_enabled},
+        {'use_sim_time': ParameterValue(
+            LaunchConfiguration('use_sim_time'), value_type=bool)},
     ]
     clutch_guidance_enabled = context.perform_substitution(
         LaunchConfiguration('clutch_guidance_enabled'))
@@ -147,15 +154,12 @@ def generate_launch_description():
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
     ])
-    # Derive the gripper close behaviour from the input device so it always
-    # matches it: keyboard/joypad stream 'close' while the button is held ->
-    # 'hold' (incremental closure while pressed); the Haption (and rviz) use a
-    # click/toggle button -> 'latched' (one press closes until contact).
-    close_mode = PythonExpression([
-        "'hold' if '", strategy, "' in ['keyboard', 'joypad'] else 'latched'"
-    ])
-
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'use_sim_time', default_value='false', choices=['true', 'false'],
+            description='Clock policy for every coordinated teleoperation, '
+                        'ProDMP, arbitration, grasp and haptic-feedback node. '
+                        'The real-robot launch must use false.'),
         DeclareLaunchArgument('strategy', default_value='rviz',
                               description='rviz, keyboard, joypad, haption_direct, haption_clutch, or haption_joystick'),
         DeclareLaunchArgument('config', default_value=config_default,
@@ -259,15 +263,24 @@ def generate_launch_description():
         # clutch_guidance_enabled BEFORE any node/include below reads them.
         OpaqueFunction(function=_resolve_condition_launch_config),
         Node(
-            package='triago_teleop_arms', executable='target_manager', name='target_manager',
+            package='triago_teleop_arms', executable='real_target_manager',
+            name='target_manager',
             output='screen', emulate_tty=True,
             # workspace.enabled overrides the config YAML so operators can turn on
             # reference clamping from the CLI without editing YAML (default false).
             parameters=[LaunchConfiguration('config'),
-                        {'strategy': strategy, 'grippers.real.close_mode': close_mode,
+                        {'strategy': strategy,
                          'workspace.enabled': ParameterValue(
                              PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool),
-                         'teleop.mode': LaunchConfiguration('mode')}],
+                         'teleop.mode': LaunchConfiguration('mode'),
+                         'use_sim_time': ParameterValue(
+                             LaunchConfiguration('use_sim_time'), value_type=bool)}],
+        ),
+        Node(
+            package='triago_teleop_arms', executable='held_object_tracker',
+            name='held_object_tracker', output='screen', emulate_tty=True,
+            parameters=[{'use_sim_time': ParameterValue(
+                LaunchConfiguration('use_sim_time'), value_type=bool)}],
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource([
@@ -276,6 +289,9 @@ def generate_launch_description():
                     'launch', 'prodmp_reference.launch.py'])]),
             launch_arguments={
                 'arm': LaunchConfiguration('arbitrator_arm'),
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
+                'pick_selection_mode': 'single_box',
+                'pick_object_id': '',
                 'rviz_phase_gripper_source': PythonExpression([
                     "'blended_reference' if '",
                     LaunchConfiguration('guidance_mode'),
@@ -290,6 +306,7 @@ def generate_launch_description():
                     'launch', 'arbitrator.launch.py'])]),
             launch_arguments={
                 'guidance_mode': LaunchConfiguration('guidance_mode'),
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
                 # Always launches exactly ONE arbitrator process owning both
                 # arm contexts (single-arbitrator-dual-arm refactor). Seeds
                 # its initial assistance selection from arbitrator_arm until
@@ -301,14 +318,18 @@ def generate_launch_description():
         ),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
-            parameters=[LaunchConfiguration('joy_config')],
+            parameters=[LaunchConfiguration('joy_config'), {
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool)}],
             condition=IfCondition(PythonExpression(["'", strategy, "' == 'joypad'"])),
         ),
         OpaqueFunction(function=_maybe_start_haption_server),
         Node(
             package='haption_force_manager', executable='haption_force_router',
             name='haption_force_router', output='screen', emulate_tty=True,
-            parameters=[feedback_config], condition=IfCondition(is_haption),
+            parameters=[feedback_config, {'use_sim_time': ParameterValue(
+                LaunchConfiguration('use_sim_time'), value_type=bool)}],
+            condition=IfCondition(is_haption),
         ),
         OpaqueFunction(function=_create_haption_manager_node),
     ])

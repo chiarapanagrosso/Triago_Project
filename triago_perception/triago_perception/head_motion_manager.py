@@ -20,10 +20,9 @@ from triago_perception.head_motion_geometry import pose_components, transform_ma
 class HeadMotionManager:
     """Bridge table-explorer optical poses to the QP head-tracking objective.
 
-    The QP remains the sole producer of head joint-velocity commands.  This class
+    The QP remains the sole producer of head joint-velocity commands. This class
     only publishes an absolute camera-optical-frame pose and evaluates convergence
-    from live TF.  The existing method names are retained so the world-explorer
-    state machine does not need a controller-switching compatibility fork.
+    from live TF.
     """
 
     def __init__(self, node: Node) -> None:
@@ -91,8 +90,8 @@ class HeadMotionManager:
         return self._initial_world_optical is not None
 
     @property
-    def initial_world_ee(self) -> Optional[np.ndarray]:
-        """Compatibility property containing the initial optical, not TSID EE, pose."""
+    def initial_world_optical(self) -> Optional[np.ndarray]:
+        """Return the optical pose captured before exploration."""
         return (
             None
             if self._initial_world_optical is None
@@ -114,8 +113,8 @@ class HeadMotionManager:
         )
         return True
 
-    def request_cartesian_control(self) -> bool:
-        """Compatibility hook: wait for the QP target subscriber, never switch controllers."""
+    def wait_for_qp(self) -> bool:
+        """Wait until the QP head-tracking target subscriber is available."""
         if self._target_pub.get_subscription_count() < 1:
             if not self._waiting_for_qp_reported:
                 self._node.get_logger().warn(
@@ -134,17 +133,29 @@ class HeadMotionManager:
         self._waiting_for_qp_reported = False
         return True
 
-    def request_joint_control(self) -> bool:
-        """Compatibility hook; QP joint-velocity ownership was never relinquished."""
+    def release(self) -> None:
+        """Clear the local target after lifecycle ownership returns to the QP."""
         self._desired_world_optical = None
-        return True
 
     def command_optical_pose(self, desired_world_optical: np.ndarray) -> None:
         self._publish_target(desired_world_optical)
 
-    def command_ee_pose(self, desired_world_ee: np.ndarray) -> None:
-        """Compatibility alias used for return-home; the matrix is an optical pose."""
-        self._publish_target(desired_world_ee)
+    def hold_current_pose(self) -> Optional[np.ndarray]:
+        """Turn the best live camera pose into a stationary QP target.
+
+        This is the graceful fallback when safety constraints prevent the QP
+        from reaching the preferred viewpoint.  The QP keeps ownership, but it
+        no longer tries to make progress toward an infeasible target.
+        """
+
+        current = self._current_world_optical(timeout_seconds=0.1)
+        if current is None and self._last_current_world_optical is not None:
+            current = self._last_current_world_optical.copy()
+        if current is None:
+            return None
+        self._last_current_world_optical = current.copy()
+        self._publish_target(current)
+        return current.copy()
 
     def target_reached(self) -> bool:
         desired = self._desired_world_optical
@@ -167,10 +178,6 @@ class HeadMotionManager:
             position_error <= self._position_tolerance
             and orientation_error <= self._orientation_tolerance
         )
-
-    def stop(self) -> None:
-        """Clear the local target; QP deactivation follows the owner heartbeat."""
-        self._desired_world_optical = None
 
     def diagnostics(self) -> dict:
         """Return JSON-serializable motion/QP state for the explorer plotter."""

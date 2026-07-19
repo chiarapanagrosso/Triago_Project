@@ -11,13 +11,12 @@
 
   <depend>rclpy</depend>
   <depend>ament_index_python</depend>
-  <depend>gazebo_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
   <depend>visualization_msgs</depend>
   <depend>triago_cbf_msgs</depend>
   <depend>triago_qp_msgs</depend>
-  <depend>triago_perception</depend>
+  <depend>triago_perception_msgs</depend>
   <depend>triago_shared_autonomy_msgs</depend>
 
   <exec_depend>python3-numpy</exec_depend>

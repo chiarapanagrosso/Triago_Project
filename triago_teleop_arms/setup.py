@@ -28,6 +28,7 @@ setup(
     entry_points={
         'console_scripts': [
             'target_manager = triago_teleop_arms.scene_target_manager:main',
+            'real_target_manager = triago_teleop_arms.real_scene_target_manager:main',
             'held_object_tracker = triago_teleop_arms.held_object_tracker:main',
             # The learned ProDMP terminal EE orientation, published by the
             # arbitrator at startup, selects the compatible lateral pregrasp.

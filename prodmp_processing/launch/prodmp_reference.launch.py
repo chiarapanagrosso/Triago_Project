@@ -49,10 +49,15 @@ Arguments:
                         dispatches on that trajectory_frame field to install
                         the tables in the object-relative frame instead of
                         rebroadcasting a live-retargeted stream itself.
-    left_grasp_goal_source:=held_object|sdf_object  goal source for the LEFT
+    left_grasp_goal_source:=held_object|scene_box  goal source for the LEFT
                         instance started by both_arms:=true (default
                         held_object; see prodmp_reference_generator_with_
                         arbitrator_phase.py).
+    pick_selection_mode:=object_id|single_box  right-pick selector. The
+                        standalone launch defaults to the deterministic
+                        simulation contract object_id + black_box; the real
+                        parent launch overrides it to single_box.
+    pick_object_id:=black_box  required object ID in object_id mode.
 """
 
 from launch import LaunchDescription
@@ -60,6 +65,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -68,6 +74,8 @@ def generate_launch_description():
     rviz_phase_gripper_source = LaunchConfiguration("rviz_phase_gripper_source")
     use_sim_time = LaunchConfiguration("use_sim_time")
     left_grasp_goal_source = LaunchConfiguration("left_grasp_goal_source")
+    pick_selection_mode = LaunchConfiguration("pick_selection_mode")
+    pick_object_id = LaunchConfiguration("pick_object_id")
 
     return LaunchDescription([
         DeclareLaunchArgument("arm", default_value="right",
@@ -93,10 +101,10 @@ def generate_launch_description():
                                           "HandoverSkillActivation and tracks the live "
                                           "held-object pose, see "
                                           "prodmp_reference_generator_with_arbitrator_"
-                                          "phase.py) or 'sdf_object' (a static "
-                                          "SDF-registry goal, only useful for a "
-                                          "standalone left-arm pick skill, not the "
-                                          "handover)."),
+                                          "phase.py) or 'scene_box' (the single "
+                                          "graspable box in the canonical frozen "
+                                          "PerceivedScene; only useful for a "
+                                          "standalone left-arm pick skill)."),
         DeclareLaunchArgument("rviz_phase_gripper_source", default_value="prodmp_rollout",
                               description="What the RViz phase gripper marker shows: "
                                           "'prodmp_rollout' (the generalized ProDMP "
@@ -112,6 +120,16 @@ def generate_launch_description():
                               description="Top-down pregrasp standoff distance [m]. "
                                           "Should match grasp_module.top_down_pregrasp_distance_m "
                                           "in the teleop config (single source of truth)."),
+        DeclareLaunchArgument(
+            "pick_selection_mode", default_value="object_id",
+            choices=["single_box", "object_id"],
+            description="Right-pick scene selection. Standalone/simulation "
+                        "defaults to object_id; the real parent launch passes "
+                        "single_box for RGB-D track-ID independence."),
+        DeclareLaunchArgument(
+            "pick_object_id", default_value="black_box",
+            description="Required canonical PerceivedObject ID when "
+                        "pick_selection_mode:=object_id."),
 
         # NOTE: prodmp_params.yaml is NOT passed here as a --params-file source.
         # prodmp_reference_generator.py already reads it directly in Python
@@ -130,7 +148,10 @@ def generate_launch_description():
             output="screen",
             parameters=[{"arm": arm,
                          "rviz_phase_gripper_source": rviz_phase_gripper_source,
-                         "use_sim_time": use_sim_time,
+                         "use_sim_time": ParameterValue(
+                             use_sim_time, value_type=bool),
+                         "grasp_goal.selection_mode": pick_selection_mode,
+                         "grasp_goal.object_id": pick_object_id,
                          "grasp_goal.top_down_pregrasp_distance_m":
                              LaunchConfiguration("top_down_pregrasp_distance_m")}],
         ),
@@ -142,7 +163,8 @@ def generate_launch_description():
             output="screen",
             parameters=[{"arm": "left",
                          "rviz_phase_gripper_source": rviz_phase_gripper_source,
-                         "use_sim_time": use_sim_time,
+                         "use_sim_time": ParameterValue(
+                             use_sim_time, value_type=bool),
                          "grasp_goal.source": left_grasp_goal_source,
                          "grasp_goal.top_down_pregrasp_distance_m":
                              LaunchConfiguration("top_down_pregrasp_distance_m")}],

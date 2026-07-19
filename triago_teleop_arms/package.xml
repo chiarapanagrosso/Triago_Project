@@ -18,7 +18,6 @@
   <depend>geometry_msgs</depend>
   <depend>tf2_ros</depend>
   <depend>trajectory_msgs</depend>
-  <depend>control_msgs</depend>
   <depend>builtin_interfaces</depend>
   <depend>gazebo_msgs</depend>
   <depend>linkattacher_msgs</depend>

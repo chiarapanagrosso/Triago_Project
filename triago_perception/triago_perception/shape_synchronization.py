@@ -1,4 +1,4 @@
-"""Pure synchronization policy for the RGB-D object-shape adapter.
+"""Pure synchronization policy for the RGB-D primitive classifier.
 
 The three shape inputs are synchronized by their ROS sensor timestamp:
 

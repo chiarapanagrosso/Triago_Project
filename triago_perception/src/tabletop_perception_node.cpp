@@ -1,6 +1,5 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/bool.hpp>
 
 #include <tf2_ros/buffer.h>
@@ -12,7 +11,6 @@
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl/filters/voxel_grid.h>
-#include <pcl/filters/passthrough.h>
 #include <pcl/filters/crop_box.h>
 #include <pcl/filters/statistical_outlier_removal.h>
 #include <pcl/segmentation/sac_segmentation.h>
@@ -23,18 +21,19 @@
 #include <pcl/segmentation/extract_clusters.h> 
 #include <visualization_msgs/msg/marker_array.hpp>
 
-// Phase 4: PerceivedScene interface
+// Structured scene interface.
 #include <triago_perception_msgs/msg/perceived_scene.hpp>
 #include <triago_perception_msgs/msg/perceived_object.hpp>
 #include <triago_perception_msgs/msg/support_surface.hpp>
-#include <triago_perception_msgs/srv/request_snapshot.hpp>
 
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <optional>
 #include <numeric>
 #include <iterator>
+#include <limits>
 
 namespace {
 // M_PI is a POSIX/GNU extension, not guaranteed by <cmath> in strict C++;
@@ -42,10 +41,7 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 }  // namespace
 
-// --- Phase 3: MEMORY TRACKING STRUCTURE (replaces Phase 1/2 TrackedObject). ---
-// Implements Section 10 (one-to-one assignment), 11 (filtered dimensions),
-// 9 (orientation stabilization), and 12 (confidence/uncertainty) of the
-// engineering brief. Track lifecycle from Section 10:
+// Persistent object track with one-to-one association and filtered geometry.
 //   TENTATIVE -> CONFIRMED -> OCCLUDED -> STALE -> DELETED
 enum class TrackState : uint8_t {
     TENTATIVE = 0,  // Recently created, not yet confirmed
@@ -61,13 +57,13 @@ struct TrackedObject {
     // --- Pose (filtered) ---
     Eigen::Vector3f position = Eigen::Vector3f::Zero();
     Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
-    Eigen::Vector3f velocity = Eigen::Vector3f::Zero(); // Phase 3: constant-velocity prediction
+    Eigen::Vector3f velocity = Eigen::Vector3f::Zero();
 
-    // --- Dimensions (EMA-filtered, Section 11) ---
+    // EMA-filtered dimensions.
     Eigen::Vector3f dimensions = Eigen::Vector3f::Zero();
     Eigen::Vector3f dimensions_variance = Eigen::Vector3f(0.01f, 0.01f, 0.01f);
 
-    // --- Lifecycle (Section 10) ---
+    // Track lifecycle.
     TrackState state = TrackState::TENTATIVE;
     int consecutive_hits = 0;        // How many consecutive frames matched
     int frames_unseen = 0;
@@ -78,16 +74,14 @@ struct TrackedObject {
     bool matched_this_frame = false;
     bool is_obstacle = false;
 
-    // --- Confidence (Section 12) ---
+    // Confidence.
     float confidence = 0.0f;
 
-    // --- Orientation stability (Section 9) ---
+    // Orientation observability.
     bool yaw_observable = true;      // false for near-square/near-circular footprints
 };
 
-// --- Phase 2: support-plane candidate under evaluation. -------------------
-// One instance is built per RANSAC iteration inside findSupportSurface().
-// See "5. Improve support-surface detection" in the engineering brief.
+// One support-plane candidate evaluated during iterative RANSAC.
 struct PlaneCandidate {
     pcl::ModelCoefficients::Ptr coefficients;
     Eigen::Vector3f centroid = Eigen::Vector3f::Zero();
@@ -116,17 +110,13 @@ public:
         tf_buffer_ = std::make_shared<tf2_ros::Buffer>(this->get_clock());
         tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
-        // --- Core / Phase-1 parameters. -------------------------------------
+        // Core input parameters.
         target_frame_ = this->declare_parameter<std::string>("target_frame", "base_footprint");
         cloud_topic_ = this->declare_parameter<std::string>("cloud_topic", "/filtered_cloud");
 
-        // --- Phase 2, Section 3: preprocessing pipeline parameters. --------
-        // NOTE: no robot self-filter stage here. /filtered_cloud (this
-        // node's input topic) is already produced upstream with robot
-        // self-points removed, so a second self-filter in this node would be
-        // redundant. If that upstream guarantee ever changes, self-filtering
-        // should be reintroduced here (see Section 4 of the engineering
-        // brief for the recommended approaches).
+        // Preprocessing parameters.
+        // No robot self-filter stage is implemented here. Range and workspace
+        // gates remove geometry outside the configured observation volume.
         range_min_m_ = this->declare_parameter<double>("range.min_m", 0.25);
         range_max_m_ = this->declare_parameter<double>("range.max_m", 2.5);
 
@@ -145,10 +135,7 @@ public:
         outlier_mean_k_ = this->declare_parameter<int>("outlier_filter.mean_k", 20);
         outlier_stddev_mult_ = this->declare_parameter<double>("outlier_filter.stddev_multiplier", 1.0);
 
-        // --- Phase 2, Section 5: constrained support-plane detection. ------
-        // Defaults adopted from the brief's Section 5 (intentional behaviour
-        // change from Phase 1's plain-RANSAC defaults -- Phase 2 exists to
-        // change plane-detection behaviour, not preserve it).
+        // Constrained support-plane detection.
         plane_max_iterations_ = this->declare_parameter<int>("plane.max_iterations", 200);
         plane_distance_threshold_ = this->declare_parameter<double>("plane.distance_threshold_m", 0.01);
         plane_min_inlier_count_ = this->declare_parameter<int>("plane.min_inlier_count", 200);
@@ -169,7 +156,7 @@ public:
         // Robust footprint (percentile-trimmed extents + outward margin).
         plane_footprint_percentile_ = this->declare_parameter<double>("plane.footprint_trim_percentile", 2.0);
         plane_footprint_outward_margin_m_ = this->declare_parameter<double>("plane.footprint_outward_margin_m", 0.02);
-        // Candidate-scoring weights (Section 5 "Candidate scoring" bullets).
+        // Candidate-scoring weights.
         score_w_normal_ = this->declare_parameter<double>("plane.score_weights.normal_alignment", 1.0);
         score_w_inliers_ = this->declare_parameter<double>("plane.score_weights.inlier_count", 1.0);
         score_w_area_ = this->declare_parameter<double>("plane.score_weights.area", 1.0);
@@ -177,17 +164,27 @@ public:
         score_w_distance_ = this->declare_parameter<double>("plane.score_weights.distance_from_robot", 0.5);
         score_w_temporal_ = this->declare_parameter<double>("plane.score_weights.temporal_consistency", 1.0);
 
-        // --- Phase 2, Section 6: above-plane object filtering. -------------
+        // Above-plane object filtering.
         objects_min_height_above_plane_m_ = this->declare_parameter<double>("objects.min_height_above_plane_m", 0.008);
         objects_max_height_above_plane_m_ = this->declare_parameter<double>("objects.max_height_above_plane_m", 0.50);
         objects_footprint_margin_m_ = this->declare_parameter<double>("objects.footprint_margin_m", 0.03);
 
-        // --- Phase 2, Section 7: clustering (brief's recommended defaults). -
+        // Euclidean clustering.
         cluster_tolerance_ = this->declare_parameter<double>("clustering.tolerance_m", 0.02);
         cluster_min_points_ = this->declare_parameter<int>("clustering.min_points", 30);
         cluster_max_points_ = this->declare_parameter<int>("clustering.max_points", 100000);
 
-        // --- Phase 3 tracking parameters (replaces Phase 1 minimal set). ----
+        // Hybrid object-footprint orientation. A minimum-area rectangle is used
+        // only when the upper footprint is sufficiently rectangular; otherwise
+        // the original PCA estimator remains the fallback.
+        object_obb_top_band_fraction_ = this->declare_parameter<double>(
+            "objects.obb.top_band_fraction", 0.20);
+        object_obb_min_rectangle_points_ = this->declare_parameter<int>(
+            "objects.obb.min_rectangle_points", 20);
+        object_obb_min_rectangularity_ = this->declare_parameter<double>(
+            "objects.obb.min_rectangularity", 0.86);
+
+        // Persistent tracking.
         matching_distance_threshold_ = static_cast<float>(
             this->declare_parameter<double>("tracking.assignment_position_gate_m", 0.12));
         max_unseen_frames_ = this->declare_parameter<int>("tracking.max_missed_frames", 10);
@@ -198,11 +195,11 @@ public:
         dimension_alpha_ = static_cast<float>(
             this->declare_parameter<double>("tracking.dimension_ema_alpha", 0.3));
         orientation_degeneracy_threshold_ = static_cast<float>(
-            this->declare_parameter<double>("tracking.orientation_degeneracy_threshold", 0.15));
+            this->declare_parameter<double>("tracking.orientation_degeneracy_threshold", 0.02));
         velocity_alpha_ = static_cast<float>(
             this->declare_parameter<double>("tracking.velocity_ema_alpha", 0.2));
 
-        max_cloud_timeout_s_ = this->declare_parameter<double>("watchdog.max_cloud_timeout_s", 3.0);
+        max_cloud_timeout_s_ = this->declare_parameter<double>("watchdog.max_cloud_timeout_s", 4.5);
         watchdog_check_rate_hz_ = this->declare_parameter<double>("watchdog.check_rate_hz", 2.0);
 
         cloud_subscriber_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -224,52 +221,23 @@ public:
 
         table_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("perception/table_cloud", 10);
         objects_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("perception/objects_cloud", 10);
-        bbox_publisher_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("perception/bounding_boxes", 10);
-        target_pose_publisher_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("perception/target_pose", 10);
-        table_pose_publisher_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("perception/table_pose", 10);
-
-        // --- Phase 4: PerceivedScene publishers + RequestSnapshot service. ---
+        bbox_publisher_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(
+            "/perception/internal/bounding_boxes", 10);
         tracked_scene_publisher_ = this->create_publisher<triago_perception_msgs::msg::PerceivedScene>(
-            "perception/tracked_scene", 10);
-        // world_snapshot uses transient-local + reliable QoS so late-joining
-        // subscribers immediately get the last converged scene.
-        rclcpp::QoS snapshot_qos(1);
-        snapshot_qos.transient_local();
-        snapshot_qos.reliable();
-        world_snapshot_publisher_ = this->create_publisher<triago_perception_msgs::msg::PerceivedScene>(
-            "perception/world_snapshot", snapshot_qos);
-        request_snapshot_service_ = this->create_service<triago_perception_msgs::srv::RequestSnapshot>(
-            "perception/request_snapshot",
-            std::bind(&TabletopPerceptionNode::handleRequestSnapshot, this,
-                      std::placeholders::_1, std::placeholders::_2));
+            "/perception/internal/tracked_scene", 10);
 
-        // Convergence parameters (Section 13 of the brief).
-        convergence_enabled_ = this->declare_parameter<bool>("convergence.enabled", true);
-        convergence_min_confidence_ = this->declare_parameter<double>("convergence.min_object_confidence", 0.60);
-        convergence_max_position_drift_m_ = this->declare_parameter<double>("convergence.max_position_drift_m", 0.01);
-        convergence_max_dimension_drift_m_ = this->declare_parameter<double>("convergence.max_dimension_drift_m", 0.01);
-        convergence_stable_frames_required_ = this->declare_parameter<int>("convergence.stable_frames_required", 5);
-        convergence_max_cloud_age_s_ = this->declare_parameter<double>("convergence.max_cloud_age_s", 3.0);
-
-        // --- Cloud watchdog (Section 16 of the brief, minimal Phase-1 form). ---
-        scene_stale_publisher_ = this->create_publisher<std_msgs::msg::Bool>("perception/scene_stale", 10);
+        // The watchdog marks the next scene stale and reports transport loss.
         double watchdog_period_s = 1.0 / std::max(0.1, watchdog_check_rate_hz_);
         watchdog_timer_ = this->create_wall_timer(
             std::chrono::duration<double>(watchdog_period_s),
             std::bind(&TabletopPerceptionNode::checkStaleness, this));
 
         RCLCPP_INFO(this->get_logger(),
-            "Cloud watchdog active: publishing 'perception/scene_stale' every %.2fs "
-            "(timeout=%.2fs).", watchdog_period_s, max_cloud_timeout_s_);
-
-        // --- One-shot multi-source guard (Section 1.4 of the brief). --------
-        multi_source_check_timer_ = this->create_wall_timer(
-            std::chrono::seconds(2),
-            std::bind(&TabletopPerceptionNode::checkMultiplePublishers, this));
+            "Cloud watchdog active at %.2fs (timeout=%.2fs).",
+            watchdog_period_s, max_cloud_timeout_s_);
 
         RCLCPP_INFO(this->get_logger(),
-            "Tabletop Perception Node initialized (Phase 2: preprocessing + constrained "
-            "support-plane detection). cloud_topic='%s', target_frame='%s'.",
+            "Tabletop perception initialized: cloud_topic='%s', target_frame='%s'.",
             cloud_topic_.c_str(), target_frame_.c_str());
     }
 
@@ -280,9 +248,7 @@ private:
     std::string target_frame_;
     std::string cloud_topic_;
 
-    // Preprocessing (Section 3). No robot self-filter stage: /filtered_cloud
-    // (this node's input) is already produced with robot self-points
-    // removed upstream.
+    // Input preprocessing. Robot self-filtering is outside this node.
     double range_min_m_ = 0.25;
     double range_max_m_ = 2.5;
     bool workspace_enabled_ = true;
@@ -295,7 +261,7 @@ private:
     int outlier_mean_k_ = 20;
     double outlier_stddev_mult_ = 1.0;
 
-    // Support-plane detection (Section 5)
+    // Support-plane detection.
     int plane_max_iterations_ = 200;
     double plane_distance_threshold_ = 0.01;
     int plane_min_inlier_count_ = 200;
@@ -311,17 +277,23 @@ private:
     double score_w_normal_ = 1.0, score_w_inliers_ = 1.0, score_w_area_ = 1.0;
     double score_w_height_ = 0.5, score_w_distance_ = 0.5, score_w_temporal_ = 1.0;
 
-    // Above-plane object filtering (Section 6)
+    // Above-plane object filtering.
     double objects_min_height_above_plane_m_ = 0.008;
     double objects_max_height_above_plane_m_ = 0.50;
     double objects_footprint_margin_m_ = 0.03;
 
-    // Clustering (Section 7)
+    // Clustering.
     double cluster_tolerance_ = 0.02;
     int cluster_min_points_ = 30;
     int cluster_max_points_ = 100000;
 
-    // Tracking (Phase 3)
+    // Hybrid object-footprint orientation. Strongly rectangular upper hulls use
+    // their minimum-area rectangle; all other clusters retain the PCA fallback.
+    double object_obb_top_band_fraction_ = 0.20;
+    int object_obb_min_rectangle_points_ = 20;
+    double object_obb_min_rectangularity_ = 0.86;
+
+    // Tracking.
     std::vector<TrackedObject> tracked_objects_;
     int next_marker_id_ = 10;
     int max_unseen_frames_ = 10;
@@ -330,26 +302,14 @@ private:
     int confirmation_hits_ = 3;
     float position_alpha_ = 0.3f;   // EMA smoothing for object centres
     float dimension_alpha_ = 0.3f;  // EMA smoothing for dimensions
-    float orientation_degeneracy_threshold_ = 0.15f; // |length-width|/max(l,w) below this -> yaw unobservable
+    float orientation_degeneracy_threshold_ = 0.02f; // |length-width|/max(l,w) below this -> yaw unobservable
     float velocity_alpha_ = 0.2f;   // EMA smoothing for velocity estimation
     double prev_cloud_time_s_ = 0.0; // For dt computation between frames
 
-    // --- Phase 4: convergence state ---
-    bool convergence_enabled_ = true;
-    double convergence_min_confidence_ = 0.60;
-    double convergence_max_position_drift_m_ = 0.01;
-    double convergence_max_dimension_drift_m_ = 0.01;
-    int convergence_stable_frames_required_ = 5;
-    double convergence_max_cloud_age_s_ = 3.0;
-    int convergence_stable_frame_count_ = 0;
-    bool scene_converged_ = false;
     uint64_t scene_version_ = 0;
-    // Snapshot of positions/dims from last frame, used to detect drift.
-    std::vector<std::pair<int, Eigen::Vector3f>> prev_positions_; // track_id -> position
-    std::vector<std::pair<int, Eigen::Vector3f>> prev_dimensions_; // track_id -> dimensions
 
     // Watchdog state
-    double max_cloud_timeout_s_ = 3.0;
+    double max_cloud_timeout_s_ = 4.5;
     double watchdog_check_rate_hz_ = 2.0;
     bool received_any_cloud_ = false;
     bool was_stale_ = false;
@@ -361,7 +321,7 @@ private:
         std::chrono::steady_clock::now();
 
     // Previous accepted support-surface state, used for the "temporal
-    // consistency" scoring bonus (Section 5) and to keep the in-plane (u,v)
+    // consistency" scoring bonus and to keep the in-plane (u,v)
     // footprint basis from spinning arbitrarily frame-to-frame.
     bool has_previous_plane_ = false;
     Eigen::Vector3f prev_plane_normal_ = Eigen::Vector3f(0.0f, 0.0f, 1.0f);
@@ -370,11 +330,11 @@ private:
 
     static std::string trackNamespace(const TrackedObject& obj)
     {
-        return (obj.is_obstacle ? "obstacle_" : "target_") + std::to_string(obj.id);
+        return "object_" + std::to_string(obj.id);
     }
 
     // ============================================================
-    // Watchdog / multi-source guard (Phase 1, unchanged)
+    // Cloud watchdog
     // ============================================================
     void checkStaleness()
     {
@@ -386,57 +346,24 @@ private:
             stale = dt > max_cloud_timeout_s_;
         }
 
-        std_msgs::msg::Bool msg;
-        msg.data = stale;
-        scene_stale_publisher_->publish(msg);
-
         if (stale && !was_stale_) {
             RCLCPP_WARN(this->get_logger(),
-                "perception/scene_stale = true: no point cloud received on '%s' "
-                "within %.2fs. Downstream consumers should not treat the last "
-                "published scene as current.", cloud_topic_.c_str(), max_cloud_timeout_s_);
-        } else if (!stale && was_stale_) {
-            RCLCPP_INFO(this->get_logger(), "perception/scene_stale = false: cloud stream recovered.");
+                "No point cloud received on '%s' within %.2fs; the current scene is stale.",
+                cloud_topic_.c_str(), max_cloud_timeout_s_);
         }
         was_stale_ = stale;
     }
 
-    void checkMultiplePublishers()
-    {
-        size_t count = this->count_publishers("perception/bounding_boxes");
-        if (count > 1) {
-            RCLCPP_ERROR(this->get_logger(),
-                "MULTIPLE PERCEPTION SOURCES DETECTED: %zu publishers on "
-                "'perception/bounding_boxes' (this node + %zu other(s)). The CBF "
-                "will receive interleaved/conflicting obstacle data. Ensure only "
-                "one of {tabletop_perception_node, gazebo_groundtruth_obstacles.py, "
-                "...} is active at a time (see the perception_source launch arg).",
-                count, count - 1);
-        }
-        multi_source_check_timer_->cancel();
-    }
-
-    void handleRequestSnapshot(
-        const std::shared_ptr<triago_perception_msgs::srv::RequestSnapshot::Request> /*request*/,
-        std::shared_ptr<triago_perception_msgs::srv::RequestSnapshot::Response> response)
-    {
-        // Reset convergence state so the pipeline re-acquires a fresh snapshot.
-        convergence_stable_frame_count_ = 0;
-        scene_converged_ = false;
-        response->accepted = true;
-        response->message = "Convergence reset. Pipeline will re-converge and publish a new world_snapshot.";
-        RCLCPP_INFO(this->get_logger(), "RequestSnapshot service called: convergence reset.");
-    }
-
     // Build a PerceivedScene message from the current tracked_objects_ state.
     triago_perception_msgs::msg::PerceivedScene buildPerceivedScene(
-        const std_msgs::msg::Header& header, bool converged, bool stale,
-        float table_surface_z, const std::optional<PlaneCandidate>& accepted_plane)
+        const std_msgs::msg::Header& header, bool stale, float table_surface_z,
+        float half_extent_u, float half_extent_v,
+        const std::optional<PlaneCandidate>& accepted_plane)
     {
         triago_perception_msgs::msg::PerceivedScene scene;
         scene.header = header;
         scene.scene_version = scene_version_;
-        scene.converged = converged;
+        scene.converged = false;
         scene.stale = stale;
         scene.source = "rgbd";
 
@@ -452,8 +379,20 @@ private:
             surf.normal.x = accepted_plane->normal_up.x();
             surf.normal.y = accepted_plane->normal_up.y();
             surf.normal.z = accepted_plane->normal_up.z();
+            Eigen::Matrix3f surface_rotation;
+            surface_rotation.col(0) = accepted_plane->u_axis;
+            surface_rotation.col(1) = accepted_plane->v_axis;
+            surface_rotation.col(2) = accepted_plane->normal_up;
+            Eigen::Quaternionf surface_quaternion(surface_rotation);
+            surface_quaternion.normalize();
+            surf.orientation.x = surface_quaternion.x();
+            surf.orientation.y = surface_quaternion.y();
+            surf.orientation.z = surface_quaternion.z();
+            surf.orientation.w = surface_quaternion.w();
+            surf.half_extent_u = half_extent_u;
+            surf.half_extent_v = half_extent_v;
             surf.surface_height_m = table_surface_z;
-            surf.confidence = 1.0; // TODO: real surface confidence in Phase 5+
+            surf.confidence = 1.0;
             scene.surfaces.push_back(surf);
         }
 
@@ -466,7 +405,10 @@ private:
             obj.role = trk.is_obstacle
                 ? triago_perception_msgs::msg::PerceivedObject::ROLE_OBSTACLE
                 : triago_perception_msgs::msg::PerceivedObject::ROLE_GRASPABLE;
-            obj.shape_type = triago_perception_msgs::msg::PerceivedObject::SHAPE_BOX; // TODO: Phase 5 shape estimators
+            obj.shape_type = triago_perception_msgs::msg::PerceivedObject::SHAPE_UNKNOWN;
+            obj.shape_confidence = 0.0;
+            obj.shape_fit_rms = -1.0;
+            obj.shape_inlier_ratio = 0.0;
             obj.pose.position.x = trk.position.x();
             obj.pose.position.y = trk.position.y();
             obj.pose.position.z = trk.position.z();
@@ -502,93 +444,14 @@ private:
         return scene;
     }
 
-    // Evaluate convergence criteria (Section 13 of the brief).
-    bool evaluateConvergence(double now_s)
-    {
-        if (!convergence_enabled_) return false;
-        if (!received_any_cloud_) return false;
-
-        // Cloud must be current.
-        double cloud_age = now_s - prev_cloud_time_s_;
-        if (cloud_age > convergence_max_cloud_age_s_) {
-            convergence_stable_frame_count_ = 0;
-            return false;
-        }
-
-        // All confirmed tracks must meet confidence threshold.
-        bool all_confident = true;
-        for (const auto& trk : tracked_objects_) {
-            if (trk.state != TrackState::CONFIRMED) continue;
-            if (trk.confidence < convergence_min_confidence_) {
-                all_confident = false;
-                break;
-            }
-        }
-        if (!all_confident) {
-            convergence_stable_frame_count_ = 0;
-            return false;
-        }
-
-        // Check position and dimension drift against previous frame.
-        bool stable = true;
-        for (const auto& trk : tracked_objects_) {
-            if (trk.state != TrackState::CONFIRMED) continue;
-            // Find this track in previous state
-            for (const auto& pp : prev_positions_) {
-                if (pp.first == trk.id) {
-                    float pos_drift = (trk.position - pp.second).norm();
-                    if (pos_drift > convergence_max_position_drift_m_) {
-                        stable = false;
-                        break;
-                    }
-                }
-            }
-            if (!stable) break;
-            for (const auto& pd : prev_dimensions_) {
-                if (pd.first == trk.id) {
-                    float dim_drift = (trk.dimensions - pd.second).norm();
-                    if (dim_drift > convergence_max_dimension_drift_m_) {
-                        stable = false;
-                        break;
-                    }
-                }
-            }
-            if (!stable) break;
-        }
-
-        if (stable) {
-            convergence_stable_frame_count_++;
-        } else {
-            convergence_stable_frame_count_ = 0;
-        }
-
-        // Save current state for next frame's drift check.
-        prev_positions_.clear();
-        prev_dimensions_.clear();
-        for (const auto& trk : tracked_objects_) {
-            if (trk.state == TrackState::CONFIRMED) {
-                prev_positions_.push_back({trk.id, trk.position});
-                prev_dimensions_.push_back({trk.id, trk.dimensions});
-            }
-        }
-
-        return convergence_stable_frame_count_ >= convergence_stable_frames_required_;
-    }
-
     // ============================================================
-    // Phase 2, Section 3: preprocessing pipeline
+    // Preprocessing pipeline.
     // ============================================================
     //
-    // Order (per the brief, minus the robot self-filter stage):
+    // Processing order:
     //   PointCloud2 -> remove NaN/Inf -> range filter
     //   -> configurable workspace crop -> voxel downsample
     //   -> optional statistical outlier removal -> support-plane detection
-    //
-    // No robot self-filter stage: /filtered_cloud (this node's input topic)
-    // is already produced upstream with robot self-points removed, so a
-    // second self-filter here would be redundant (see Section 4 of the
-    // brief for the recommended approaches if that upstream guarantee ever
-    // changes).
     //
     // NaN/Inf removal and range filtering are folded into a single
     // point-by-point pass for efficiency (both are cheap, independent
@@ -597,11 +460,8 @@ private:
     // its own parameters.
     pcl::PointCloud<pcl::PointXYZ>::Ptr preprocessCloud(
         const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud_in,
-        const Eigen::Vector3f& sensor_origin,
-        const rclcpp::Time& stamp)
+        const Eigen::Vector3f& sensor_origin)
     {
-        (void)stamp; // Reserved for future preprocessing stages needing TF at this exact time.
-
         pcl::PointCloud<pcl::PointXYZ>::Ptr filtered(new pcl::PointCloud<pcl::PointXYZ>());
         filtered->points.reserve(cloud_in->points.size());
         float range_min_sq = static_cast<float>(range_min_m_ * range_min_m_);
@@ -670,11 +530,10 @@ private:
     }
 
     // ============================================================
-    // Phase 2, Section 5: constrained, scored support-plane detection
+    // Constrained, scored support-plane detection.
     // ============================================================
     //
-    // Replaces the Phase-1 single-shot "biggest plane wins" RANSAC with an
-    // iterative search over up to plane_max_candidates_ planes, each scored
+    // Iterative search over up to plane_max_candidates_ planes, each scored
     // against normal alignment, inlier count/ratio, footprint area, height
     // plausibility, distance from the robot, and temporal consistency with
     // the previously accepted surface. The highest-scoring candidate that
@@ -684,22 +543,20 @@ private:
     // candidate's inliers are excised from the cloud handed to clustering
     // (see cloudCallback). This means a rejected large plane (e.g. a wall)
     // does not silently vanish; its points remain and are later classified
-    // as "unassociated" by the above-plane footprint test in Section 6.
+    // as unassociated by the above-plane footprint test.
     //
-    // NOTE on "area": Section 5 also suggests using a convex hull for the
-    // robust table footprint. This implementation approximates footprint
+    // This implementation approximates footprint
     // area, for GATING/SCORING purposes only, as the axis-aligned-in-plane
     // bounding rectangle of a candidate's inliers (cheap, no extra PCL
     // surface-module dependency). The FINAL accepted plane's footprint (used
     // for object association) additionally applies percentile-trimming
     // (see computeRobustFootprint()), which is the specific robustness
-    // improvement the brief calls out ("Do not use raw min/max of plane
-    // inliers"). A true convex-hull polygon footprint is a reasonable future
+    // improvement of avoiding raw extrema from plane inliers. A true
+    // convex-hull polygon footprint is a reasonable future
     // refinement if the rectangle approximation proves too permissive/tight
     // in practice.
     std::optional<PlaneCandidate> findSupportSurface(
-        const pcl::PointCloud<pcl::PointXYZ>::Ptr& preprocessed_cloud,
-        std::vector<PlaneCandidate>* all_candidates_out = nullptr)
+        const pcl::PointCloud<pcl::PointXYZ>::Ptr& preprocessed_cloud)
     {
         if (preprocessed_cloud->points.empty()) {
             return std::nullopt;
@@ -784,7 +641,7 @@ private:
             }
             cand.rectangle_area_m2 = std::max(0.0f, max_u - min_u) * std::max(0.0f, max_v - min_v);
 
-            // --- Hard gates (Section 5 "Required plane constraints"). -----
+            // Required plane constraints.
             std::vector<std::string> reasons;
             if (cand.normal_angle_deg > plane_max_normal_angle_deg_) {
                 reasons.push_back("normal_angle");
@@ -840,10 +697,6 @@ private:
                     candidate_idx, cand.inlier_count, cand.inlier_ratio, cand.normal_angle_deg,
                     cand.centroid.z(), cand.rectangle_area_m2, cand.rejection_reason.c_str());
             }
-            if (all_candidates_out) {
-                all_candidates_out->push_back(cand);
-            }
-
             // Remove this candidate's inliers from the search cloud so the
             // next iteration can find the next-largest plane underneath.
             pcl::ExtractIndices<pcl::PointXYZ> extract_neg;
@@ -862,7 +715,7 @@ private:
     // given "up" normal. If the previous accepted plane's normal is close to
     // this one, reuses (a re-projected version of) its u_axis so the
     // table-footprint orientation does not spin arbitrarily frame-to-frame
-    // (this doubles as part of the "temporal consistency" spirit of Section 5,
+    // (this also provides temporal consistency,
     // applied to the footprint basis rather than just the score).
     void buildPlaneBasis(const Eigen::Vector3f& normal_up, const Eigen::Vector3f& centroid,
                           Eigen::Vector3f* u_axis, Eigen::Vector3f* v_axis)
@@ -884,8 +737,7 @@ private:
     }
 
     // Robust footprint half-extents along (u, v), using percentile-trimmed
-    // extents rather than raw min/max (Section 5: "Do not use raw min/max of
-    // plane inliers"), plus a conservative outward margin.
+    // extents rather than raw min/max, plus a conservative outward margin.
     void computeRobustFootprint(
         const pcl::PointCloud<pcl::PointXYZ>::Ptr& table_cloud,
         const Eigen::Vector3f& centroid, const Eigen::Vector3f& u_axis, const Eigen::Vector3f& v_axis,
@@ -927,6 +779,10 @@ private:
     {
         received_any_cloud_ = true;
         last_cloud_time_ = this->now();
+        if (was_stale_) {
+            RCLCPP_INFO(this->get_logger(), "Point-cloud stream recovered.");
+            was_stale_ = false;
+        }
 
         // Active observation must never integrate a cloud while the camera is
         // moving.  Keep the transport watchdog alive, but leave the table,
@@ -969,17 +825,17 @@ private:
             static_cast<float>(transform.transform.translation.y),
             static_cast<float>(transform.transform.translation.z));
 
-        // --- Phase 2, Section 3: preprocessing pipeline. --------------------
+        // Preprocess the transformed cloud.
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud = preprocessCloud(
-            raw_cloud, sensor_origin, transformed_msg.header.stamp);
+            raw_cloud, sensor_origin);
 
         if (cloud->points.empty()) {
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
-                "Preprocessed cloud is empty (check range/workspace/self-filter parameters).");
+                "Preprocessed cloud is empty (check range/workspace and upstream filtering).");
             return;
         }
 
-        // --- Phase 2, Section 5: constrained, scored support-plane search. -
+        // Find the constrained, scored support plane.
         std::optional<PlaneCandidate> accepted = findSupportSurface(cloud);
         if (!accepted.has_value()) {
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
@@ -1018,7 +874,7 @@ private:
         extract.setNegative(true);
         extract.filter(*cloud_objects_raw);
 
-        // --- Robust footprint + plane-equation table height (Section 5). --
+        // Robust footprint and plane-equation table height.
         float half_extent_u, half_extent_v;
         computeRobustFootprint(cloud_table, plane.centroid, plane.u_axis, plane.v_axis,
                                 &half_extent_u, &half_extent_v);
@@ -1041,27 +897,9 @@ private:
             plane.centroid, plane.u_axis, plane.v_axis, plane.normal_up,
             half_extent_u * 2.0f, half_extent_v * 2.0f, 0.01f,
             "table_bbox", 0, 0.0f, 1.0f, 0.0f, transformed_msg.header.frame_id));
+        marker_array.markers.back().header.stamp = transformed_msg.header.stamp;
 
-        geometry_msgs::msg::PoseStamped table_pose_msg;
-        table_pose_msg.header.frame_id = transformed_msg.header.frame_id;
-        table_pose_msg.header.stamp = transformed_msg.header.stamp;
-        table_pose_msg.pose.position.x = plane.centroid.x();
-        table_pose_msg.pose.position.y = plane.centroid.y();
-        table_pose_msg.pose.position.z = table_surface_z;
-        {
-            Eigen::Matrix3f rot;
-            rot.col(0) = plane.u_axis;
-            rot.col(1) = plane.v_axis;
-            rot.col(2) = plane.normal_up;
-            Eigen::Quaternionf q(rot);
-            table_pose_msg.pose.orientation.x = q.x();
-            table_pose_msg.pose.orientation.y = q.y();
-            table_pose_msg.pose.orientation.z = q.z();
-            table_pose_msg.pose.orientation.w = q.w();
-        }
-        table_pose_publisher_->publish(table_pose_msg);
-
-        // --- Phase 2, Section 6: above-plane object filtering. -------------
+        // Above/below-table object filtering.
         // Separate on-table objects, below-table obstacles, and unassociated
         // environment points (e.g. a wall picked up as a rejected plane
         // candidate, or clutter outside the table footprint). Only the first
@@ -1091,7 +929,7 @@ private:
         cloud_objects->height = 1;
         cloud_objects->is_dense = true;
 
-        // --- Euclidean Cluster Extraction (Section 7). ---------------------
+        // Euclidean cluster extraction.
         std::vector<pcl::PointIndices> cluster_indices;
         pcl::EuclideanClusterExtraction<pcl::PointXYZ> ec;
         ec.setClusterTolerance(cluster_tolerance_); 
@@ -1100,10 +938,7 @@ private:
         ec.setInputCloud(cloud_objects);
         ec.extract(cluster_indices);
 
-        // ============================================================
-        // Phase 3: one-to-one greedy assignment, EMA dimensions,
-        // orientation stabilization, lifecycle, confidence.
-        // ============================================================
+        // One-to-one assignment, filtered geometry, lifecycle and confidence.
         double now_s = this->now().seconds();
         double dt = (prev_cloud_time_s_ > 0.0) ? (now_s - prev_cloud_time_s_) : 0.2;
         dt = std::clamp(dt, 0.01, 2.0); // Guard against absurd dt
@@ -1119,7 +954,6 @@ private:
             Eigen::Vector3f position;
             Eigen::Quaternionf orientation;
             Eigen::Vector3f dimensions;
-            int num_points;
         };
         std::vector<ClusterObs> observations;
         observations.reserve(cluster_indices.size());
@@ -1134,53 +968,248 @@ private:
             cluster->height = 1;
             cluster->is_dense = true;
 
-            // Compute Z-Aligned PCA (2D)
+            // Hybrid Z-aligned object OBB.
+            //
+            // PCA is retained as a fallback, but it is not a reliable edge-yaw
+            // estimator for a square object under partial single-camera visibility:
+            // it follows point-density covariance and can therefore point diagonally.
+            // A strongly rectangular top-band hull instead exposes the physical box
+            // edges directly.
             Eigen::Vector4f centroid_3d;
             pcl::compute3DCentroid(*cluster, centroid_3d);
 
-            pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_2d(new pcl::PointCloud<pcl::PointXYZ>);
-            *cloud_2d = *cluster;
-            for (auto& p : cloud_2d->points) { p.z = 0.0; }
-
-            Eigen::Vector4f centroid_2d;
-            pcl::compute3DCentroid(*cloud_2d, centroid_2d);
-
-            Eigen::Matrix3f covariance_3d;
-            pcl::computeCovarianceMatrixNormalized(*cloud_2d, centroid_2d, covariance_3d);
-
-            Eigen::Matrix2f covariance_2d = covariance_3d.block<2,2>(0,0);
-            Eigen::SelfAdjointEigenSolver<Eigen::Matrix2f> eigen_solver(covariance_2d, Eigen::ComputeEigenvectors);
-            Eigen::Matrix2f eig_vecs2d = eigen_solver.eigenvectors();
-
-            Eigen::Matrix3f eigenVectorsPCA = Eigen::Matrix3f::Identity();
-            eigenVectorsPCA.block<2,2>(0,0) = eig_vecs2d;
-            eigenVectorsPCA.col(1) = eigenVectorsPCA.col(2).cross(eigenVectorsPCA.col(0)).normalized();
-
-            Eigen::Matrix4f projectionTransform(Eigen::Matrix4f::Identity());
-            projectionTransform.block<3,3>(0,0) = eigenVectorsPCA.transpose();
-            projectionTransform.block<3,1>(0,3) = -1.f * (projectionTransform.block<3,3>(0,0) * centroid_3d.head(3));
-
-            pcl::PointCloud<pcl::PointXYZ>::Ptr cloudPointsProjected(new pcl::PointCloud<pcl::PointXYZ>);
-            pcl::transformPointCloud(*cluster, *cloudPointsProjected, projectionTransform);
-
-            // Percentile-trimmed extents (Section 8.1)
-            std::vector<float> xs, ys, zs;
-            xs.reserve(cloudPointsProjected->points.size());
-            ys.reserve(cloudPointsProjected->points.size());
-            zs.reserve(cloudPointsProjected->points.size());
-            for (const auto& pp : cloudPointsProjected->points) {
-                xs.push_back(pp.x); ys.push_back(pp.y); zs.push_back(pp.z);
+            float cluster_min_z = std::numeric_limits<float>::infinity();
+            float cluster_max_z = -std::numeric_limits<float>::infinity();
+            for (const auto& point : cluster->points) {
+                cluster_min_z = std::min(cluster_min_z, point.z);
+                cluster_max_z = std::max(cluster_max_z, point.z);
             }
-            const float kObbTrimPercentile = 1.0f;
-            float min_x = percentile(xs, kObbTrimPercentile), max_x = percentile(xs, 100.0f - kObbTrimPercentile);
-            float min_y = percentile(ys, kObbTrimPercentile), max_y = percentile(ys, 100.0f - kObbTrimPercentile);
-            float min_z = percentile(zs, kObbTrimPercentile), max_z = percentile(zs, 100.0f - kObbTrimPercentile);
+            const float cluster_height = std::max(1e-6f, cluster_max_z - cluster_min_z);
+            const float top_cut = cluster_max_z
+                - static_cast<float>(object_obb_top_band_fraction_) * cluster_height;
 
-            Eigen::Vector3f dimensions(max_x - min_x, max_y - min_y, max_z - min_z);
-            const Eigen::Vector3f meanDiagonal(
-                0.5f * (max_x + min_x), 0.5f * (max_y + min_y), 0.5f * (max_z + min_z));
-            Eigen::Vector3f obb_position = eigenVectorsPCA * meanDiagonal + centroid_3d.head(3);
-            Eigen::Quaternionf obb_orientation(eigenVectorsPCA);
+            std::vector<Eigen::Vector2f> full_xy;
+            std::vector<Eigen::Vector2f> top_xy;
+            full_xy.reserve(cluster->points.size());
+            top_xy.reserve(cluster->points.size());
+            for (const auto& point : cluster->points) {
+                const Eigen::Vector2f xy(point.x, point.y);
+                full_xy.push_back(xy);
+                if (point.z >= top_cut) {
+                    top_xy.push_back(xy);
+                }
+            }
+
+            // Prefer the upper band when it contains enough samples. If the top is
+            // occluded or sparse, use all XY points and retain the same safe fallback.
+            std::vector<Eigen::Vector2f> orientation_xy =
+                (static_cast<int>(top_xy.size()) >= object_obb_min_rectangle_points_)
+                    ? top_xy : full_xy;
+
+            std::sort(
+                orientation_xy.begin(), orientation_xy.end(),
+                [](const Eigen::Vector2f& first, const Eigen::Vector2f& second) {
+                    if (first.x() != second.x()) return first.x() < second.x();
+                    return first.y() < second.y();
+                });
+            orientation_xy.erase(
+                std::unique(
+                    orientation_xy.begin(), orientation_xy.end(),
+                    [](const Eigen::Vector2f& first, const Eigen::Vector2f& second) {
+                        return (first - second).squaredNorm() < 1e-12f;
+                    }),
+                orientation_xy.end());
+
+            auto cross_2d = [](const Eigen::Vector2f& origin,
+                               const Eigen::Vector2f& first,
+                               const Eigen::Vector2f& second) {
+                const Eigen::Vector2f a = first - origin;
+                const Eigen::Vector2f b = second - origin;
+                return a.x() * b.y() - a.y() * b.x();
+            };
+
+            std::vector<Eigen::Vector2f> hull;
+            if (orientation_xy.size() >= 3) {
+                std::vector<Eigen::Vector2f> lower;
+                std::vector<Eigen::Vector2f> upper;
+                lower.reserve(orientation_xy.size());
+                upper.reserve(orientation_xy.size());
+
+                for (const auto& point : orientation_xy) {
+                    while (lower.size() >= 2
+                           && cross_2d(lower[lower.size() - 2], lower.back(), point) <= 1e-9f) {
+                        lower.pop_back();
+                    }
+                    lower.push_back(point);
+                }
+                for (auto it = orientation_xy.rbegin(); it != orientation_xy.rend(); ++it) {
+                    while (upper.size() >= 2
+                           && cross_2d(upper[upper.size() - 2], upper.back(), *it) <= 1e-9f) {
+                        upper.pop_back();
+                    }
+                    upper.push_back(*it);
+                }
+
+                hull = lower;
+                if (!hull.empty()) hull.pop_back();
+                if (!upper.empty()) upper.pop_back();
+                hull.insert(hull.end(), upper.begin(), upper.end());
+            }
+
+            float hull_area_twice = 0.0f;
+            for (size_t index = 0; index < hull.size(); ++index) {
+                const auto& first = hull[index];
+                const auto& second = hull[(index + 1) % hull.size()];
+                hull_area_twice += first.x() * second.y() - first.y() * second.x();
+            }
+            const float hull_area = 0.5f * std::abs(hull_area_twice);
+
+            float best_rectangle_area = std::numeric_limits<float>::infinity();
+            Eigen::Vector2f best_u = Eigen::Vector2f::UnitX();
+            Eigen::Vector2f best_v = Eigen::Vector2f::UnitY();
+            float best_extent_u = 0.0f;
+            float best_extent_v = 0.0f;
+
+            for (size_t index = 0; index < hull.size(); ++index) {
+                const Eigen::Vector2f edge =
+                    hull[(index + 1) % hull.size()] - hull[index];
+                const float edge_norm = edge.norm();
+                if (edge_norm <= 1e-9f) continue;
+
+                const Eigen::Vector2f axis_u = edge / edge_norm;
+                const Eigen::Vector2f axis_v(-axis_u.y(), axis_u.x());
+                float min_u = std::numeric_limits<float>::infinity();
+                float max_u = -std::numeric_limits<float>::infinity();
+                float min_v = std::numeric_limits<float>::infinity();
+                float max_v = -std::numeric_limits<float>::infinity();
+                for (const auto& point : orientation_xy) {
+                    const float projected_u = point.dot(axis_u);
+                    const float projected_v = point.dot(axis_v);
+                    min_u = std::min(min_u, projected_u);
+                    max_u = std::max(max_u, projected_u);
+                    min_v = std::min(min_v, projected_v);
+                    max_v = std::max(max_v, projected_v);
+                }
+                const float extent_u = max_u - min_u;
+                const float extent_v = max_v - min_v;
+                const float area = extent_u * extent_v;
+                if (area < best_rectangle_area) {
+                    best_rectangle_area = area;
+                    best_u = axis_u;
+                    best_v = axis_v;
+                    best_extent_u = extent_u;
+                    best_extent_v = extent_v;
+                }
+            }
+
+            const float rectangle_rectangularity =
+                (std::isfinite(best_rectangle_area) && best_rectangle_area > 1e-9f)
+                    ? std::clamp(hull_area / best_rectangle_area, 0.0f, 1.0f)
+                    : 0.0f;
+            const bool use_minimum_area_rectangle =
+                static_cast<int>(orientation_xy.size()) >= object_obb_min_rectangle_points_
+                && hull.size() >= 3
+                && rectangle_rectangularity
+                    >= static_cast<float>(object_obb_min_rectangularity_);
+
+            Eigen::Matrix3f obb_axes = Eigen::Matrix3f::Identity();
+            Eigen::Vector3f dimensions = Eigen::Vector3f::Zero();
+            Eigen::Vector3f obb_position = centroid_3d.head<3>();
+
+            if (use_minimum_area_rectangle) {
+                // Make the longer rectangle edge local X. Swapping rectangle axes is
+                // accompanied by the corresponding right-handed orientation change.
+                Eigen::Vector2f axis_x = best_u;
+                Eigen::Vector2f axis_y = best_v;
+                if (best_extent_u < best_extent_v) {
+                    axis_x = best_v;
+                    axis_y = -best_u;
+                }
+
+                float min_x = std::numeric_limits<float>::infinity();
+                float max_x = -std::numeric_limits<float>::infinity();
+                float min_y = std::numeric_limits<float>::infinity();
+                float max_y = -std::numeric_limits<float>::infinity();
+                for (const auto& point : full_xy) {
+                    const float projected_x = point.dot(axis_x);
+                    const float projected_y = point.dot(axis_y);
+                    min_x = std::min(min_x, projected_x);
+                    max_x = std::max(max_x, projected_x);
+                    min_y = std::min(min_y, projected_y);
+                    max_y = std::max(max_y, projected_y);
+                }
+
+                const float center_x = 0.5f * (min_x + max_x);
+                const float center_y = 0.5f * (min_y + max_y);
+                const Eigen::Vector2f center_xy = axis_x * center_x + axis_y * center_y;
+                obb_position = Eigen::Vector3f(
+                    center_xy.x(), center_xy.y(), 0.5f * (cluster_min_z + cluster_max_z));
+                dimensions = Eigen::Vector3f(
+                    max_x - min_x,
+                    max_y - min_y,
+                    cluster_max_z - cluster_min_z);
+                obb_axes.col(0) = Eigen::Vector3f(axis_x.x(), axis_x.y(), 0.0f);
+                obb_axes.col(1) = Eigen::Vector3f(axis_y.x(), axis_y.y(), 0.0f);
+                obb_axes.col(2) = Eigen::Vector3f::UnitZ();
+            } else {
+                // PCA fallback for cylinders, irregular footprints and degenerate
+                // hulls. Full denoised-cluster extents are used, never percentiles.
+                pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_2d(
+                    new pcl::PointCloud<pcl::PointXYZ>);
+                *cloud_2d = *cluster;
+                for (auto& point : cloud_2d->points) point.z = 0.0f;
+
+                Eigen::Vector4f centroid_2d;
+                pcl::compute3DCentroid(*cloud_2d, centroid_2d);
+                Eigen::Matrix3f covariance_3d;
+                pcl::computeCovarianceMatrixNormalized(
+                    *cloud_2d, centroid_2d, covariance_3d);
+                const Eigen::Matrix2f covariance_2d = covariance_3d.block<2, 2>(0, 0);
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix2f> eigen_solver(
+                    covariance_2d, Eigen::ComputeEigenvectors);
+                const Eigen::Matrix2f eigenvectors_2d = eigen_solver.eigenvectors();
+
+                obb_axes.block<2, 2>(0, 0) = eigenvectors_2d;
+                obb_axes.col(1) = obb_axes.col(2).cross(obb_axes.col(0)).normalized();
+
+                Eigen::Matrix4f projection = Eigen::Matrix4f::Identity();
+                projection.block<3, 3>(0, 0) = obb_axes.transpose();
+                projection.block<3, 1>(0, 3) =
+                    -projection.block<3, 3>(0, 0) * centroid_3d.head<3>();
+                pcl::PointCloud<pcl::PointXYZ> projected;
+                pcl::transformPointCloud(*cluster, projected, projection);
+
+                pcl::PointXYZ min_point;
+                pcl::PointXYZ max_point;
+                pcl::getMinMax3D(projected, min_point, max_point);
+                dimensions = Eigen::Vector3f(
+                    max_point.x - min_point.x,
+                    max_point.y - min_point.y,
+                    max_point.z - min_point.z);
+                const Eigen::Vector3f local_center(
+                    0.5f * (min_point.x + max_point.x),
+                    0.5f * (min_point.y + max_point.y),
+                    0.5f * (min_point.z + max_point.z));
+                obb_position = obb_axes * local_center + centroid_3d.head<3>();
+
+                // Eigen returns ascending eigenvalues, so local X normally starts
+                // as the short axis. Reorder axes and dimensions as one tuple.
+                if (dimensions.x() < dimensions.y()) {
+                    std::swap(dimensions.x(), dimensions.y());
+                    const Eigen::Vector3f old_x_axis = obb_axes.col(0);
+                    obb_axes.col(0) = obb_axes.col(1);
+                    obb_axes.col(1) = -old_x_axis;
+                }
+            }
+
+            Eigen::Quaternionf obb_orientation(obb_axes);
+            obb_orientation.normalize();
+            RCLCPP_DEBUG(
+                this->get_logger(),
+                "Object OBB estimator=%s top_points=%zu hull_points=%zu rectangularity=%.3f dims=[%.3f %.3f %.3f]",
+                use_minimum_area_rectangle ? "minimum_area_rectangle" : "pca_fallback",
+                top_xy.size(), hull.size(), rectangle_rectangularity,
+                dimensions.x(), dimensions.y(), dimensions.z());
 
             // Reject degenerate geometry
             bool dims_valid = dimensions.allFinite()
@@ -1190,10 +1219,10 @@ private:
                 continue;
             }
 
-            observations.push_back({obb_position, obb_orientation, dimensions, static_cast<int>(cluster->size())});
+            observations.push_back({obb_position, obb_orientation, dimensions});
         }
 
-        // --- One-to-one greedy sorted assignment (Section 10). -------------
+        // One-to-one greedy sorted assignment.
         // Build cost matrix: distance from each observation to each track's
         // PREDICTED position (constant-velocity prediction).
         struct Assignment {
@@ -1243,40 +1272,79 @@ private:
             trk.position = position_alpha_ * obs.position
                 + (1.0f - position_alpha_) * trk.position;
 
-            // --- EMA-filtered dimensions (Section 11, replaces grow-only). ---
-            trk.dimensions = dimension_alpha_ * obs.dimensions + (1.0f - dimension_alpha_) * trk.dimensions;
-            // Update variance estimate (simple running EMA of squared error)
-            Eigen::Vector3f dim_err = (obs.dimensions - trk.dimensions);
-            trk.dimensions_variance = dimension_alpha_ * dim_err.cwiseAbs2()
-                + (1.0f - dimension_alpha_) * trk.dimensions_variance;
+            // --- Coherent temporal orientation/dimension update. ---
+            Eigen::Matrix3f observed_axes = obs.orientation.normalized().toRotationMatrix();
+            struct EquivalentObb {
+                Eigen::Quaternionf orientation;
+                Eigen::Vector3f dimensions;
+            };
+            std::array<EquivalentObb, 4> equivalent_obbs;
 
-            // --- Orientation stabilization (Section 9). ---
-            Eigen::Quaternionf q_new = obs.orientation;
-            // 1. Sort horizontal axes by corresponding dimensions (stable axis ordering)
-            if (trk.dimensions.x() < trk.dimensions.y()) {
-                // Swap X/Y axes to ensure longest axis is always X
-                Eigen::Matrix3f rot = q_new.toRotationMatrix();
-                Eigen::Vector3f col0 = rot.col(0);
-                rot.col(0) = rot.col(1);
-                rot.col(1) = -col0; // maintain right-handedness
-                q_new = Eigen::Quaternionf(rot);
+            equivalent_obbs[0] = {Eigen::Quaternionf(observed_axes), obs.dimensions};
+
+            Eigen::Matrix3f axes_180 = observed_axes;
+            axes_180.col(0) = -observed_axes.col(0);
+            axes_180.col(1) = -observed_axes.col(1);
+            equivalent_obbs[1] = {Eigen::Quaternionf(axes_180), obs.dimensions};
+
+            Eigen::Matrix3f axes_90 = observed_axes;
+            axes_90.col(0) = observed_axes.col(1);
+            axes_90.col(1) = -observed_axes.col(0);
+            equivalent_obbs[2] = {
+                Eigen::Quaternionf(axes_90),
+                Eigen::Vector3f(obs.dimensions.y(), obs.dimensions.x(), obs.dimensions.z())};
+
+            Eigen::Matrix3f axes_270 = observed_axes;
+            axes_270.col(0) = -observed_axes.col(1);
+            axes_270.col(1) = observed_axes.col(0);
+            equivalent_obbs[3] = {
+                Eigen::Quaternionf(axes_270),
+                Eigen::Vector3f(obs.dimensions.y(), obs.dimensions.x(), obs.dimensions.z())};
+
+            size_t selected_variant = 0;
+            float best_alignment = -1.0f;
+            for (size_t index = 0; index < equivalent_obbs.size(); ++index) {
+                equivalent_obbs[index].orientation.normalize();
+                const float alignment = std::abs(
+                    equivalent_obbs[index].orientation.coeffs().dot(
+                        trk.orientation.coeffs()));
+                if (alignment > best_alignment) {
+                    best_alignment = alignment;
+                    selected_variant = index;
+                }
             }
-            // 2. Quaternion hemisphere consistency (Section 9, step 4)
+
+            Eigen::Quaternionf q_new = equivalent_obbs[selected_variant].orientation;
+            Eigen::Vector3f observed_dimensions =
+                equivalent_obbs[selected_variant].dimensions;
             if (q_new.coeffs().dot(trk.orientation.coeffs()) < 0.0f) {
                 q_new.coeffs() = -q_new.coeffs();
             }
-            // 3. Select candidate minimizing angular distance (among sign-flipped variants)
-            //    Since we already did hemisphere consistency, just use q_new directly.
-            // 4. Detect orientation degeneracy (Section 9, step 5)
-            float len = std::max(trk.dimensions.x(), trk.dimensions.y());
-            float wid = std::min(trk.dimensions.x(), trk.dimensions.y());
-            trk.yaw_observable = (len > 1e-6f) && (std::abs(len - wid) / len > orientation_degeneracy_threshold_);
-            if (!trk.yaw_observable) {
-                // Preserve previous orientation for near-square/near-circular objects
-                // (don't update from the noisy PCA result)
-            } else {
+
+            const float observed_length =
+                std::max(observed_dimensions.x(), observed_dimensions.y());
+            const float observed_width =
+                std::min(observed_dimensions.x(), observed_dimensions.y());
+            trk.yaw_observable =
+                (observed_length > 1e-6f)
+                && (std::abs(observed_length - observed_width) / observed_length
+                    > orientation_degeneracy_threshold_);
+            if (trk.yaw_observable) {
                 trk.orientation = q_new;
             }
+
+            const Eigen::Vector3f previous_dimensions = trk.dimensions;
+            const Eigen::Vector3f ema_dimensions =
+                dimension_alpha_ * observed_dimensions
+                + (1.0f - dimension_alpha_) * previous_dimensions;
+            // Growth is immediate, so the only published OBB always contains the
+            // current observation. Shrinkage remains filtered to suppress jitter.
+            trk.dimensions = ema_dimensions.cwiseMax(observed_dimensions);
+
+            const Eigen::Vector3f dim_err = observed_dimensions - previous_dimensions;
+            trk.dimensions_variance =
+                dimension_alpha_ * dim_err.cwiseAbs2()
+                + (1.0f - dimension_alpha_) * trk.dimensions_variance;
 
             // --- Lifecycle update ---
             trk.frames_unseen = 0;
@@ -1310,6 +1378,7 @@ private:
             new_obj.matched_this_frame = true;
             new_obj.yaw_observable = true;
             tracked_objects_.push_back(new_obj);
+            ++scene_version_;
         }
 
         // --- Update unmatched tracks: advance lifecycle toward deletion. ----
@@ -1332,14 +1401,14 @@ private:
             }
         }
 
-        // --- Compute confidence (Section 12). ------------------------------
+        // Compute confidence.
         for (auto& trk : tracked_objects_) {
             if (trk.state == TrackState::DELETED) continue;
             // Temporal quality: how many consecutive successful observations
             // this track has, relative to what's needed for confirmation.
             // NOTE: this used to be "consecutive_hits / (track_age_s * 5.0)",
             // which silently assumed a 5Hz input rate (inherited from the
-            // original Phase-1 "MAX_UNSEEN_FRAMES=10 // 2s at 5Hz" comment).
+            // an older hard-coded 5 Hz assumption).
             // At the actual ~1Hz /filtered_cloud rate observed in practice,
             // consecutive_hits and track_age_s grow at the same pace, so that
             // formula was mathematically capped at ~0.2 forever regardless
@@ -1365,24 +1434,22 @@ private:
         }
 
         // --- Publish tracked objects and handle deletion. -------------------
-        bool primary_target_published = false;
-
         for (auto it = tracked_objects_.begin(); it != tracked_objects_.end(); ) {
             if (it->state == TrackState::DELETED) {
                 visualization_msgs::msg::Marker delete_marker;
                 delete_marker.header.frame_id = transformed_msg.header.frame_id;
+                delete_marker.header.stamp = transformed_msg.header.stamp;
                 delete_marker.ns = trackNamespace(*it);
                 delete_marker.id = it->id;
                 delete_marker.action = visualization_msgs::msg::Marker::DELETE;
                 marker_array.markers.push_back(delete_marker);
                 it = tracked_objects_.erase(it);
+                ++scene_version_;
                 continue;
             }
 
             // Only publish CONFIRMED and OCCLUDED tracks as safety geometry.
-            // TENTATIVE tracks are NOT sent to the CBF (Section 2 of the
-            // brief: "Do not publish every single-frame cluster directly as
-            // safety-critical geometry").
+            // TENTATIVE tracks are not sent to safety-critical CBF geometry.
             if (it->state == TrackState::TENTATIVE) {
                 ++it;
                 continue;
@@ -1396,28 +1463,15 @@ private:
                 visualization_msgs::msg::Marker obs_marker = createOrientedBoundingBoxMarker(
                     it->position, it->orientation, it->dimensions,
                     trackNamespace(*it), it->id, 1.0, 0.5, 0.0, transformed_msg.header.frame_id, obstacle_padding);
+                obs_marker.header.stamp = transformed_msg.header.stamp;
                 marker_array.markers.push_back(obs_marker);
             } else {
                 float target_padding = 0.005;
                 visualization_msgs::msg::Marker target_marker = createOrientedBoundingBoxMarker(
                     it->position, it->orientation, it->dimensions,
                     trackNamespace(*it), it->id, 1.0, 0.0, 0.0, transformed_msg.header.frame_id, target_padding);
+                target_marker.header.stamp = transformed_msg.header.stamp;
                 marker_array.markers.push_back(target_marker);
-
-                if (!primary_target_published && it->state == TrackState::CONFIRMED && it->frames_unseen == 0) {
-                    geometry_msgs::msg::PoseStamped target_pose_msg;
-                    target_pose_msg.header.frame_id = transformed_msg.header.frame_id;
-                    target_pose_msg.header.stamp = transformed_msg.header.stamp;
-                    target_pose_msg.pose.position.x = it->position.x();
-                    target_pose_msg.pose.position.y = it->position.y();
-                    target_pose_msg.pose.position.z = it->position.z();
-                    target_pose_msg.pose.orientation.x = it->orientation.x();
-                    target_pose_msg.pose.orientation.y = it->orientation.y();
-                    target_pose_msg.pose.orientation.z = it->orientation.z();
-                    target_pose_msg.pose.orientation.w = it->orientation.w();
-                    target_pose_publisher_->publish(target_pose_msg);
-                    primary_target_published = true;
-                }
             }
             ++it;
         }
@@ -1434,34 +1488,11 @@ private:
         objects_publisher_->publish(objects_msg);
         bbox_publisher_->publish(marker_array);
 
-        // --- Phase 4: publish PerceivedScene and evaluate convergence. ------
-        bool is_stale = was_stale_;
-        bool converged = evaluateConvergence(now_s);
-        if (converged && !scene_converged_) {
-            scene_version_++;
-            RCLCPP_INFO(this->get_logger(), "Scene CONVERGED (version=%lu, %d stable frames).",
-                        scene_version_, convergence_stable_frames_required_);
-        }
-        scene_converged_ = converged;
-
         auto scene_msg = buildPerceivedScene(
-            transformed_msg.header, scene_converged_, is_stale, table_surface_z, accepted);
+            transformed_msg.header, was_stale_, table_surface_z,
+            half_extent_u, half_extent_v, accepted);
 
-        // Always publish the continuous tracked scene (all tracks, all states).
         tracked_scene_publisher_->publish(scene_msg);
-
-        // Publish the reliable world_snapshot only when converged.
-        if (scene_converged_) {
-            // Filter to confirmed tracks only for the snapshot.
-            triago_perception_msgs::msg::PerceivedScene snapshot = scene_msg;
-            snapshot.objects.erase(
-                std::remove_if(snapshot.objects.begin(), snapshot.objects.end(),
-                    [](const triago_perception_msgs::msg::PerceivedObject& obj) {
-                        return obj.lifecycle_state != triago_perception_msgs::msg::PerceivedObject::STATE_CONFIRMED;
-                    }),
-                snapshot.objects.end());
-            world_snapshot_publisher_->publish(snapshot);
-        }
     }
 
     // Oriented-rectangle marker (thin box) for the table footprint, built
@@ -1550,14 +1581,8 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr table_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr objects_publisher_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr bbox_publisher_;
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pose_publisher_;
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr table_pose_publisher_;
-    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr scene_stale_publisher_;
     rclcpp::Publisher<triago_perception_msgs::msg::PerceivedScene>::SharedPtr tracked_scene_publisher_;
-    rclcpp::Publisher<triago_perception_msgs::msg::PerceivedScene>::SharedPtr world_snapshot_publisher_;
-    rclcpp::Service<triago_perception_msgs::srv::RequestSnapshot>::SharedPtr request_snapshot_service_;
     rclcpp::TimerBase::SharedPtr watchdog_timer_;
-    rclcpp::TimerBase::SharedPtr multi_source_check_timer_;
 
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

@@ -426,7 +426,7 @@ class ProDMPReferenceGenerator(Node):
         (prodmp_reference_generator_with_arbitrator_phase.py) overrides this
         to return TRAJECTORY_FRAME_OBJECT plus the object_id/candidate_id/
         anchor_pose for its 'held_object' goal source, and otherwise defers
-        to this base implementation (super()) for its 'sdf_object' mode."""
+        to this base implementation (super()) for its 'scene_box' mode."""
         identity_pose = Pose()
         identity_pose.orientation.w = 1.0
         if self.generalization_trajectory_frame_param != 'base':

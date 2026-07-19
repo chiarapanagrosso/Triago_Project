@@ -50,7 +50,6 @@
     grippers.right.jaw_gap_closed_m: 0.0
     grippers.grasp_squeeze_m: 0.005
 
-    grippers.real.enabled: false
 
     safety.target_policy: disabled
     safety.max_position_error_m: 0.5
@@ -209,8 +208,6 @@
     grasp_module.handover_trigger_radius_m: 0.30
 
     # Contact-stall detection during final approach.
-    grasp_module.contact_stall_progress_m: 0.004
-    grasp_module.contact_stall_time_s: 1.2
 
     # GRASP_ALIGN: center on the object's approach axis before insertion.
     grasp_module.align_centering_tol_m: 0.02

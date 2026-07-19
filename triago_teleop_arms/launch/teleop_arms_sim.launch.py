@@ -106,7 +106,12 @@ def _maybe_start_haption_server(context, *args, **kwargs):
         Node(
             package='haption_interface', executable='virtuose_server_node_config', name='virtuose_server',
             output='screen', emulate_tty=True,
-            parameters=[LaunchConfiguration('virtuose_config'), {'virtuose.debug_mode': False}],
+            parameters=[
+                LaunchConfiguration('virtuose_config'),
+                {'virtuose.debug_mode': False,
+                 'use_sim_time': ParameterValue(
+                     LaunchConfiguration('use_sim_time'), value_type=bool)},
+            ],
         )
     ]
 
@@ -131,6 +136,8 @@ def _create_haption_manager_node(context, *args, **kwargs):
         LaunchConfiguration('feedback_config'),
         {'feedback.strategy': feedback},
         {'feedback.pulse.enabled': pulse_enabled},
+        {'use_sim_time': ParameterValue(
+            LaunchConfiguration('use_sim_time'), value_type=bool)},
     ]
     clutch_guidance_enabled = context.perform_substitution(
         LaunchConfiguration('clutch_guidance_enabled'))
@@ -171,7 +178,6 @@ def _create_target_manager_node(context, *args, **kwargs):
     strategy = context.perform_substitution(LaunchConfiguration('strategy'))
     workspace = context.perform_substitution(LaunchConfiguration('workspace'))
     mode = context.perform_substitution(LaunchConfiguration('mode'))
-    close_mode = 'hold' if strategy in ('keyboard', 'joypad') else 'latched'
     # use_sim_time MUST be true in simulation. target_manager integrates the
     # teleop reference on its control-loop timer (self.create_timer -> node clock)
     # and stamps QpTarget with the node clock. With use_sim_time=true the timer
@@ -191,7 +197,7 @@ def _create_target_manager_node(context, *args, **kwargs):
         # workspace.enabled overrides the config YAML so operators can turn on
         # reference clamping from the CLI without editing YAML (default false).
         parameters=[LaunchConfiguration('config'),
-                    {'strategy': strategy, 'grippers.real.close_mode': close_mode,
+                    {'strategy': strategy,
                      'workspace.enabled': workspace == 'true',
                      'teleop.mode': mode,
                      'use_sim_time': use_sim_time,
@@ -226,6 +232,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='true',
+                              choices=['true', 'false'],
                               description='Use the Gazebo /clock (simulation time) for the teleop '
                                           'control nodes. MUST stay true in simulation so '
                                           'target_manager\'s control loop and QpTarget stamps run '
@@ -368,7 +375,9 @@ def generate_launch_description():
         OpaqueFunction(function=_resolve_condition_launch_config),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',
-            parameters=[LaunchConfiguration('joy_config')],
+            parameters=[LaunchConfiguration('joy_config'), {
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool)}],
             condition=IfCondition(PythonExpression(["'", strategy, "' == 'joypad'"])),
         ),
         OpaqueFunction(function=_create_target_manager_node),
@@ -381,6 +390,10 @@ def generate_launch_description():
             launch_arguments={
                 'arm': LaunchConfiguration('arbitrator_arm'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
+                # Simulation remains intentionally tied to the known Gazebo
+                # object, but consumes its canonical PerceivedScene geometry.
+                'pick_selection_mode': 'object_id',
+                'pick_object_id': 'black_box',
                 'top_down_pregrasp_distance_m': '0.10',
                 # When the arbitrator blends the input to the QP, the RViz
                 # gripper should show the BLENDED pose (where the arm actually
@@ -427,14 +440,16 @@ def generate_launch_description():
         Node(
             package='triago_teleop_arms', executable='held_object_tracker',
             name='held_object_tracker', output='screen', emulate_tty=True,
-            parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time')}],
+            parameters=[{'use_sim_time': ParameterValue(
+                LaunchConfiguration('use_sim_time'), value_type=bool)}],
             condition=IfCondition(LaunchConfiguration('left_handover')),
         ),
         Node(
             package='triago_teleop_arms', executable='handover_task_coordinator',
             name='handover_task_coordinator', output='screen', emulate_tty=True,
             parameters=[{
-                'use_sim_time': LaunchConfiguration('use_sim_time'),
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool),
                 'giver_arm': LaunchConfiguration('arbitrator_arm'),
                 'receiver_arm': 'left',
                 'target_object_id': LaunchConfiguration('left_handover_object_id'),
@@ -444,7 +459,9 @@ def generate_launch_description():
         Node(
             package='haption_force_manager', executable='haption_force_router',
             name='haption_force_router', output='screen', emulate_tty=True,
-            parameters=[feedback_config], condition=IfCondition(is_haption),
+            parameters=[feedback_config, {'use_sim_time': ParameterValue(
+                LaunchConfiguration('use_sim_time'), value_type=bool)}],
+            condition=IfCondition(is_haption),
         ),
         OpaqueFunction(function=_create_haption_manager_node),
     ])
