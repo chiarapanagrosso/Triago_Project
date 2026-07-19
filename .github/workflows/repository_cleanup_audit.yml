@@ -48,6 +48,7 @@ jobs:
           import json
           import re
           import subprocess
+          import zipfile
           from pathlib import Path
 
           root = Path('.')
@@ -135,6 +136,14 @@ jobs:
               'stale_document_candidates': stale_docs,
           }
           Path('audit/audit.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+
+          with zipfile.ZipFile('audit/repository_source.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+              for rel in tracked:
+                  if rel.lower().endswith(('.png', '.pdf', '.npz')):
+                      continue
+                  path = Path(rel)
+                  if path.is_file():
+                      archive.write(path, rel)
           PY
 
       - name: Upload audit report
