@@ -27,6 +27,7 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p audit
+          git rev-parse HEAD^{tree} > audit/tree_sha.txt
           git ls-files | sort > audit/tracked_files.txt
           git ls-files '*.png' '*.PNG' '*.pdf' '*.PDF' | sort > audit/binary_assets.txt
           git ls-files '*/README.md' 'README.md' '*/README.txt' 'README.txt' | sort > audit/readmes.txt
