@@ -12,7 +12,7 @@ class VirtuoseForcePublisher(Node):
     def __init__(self):
         super().__init__('virtuose_force_gui')
         self.publisher_ = self.create_publisher(Wrench, 'virtuose/force_cmd', 10)
-        
+
         # Internal state variables for the 6 DoF commands
         self.fx = 0.0
         self.fy = 0.0
@@ -37,7 +37,7 @@ class VirtuoseForcePublisher(Node):
 class ForceGUI:
     def __init__(self, ros_node):
         self.ros_node = ros_node
-        
+
         # Setup main window
         self.root = tk.Tk()
         self.root.title("Virtuose Impedance Controller")
@@ -48,7 +48,7 @@ class ForceGUI:
         style = ttk.Style()
         style.configure("TFrame", padding=10)
         style.configure("TLabel", font=("Arial", 10))
-        
+
         main_frame = ttk.Frame(self.root)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
@@ -63,7 +63,7 @@ class ForceGUI:
         # ----------------- Force Section -----------------
         lbl_force = ttk.Label(main_frame, text="Forces (Newtons)", font=("Arial", 12, "bold"))
         lbl_force.pack(pady=(10, 5))
-        
+
         self.create_slider(main_frame, 'Force X', 'fx', self.limit_f)
         self.create_slider(main_frame, 'Force Y', 'fy', self.limit_f)
         self.create_slider(main_frame, 'Force Z', 'fz', self.limit_f)
@@ -73,7 +73,7 @@ class ForceGUI:
         # ----------------- Torque Section -----------------
         lbl_torque = ttk.Label(main_frame, text="Torques (Nm)", font=("Arial", 12, "bold"))
         lbl_torque.pack(pady=(5, 5))
-        
+
         self.create_slider(main_frame, 'Torque X', 'tx', self.limit_t)
         self.create_slider(main_frame, 'Torque Y', 'ty', self.limit_t)
         self.create_slider(main_frame, 'Torque Z', 'tz', self.limit_t)
@@ -85,7 +85,7 @@ class ForceGUI:
     def create_slider(self, parent, label_text, var_name, limit):
         frame = ttk.Frame(parent)
         frame.pack(fill=tk.X, pady=2)
-        
+
         lbl = ttk.Label(frame, text=label_text, width=10)
         lbl.pack(side=tk.LEFT)
 
@@ -99,7 +99,7 @@ class ForceGUI:
 
         val_lbl = ttk.Label(frame, text="0.00", width=5)
         val_lbl.pack(side=tk.LEFT)
-        
+
         # Store label in a safe way to update it later
         setattr(self, f"lbl_{var_name}", val_lbl)
 

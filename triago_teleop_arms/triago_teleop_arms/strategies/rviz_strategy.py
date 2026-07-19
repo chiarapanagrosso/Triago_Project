@@ -11,10 +11,10 @@ class RVizStrategy(InputStrategy):
         manager.declare_parameter('rviz.initialization_poll_s', 0.1)
         self.marker_scale = float(manager.param('rviz.marker_scale'))
         self.sphere_scale = float(manager.param('rviz.sphere_scale'))
-        
+
         # Instantiate the Server using the TargetManager node as host
         self.server = InteractiveMarkerServer(self.manager, 'target_markers')
-        
+
         self.markers_spawned = False
 
         # We assume the grippers start in the 'open' position.
@@ -22,7 +22,7 @@ class RVizStrategy(InputStrategy):
             'left': 'open',
             'right': 'open'
         }
-        
+
         # Create a temporary timer to wait for the manager to get the real initial poses.
         # It checks every 0.1 seconds.
         self.init_timer = self.manager.create_timer(float(manager.param('rviz.initialization_poll_s')), self.wait_for_initial_pose)
@@ -30,15 +30,15 @@ class RVizStrategy(InputStrategy):
     def wait_for_initial_pose(self):
         """Waits for the TargetManager to receive the real EE poses before spawning markers."""
         if self.manager.is_initialized and not self.markers_spawned:
-            
+
             # Read the real starting coordinates from the initialized manager
             pos_right = self.manager.p_curr_right.tolist()
             pos_left = self.manager.p_curr_left.tolist()
-            
+
             # Create the two markers for the arms exactly at their current poses
             self.create_marker('right_arm', pos_right, [0.0, 1.0, 1.0]) # Cyan for Right
             self.create_marker('left_arm',  pos_left, [1.0, 1.0, 0.0])  # Yellow for Left
-            
+
             # Apply changes to make them appear in RViz
             self.server.applyChanges()
             self.manager.get_logger().info(
@@ -46,7 +46,7 @@ class RVizStrategy(InputStrategy):
                 f"  -> Right: {pos_right[0]:.2f}, {pos_right[1]:.2f}, {pos_right[2]:.2f}\n"
                 f"  -> Left:  {pos_left[0]:.2f}, {pos_left[1]:.2f}, {pos_left[2]:.2f}"
             )
-            
+
             # Flag as done and cancel the timer so it never runs again
             self.markers_spawned = True
             self.init_timer.cancel()
@@ -54,7 +54,7 @@ class RVizStrategy(InputStrategy):
     def create_marker(self, name, position, color):
         """Builds the 3D graphics and physical controls (X, Y, Z axes) for the marker."""
         int_marker = InteractiveMarker()
-        
+
         # Use base_footprint as the absolute reference frame
         int_marker.header.frame_id = self.manager.base_frame
         int_marker.name = name
@@ -118,12 +118,12 @@ class RVizStrategy(InputStrategy):
         arm = 'right' if 'right' in feedback.marker_name else 'left'
         # We only want to send the command when the user releases the mouse button
         if feedback.event_type == InteractiveMarkerFeedback.MOUSE_UP:
-            
+
             # Send the target pose to the TargetManager
             self.manager.set_goal_pose(
-                arm, 
-                feedback.pose.position.x, 
-                feedback.pose.position.y, 
+                arm,
+                feedback.pose.position.x,
+                feedback.pose.position.y,
                 feedback.pose.position.z
             )
         elif feedback.event_type == InteractiveMarkerFeedback.BUTTON_CLICK:

@@ -1,7 +1,6 @@
 import sys
 import select
 import termios
-import tty
 import threading
 import atexit
 from .base_strategy import InputStrategy
@@ -13,7 +12,7 @@ class KeyboardStrategy(InputStrategy):
         manager.declare_parameter('keyboard.watchdog_timeout_s', 0.2)
         self.max_vel = float(manager.param('keyboard.max_speed_mps'))
         self.watchdog_timeout_ns = int(float(manager.param('keyboard.watchdog_timeout_s')) * 1e9)
-        
+
         # KEYBOARD BINDINGS FOR LEFT ARM (WASD + QE)
         self.left_bindings = {
             'q': ( 1.0,  0.0,  0.0, 0.0, 0.0, 0.0), # Front
@@ -29,7 +28,7 @@ class KeyboardStrategy(InputStrategy):
             't': ( 0.0,  0.0,  0.0, 0.0, 0.0, 1.0), # Yaw +
             'g': ( 0.0,  0.0,  0.0, 0.0, 0.0,-1.0), # Yaw -
         }
-        
+
 
         # KEYBOARD BINDINGS FOR RIGHT ARM (Arrows + OL)
         self.right_bindings = {
@@ -64,18 +63,18 @@ class KeyboardStrategy(InputStrategy):
         new_settings = termios.tcgetattr(self.fd)
         new_settings[3] = new_settings[3] & ~(termios.ICANON | termios.ECHO)
         termios.tcsetattr(self.fd, termios.TCSANOW, new_settings)
-        
+
         # Start a separate thread to read the keyboard without blocking ROS 2
         self.thread = threading.Thread(target=self.keyboard_loop)
         self.thread.daemon = True
         self.thread.start()
-        
+
         self.manager.get_logger().info(
             "Keyboard Strategy Active\n"
             "LEFT ARM:  [W/S] Z-axis | [A/D] Y-axis | [Q/E] X-axis\n"
             "RIGHT ARM: [↑/↓] Z-axis | [←/→] Y-axis | [O/L] X-axis\n"
         )
-    
+
     def restore_terminal(self):
         """Restores the terminal to its standard state safely."""
         termios.tcsetattr(self.fd, termios.TCSADRAIN, self.original_settings)
@@ -100,7 +99,7 @@ class KeyboardStrategy(InputStrategy):
         #Infinite loop in background to read keyboard input
         while True:
             key = self.get_key()
-            
+
             if key == '\x03': # CTRL+C to exit
                 break
             if not key:
@@ -108,27 +107,27 @@ class KeyboardStrategy(InputStrategy):
 
             if len(key) == 1 and key.isalpha():
                 key = key.lower()
-            
+
             if key in self.left_bindings:
                 vx, vy, vz, wx, wy, wz = self.left_bindings[key]
                 self.manager.set_teleop_velocity('left', vx * self.max_vel, vy * self.max_vel, vz * self.max_vel, wx * self.max_vel, wy * self.max_vel, wz * self.max_vel)
                 self.last_key_left = self.manager.get_clock().now() # Reset watchdog
-                
+
             if key in self.right_bindings:
                 vx, vy, vz, wx, wy, wz = self.right_bindings[key]
                 self.manager.set_teleop_velocity('right', vx * self.max_vel, vy * self.max_vel, vz * self.max_vel, wx * self.max_vel, wy * self.max_vel, wz * self.max_vel)
                 self.last_key_right = self.manager.get_clock().now() # Reset watchdog
-            
+
             # ========================================================
             # GRIPPER CONTROLS (Discrete actions)
             # ========================================================
-            
+
             # Left Gripper: 'r' to Open, 'f' to Close
             if key == 'r':
                 self.manager.request_gripper('left', 'open', source='keyboard')
             elif key == 'f':
                 self.manager.request_gripper('left', 'close', source='keyboard')
-                
+
             # Right Gripper: 'p' to Open, 'm' to Close
             elif key == 'p':
                 self.manager.request_gripper('right', 'open', source='keyboard')

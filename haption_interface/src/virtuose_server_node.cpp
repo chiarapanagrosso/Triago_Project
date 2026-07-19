@@ -27,7 +27,7 @@ using namespace std::chrono_literals;
 class VirtuoseServerNode : public rclcpp::Node {
 public:
     VirtuoseServerNode() : Node("virtuose_server_node") {
-        
+
         RCLCPP_INFO(this->get_logger(), "Initializing Virtuose Server Node...");
 
         // ====================================> Setup Virtuose
@@ -40,10 +40,10 @@ public:
 
         // ===============================> ROS 2 Publishers & Subscribers
         if (debug_mode_) RCLCPP_INFO(this->get_logger(), "Setting up ROS 2 topics...");
-        
+
         pose_pub_ = this->create_publisher<geometry_msgs::msg::Pose>("virtuose/pose", 10);
         velocity_pub_ = this->create_publisher<geometry_msgs::msg::Twist>("virtuose/velocity", 10);
-        button_pub_ = this->create_publisher<std_msgs::msg::Bool>("virtuose/button", 10); 
+        button_pub_ = this->create_publisher<std_msgs::msg::Bool>("virtuose/button", 10);
         // Subscribe to a wrench topic (Force: x,y,z | Torque: x,y,z)
         force_sub_ = this->create_subscription<geometry_msgs::msg::Wrench>(
             "virtuose/force_cmd", 10, std::bind(&VirtuoseServerNode::ForceCallback, this, std::placeholders::_1)
@@ -72,10 +72,10 @@ public:
 private:
     // ===============================> DEBUG FLAG
     // Change to 'false' to disable all console spam when everything works perfectly
-    bool debug_mode_ = true; 
+    bool debug_mode_ = true;
 
     VirtContext VC = NULL;
-    
+
     // ===============================> Command Interface Variables
     float current_force[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -88,7 +88,7 @@ private:
 
     // ===============================> Setup Device
     int SetupVirtuose(){
-        // Open Connection    
+        // Open Connection
         VC = virtOpen(VIRTUOSE_IPADDRESS);
 
         // Check if connection was successful
@@ -102,7 +102,7 @@ private:
 
         // Configure Device
         float identity[7] = {0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,1.0f};
-        virtSetIndexingMode(VC, INDEXING_NONE); //INDEXING_ALL = authorizes indexing on rotations and translations; INDEXING_TRANS = Indexing only translation; INDEXING_NONE = Only mode if touch dead-man button;   
+        virtSetIndexingMode(VC, INDEXING_NONE); //INDEXING_ALL = authorizes indexing on rotations and translations; INDEXING_TRANS = Indexing only translation; INDEXING_NONE = Only mode if touch dead-man button;
         virtSetForceFactor(VC, 1.0f);
         virtSetSpeedFactor(VC, 1.0f);
         virtSetTimeStep(VC, 1.0f / VIRTUOSE_FREQUENCY);
@@ -112,8 +112,8 @@ private:
         virtSetCommandType(VC, COMMAND_TYPE_IMPEDANCE); //COMMAND_TYPE_IMPEDANCE  COMMAND_TYPE_VIRTMECH
         virtSetPowerOn(VC, 1);
 
-        // Set initial force as zero  
-        float null_6 [6] = {0.0f,0.0f,0.0f,0.0f,0.0f,0.0f};  
+        // Set initial force as zero
+        float null_6 [6] = {0.0f,0.0f,0.0f,0.0f,0.0f,0.0f};
         virtSetForce(VC, null_6);
 
         cout << "Waiting 3 seconds for physical motor relays to engage..." << "\n";
@@ -131,7 +131,7 @@ private:
         virtGetPhysicalSpeed(VC, velocity);
         // Get Button State: 1 is right button, 2 is left button
         virtGetButton(VC, 1, button_state);
-        
+
         return 0;
     }
 
@@ -139,12 +139,12 @@ private:
     int VirtuoseCommandInterface(float *force){
         // Send Force Command to Virtuose
         int result = virtSetForce(VC, force);
-        
+
         if (debug_mode_) {
-            // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-            //     "[DEBUG API] virtSetForce return code: %d | Applied Fx: %.2f", 
+            // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+            //     "[DEBUG API] virtSetForce return code: %d | Applied Fx: %.2f",
             //     result, force[0]);
-            
+
             // If there's an error, print the exact Haption error message
             if (result == -1) {
                 int err_code = virtGetErrorCode(VC);
@@ -182,7 +182,7 @@ private:
 
         // Debug prints for read data, throttled to 1 print per second
         // if (debug_mode_) {
-        //     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        //     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
         //         "[DEBUG STATE] Pose X:%.3f Y:%.3f Z:%.3f | Vel X:%.3f Y:%.3f Z:%.3f",
         //         pose[0], pose[1], pose[2], velocity[0], velocity[1], velocity[2]);
         // }
@@ -191,11 +191,11 @@ private:
         if (debug_mode_) {
             int power_state = 0;
             virtGetPowerOn(VC, &power_state);
-            
+
             unsigned int failure_state = 0;
             virtGetFailure(VC, &failure_state);
 
-            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000, 
+            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
                 "[DEBUG HARDWARE] Actual Motor Power: %d (1=ON, 0=OFF) | Failure State: %d",
                 power_state, failure_state);
         }

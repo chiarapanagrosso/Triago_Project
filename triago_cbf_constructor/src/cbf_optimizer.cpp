@@ -18,7 +18,7 @@
 #include <thread>
 #include <chrono>
 #include <cmath> // std::isfinite (obstacleCallback dimension/pose validation)
-#include <omp.h> 
+#include <omp.h>
 
 // Pinocchio Parsers & Algorithms
 #include <pinocchio/parsers/urdf.hpp>
@@ -28,7 +28,7 @@
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/collision/collision.hpp>
 
-// FCL Geometry 
+// FCL Geometry
 #include <hpp/fcl/shape/geometric_shapes.h>
 
 #include <omp.h> // For parallel SDF computation
@@ -61,19 +61,19 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     // auto start_time = std::chrono::steady_clock::now();
     rclcpp::Time start_time = this->now();
     rclcpp::Rate rate(10); // Check 10Hz
-    
+
     while (!urdf_received_ && rclcpp::ok()) {
         rclcpp::spin_some(this->get_node_base_interface());
-        
+
         // Controllo Timeout
         //auto elapsed = std::chrono::steady_clock::now() - start_time;
         rclcpp::Time current_time = this->now();
         auto elapsed = current_time - start_time;
         if (elapsed > std::chrono::seconds(5)) {
             RCLCPP_ERROR(this->get_logger(), "TIMEOUT: /robot_description not received within 5 seconds.");
-            break; 
+            break;
         }
-        
+
         rate.sleep();
     }
 
@@ -83,15 +83,15 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     std::stringstream ss(urdf_string_);
     std::vector<std::string> package_dirs;
     package_dirs.push_back("/opt/pal/alum/share");
-     
+
     try {
-        pinocchio::urdf::buildGeom(model_, ss, pinocchio::COLLISION, 
+        pinocchio::urdf::buildGeom(model_, ss, pinocchio::COLLISION,
                                    geom_model_from_urdf_, package_dirs);
-        
-        RCLCPP_INFO(this->get_logger(), 
-            "[CBFConstructor] Full Geometry Loaded: %zu objects (Meshes included).", 
+
+        RCLCPP_INFO(this->get_logger(),
+            "[CBFConstructor] Full Geometry Loaded: %zu objects (Meshes included).",
             geom_model_from_urdf_.ngeoms);
-    } 
+    }
     catch (const std::exception& e) {
         RCLCPP_ERROR(this->get_logger(), "Geometry Load Error: %s", e.what());
     }
@@ -102,9 +102,9 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     LOG_DEBUG(std::cout << "Total Config Size (nq): " << model_.nq << std::endl);
     LOG_DEBUG(std::cout << "Total Velocity Size (nv): " << model_.nv << std::endl);
     LOG_DEBUG(for (int i = 1; i < model_.njoints; i++) {
-        std::cout << "Index: " << i 
-                  << " | Name: " << model_.names[i] 
-                  << " | q_idx: " << model_.idx_qs[i] 
+        std::cout << "Index: " << i
+                  << " | Name: " << model_.names[i]
+                  << " | q_idx: " << model_.idx_qs[i]
                   << " | # of coordinates consumed: " << model_.nqs[i] << std::endl;
     });
 
@@ -126,18 +126,18 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         {"right_arm", "arm_right_", 0.072, true, false, 0.0},
         {"right_wrist", "wrist_right_", 0.0, false, false, 2.0},
         {"right_gripper", "gripper_right_", 0.0, false, false,0.0},
- 
+
         {"left_arm", "arm_left_",0.072, true, false, 0.0},
         {"left_wrist", "wrist_left_", 0.0, false,false, 2.0},
         {"left_gripper", "gripper_left_", 0.0, false, false,0.0},
 
-        {"mobile_base", "base_", 0.0, false, false, 0.0}, 
-        {"torso", "torso_", 0.0, false, false, 0.0}, 
+        {"mobile_base", "base_", 0.0, false, false, 0.0},
+        {"torso", "torso_", 0.0, false, false, 0.0},
 
        {"head_arm", "arm_head_", 0.075, true, false, 0.0}
     };
 
- 
+
     std::vector<std::string> controlled_links_names;
     arms_q_indices_.clear();
     arms_v_indices_.clear();
@@ -145,9 +145,9 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     RCLCPP_INFO(this->get_logger(), "=== ROBOT CHAIN EXTRACTION REPORT ===");
 
     for (const auto& part : robot_parts_) {
-        
+
         std::vector<std::vector<std::string>> full_chain = extractChainFromURDF(part.search_prefix);
-        
+
 
         if (full_chain.empty()) {
             LOG_DEBUG(std::cout << "[CBFConstructor] Skipping " << part.search_prefix << " from chain extraction." << std::endl;)
@@ -161,7 +161,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
                 chain.erase(chain.begin());
             }
             total_links += chain.size();
-            // full_chain.pop_back(); 
+            // full_chain.pop_back();
         }
 
         chains_map_[part.name_id] = full_chain;
@@ -176,14 +176,14 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
         )
 
 
-        if (part.active_for_control) {    
+        if (part.active_for_control) {
             for(const auto& chain : full_chain){
                 for(const auto& link_name : chain){
                     pinocchio::FrameIndex frame_id = model_.getBodyId(link_name);
                     pinocchio::JointIndex joint_id = model_.frames[frame_id].parentJoint;
 
                     std::string j_name = model_.names[joint_id];
-                    bool is_part_joint = (j_name.find(part.search_prefix) != std::string::npos); 
+                    bool is_part_joint = (j_name.find(part.search_prefix) != std::string::npos);
                     if(model_.joints[joint_id].nv()>0 && is_part_joint){
                         arms_q_indices_.push_back(model_.joints[joint_id].idx_q());
                         arms_v_indices_.push_back(model_.joints[joint_id].idx_v());
@@ -191,7 +191,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
                         LOG_DEBUG(std::cout << "[CBFConstructor] Adding Joint " << model_.names[joint_id] << " to DoFs" << std::endl;)
                     }
 
-                    
+
                 }
             }
 
@@ -230,7 +230,7 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
 
 
     LOG_DEBUG(std::cout << "[CBFConstructor] Registered " << arms_q_indices_.size() << " arm DoFs for sampling." << std::endl;)
-        
+
     obstacle_sub_ = this->create_subscription<visualization_msgs::msg::MarkerArray>(
         "/perception/bounding_boxes", 10,
         std::bind(&CBFConstructor::obstacleCallback, this, std::placeholders::_1)
@@ -246,15 +246,15 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     arm_grasp_states_["left"] = {0, ""};
     arm_grasp_states_["right"] = {0, ""};
 
-      
+
 
     // octomap_sub_ = this->create_subscription<octomap_msgs::msg::Octomap>(
-    // "/octomap_binary", 1, 
+    // "/octomap_binary", 1,
     // std::bind(&CBFConstructor::octomapCallback, this, std::placeholders::_1));
 
     // 7. Build auto-capsules using Pinocchio kinematics (NEW LOGIC)
     buildAutoCapsules();
- 
+
     geom_data_ = pinocchio::GeometryData(geom_model_);
 
     // Save the baseline collision pairs for later restoration after grasp release.
@@ -265,8 +265,8 @@ CBFConstructor::CBFConstructor(double dt, int num_samples)
     // 8. Inizialize Publisher for CBF Results and Plot
     cbf_result_pub_ = this->create_publisher<triago_cbf_msgs::msg::CBFParams>("/triago/cbf_results", 10);
 
-    // Initialize Result 
-    // Hb_result = -Eigen::MatrixXd::Identity(this->getConfigSpaceDim(), this->getConfigSpaceDim()); 
+    // Initialize Result
+    // Hb_result = -Eigen::MatrixXd::Identity(this->getConfigSpaceDim(), this->getConfigSpaceDim());
     // db_result = 0.0;
 
     // 9. Visualization Publishers
@@ -316,8 +316,8 @@ void CBFConstructor::jointStateCallback(const sensor_msgs::msg::JointState::Shar
         }
         else if (nq == 2) {
             current_q_[q_idx] = cos(position);
-            current_q_[q_idx + 1] = sin(position);          
-            current_v_[v_idx] = velocity;      
+            current_q_[q_idx + 1] = sin(position);
+            current_v_[v_idx] = velocity;
         } else {
             LOG_DEBUG(std::cerr << "[CBFConstructor] Joint name not found in model: " << name << std::endl);
         }
@@ -352,23 +352,23 @@ void CBFConstructor::octomapCallback(const octomap_msgs::msg::Octomap::SharedPtr
     if (geom_model_.existGeometryName(obs_name)) {
         // OBSTACLE EXISTS: Dynamically update the internal voxel structure
         pinocchio::GeomIndex geom_id = geom_model_.getGeometryId(obs_name);
-        
+
         // Instead of updating translation, we replace the entire geometry pointer.
         // Pinocchio/FCL will automatically use the new voxel grid for the next computation.
         geom_model_.geometryObjects[geom_id].geometry = fcl_octree;
-        
-    } 
+
+    }
     else {
         // NEW OBSTACLE (First loop): Add the global OctoMap to the Pinocchio model
         RCLCPP_INFO(this->get_logger(), "Initializing Global OctoMap in CBF...");
-        
+
         // The OctoMap is already natively expressed in the base frame, so placement is Identity
         pinocchio::SE3 placement = pinocchio::SE3::Identity();
-        
+
         // 0 is the universe (world) frame in Pinocchio
         pinocchio::GeometryObject octomap_obj(obs_name, 0, placement, fcl_octree);
         size_t new_obs_geom_id = geom_model_.addGeometryObject(octomap_obj);
-        
+
         // --- INTELLIGENT COLLISION PAIRING ---
         // Add collision pairs between the Robot Links and the massive OctoMap.
         for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
@@ -379,7 +379,7 @@ void CBFConstructor::octomapCallback(const octomap_msgs::msg::Octomap::SharedPtr
                 geom_model_.addCollisionPair(pinocchio::CollisionPair(i, new_obs_geom_id));
             }
         }
-        
+
         // Reinitialize geom_data_ ONLY on the very first frame when the object is added.
         // Subsequent updates just swap the pointer, so we save CPU time by not re-allocating.
         geom_data_ = pinocchio::GeometryData(geom_model_);
@@ -390,7 +390,6 @@ namespace {
 // Shape types matching the visualization_msgs/Marker::{CUBE,CYLINDER,SPHERE}
 // constants that gazebo_groundtruth_obstacles.py and tabletop_perception_node
 // already emit (see triago_perception's marker-construction code). This is
-// the Phase-1 "respect the reported shape type" fix (engineering brief,
 // Section 1.3): every perceived object was previously boxed regardless of
 // marker.type, which is INCORRECT TODAY for any CYLINDER marker (e.g. a
 // "red_cylinder" obstacle gets approximated as a box using scale.x/y/z as if
@@ -562,7 +561,6 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
 
             // --- Update dimensions/shape when changed (Section 1.3: "Update
             // geometry when dimensions change beyond a configurable
-            // threshold"). The previous implementation only ever updated
             // pose; a shrinking/growing perceived object (or a shape-type
             // change, e.g. UNKNOWN->CYLINDER once enough points accumulate)
             // never reached the collision model after creation.
@@ -609,19 +607,19 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
                 // alone -- FCL reads geometryObjects[i].geometry fresh each
                 // distance query.
             }
-        } 
+        }
 
         else {
             // NEW OBSTACLE: Add it to the Pinocchio model
             RCLCPP_INFO(this->get_logger(), "Adding new collision object to CBF: %s (type=%d)",
                         obs_name.c_str(), marker.type);
-            
+
             pinocchio::SE3 placement(quat.toRotationMatrix(), Eigen::Vector3d(x, y, z));
-            
+
             // 0 is the universe (world) frame in Pinocchio
             pinocchio::GeometryObject new_obj(obs_name, 0, placement, fcl_shape);
             size_t new_obs_geom_id = geom_model_.addGeometryObject(new_obj);
-            
+
             // Add collision pairs between the new obstacle and all robot links
             for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
                 const auto& go = geom_model_.geometryObjects[i];
@@ -647,21 +645,21 @@ std::vector<std::vector<std::string>> CBFConstructor::extractChainFromURDF(const
     tinyxml2::XMLDocument doc;
     if(doc.Parse(urdf_string_.c_str()) != tinyxml2::XML_SUCCESS) {
         throw std::runtime_error("[CBFConstructor] Failed to parse URDF XML!");
-    }   
-    
+    }
+
     auto robot_elem = doc.FirstChildElement("robot");
     if(!robot_elem) throw std::runtime_error("[CBFConstructor] Invalid URDF: No <robot> tag.");
 
     // Data structures for topological sorting
     // We map Parent -> Child to recreate the tree structure
-    std::map<std::string, std::vector<std::string>> adjacency_list; 
-    std::set<std::string> all_children; 
+    std::map<std::string, std::vector<std::string>> adjacency_list;
+    std::set<std::string> all_children;
     std::set<std::string> chain_links;
 
     // 1. Scan ALL joints to build the connectivity graph for the requested chain
-    for(auto joint_elem = robot_elem->FirstChildElement("joint"); joint_elem; 
+    for(auto joint_elem = robot_elem->FirstChildElement("joint"); joint_elem;
         joint_elem = joint_elem->NextSiblingElement("joint")) {
-        
+
         const char* name_ptr = joint_elem->Attribute("name");
         if(!name_ptr) continue;
         std::string joint_name = name_ptr;
@@ -674,7 +672,7 @@ std::vector<std::vector<std::string>> CBFConstructor::extractChainFromURDF(const
             if(parent_elem && child_elem) {
                 std::string p = parent_elem->Attribute("link");
                 std::string c = child_elem->Attribute("link");
-                
+
                 adjacency_list[p].push_back(c);
                 all_children.insert(c);
                 chain_links.insert(p); // Track all involved links
@@ -707,12 +705,12 @@ std::vector<std::vector<std::string>> CBFConstructor::extractChainFromURDF(const
 
     // 3. Traverse the graph to build all paths from Root to Leafs
     std::vector<std::vector<std::string>> all_chains;
-    
+
 
    // Recursive Lambda for DFS
-    std::function<void(std::string, std::vector<std::string>)> dfs = 
+    std::function<void(std::string, std::vector<std::string>)> dfs =
         [&](std::string current, std::vector<std::string> path) {
-        
+
         path.push_back(current);
 
         // If leaf node (no children in this context), save path
@@ -738,10 +736,10 @@ std::vector<std::vector<std::string>> CBFConstructor::extractChainFromURDF(const
 
 void CBFConstructor::buildAutoCapsules() {
 
-    
-    geom_model_ = pinocchio::GeometryModel(); 
-    Eigen::VectorXd q_neutral = pinocchio::neutral(model_); 
-       
+
+    geom_model_ = pinocchio::GeometryModel();
+    Eigen::VectorXd q_neutral = pinocchio::neutral(model_);
+
     // Update kinematics to get global poses in the neutral configuration
     pinocchio::forwardKinematics(model_, data_, q_neutral);
     pinocchio::updateFramePlacements(model_, data_);
@@ -750,26 +748,26 @@ void CBFConstructor::buildAutoCapsules() {
     std::set<size_t> global_processed_geom_indices;
 
     auto process_chain_generic = [&](const ChainConfig& cfg) {
-        
-      
+
+
         // A. Extract chain links based on prefix
         // std::vector<std::vector<std::string>> all_chains = chains_map_.at(cfg.name_id);
-        
+
         // if(all_chains.empty()) {
-        //      return; 
+        //      return;
         // }
 
         auto chain_it = chains_map_.find(cfg.name_id);
         if (chain_it == chains_map_.end()) {
             RCLCPP_WARN(this->get_logger(), "[CBFConstructor] Chain name '%s' not found in chains_map_. Skipping.", cfg.name_id.c_str());
-            return; 
+            return;
         }
 
         std::vector<std::vector<std::string>> all_chains = chain_it->second;
-        
+
         LOG_DEBUG(std::cout << "[DEBUG] Processing chain '" << cfg.name_id << "' with " << all_chains.size() << " sub-chains." << std::endl);
         if(all_chains.empty()) {
-             return; 
+             return;
         }
 
         // =========================================================
@@ -778,13 +776,13 @@ void CBFConstructor::buildAutoCapsules() {
         if (cfg.use_urdf_geometry) {
             int copied_count = 0;
             // Iterate over all chains (e.g., fingers) and all links within them
-            for (const auto& chain : all_chains) {                             
+            for (const auto& chain : all_chains) {
                 for (const auto& link_name : chain) {
                     if (processed_links.count(link_name)) {
-                        continue; 
+                        continue;
                     }
                     processed_links.insert(link_name);
-                    
+
                     if (!model_.existBodyName(link_name)) continue;
 
                     pinocchio::FrameIndex body_id = model_.getBodyId(link_name);
@@ -793,14 +791,13 @@ void CBFConstructor::buildAutoCapsules() {
                     // Search in the original URDF model for all geometries attached to this joint
                     for (size_t k = 0; k < geom_model_from_urdf_.ngeoms; ++k) {
                         const auto& geom_obj = geom_model_from_urdf_.geometryObjects[k];
-                        
+
                         // 1. Logica di match: o per Frame ID o per Nome
                         bool match_frame = (geom_obj.parentFrame == body_id);
                         bool match_name = (geom_obj.name.find(link_name) != std::string::npos);
 
-                        // 2. SE la mesh appartiene a questo link...
                         if (match_frame || match_name) {
-                            
+
                             // 3. ... e NON l'abbiamo già caricata prima in un'altra catena...
                             if (global_processed_geom_indices.count(k)) {
                                 continue;
@@ -808,12 +805,12 @@ void CBFConstructor::buildAutoCapsules() {
 
                             // 4. ... ALLORA la segniamo come processata e la carichiamo!
                             global_processed_geom_indices.insert(k);
-                            
+
                             pinocchio::GeometryObject new_geom = geom_obj;
                             new_geom.meshScale *= cfg.scale_factor;
                             new_geom.name = cfg.name_id + "_" + std::to_string(k) + "_" + geom_obj.name;
                             new_geom.meshColor << 0.0, 1.0, 0.0, 0.5; // Green for URDF parts
-                            
+
                             geom_model_.addGeometryObject(new_geom);
                             copied_count++;
                         }
@@ -821,12 +818,12 @@ void CBFConstructor::buildAutoCapsules() {
                 }
             }
                         if(copied_count > 0) {
-                 RCLCPP_INFO(this->get_logger(), "Part '%s': Copied %d native collision objects from URDF.", 
+                 RCLCPP_INFO(this->get_logger(), "Part '%s': Copied %d native collision objects from URDF.",
                     cfg.name_id.c_str(), copied_count);
             }
-            return; 
+            return;
         }
-        
+
         // =========================================================
         // CASE B: SIMPLIFIED GRIPPER CAPSULE (PAL-pro / Allegro)
         // =========================================================
@@ -834,7 +831,7 @@ void CBFConstructor::buildAutoCapsules() {
         // fit than the previous bounding box: rounded caps eliminate the sharp
         // corner over-approximation that blocked valid approach angles.
         else if (!cfg.use_urdf_geometry && cfg.name_id.find("gripper") != std::string::npos) {
-            
+
             // 1. Find the palm link to attach the capsule
             std::string palm_link = "";
             bool is_allegro_hand = false;
@@ -848,9 +845,9 @@ void CBFConstructor::buildAutoCapsules() {
                 }
                 if(!palm_link.empty()) break;
             }
-            
+
             // Fallback to the first link if palm_link isn't found
-            if (palm_link.empty()) palm_link = all_chains[0][0]; 
+            if (palm_link.empty()) palm_link = all_chains[0][0];
 
             double capsule_radius, capsule_half_length;
             if (is_allegro_hand) {
@@ -892,13 +889,13 @@ void CBFConstructor::buildAutoCapsules() {
                 pinocchio::SE3 T_joint_capsule = T_world_joint.actInv(T_world_capsule);
 
                 pinocchio::GeometryObject geom(cfg.name_id + "_bbox", joint_id, T_joint_capsule, capsule_shape);
-                geom.meshColor << 1.0, 0.5, 0.0, 0.6; 
+                geom.meshColor << 1.0, 0.5, 0.0, 0.6;
                 geom_model_.addGeometryObject(geom);
 
-                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Capsule (r=%.3f, hl=%.3f) on %s.", 
+                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Capsule (r=%.3f, hl=%.3f) on %s.",
                     cfg.name_id.c_str(), capsule_radius, capsule_half_length, palm_link.c_str());
             }
-            
+
             LOG_DEBUG(std::cout << "bEFORE FOR CICLE building" << std::endl;)
             // Mark all links in this gripper as processed so we don't do anything else
             for(const auto& chain : all_chains) {
@@ -912,10 +909,10 @@ void CBFConstructor::buildAutoCapsules() {
         // CASE C: SIMPLIFIED TORSO BOUNDING BOX (Fixed + Lift)
         // =========================================================
         else if (!cfg.use_urdf_geometry && cfg.name_id.find("torso") != std::string::npos) {
-            
+
             std::string fixed_link = "torso_fixed_link"; // Default fallback
             std::string lift_link = "torso_lift_link";   // Default fallback
-           
+
             for(const auto& chain : all_chains) {
                 for(const auto& link : chain) {
                     if(link.find("fixed") != std::string::npos || link.find("column") != std::string::npos) fixed_link = link;
@@ -931,8 +928,8 @@ void CBFConstructor::buildAutoCapsules() {
                 auto box_shape = std::make_shared<hpp::fcl::Box>(0.25, 0.27, 0.57); //original (0.22, 0.24, 0.45) * scale factor (1.2)
 
                 pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
-                T_offset.translation() << 0.0, 0.0, 0.28; 
-                
+                T_offset.translation() << 0.0, 0.0, 0.28;
+
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
                 pinocchio::SE3 T_joint_box = T_world_joint.actInv(data_.oMf[body_id] * T_offset);
 
@@ -941,7 +938,7 @@ void CBFConstructor::buildAutoCapsules() {
                 RCLCPP_INFO(this->get_logger(), "Placed Fixed Torso Box on %s", fixed_link.c_str());
             }
 
-            // 2. MOBILE PART BOX 
+            // 2. MOBILE PART BOX
             if (model_.existBodyName(lift_link)) {
                 pinocchio::FrameIndex body_id = model_.getBodyId(lift_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
@@ -949,9 +946,9 @@ void CBFConstructor::buildAutoCapsules() {
                 // auto box_shape = std::make_shared<hpp::fcl::Box>(0.39, 0.39, 0.51);
                 auto box_shape = std::make_shared<hpp::fcl::Box>(0.39, 0.305, 0.47);
                 pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
-                // T_offset.translation() << -0.06, 0.0, 0.42; 
-                T_offset.translation() << -0.06, 0.0, 0.38; 
-                
+                // T_offset.translation() << -0.06, 0.0, 0.42;
+                T_offset.translation() << -0.06, 0.0, 0.38;
+
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
                 pinocchio::SE3 T_joint_box = T_world_joint.actInv(data_.oMf[body_id] * T_offset);
 
@@ -969,7 +966,7 @@ void CBFConstructor::buildAutoCapsules() {
         // CASE D: SIMPLIFIED MOBILE BASE BOUNDING BOX
         // =========================================================
         else if (!cfg.use_urdf_geometry &&  cfg.name_id.find("base")!= std::string::npos) {
-            
+
             std::string anchor_link = "";
             for(const auto& chain : all_chains) {
                 for(const auto& link : chain) {
@@ -979,7 +976,7 @@ void CBFConstructor::buildAutoCapsules() {
                 }
                 if(!anchor_link.empty()) break;
             }
-            if (anchor_link.empty()) anchor_link = all_chains[0][0]; 
+            if (anchor_link.empty()) anchor_link = all_chains[0][0];
 
             if (model_.existBodyName(anchor_link)) {
                 pinocchio::FrameIndex body_id = model_.getBodyId(anchor_link);
@@ -990,7 +987,7 @@ void CBFConstructor::buildAutoCapsules() {
 
                 pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
                 // Shift Z up by half height so it sits on the floor
-                T_offset.translation() << 0.0, 0.0, 0.1; 
+                T_offset.translation() << 0.0, 0.0, 0.1;
 
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
                 pinocchio::SE3 T_world_link = data_.oMf[body_id];
@@ -1023,9 +1020,9 @@ void CBFConstructor::buildAutoCapsules() {
                     std::string next_link = chain_links[i+1];
 
                     if(!model_.existBodyName(curr_link) || !model_.existBodyName(next_link)) continue;
-                    
+
                     if (processed_links.count(curr_link)) {
-                        continue; 
+                        continue;
                     }
 
                     processed_links.insert(curr_link);
@@ -1034,7 +1031,7 @@ void CBFConstructor::buildAutoCapsules() {
                     pinocchio::JointIndex joint_curr = model_.frames[id_curr].parentJoint;
 
 
-                    
+
                     // 1. Calculate relative transform (Where is 'next' seen from 'curr'?)
                     pinocchio::SE3 T_curr = data_.oMf[id_curr];
                     pinocchio::SE3 T_next = data_.oMf[id_next];
@@ -1052,12 +1049,12 @@ void CBFConstructor::buildAutoCapsules() {
                     // Handle overlapping joints (length ~ 0)
                     if(length < 1e-4) {
                         auto shape = std::make_shared<hpp::fcl::Sphere>(cfg.capsule_radius);
-                        
+
                         // Compute relative placement for the pivot sphere
                         pinocchio::SE3 T_world_joint = data_.oMi[joint_curr];
                         pinocchio::SE3 T_world_sphere(Eigen::Matrix3d::Identity(), current_chain_tip);
                         pinocchio::SE3 T_final = T_world_joint.actInv(T_world_sphere);
-                        
+
                         pinocchio::GeometryObject geom(curr_link + "_pivot", joint_curr, T_final, shape);
                         geom.meshColor << 0.0, 0.0, 1.0, 0.5; // Blue for pivots
                         geom_model_.addGeometryObject(geom);
@@ -1088,7 +1085,7 @@ void CBFConstructor::buildAutoCapsules() {
 
                     auto shape = std::make_shared<hpp::fcl::Capsule>(cfg.capsule_radius, length);
                     pinocchio::GeometryObject geom(curr_link, joint_curr, T_final, shape);
-                    
+
                     geom_model_.addGeometryObject(geom);
 
                     // Update tip for next iteration
@@ -1103,17 +1100,17 @@ void CBFConstructor::buildAutoCapsules() {
     for(const auto& cfg : robot_parts_) {
         process_chain_generic(cfg);
     }
-    
+
     defineCollisionPairs();
 }
 
 
 void CBFConstructor::defineCollisionPairs() {
-    
+
     geom_model_.addAllCollisionPairs();
     std::vector<pinocchio::CollisionPair> valid_pairs;
     valid_pairs.reserve(geom_model_.collisionPairs.size());
-    
+
     // Lambda function to categorize each geometry into logical groups
     auto getGroup = [](const std::string& name) -> std::string {
         if (name.find("right") != std::string::npos) return "right";
@@ -1140,19 +1137,19 @@ void CBFConstructor::defineCollisionPairs() {
     };
 
     const auto collisionPairs = geom_model_.collisionPairs;
-       
+
     for(const auto& pair : collisionPairs) {
         const auto& obj1 = geom_model_.geometryObjects[pair.first];
         const auto& obj2 = geom_model_.geometryObjects[pair.second];
-        
+
         pinocchio::JointIndex j1 = obj1.parentJoint;
         pinocchio::JointIndex j2 = obj2.parentJoint;
 
         // --- FILTER 1: KINEMATIC ADJACENCY ---
         // Ignore self-collisions, Parent-Child collisions
         // This prevents false positive collisions when the arm bends locally.
-        if (j1 == j2 || 
-            model_.parents[j2] == j1 || model_.parents[j1] == j2) 
+        if (j1 == j2 ||
+            model_.parents[j2] == j1 || model_.parents[j1] == j2)
         {
             continue;
         }
@@ -1162,18 +1159,18 @@ void CBFConstructor::defineCollisionPairs() {
         std::string group2 = getGroup(obj2.name);
 
         // RULE 2A: The core logic filter.
-        // If NEITHER object in the pair is an actively controlled arm ("right", "left") 
-        // or the "head", the QP controller cannot do anything to avoid the collision. 
+        // If NEITHER object in the pair is an actively controlled arm ("right", "left")
+        // or the "head", the QP controller cannot do anything to avoid the collision.
         // This automatically safely discards "base vs torso", "base vs base", etc.
-        if (group1 != "right" && group1 != "left" && group1 != "head" && 
-            group2 != "right" && group2 != "left" && group2 != "head") 
+        if (group1 != "right" && group1 != "left" && group1 != "head" &&
+            group2 != "right" && group2 != "left" && group2 != "head")
         {
-            continue; 
+            continue;
         }
 
         // B. Ignore self-collisions of the SAME Group
         if (group1 == group2) {
-            continue; 
+            continue;
         }
 
          //C. Head chain cannot collide with the mobile base
@@ -1185,7 +1182,7 @@ void CBFConstructor::defineCollisionPairs() {
 
         // --- FILTER 3: PHYSICAL IMPOSSIBILITIES ---
         int arm_link_num_1 = getArmLinkIndex(obj1.name);
-        int arm_link_num_2 = getArmLinkIndex(obj2.name);         
+        int arm_link_num_2 = getArmLinkIndex(obj2.name);
 
         // Rule A: Arm links 1 and 2 CANNOT physically collide with the torso
         if (((arm_link_num_1 == 1 || arm_link_num_1 == 2) && group2 == "torso") ||
@@ -1199,12 +1196,12 @@ void CBFConstructor::defineCollisionPairs() {
             continue;
         }
          // Rule C: Arm links 1 and 2 CANNOT physically collide
-        if ((arm_link_num_1 == 1 || arm_link_num_1 == 2) && 
+        if ((arm_link_num_1 == 1 || arm_link_num_1 == 2) &&
             (arm_link_num_2 == 1 || arm_link_num_2 == 2)) {
             continue;
         }
 
-       
+
         // Rule D: Head chain cannot collide with fixed torso link/column
         bool obj1_is_torso_fixed = isTorsoFixed(obj1.name);
         bool obj2_is_torso_fixed = isTorsoFixed(obj2.name);
@@ -1216,9 +1213,9 @@ void CBFConstructor::defineCollisionPairs() {
         // If we pass all filter it is a valid collision
         valid_pairs.push_back(pair);
     }
-    
+
     geom_model_.collisionPairs = valid_pairs;
-    RCLCPP_INFO(this->get_logger(), "Collision pairs explicitly filtered from %zu to %zu pairs.", 
+    RCLCPP_INFO(this->get_logger(), "Collision pairs explicitly filtered from %zu to %zu pairs.",
                 collisionPairs.size(), geom_model_.collisionPairs.size());
 }
 
@@ -1232,7 +1229,6 @@ void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
     if (capsule_pub_->get_subscription_count() == 0) return;
 
     // 1. Aggiorna la geometria alla configurazione corrente q
-    // Nota: È fondamentale farlo qui perché computeSDF sporca geom_data_ con i campioni
     pinocchio::forwardKinematics(model_, data_, q);
     pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q);
 
@@ -1241,7 +1237,7 @@ void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
 
     for (size_t i = 0; i < geom_model_.ngeoms; ++i) {
         const auto& geom_obj = geom_model_.geometryObjects[i];
-        
+
         //Common Properties
         visualization_msgs::msg::Marker marker;
         marker.header.frame_id = "base_footprint"; // O "base_footprint" / "odom" a seconda del tuo setup TF
@@ -1280,8 +1276,8 @@ void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
             m_top.type = visualization_msgs::msg::Marker::SPHERE;
             m_top.pose.position.x = top_center.x(); m_top.pose.position.y = top_center.y(); m_top.pose.position.z = top_center.z();
             m_top.pose.orientation.x = 0; m_top.pose.orientation.y = 0; m_top.pose.orientation.z = 0; m_top.pose.orientation.w = 1.0;
-            m_top.scale.x = radius * 2.0; 
-            m_top.scale.y = radius * 2.0; 
+            m_top.scale.x = radius * 2.0;
+            m_top.scale.y = radius * 2.0;
             m_top.scale.z = radius * 2.0;
             markers.markers.push_back(m_top);
 
@@ -1294,8 +1290,8 @@ void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
         } else if (auto* box = dynamic_cast<hpp::fcl::Box*>(geom_obj.geometry.get())) {
             Eigen::Vector3d halfSide = box -> halfSide;
             marker.type = visualization_msgs::msg::Marker::CUBE;
-            marker.scale.x = halfSide[0] * 2.0; 
-            marker.scale.y = halfSide[1] * 2.0; 
+            marker.scale.x = halfSide[0] * 2.0;
+            marker.scale.y = halfSide[1] * 2.0;
             marker.scale.z = halfSide[2] * 2.0;
             markers.markers.push_back(marker);
         } else if (auto* sphere = dynamic_cast<hpp::fcl::Sphere*>(geom_obj.geometry.get())){
@@ -1314,15 +1310,15 @@ void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
             marker.scale.z = halflength * 2.0; // Total Length
             markers.markers.push_back(marker);
 
-        }    
+        }
 
     }
-    
+
     capsule_pub_->publish(markers);
 }
 
 void CBFConstructor::publishDistanceMarker(const Eigen::Vector3d& p1, const Eigen::Vector3d& p2, double distance) {
-    
+
     if (distance_marker_pub_->get_subscription_count() == 0) return;
     visualization_msgs::msg::MarkerArray markers;
 
@@ -1387,21 +1383,21 @@ void CBFConstructor::publishDistanceMarker(const Eigen::Vector3d& p1, const Eige
 // STEP 1: COMPUTE REACHABLE SPACE (FIXED, ONLY ONCE)
 // ============================================================================
 double CBFConstructor::computeReachableRadius() {
-    
+
     double max_disp_sq = 0.0;
     // Logic: Get Max Velocity Only for Registered Arm Joints
     for (int idx : arms_q_indices_) {
         double v_lim = model_.velocityLimit[idx];
         // Safety cap on velocity limits to avoid huge jumps
-        if (v_lim > 100.0) 
-            v_lim = 2.0; 
+        if (v_lim > 100.0)
+            v_lim = 2.0;
         double disp = v_lim * dt_;
         max_disp_sq += disp * disp; //Max disp = sum of squares of each joint's max displacement
     }
-    
+
     double radius = std::sqrt(max_disp_sq);
     return radius;
-   
+
 }
 
 
@@ -1413,7 +1409,7 @@ std::vector<Eigen::VectorXd> CBFConstructor::generateSamples(const Eigen::Vector
 
     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "Generating %d samples in Current Reachable Space", N_);
     int arms_q_indices_dim = static_cast<int> (arms_q_indices_.size());
-    Eigen::VectorXd q_k(arms_q_indices_dim); 
+    Eigen::VectorXd q_k(arms_q_indices_dim);
         for (int i=0; i<arms_q_indices_dim; i++)
             q_k[i] = q_k_full[arms_q_indices_[i]];
 
@@ -1429,19 +1425,19 @@ std::vector<Eigen::VectorXd> CBFConstructor::generateSamples(const Eigen::Vector
     //Uniform sampling in Ball)
     for (int i = 0; i < N_; ++i) {
         Eigen::VectorXd u(getConfigSpaceDim());
-        for (int j = 0; j < u.size(); j++) 
+        for (int j = 0; j < u.size(); j++)
             u[j] = normal_dist(gen_);
         u.normalize(); // Random direction
-        
+
         // Scale by random radius (r^(1/n) for uniform volume distribution)
-        double r = reachable_radius_ * std::pow(uniform_dist(gen_), 1.0 / u.size()); 
+        double r = reachable_radius_ * std::pow(uniform_dist(gen_), 1.0 / u.size());
         Eigen::VectorXd q_k_sample = q_k + u * r;
-        
+
         Eigen::VectorXd q_k_full_sample = q_k_full;
 
         for(int j=0; j<arms_q_indices_dim; j++)
             q_k_full_sample[arms_q_indices_[j]] = q_k_sample[j];
-    
+
         samples.push_back(q_k_full_sample);
     }
 
@@ -1456,34 +1452,34 @@ std::vector<double> CBFConstructor::computeSDF(const std::vector<Eigen::VectorXd
     std::vector<double> h_values;
     h_values.reserve(samples.size());
 
-    
+
     for (size_t i = 0; i < samples.size(); ++i) {
 
         const auto& q = samples[i];
-    
+
         // 1. Update Kinematics (FK) for this sample
-        pinocchio::forwardKinematics(model_, data_, q); 
-        
+        pinocchio::forwardKinematics(model_, data_, q);
+
         // 2. Update Geometry Placements (Move meshes to new positions)
         pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q);
 
         // 3. Compute Distances
         // This checks all defined collision pairs in geom_model_ and computes the distance
         pinocchio::computeDistances(geom_model_, geom_data_);
-        
+
         // 4. Find the Minimum Distance (h(x))
         double min_dist = 1e9;
         int pair_indx_min_ = -1;
-        
+
         // size_t is the type returned by .size(), unsigned integer
-        for (size_t k = 0; k < geom_model_.collisionPairs.size(); k++) { 
+        for (size_t k = 0; k < geom_model_.collisionPairs.size(); k++) {
             const auto& res = geom_data_.distanceResults[k]; //Cointains also coordinates of the pair k two closest points
-            
+
             // Note: FCL GJK returns positive distance if separated.
             // If penetrating, behavior depends on solver config, usually small negative or zero.
             if(res.min_distance < min_dist) {
                 min_dist = res.min_distance;
-                pair_indx_min_ = k; 
+                pair_indx_min_ = k;
             }
         }
 
@@ -1494,9 +1490,9 @@ std::vector<double> CBFConstructor::computeSDF(const std::vector<Eigen::VectorXd
             auto pair = geom_model_.collisionPairs[pair_indx_min_];
             closest_geom1_ = geom_model_.geometryObjects[pair.first].name;
             closest_geom2_ = geom_model_.geometryObjects[pair.second].name;
-        }              
-        
- 
+        }
+
+
 
         h_values.push_back(min_dist);
     }
@@ -1514,21 +1510,20 @@ std::vector<double> CBFConstructor::computeSDFparallel(const std::vector<Eigen::
     std::vector<double> h_values(samples.size(), 0.0);
 
     // 1. Calcoliamo prima il campione 0 (lo stato corrente) nel thread principale
-    // Questo ci serve per salvare in sicurezza p1_curr_ e p2_curr_ senza race conditions
-    pinocchio::forwardKinematics(model_, data_, samples[0]); 
+    pinocchio::forwardKinematics(model_, data_, samples[0]);
     pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, samples[0]);
     pinocchio::computeDistances(geom_model_, geom_data_);
-    
+
     double min_dist_0 = 1e9;
     int pair_indx_min_ = -1;
-    for (size_t k = 0; k < geom_model_.collisionPairs.size(); k++) { 
+    for (size_t k = 0; k < geom_model_.collisionPairs.size(); k++) {
         if(geom_data_.distanceResults[k].min_distance < min_dist_0) {
             min_dist_0 = geom_data_.distanceResults[k].min_distance;
             pair_indx_min_ = k;
         }
     }
     h_values[0] = min_dist_0;
-    
+
     if(pair_indx_min_ != -1) {
         p1_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[0];
         p2_curr_ = geom_data_.distanceResults[pair_indx_min_].nearest_points[1];
@@ -1545,12 +1540,12 @@ std::vector<double> CBFConstructor::computeSDFparallel(const std::vector<Eigen::
 
         #pragma omp for schedule(dynamic)
         for (size_t i = 1; i < samples.size(); ++i) { // Partiamo da 1
-            pinocchio::forwardKinematics(model_, local_data, samples[i]); 
+            pinocchio::forwardKinematics(model_, local_data, samples[i]);
             pinocchio::updateGeometryPlacements(model_, local_data, geom_model_, local_geom_data, samples[i]);
             pinocchio::computeDistances(geom_model_, local_geom_data);
-            
+
             double min_dist = 1e9;
-            for (size_t k = 0; k < geom_model_.collisionPairs.size(); k++) { 
+            for (size_t k = 0; k < geom_model_.collisionPairs.size(); k++) {
                 if(local_geom_data.distanceResults[k].min_distance < min_dist) {
                     min_dist = local_geom_data.distanceResults[k].min_distance;
                 }
@@ -1603,10 +1598,10 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // ============================================================================
     std::vector<Eigen::VectorXd> samples = generateSamples(q_local);
     // Always include current state as the first sample for absolute reference
-    samples.insert(samples.begin(), q_local); 
-    
+    samples.insert(samples.begin(), q_local);
+
     // Compute distance h(x) for all samples in parallel
-    std::vector<double> h_values = computeSDFparallel(samples);  
+    std::vector<double> h_values = computeSDFparallel(samples);
     auto h_min_sample = std::min_element(h_values.begin(), h_values.end());
     const double h_curr = h_values[0]; // Exact distance at current state
 
@@ -1625,15 +1620,15 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         RCLCPP_ERROR(this->get_logger(),
                      "CRITICAL: Current State (idx 0) is critical! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", h_curr, closest_geom1_.c_str(), closest_geom2_.c_str());
     } else if (h_curr <= 0.02 && min_index == 0) {
-        RCLCPP_WARN(this->get_logger(), 
+        RCLCPP_WARN(this->get_logger(),
             "Warning: Current State (idx 0) is the local minimizer with h_curr = %.4f.", *h_min_sample);
     }
-    
+
     // ============================================================================
     // 3. WLS MATRIX SETUP (A, b, W)
     // ============================================================================
     int n_samples_total = N_ + 1;
-    int n_dof = getConfigSpaceDim(); 
+    int n_dof = getConfigSpaceDim();
 
     Eigen::MatrixXd A(n_samples_total, n_dof);
     Eigen::VectorXd b(n_samples_total);
@@ -1649,12 +1644,12 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         // 1. Delta Q computation
         Eigen::VectorXd dq_full = samples[i] -  q_local; //still contain all DoFs, but only arm DoFs are relevant for optimization
         Eigen::VectorXd dq_arm(n_dof);
-        
+
         for (int j = 0; j < n_dof; j++) {
             dq_arm[j] = dq_full[arms_q_indices_[j]];
         }
-        dh(i) = h_values[i] - h_curr; 
-        
+        dh(i) = h_values[i] - h_curr;
+
         double dist = h_values[i];
         if (dist < 0.02) {
             weights[i] = W_MAX; // Critical samples get max weight
@@ -1663,20 +1658,20 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         } else {
             weights[i] = std::min(W_MAX, 1.0 / (dist * dist)); // Safe samples: inverse square
         }
-        
+
         // 4. Fill A and b for WLS
         double sqrt_w = std::sqrt(weights[i]);
         A.row(i) = dq_arm.transpose() * sqrt_w; // Arm DoFs weighted
         b[i] = dh(i) * sqrt_w; // Weighted delta h
     }
- 
+
     // ============================================================================
     // 4. WLS SOLVER & SVD (Optimized: Computed only ONCE)
     // ============================================================================
     Eigen::BDCSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
     Eigen::VectorXd gradient_h = svd.solve(b);
     const auto& singular_values = svd.singularValues();
-    
+
     if (!gradient_h.allFinite()) {
         RCLCPP_WARN(this->get_logger(), "WLS Gradient contains NaNs! Resetting to zero.");
         gradient_h.setZero();
@@ -1686,14 +1681,14 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     }
 
     for (int i = 0; i < gradient_h.size(); ++i) {
-        if (std::abs(gradient_h(i)) < 0.001) { 
+        if (std::abs(gradient_h(i)) < 0.001) {
             gradient_h(i) = 0.0;
         }
     }
 
     double grad_norm = gradient_h.norm();
     if (grad_norm > 1e-4) {
-        gradient_h = (gradient_h / grad_norm) * 1.0; 
+        gradient_h = (gradient_h / grad_norm) * 1.0;
     }
 
     rclcpp::Time end_time = this->now();
@@ -1702,7 +1697,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // Extract current velocity for arm DoFs
     Eigen::VectorXd v_local_arm(n_dof);
     for (int j = 0; j < n_dof; j++) {
-        v_local_arm[j] = v_local[arms_v_indices_[j]]; 
+        v_local_arm[j] = v_local[arms_v_indices_[j]];
     }
 
     // ============================================================================
@@ -1726,15 +1721,15 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     }
 
     for (int i = 0; i < n_samples_total; ++i) {
-        double sqrt_w = std::sqrt(weights[i]); 
+        double sqrt_w = std::sqrt(weights[i]);
         // True unweighted residual
-        residuals(i) = (b(i) - A.row(i).dot(gradient_h)) / sqrt_w; 
-        
+        residuals(i) = (b(i) - A.row(i).dot(gradient_h)) / sqrt_w;
+
         tss_w += weights[i] * std::pow(dh(i), 2);
         rss_w += weights[i] * std::pow(residuals(i), 2);
         mu_geom += weights[i] * residuals(i);
 
-        double true_h = h_values[i]; 
+        double true_h = h_values[i];
         bool is_valid = (true_h <= R_horizon); // Trust region check
 
         if (debug_file.is_open()) {
@@ -1747,7 +1742,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     if (debug_file.is_open()) debug_file.close();
 
     mu_geom /= sum_weights; // Average Geometric Bias
-    double wrmse = std::sqrt(rss_w / sum_weights);  
+    double wrmse = std::sqrt(rss_w / sum_weights);
     double r_squared_w = (tss_w > 1e-12) ? (1.0 - (rss_w / tss_w)) : 1.0;
 
     // Control Variance (Trace of Covariance Matrix)
@@ -1765,8 +1760,8 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
 
     // Condition Number & Stability
     double min_singular_value = singular_values(singular_values.size() - 1);
-    double cond_number = (min_singular_value > 1e-12) 
-                        ? (singular_values(0) / min_singular_value) 
+    double cond_number = (min_singular_value > 1e-12)
+                        ? (singular_values(0) / min_singular_value)
                         : std::numeric_limits<double>::infinity();
 
     static Eigen::VectorXd prev_gradient = Eigen::VectorXd::Zero(n_dof);
@@ -1789,7 +1784,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // ============================================================================
     // double alpha = 0.5; // CBF Class K Gain
     // double safety_margin = 0.02; // Static base margin (2 cm)
-    
+
     // A. Stochastic Buffer (B_stoc)
     double Z_score = 2.74; // ~99.7% confidence (one-sided)
     double B_stoc = (Z_score * v_local_arm.norm() / alpha_) * std::sqrt(trace_var_ctrl);
@@ -1850,9 +1845,9 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     msg.solver_converged = solver_converged_;
 
     cbf_result_pub_->publish(msg);
-    
+
     std_msgs::msg::Float64 cbf_msg;
-    cbf_msg.data = h_curr; 
+    cbf_msg.data = h_curr;
     cbf_value_pub_->publish(cbf_msg);
 
     static int vis_counter = 0;
@@ -1864,7 +1859,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
         if (!is_first_iter_ && dt_loop > 0.0) {
             h_dot_true = (h_curr - prev_h_) / dt_loop;
         }
-        
+
         if (!is_first_iter_ && prev_q_.size() == current_q_arms_.size() && prev_gradient_.size() == current_q_arms_.size()) {
             Eigen::VectorXd delta_q = current_q_arms_ - prev_q_;
             expected_h_ = prev_h_ + prev_gradient_.dot(delta_q);
@@ -1872,10 +1867,10 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
             expected_h_ = h_curr;
         }
 
-        
+
 
         std_msgs::msg::Float64MultiArray wls_msg;
-        wls_msg.data = {h_curr, wrmse, r_squared_w, worst_case_violation, 
+        wls_msg.data = {h_curr, wrmse, r_squared_w, worst_case_violation,
                         effective_sample_size, ess_rel, cond_number, trace_var_ctrl, expected_h_, h_dot_wls, h_dot_true};
         wls_metrics_pub_->publish(wls_msg);
     }
@@ -1883,7 +1878,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     // Memory Update for next iteration
     prev_h_ = h_curr;
     prev_q_ = current_q_arms_;
-    prev_gradient_ = gradient_h; 
+    prev_gradient_ = gradient_h;
     is_first_iter_ = false;
 
     // Logging formatting
@@ -1891,9 +1886,9 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
     ss << "[";
     ss << std::fixed << std::setprecision(6) << gradient_h.transpose();
     ss << "...]";
-    
 
-    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+
+    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
         "\n--- WLS SOLVER & CBF REPORT [%s] ---\n"
         "  Current Dist (h_curr) : %.4f m\n"
         "  Virtual Dist (h_vir)  : %.4f m\n"
@@ -1917,7 +1912,7 @@ CBFConstructor::CBFResult CBFConstructor::solveWLS() {
 }
 
 CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
-    
+
     // --- 1. TIMING & STATE RETRIEVAL ---
     static auto last_loop_time = std::chrono::steady_clock::now();
     auto current_loop_time = std::chrono::steady_clock::now();
@@ -1940,7 +1935,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     int n_dof = getConfigSpaceDim();
     Eigen::VectorXd v_arm_local(n_dof);
     for (int j = 0; j < n_dof; j++) {
-        v_arm_local[j] = v_local[arms_v_indices_[j]]; 
+        v_arm_local[j] = v_local[arms_v_indices_[j]];
     }
 
     rclcpp::Time start_time = this->now();
@@ -1948,28 +1943,28 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
         const auto& geom_obj = geom_model_.geometryObjects[geom_id];
         pinocchio::JointIndex joint_id = geom_obj.parentJoint;
-        
-        Eigen::MatrixXd J_joint(6, model_.nv); 
+
+        Eigen::MatrixXd J_joint(6, model_.nv);
         J_joint.setZero();
         pinocchio::getJointJacobian(model_, data_, joint_id, pinocchio::LOCAL_WORLD_ALIGNED, J_joint);
 
         Eigen::Vector3d p_joint = data_.oMi[joint_id].translation();
         Eigen::Vector3d lever = p_world - p_joint;
-        
+
         Eigen::Matrix3d skew_lever;
         skew_lever << 0, -lever.z(), lever.y(),
                       lever.z(), 0, -lever.x(),
                       -lever.y(), lever.x(), 0;
-        
+
         // J_point_lin = J_lin - skew(lever) * J_ang
         return J_joint.topRows(3) - skew_lever * J_joint.bottomRows(3);
     };
 
 
     std::vector<ActivePair> active_pairs;
-    double h_curr_min = 1e9; 
+    double h_curr_min = 1e9;
     int pair_indx_min_ = -1;
-    double detection_horizon = detection_horizon_; 
+    double detection_horizon = detection_horizon_;
 
     // --- 2. UPDATE KINEMATICS & DISTANCES ---
     pinocchio::forwardKinematics(model_, data_, q_local);
@@ -1978,20 +1973,19 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
 
 
     {
-        std::lock_guard<std::mutex> lock(geom_mutex_); 
+        std::lock_guard<std::mutex> lock(geom_mutex_);
 
         pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local);
         pinocchio::computeDistances(geom_model_, geom_data_);
 
         // Eseguiamo il filtraggio MENTRE il mutex è ancora bloccato,
-        // perché stiamo leggendo da geom_data_.distanceResults
         for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
             const auto& res = geom_data_.distanceResults[k];
-            
+
             if(res.min_distance < h_curr_min){
                 h_curr_min = res.min_distance;
                 pair_indx_min_ = k;
-            } 
+            }
 
             if (res.min_distance < detection_horizon) {
                 ActivePair ap;
@@ -1999,10 +1993,10 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
                 ap.dist = res.min_distance;
                 ap.p1 = res.nearest_points[0];
                 ap.p2 = res.nearest_points[1];
-                
+
                 Eigen::Vector3d n = (ap.p2 - ap.p1);
                 if(n.norm() > 1e-9) n.normalize();
-                else n << 0, 0, 1; 
+                else n << 0, 0, 1;
                 ap.normal = n;
 
                 active_pairs.push_back(ap);
@@ -2020,12 +2014,12 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     }
 
     if (h_curr_min < safety_margin_) {
-        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,  "CRITICAL: Robot is in deep collision! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n", 
+        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,  "CRITICAL: Robot is in deep collision! h_curr = %.4f. Robot parts [%s] <--> [%s] might be  in deep collision. \n",
             h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str());
     }
 
     std::sort(active_pairs.begin(), active_pairs.end(), [](const ActivePair& a, const ActivePair& b) {
-        return a.dist < b.dist; 
+        return a.dist < b.dist;
     });
 
     int num_constraints = 0;
@@ -2034,15 +2028,15 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     // --- 4. BUILD MATRICES FOR QP SOLVER ---
     std::vector<Eigen::VectorXd> valid_H;
     std::vector<double> valid_d;
-    
+
 
     for (size_t i = 0; i < active_pairs.size(); ++i) {
         const auto& pair = active_pairs[i];
 
         Eigen::MatrixXd J1 = computePointJacobian(geom_model_.collisionPairs[pair.id].first, pair.p1);
         Eigen::MatrixXd J2 = computePointJacobian(geom_model_.collisionPairs[pair.id].second, pair.p2);
-        
-        Eigen::VectorXd grad_d_full = (J2 - J1).transpose() * pair.normal; 
+
+        Eigen::VectorXd grad_d_full = (J2 - J1).transpose() * pair.normal;
 
         Eigen::VectorXd H_cbf(n_dof);
         H_cbf.setZero();
@@ -2053,25 +2047,23 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
             }
         }
 
-        // FILTRO CRITICO: Se le braccia controllate non possono muovere 
-        // questi punti (gradiente nullo), ignoriamo il vincolo per evitare crash.
+        // FILTRO CRITICO: Se le braccia controllate non possono muovere
         if (H_cbf.norm() < 1e-4) {
-            continue; 
+            continue;
         }
 
         // =========================================================
         // NUOVO: CALCOLO DEL MARGINE DINAMICO (Predictive Margin)
         // =========================================================
-        // 1. Quanto velocemente stiamo andando contro questo specifico ostacolo?
-        double h_dot_i = H_cbf.dot(v_arm_local); 
-        
+        double h_dot_i = H_cbf.dot(v_arm_local);
+
         // 2. Se h_dot_i è negativo, stiamo convergendo verso l'ostacolo.
-        double approach_velocity = std::max(0.0, -h_dot_i); 
-        
-        // 3. Orizzonte predittivo (Lookahead time in secondi). 
+        double approach_velocity = std::max(0.0, -h_dot_i);
+
+        // 3. Orizzonte predittivo (Lookahead time in secondi).
         // 0.2 significa "Vedi dove sarà il robot tra 200 millisecondi".
         double k_brake = k_brake_; //tunable ROS param (was hardcoded 0.5)
-        
+
         // 4. Margine totale = Margine Base (1.5cm) + Spazio di Frenata
         double dynamic_margin_i = safety_margin_ + (k_brake * approach_velocity);
         // =========================================================
@@ -2087,7 +2079,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     if (num_constraints == 0) {
         Hb_result = Eigen::MatrixXd::Zero(1, n_dof);
         db_result = Eigen::VectorXd::Constant(1, 10.0);
-        num_constraints = 1; 
+        num_constraints = 1;
     } else {
         Hb_result = Eigen::MatrixXd::Zero(num_constraints, n_dof);
         db_result = Eigen::VectorXd::Zero(num_constraints);
@@ -2096,14 +2088,14 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
             db_result(i) = valid_d[i];
         }
     }
-        
+
     result.Hb = Hb_result;
     result.db = db_result;
 
     double db_min = db_result.minCoeff();
 
     result.solver_converged = true;
-        
+
 
     rclcpp::Time end_time = this->now();
     auto elapsed_ms = (end_time - start_time).seconds() * 1000.0;
@@ -2119,7 +2111,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
 
     // 2. Ora serializziamo la matrice Row-Major nel vettore del messaggio ROS
     msg.hb_msg.resize(Hb_row_major.size());
-    Eigen::Map<Eigen::VectorXd>(msg.hb_msg.data(), Hb_row_major.size()) = 
+    Eigen::Map<Eigen::VectorXd>(msg.hb_msg.data(), Hb_row_major.size()) =
         Eigen::Map<const Eigen::VectorXd>(Hb_row_major.data(), Hb_row_major.size());
 
     msg.db_msg.resize(db_result.size());
@@ -2127,9 +2119,9 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     msg.solver_converged = true;
 
     cbf_result_pub_->publish(msg);
-    
+
     std_msgs::msg::Float64 cbf_msg;
-    cbf_msg.data = h_curr_min; 
+    cbf_msg.data = h_curr_min;
     cbf_value_pub_->publish(cbf_msg);
 
     static int vis_counter = 0;
@@ -2138,7 +2130,7 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         publishDistanceMarker(p1_curr_, p2_curr_, h_curr_min);
     }
 
-    // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+    // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
     //     "\n--- HYPERPLANE SOLVER REPORT ---\n"
     //     "  Active Constraints : %zu\n"
     //     "  Current Distance : %.4f m\n"
@@ -2185,7 +2177,7 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     // 1. Update Pinocchio (Cinematica + Jacobiani + Distanze)
     pinocchio::forwardKinematics(model_, data_, current_q_);
     pinocchio::updateFramePlacements(model_, data_);
-    pinocchio::computeJointJacobians(model_, data_, current_q_); 
+    pinocchio::computeJointJacobians(model_, data_, current_q_);
     pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, current_q_);
     pinocchio::computeDistances(geom_model_, geom_data_);
 
@@ -2193,31 +2185,31 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     auto computePointJacobian = [&](size_t geom_id, const Eigen::Vector3d& p_world) -> Eigen::MatrixXd {
         const auto& geom_obj = geom_model_.geometryObjects[geom_id];
         pinocchio::JointIndex joint_id = geom_obj.parentJoint;
-        
+
         // Jacobiano del GIUNTO in frame WORLD (6 x nv)
-        Eigen::MatrixXd J_joint(6, model_.nv); 
+        Eigen::MatrixXd J_joint(6, model_.nv);
         J_joint.setZero();
         pinocchio::getJointJacobian(model_, data_, joint_id, pinocchio::LOCAL_WORLD_ALIGNED, J_joint);
 
         // Trasporto dello Jacobiano dal giunto al punto di collisione
         Eigen::Vector3d p_joint = data_.oMi[joint_id].translation();
         Eigen::Vector3d lever = p_world - p_joint;
-        
+
         Eigen::Matrix3d skew_lever;
         skew_lever << 0, -lever.z(), lever.y(),
                       lever.z(), 0, -lever.x(),
                       -lever.y(), lever.x(), 0;
-        
+
         // J_point_lin = J_lin - skew(lever) * J_ang
         Eigen::MatrixXd J_point_lin = J_joint.topRows(3) - skew_lever * J_joint.bottomRows(3);
-        
+
         return J_point_lin;
     };
 
     // 2. Raccogli TUTTE le distanze rilevanti (Filtro di prossimità)
     // Non guardiamo solo la minima, ma tutte quelle sotto una soglia (es. 50cm)
-    double detection_horizon = 0.50; 
-    
+    double detection_horizon = 0.50;
+
     struct ActivePair {
         size_t id;
         double dist;
@@ -2230,12 +2222,12 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
 
     for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
         const auto& res = geom_data_.distanceResults[k];
-        
+
         // Salviamo la minima assoluta solo per riferimento/trick
         if(res.min_distance < h_curr){
             h_curr = res.min_distance;
             pair_indx_min_ = k;
-        } 
+        }
 
         // Consideriamo solo coppie "vicine" per efficienza e stabilità
         if (res.min_distance < detection_horizon) {
@@ -2244,7 +2236,7 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
             ap.dist = res.min_distance;
             ap.p1 = res.nearest_points[0];
             ap.p2 = res.nearest_points[1];
-            
+
             // Normale da p1 a p2
             Eigen::Vector3d n = (ap.p2 - ap.p1);
             if(n.norm() > 1e-9) n.normalize();
@@ -2262,11 +2254,11 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
 
         // Se h è anche negativo o molto piccolo, è una situazione critica
     if (h_curr < 0) { // Soglia di avviso (2cm o collisione)
-        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
             "CRITICAL: Current State (idx 0) is critical! h_curr = %.4f. Robot might be already trapped or in deep collision.", h_curr); //what to do in this case? maybe return immediately with a warning flag and skip optimization?
     } else if (h_curr<= 0.02){
-        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-            "Warning: Current State (idx 0) is the local minimizer with h_curr = %.4f.", 
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+            "Warning: Current State (idx 0) is the local minimizer with h_curr = %.4f.",
             h_curr);
     }
 
@@ -2283,9 +2275,9 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
 
     // 3. Calcolo KS Function (Soft-Min) e Gradiente Aggregato
     double rho = 40.0; // Tuning: Più alto = più simile al min reale (più 'sharp')
-    
+
     double sum_exp = 0.0;
-    Eigen::VectorXd grad_h_accum(model_.nv); 
+    Eigen::VectorXd grad_h_accum(model_.nv);
     grad_h_accum.setZero();
 
     // Passaggio A: Calcoliamo il denominatore (Sum Exp) e i termini per il gradiente
@@ -2302,11 +2294,9 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
         double weight_unnorm = std::exp(-rho * (pair.dist - h_curr));
         double w_i = weight_unnorm / sum_exp; // w_i ora somma a 1 su tutte le coppie
 
-        // Calcolo Jacobiano Analitico per QUESTA coppia (J_dist = n^T * (J2 - J1))
-        // (Riutilizziamo la lambda computePointJacobian definita nella risposta precedente)
         Eigen::MatrixXd J1 = computePointJacobian(geom_model_.collisionPairs[pair.id].first, pair.p1);
         Eigen::MatrixXd J2 = computePointJacobian(geom_model_.collisionPairs[pair.id].second, pair.p2);
-        
+
         // Gradiente della distanza i-esima
         Eigen::VectorXd grad_d_i = (J2 - J1).transpose() * pair.normal;// (1 x nv)
 
@@ -2320,11 +2310,10 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     double h_ks = h_curr - (1.0 / rho) * std::log(sum_exp);
 
     // 4. Mapping sui DoF Controllati (QP)
-    // (Stesso codice di mapping della risposta precedente per estrarre H_cbf da grad_h_accum)
     int n_dof = getConfigSpaceDim();
     Eigen::VectorXd H_cbf(n_dof);
     H_cbf.setZero();
-    
+
     // ... [Inserire qui il loop di mapping V_idx -> QP_idx come prima] ...
     // Esempio rapido (se indici allineati):
     for (int i = 0; i < n_dof; ++i) {
@@ -2365,9 +2354,9 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
     msg.solver_converged = solver_converged_;
 
     cbf_result_pub_->publish(msg);
-    
+
     std_msgs::msg::Float64 cbf_msg;
-    cbf_msg.data = h_ks; 
+    cbf_msg.data = h_ks;
     cbf_value_pub_->publish(cbf_msg);
 
     static int vis_counter = 0;
@@ -2383,7 +2372,7 @@ CBFConstructor::CBFResult CBFConstructor::solve() {
         for(int k=0; k<Hb_result.size(); k++) ss << Hb_result(k) << " ";
         ss << "...]";
 
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
             "\n--- SOFT-MIN SOLVER REPORT ---\n"
             "  Current Distance : %.4f m\n"
             "  Closest Pair     : [%s] <--> [%s]\n"

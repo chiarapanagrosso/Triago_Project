@@ -17,10 +17,10 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='user',
-    maintainer_email='user@todo.todo',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    maintainer='Chiara Panagrosso',
+    maintainer_email='chiara.panagrosso@irisa.fr',
+    description='Live and offline plotting tools for control, perception and shared-autonomy experiments.',
+    license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [

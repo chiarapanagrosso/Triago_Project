@@ -15,10 +15,10 @@
 #include <pcl/filters/statistical_outlier_removal.h>
 #include <pcl/segmentation/sac_segmentation.h>
 #include <pcl/filters/extract_indices.h>
-#include <pcl/common/common.h> 
-#include <pcl/common/centroid.h> 
+#include <pcl/common/common.h>
+#include <pcl/common/centroid.h>
 #include <pcl/common/transforms.h>
-#include <pcl/segmentation/extract_clusters.h> 
+#include <pcl/segmentation/extract_clusters.h>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 // Structured scene interface.
@@ -203,7 +203,7 @@ public:
         watchdog_check_rate_hz_ = this->declare_parameter<double>("watchdog.check_rate_hz", 2.0);
 
         cloud_subscriber_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-            cloud_topic_, 
+            cloud_topic_,
             rclcpp::SensorDataQoS(),
             std::bind(&TabletopPerceptionNode::cloudCallback, this, std::placeholders::_1)
         );
@@ -805,14 +805,14 @@ private:
         geometry_msgs::msg::TransformStamped transform;
         try {
             transform = tf_buffer_->lookupTransform(
-                target_frame_, msg->header.frame_id, 
+                target_frame_, msg->header.frame_id,
                 tf2_ros::fromMsg(msg->header.stamp), // Exact time sync
                 tf2::durationFromSec(0.05)
             );
             tf2::doTransform(*msg, transformed_msg, transform);
-        } 
+        }
         catch (const tf2::TransformException & ex) {
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, 
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
                 "Could not transform cloud: %s", ex.what());
             return;
         }
@@ -932,8 +932,8 @@ private:
         // Euclidean cluster extraction.
         std::vector<pcl::PointIndices> cluster_indices;
         pcl::EuclideanClusterExtraction<pcl::PointXYZ> ec;
-        ec.setClusterTolerance(cluster_tolerance_); 
-        ec.setMinClusterSize(cluster_min_points_);     
+        ec.setClusterTolerance(cluster_tolerance_);
+        ec.setMinClusterSize(cluster_min_points_);
         ec.setMaxClusterSize(cluster_max_points_);
         ec.setInputCloud(cloud_objects);
         ec.extract(cluster_indices);
@@ -1480,10 +1480,10 @@ private:
         sensor_msgs::msg::PointCloud2 table_msg, objects_msg;
         pcl::toROSMsg(*cloud_table, table_msg);
         pcl::toROSMsg(*cloud_objects, objects_msg);
-        
+
         table_msg.header = transformed_msg.header;
         objects_msg.header = transformed_msg.header;
-        
+
         table_publisher_->publish(table_msg);
         objects_publisher_->publish(objects_msg);
         bbox_publisher_->publish(marker_array);
@@ -1539,9 +1539,9 @@ private:
     }
 
     visualization_msgs::msg::Marker createOrientedBoundingBoxMarker(
-        const Eigen::Vector3f& position, const Eigen::Quaternionf& orientation, 
+        const Eigen::Vector3f& position, const Eigen::Quaternionf& orientation,
         const Eigen::Vector3f& dimensions,
-        const std::string& ns, int id, float r, float g, float b, 
+        const std::string& ns, int id, float r, float g, float b,
         const std::string& frame_id, float padding = 0.0)
     {
         visualization_msgs::msg::Marker marker;
@@ -1550,29 +1550,29 @@ private:
         marker.id = id;
         marker.type = visualization_msgs::msg::Marker::CUBE;
         marker.action = visualization_msgs::msg::Marker::ADD;
-        
+
         marker.pose.position.x = position.x();
         marker.pose.position.y = position.y();
         marker.pose.position.z = position.z();
-        
+
         marker.pose.orientation.x = orientation.x();
         marker.pose.orientation.y = orientation.y();
         marker.pose.orientation.z = orientation.z();
         marker.pose.orientation.w = orientation.w();
-        
+
         marker.scale.x = dimensions.x() + (padding * 2.0);
         marker.scale.y = dimensions.y() + (padding * 2.0);
         marker.scale.z = dimensions.z() + (padding * 2.0);
-        
+
         if(marker.scale.x < 0.01) marker.scale.x = 0.01;
         if(marker.scale.y < 0.01) marker.scale.y = 0.01;
         if(marker.scale.z < 0.01) marker.scale.z = 0.01;
-        
+
         marker.color.r = r;
         marker.color.g = g;
         marker.color.b = b;
-        marker.color.a = 0.5; 
-        
+        marker.color.a = 0.5;
+
         return marker;
     }
 

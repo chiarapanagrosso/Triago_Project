@@ -359,7 +359,7 @@ class DiscreteBoxGraspSolver:
         z_obj = R_obj[:, 2]  # object local Z
 
         # Grasp position is always the object center
-        grasp_pos = object_position.copy()
+        object_position.copy()
 
         results = []
 
@@ -1640,7 +1640,6 @@ class GraspModuleManager:
             best_result = None
             best_grasp_error = float('inf')
             best_object_orientation = None
-            best_grasp_type = 'lateral'
 
             for object_id, entries in self._manifolds.items():
                 object_config = self.registry.get(object_id)
@@ -1683,7 +1682,6 @@ class GraspModuleManager:
                     if combined_error < best_grasp_error:
                         best_grasp_error = combined_error
                         best_object_orientation = object_orientation
-                        best_grasp_type = 'lateral'
                         best_result = {
                             'object_id': object_id,
                             'model': model,
@@ -1731,7 +1729,6 @@ class GraspModuleManager:
                         best_grasp_error = combined_error
                         best_object_orientation = object_orientation
                         cand_type = 'top_down' if idx >= n_lateral else 'lateral'
-                        best_grasp_type = cand_type
                         best_result = {
                             'object_id': object_id,
                             'model': model,
@@ -1775,7 +1772,6 @@ class GraspModuleManager:
                 if combined_error < best_grasp_error:
                     best_grasp_error = combined_error
                     best_object_orientation = object_orientation
-                    best_grasp_type = 'top_down'
                     best_result = {
                         'object_id': object_id,
                         'model': model,
@@ -2013,7 +2009,6 @@ class GraspModuleManager:
         """
         markers = MarkerArray()
         stamp = self.manager.get_clock().now().to_msg()
-        marker_id_base = 0
 
         for arm_index, arm in enumerate(('left', 'right')):
             id_offset = arm_index * 100

@@ -14,20 +14,20 @@ class VisionVisualizerNode(Node):
     def __init__(self):
         super().__init__('vision_visualizer_node')
         self.bridge = CvBridge()
-        
+
         # 1. Camera Intrinsics
         self.fx = self.fy = self.cx = self.cy = 0.0
         self.camera_initialized = False
-        
+
         # 2. Superellipse / FOV Parameters
         self.u_c = self.v_c = self.a = self.b = 0.0
         self.p = 4.0
         self.margin = 30.0 # Match the C++ margin
-        
+
         # 3. TF2 Architecture
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        
+
         self.declare_parameter('camera_link_name', 'camera_head_camera_rgbd_link')
         self.declare_parameter('camera_name_prefix', 'camera_head_camera_rgbd')
         self.declare_parameter('camera_image_topic', '')
@@ -63,10 +63,10 @@ class VisionVisualizerNode(Node):
         self.camera_qos = QoSProfile(
             history=QoSHistoryPolicy.KEEP_LAST, depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT
         )
-        
+
         self.create_subscription(CameraInfo, camera_info_topic, self.info_callback, self.camera_qos)
         self.create_subscription(Image, camera_image_topic, self.image_callback, self.camera_qos)
-        
+
         self.get_logger().info(
             f"Pure TF2 Vision Visualizer Initialized. "
             f"camera={self.camera_link}, optical={self.camera_optical_frame}, "
@@ -137,11 +137,11 @@ class VisionVisualizerNode(Node):
         """
         try:
             t = self.tf_buffer.lookup_transform(
-                self.camera_link, 
-                target_ee_frame, 
+                self.camera_link,
+                target_ee_frame,
                 rclpy.time.Time()
             )
-        except TransformException as ex:
+        except TransformException:
             return None, None
 
         # Convert from camera_link coordinates into the injected optical frame.
@@ -174,13 +174,13 @@ class VisionVisualizerNode(Node):
                 int(self.img_width if theta_x > 0 else 0)
             v = int(np.tan(theta_y) * self.fy + self.cy) if abs(theta_y) < np.pi/2 else \
                 int(self.img_height if theta_y > 0 else 0)
-        
+
         return (u, v), (X_opt, Y_opt, Z_opt, h_val)
 
     def image_callback(self, rgb_msg):
         if not self.camera_initialized:
             return
-            
+
         cv_image = self.bridge.imgmsg_to_cv2(rgb_msg, "bgr8")
 
         # Process Right Hand
@@ -212,7 +212,7 @@ class VisionVisualizerNode(Node):
             px = int(self.fx * np.tan(theta_x) + self.cx)
             py = int(self.fy * np.tan(theta_y) + self.cy)
             points.append([px, py])
-            
+
         pts = np.array(points, np.int32).reshape((-1, 1, 2))
         cv2.polylines(cv_image, [pts], isClosed=True, color=(0, 255, 0), thickness=2)
 

@@ -157,7 +157,7 @@ def main(args=None):
 
     plt.tight_layout()
 
-    ani = animation.FuncAnimation(
+    animation.FuncAnimation(
         fig, update_plots, fargs=(node, lines, axes),
         interval=50, blit=False, cache_frame_data=False
     )

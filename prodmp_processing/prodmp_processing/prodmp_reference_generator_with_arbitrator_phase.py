@@ -60,9 +60,8 @@ from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
 from prodmp_processing.prodmp_reference_generator import ProDMPReferenceGenerator
-from prodmp_processing.prodmp_core import required_settle_time
 from prodmp_processing.prodmp_extractor import (
-    _quat_conjugate, _quat_multiply, _quat_to_rotvec, rotvec_to_quaternion)
+    rotvec_to_quaternion)
 from triago_teleop_arms.grasp_module_manager import DiscreteBoxGraspSolver
 
 

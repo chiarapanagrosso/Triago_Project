@@ -157,7 +157,7 @@ def main():
     state = {}
 
     # 3. Initialize FuncAnimation
-    ani = FuncAnimation(
+    FuncAnimation(
         fig,
         update_plot,
         fargs=(ros_node, lines_dict, axes[1], state),

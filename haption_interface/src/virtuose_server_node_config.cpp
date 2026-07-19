@@ -31,7 +31,7 @@ using namespace std::chrono_literals;
 class VirtuoseServerNodeConfig : public rclcpp::Node {
 public:
     VirtuoseServerNodeConfig() : Node("virtuose_server_node_config") {
-        
+
         RCLCPP_INFO(this->get_logger(), "Initializing Virtuose Server Node (Config-Based)...");
 
         // ====================================> Load Configuration
@@ -47,7 +47,7 @@ public:
 
         // ===============================> ROS 2 Publishers & Subscribers
         if (debug_mode_) RCLCPP_INFO(this->get_logger(), "Setting up ROS 2 topics...");
-        
+
         pose_pub_ = this->create_publisher<geometry_msgs::msg::Pose>(
             "/virtuose/pose", sub_queue_depth_
         );
@@ -64,7 +64,7 @@ public:
         // );
 
 
-        
+
         // The bridge accepts one final wrench and forwards it to the hardware.
         force_sub_ = this->create_subscription<geometry_msgs::msg::Wrench>(
             "virtuose/force_cmd", sub_queue_depth_,
@@ -77,7 +77,7 @@ public:
             timer_period, std::bind(&VirtuoseServerNodeConfig::TimerCallback, this)
         );
 
-        if (debug_mode_) RCLCPP_INFO(this->get_logger(), 
+        if (debug_mode_) RCLCPP_INFO(this->get_logger(),
             "Initialization complete. Entering %dHz control loop.", frequency_hz_);
     }
 
@@ -100,12 +100,12 @@ private:
     int indexing_mode_;
     float force_factor_;
     float speed_factor_;
-    
+
     // Frame parameters (7D: [x, y, z, qx, qy, qz, qw])
     std::vector<float> base_frame_;
     std::vector<float> observation_frame_;
     std::vector<float> observation_frame_speed_;
-    
+
     bool motors_enabled_;
     int startup_delay_seconds_;
     bool debug_mode_;
@@ -116,7 +116,7 @@ private:
 
     // ===============================> DEBUG FLAG
     VirtContext VC = NULL;
-    
+
     // ===============================> Command Interface Variables
     std::array<float, 6> current_force_{};
     std::mutex force_mutex_;
@@ -140,14 +140,14 @@ private:
         frequency_hz_ = this->declare_parameter<int>(
             "virtuose.frequency_hz", 150
         );
-        
+
         // Control Mode
         // command_type_ = this->declare_parameter<int>(
         //     "virtuose.command_type", 3  // COMMAND_TYPE_IMPEDANCE
         // );
 
         command_str_ = this->declare_parameter<std::string>("virtuose.command_type", "COMMAND_TYPE_IMPEDANCE");
- 
+
         const std::unordered_map<std::string, int> command_type_map = {
         {"COMMAND_TYPE_IMPEDANCE", COMMAND_TYPE_IMPEDANCE},
         {"COMMAND_TYPE_VIRTMECH", COMMAND_TYPE_VIRTMECH},
@@ -155,16 +155,16 @@ private:
         {"COMMAND_TYPE_ARTICULAR_IMPEDANCE", COMMAND_TYPE_ARTICULAR_IMPEDANCE}
         };
 
-        
+
         auto it = command_type_map.find(command_str_);
-        
+
         if (it != command_type_map.end()) {
             command_type_ = it->second;
             RCLCPP_INFO(this->get_logger(), "Successfully mapped command type: %s", command_str_.c_str());
         } else {
             // Fallback safety mechanism if an invalid string is passed in the YAML
-            RCLCPP_ERROR(this->get_logger(), 
-                        "Invalid command type '%s' in config. Falling back to COMMAND_TYPE_IMPEDANCE.", 
+            RCLCPP_ERROR(this->get_logger(),
+                        "Invalid command type '%s' in config. Falling back to COMMAND_TYPE_IMPEDANCE.",
                         command_str_.c_str());
             command_type_ = COMMAND_TYPE_IMPEDANCE;
         }
@@ -173,7 +173,7 @@ private:
         indexing_mode_ = this->declare_parameter<int>(
             "virtuose.indexing_mode", 2  // INDEXING_NONE
         );
-        
+
         // Scaling Factors
         force_factor_ = this->declare_parameter<float>(
             "virtuose.force_factor", 1.0
@@ -181,7 +181,7 @@ private:
         speed_factor_ = this->declare_parameter<float>(
             "virtuose.speed_factor", 1.0
         );
-        
+
         // Frame Configuration - Base Frame
         auto base_pos = this->declare_parameter<std::vector<double>>(
             "virtuose.base_frame.position", {0.0, 0.0, 0.0}
@@ -192,18 +192,18 @@ private:
         base_frame_.resize(7);
         for (int i = 0; i < 3; ++i) base_frame_[i] = base_pos[i];
         for (int i = 0; i < 4; ++i) base_frame_[i+3] = base_quat[i];
-        
-        // Frame Configuration - Observation Frame 
+
+        // Frame Configuration - Observation Frame
         auto obs_pos = this->declare_parameter<std::vector<double>>(
             "virtuose.observation_frame.position", {0.0, 0.0, 0.0}
         );
         auto obs_quat = this->declare_parameter<std::vector<double>>(
-            "virtuose.observation_frame.quaternion", {0.0, 0.0, 0.0, 1.0} 
+            "virtuose.observation_frame.quaternion", {0.0, 0.0, 0.0, 1.0}
         );
         observation_frame_.resize(7);
         for (int i = 0; i < 3; ++i) observation_frame_[i] = obs_pos[i];
         for (int i = 0; i < 4; ++i) observation_frame_[i+3] = obs_quat[i];
-        
+
         // Frame Configuration - Observation Frame Speed
         auto obs_speed_pos = this->declare_parameter<std::vector<double>>(
             "virtuose.observation_frame_speed.position", {0.0, 0.0, 0.0}
@@ -214,7 +214,7 @@ private:
         observation_frame_speed_.resize(7);
         for (int i = 0; i < 3; ++i) observation_frame_speed_[i] = obs_speed_pos[i];
         for (int i = 0; i < 4; ++i) observation_frame_speed_[i+3] = obs_speed_quat[i];
-        
+
         // Startup Configuration
         motors_enabled_ = this->declare_parameter<bool>(
             "virtuose.motors_enabled", true
@@ -222,7 +222,7 @@ private:
         startup_delay_seconds_ = this->declare_parameter<int>(
             "virtuose.startup_delay_seconds", 3
         );
-        
+
         // Debug Configuration
         debug_mode_ = this->declare_parameter<bool>(
             "virtuose.debug_mode", false
@@ -233,7 +233,7 @@ private:
         publish_hardware_status_ = this->declare_parameter<bool>(
             "virtuose.publish_hardware_status", false
         );
-        
+
         // ROS 2 QoS
         sub_queue_depth_ = this->declare_parameter<int>(
             "virtuose.subscription_queue_depth", 10
@@ -241,7 +241,7 @@ private:
         pub_queue_depth_ = this->declare_parameter<int>(
             "virtuose.publisher_queue_depth", 10
         );
-        
+
         // Log loaded configuration
         if (debug_mode_) {
             RCLCPP_INFO(this->get_logger(), "\n[CONFIGURATION LOADED]");
@@ -251,20 +251,20 @@ private:
             RCLCPP_INFO(this->get_logger(), "  Indexing Mode: %d", indexing_mode_);
             RCLCPP_INFO(this->get_logger(), "  Force Factor: %.2f", force_factor_);
             RCLCPP_INFO(this->get_logger(), "  Speed Factor: %.2f", speed_factor_);
-            
-            RCLCPP_INFO(this->get_logger(), 
+
+            RCLCPP_INFO(this->get_logger(),
                 "  Base Frame: [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f]",
                 base_frame_[0], base_frame_[1], base_frame_[2],
                 base_frame_[3], base_frame_[4], base_frame_[5], base_frame_[6]
             );
-            
-            RCLCPP_INFO(this->get_logger(), 
+
+            RCLCPP_INFO(this->get_logger(),
                 "  Observation Frame (Triago base): [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f]",
                 observation_frame_[0], observation_frame_[1], observation_frame_[2],
                 observation_frame_[3], observation_frame_[4], observation_frame_[5], observation_frame_[6]
             );
-            
-            RCLCPP_INFO(this->get_logger(), 
+
+            RCLCPP_INFO(this->get_logger(),
                 "  Motors Enabled: %s", motors_enabled_ ? "true" : "false"
             );
         }
@@ -272,7 +272,7 @@ private:
 
     // ===============================> Setup Device
     int SetupVirtuose(){
-        // Open Connection    
+        // Open Connection
         VC = virtOpen(ip_address_.c_str());
 
         // Check if connection was successful
@@ -289,20 +289,20 @@ private:
         virtSetForceFactor(VC, force_factor_);
         virtSetSpeedFactor(VC, speed_factor_);
         virtSetTimeStep(VC, 1.0f / frequency_hz_);
-        
+
         // Set frames
         float base_frame_arr[7];
         float obs_frame_arr[7];
         float obs_speed_arr[7];
-        
+
         std::copy(base_frame_.begin(), base_frame_.end(), base_frame_arr);
         std::copy(observation_frame_.begin(), observation_frame_.end(), obs_frame_arr);
         std::copy(observation_frame_speed_.begin(), observation_frame_speed_.end(), obs_speed_arr);
-        
+
         virtSetBaseFrame(VC, base_frame_arr);
         virtSetObservationFrame(VC, obs_frame_arr);
         virtSetObservationFrameSpeed(VC, obs_speed_arr);
-        
+
         // Set command type
         //virtSetCommandType(VC, (VirtCommandType)command_type_);
         if (virtSetCommandType(VC, (VirtCommandType)command_type_) != 0) {
@@ -310,14 +310,14 @@ private:
         // Handle initialization failure (e.g., shutdown node)
         }
 
-        
+
         // Set power state
         if (motors_enabled_) {
             virtSetPowerOn(VC, 1);
         }
 
-        // Set initial force as zero  
-        float null_6[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};  
+        // Set initial force as zero
+        float null_6[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         virtSetForce(VC, null_6);
 
         cout << "Waiting " << startup_delay_seconds_ << " seconds for physical motor relays to engage..." << "\n";
@@ -325,7 +325,7 @@ private:
         cout << "Motors engaged. Ready!" << "\n";
 
         if (debug_mode_) {
-            RCLCPP_INFO(this->get_logger(), 
+            RCLCPP_INFO(this->get_logger(),
                 "[DEVICE SETUP COMPLETE] Observation frame set to Triago base_footprint (180° Z rotation)");
         }
 
@@ -344,7 +344,7 @@ private:
         virtGetButton(VC, 1, btn1);
         virtGetButton(VC, 2, btn2);
         virtGetDeadMan(VC, deadman_state);
-        
+
         return 0;
     }
 
@@ -352,7 +352,7 @@ private:
     int VirtuoseCommandInterface(float *force){
         // Send Force Command to Virtuose
         int result = virtSetForce(VC, force);
-        
+
         if (debug_mode_) {
             // If there's an error, print the exact Haption error message
             if (result == -1) {
@@ -387,7 +387,7 @@ private:
         float velocity[6];
         // int button_state = 0;
         int btn1 = 0, btn2 = 0, deadman_state = 0;
-        
+
         // State Interface (pose/velocity already in Triago frame from observation_frame setting)
         // VirtuoseStateInterface(pose, velocity, &button_state);
         VirtuoseStateInterface(pose, velocity, &btn1, &btn2, &deadman_state);
@@ -400,11 +400,11 @@ private:
         if (debug_mode_) {
             int power_state = 0;
             virtGetPowerOn(VC, &power_state);
-            
+
             unsigned int failure_state = 0;
             virtGetFailure(VC, &failure_state);
 
-            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000, 
+            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
                 "[DEBUG HARDWARE] Motor Power: %d | Failure: %d",
                 power_state, failure_state);
         }

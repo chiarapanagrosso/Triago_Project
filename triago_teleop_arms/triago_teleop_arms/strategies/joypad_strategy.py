@@ -17,7 +17,7 @@ class JoypadStrategy(InputStrategy):
         self.right_rotation_axis = int(parameter('joypad.axes.right_rotation_modifier', 5))
         self.open_button = int(parameter('joypad.buttons.open_gripper', 0))
         self.close_button = int(parameter('joypad.buttons.close_gripper', 2))
-        
+
         self.manager.get_logger().info(
             "\n[JOYPAD STRATEGY ACTIVE]\n"
             "  HOLD [LB] -> Control LEFT Arm\n"
@@ -37,11 +37,11 @@ class JoypadStrategy(InputStrategy):
         if len(msg.axes) <= max(*self.axes, self.left_rotation_axis, self.right_rotation_axis) or len(msg.buttons) <= max(self.left_enable_button, self.right_enable_button, self.open_button, self.close_button):
             return
 
-        # Axis Mapping 
+        # Axis Mapping
         val_x, val_y, val_z = (self.apply_curve(msg.axes[index]) for index in self.axes)
 
-      
-   
+
+
 
         # ==========================================
         # INDEPENDENT LOGIC FOR LEFT ARM
@@ -51,7 +51,7 @@ class JoypadStrategy(InputStrategy):
                 self.manager.set_teleop_velocity('left', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:
                 self.manager.set_teleop_velocity('left', val_x, val_y, val_z, 0.0, 0.0, 0.0)
-                
+
             if msg.buttons[self.open_button] == 1:
                 self.manager.request_gripper('left', 'open', source='joypad')
             elif msg.buttons[self.close_button] == 1:
@@ -70,7 +70,7 @@ class JoypadStrategy(InputStrategy):
                 self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:
                 self.manager.set_teleop_velocity('right', val_x, val_y, val_z, 0.0, 0.0, 0.0)
-                
+
             if msg.buttons[self.open_button] == 1:
                 self.manager.request_gripper('right', 'open', source='joypad')
             elif msg.buttons[self.close_button] == 1:

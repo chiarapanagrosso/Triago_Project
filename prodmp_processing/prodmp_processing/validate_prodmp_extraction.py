@@ -14,7 +14,6 @@ extraction before sending the reference to the QP controller.
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 from typing import Dict, Tuple
 

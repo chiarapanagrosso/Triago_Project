@@ -11,10 +11,10 @@
 /**
 * \authors Pascal LOUVEAU
 * \authors Jerome PERRET
-* 
-* \brief This file contains the prototypes of the functions composing the virtuose API. 
-* 
-* \details The goal of this API is to allow the interfacing between a client application and a haptic device.\n 
+*
+* \brief This file contains the prototypes of the functions composing the virtuose API.
+*
+* \details The goal of this API is to allow the interfacing between a client application and a haptic device.\n
 */
 
 #if !defined(_VirtuoseAPI_h)
@@ -25,7 +25,7 @@
 extern "C"
 {
 #endif /* __cplusplus */
- 
+
 #include <stdio.h>
 
 
@@ -60,7 +60,7 @@ typedef enum
 }
 VirtGripperCommandType;
 
-  
+
 typedef enum
 {
     /* Indexing is allowed on translations and rotations */
@@ -79,21 +79,21 @@ typedef enum
     INDEXING_ROT = 7,
 }
 VirtIndexingType;
- 
- 
-typedef enum 
-{ 
-    VM_TYPE_CartMotion = 0, 
-    VM_TYPE_Spline, 
-    VM_TYPE_Rx, 
+
+
+typedef enum
+{
+    VM_TYPE_CartMotion = 0,
+    VM_TYPE_Spline,
+    VM_TYPE_Rx,
     VM_TYPE_Tx,
-    VM_TYPE_TxRx, 
-    VM_TYPE_TxTyTz, 
+    VM_TYPE_TxRx,
+    VM_TYPE_TxTyTz,
     VM_TYPE_RxRyRz,
     VM_TYPE_TxTy,
     VM_TYPE_Crank,
-} 
-VirtVmType; 
+}
+VirtVmType;
 
 
 
@@ -119,7 +119,7 @@ extern int virtAddForce(VirtContext VC, float *force);
 
 /**
 * virtAPIVersion : read the Virtuose library version
-* \param major pointer to an integer. It corresponds to the major index of the software version. 
+* \param major pointer to an integer. It corresponds to the major index of the software version.
 * \param minor pointer to an integer. It corresponds to the minor index of the software version.
 * \return Error code
 */
@@ -281,7 +281,7 @@ extern int virtGetSimulationDamping(VirtContext VC, float *damping);
 #define VIRT_E_INCOMPATIBLE_VERSION   20
 #define VIRT_E_INCORRECT_VM_TYPE      21
 #define VIRT_E_ALREADY_CALLED         22
- 
+
 #define VIRT_BOUND_LEFT_AXE_1  0x0001
 #define VIRT_BOUND_RIGHT_AXE_1 0x0002
 #define VIRT_BOUND_SUP_AXE_2   0x0004
@@ -296,13 +296,13 @@ extern int virtGetSimulationDamping(VirtContext VC, float *damping);
 #define VIRT_BOUND_RIGHT_AXE_6 0x0800
 #define VIRT_BOUND_INF_AXE_2_3 0x1000
 #define VIRT_BOUND_SUP_AXE_2_3 0x2000
- 
+
 #define VIRT_ALARM_OVERHEAT         0x00004000
 #define VIRT_ALARM_SATURATE         0x00008000
 #define VIRT_ALARM_CALLBACK_OVERRUN 0x00020000
 #define VIRT_ALARM_ERROR_POSITION   0x00040000
 #define VIRT_ALARM_LOW_BATTERY      0x00100000
- 
+
 #define VIRT_BREAKDOWN_MOTOR_1 0x0001
 #define VIRT_BREAKDOWN_MOTOR_2 0x0002
 #define VIRT_BREAKDOWN_MOTOR_3 0x0004

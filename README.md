@@ -1,145 +1,84 @@
-# Triago_Project
+# TRIAGo Project
 
-ROS 2 workspace for the TRIAGo dual-arm mobile manipulator: a QP-based whole
--body controller with CBF safety constraints, multi-device teleoperation
-(Haption, joypad, keyboard, RViz), autonomous grasping, vision-based
-control-barrier functions, and — the focus of ongoing work — a
-shared-autonomy layer that blends the operator's teleoperation input with an
-assistive spring toward trajectories learned from demonstration (ProDMP).
+ROS 2 software for the TRIAGo dual-arm mobile manipulator. The repository is implemented as one **dual-runtime architecture**: only the perception source changes between simulation and hardware.
 
-## Architecture at a glance
-
-```
-                     ┌───────────────────────────────────────────────┐
-                     │            Teleoperation device                │
-                     │   Haption / joypad / keyboard / RViz            │
-                     └───────────────────┬───────────────────────────┘
-                                         v
-┌────────────────────────────────────────────────────────────────────┐
-│ triago_teleop_arms :: target_manager                                │
-│  - device strategy -> desired EE pose+twist per arm                 │
-│  - grasp_module_manager: full-autonomy grasp/handover state machine  │
-│  - teleop.mode = 'pure' | 'shared'                                   │
-└───────────────┬───────────────────────────────┬─────────────────────┘
-                │ pure                          │ shared
-                │ /qp/target_state/<arm>         │ /teleop/target_state/<arm>
-                │ (direct)                      v
-                │                 ┌──────────────────────────────────────┐
-                │                 │ prodmp_processing ::                  │
-                │                 │   prodmp_reference_generator          │
-                │                 │  - learned-trajectory rollout, live-  │
-                │                 │    anchored, goal-generalized          │
-                │                 │  - /prodmp/generalization/<arm>       │
-                │                 └───────────────┬────────────────────────┘
-                │                                 v
-                │                 ┌──────────────────────────────────────┐
-                │                 │ shared_autonomy_arbitrator            │
-                │                 │  - confidence-weighted blend of the   │
-                │                 │    operator's twist and an assistive  │
-                │                 │    spring toward the learned path     │
-                │                 └───────────────┬────────────────────────┘
-                │                                 │ /qp/target_state/<arm>
-                v                                 v
-┌────────────────────────────────────────────────────────────────────┐
-│ triago_qp_controller                                                 │
-│  - whole-body QP tracking the position+twist reference               │
-│  - triago_cbf_constructor: collision-avoidance / joint-limit CBFs    │
-│  - vision-based head-servoing CBF (triago_perception)                │
-└────────────────────────────────────────────────────────────────────┘
+```text
+Gazebo ground truth OR RGB-D reconstruction
+        -> canonical PerceivedScene and collision geometry
+        -> CBF constructor -> whole-body QP
+Haption -> teleoperation -> optional ProDMP arbitration
+        -> haptic guidance / command blending
+        -> experiment manager and human feedback
 ```
 
-`triago_teleop_arms` publishes on **either** the direct QP topic (`pure`
-mode, unchanged legacy behaviour) **or** an intermediate topic that feeds
-`shared_autonomy_arbitrator` (`shared` mode). The arbitrator is the only
-node allowed to publish the final QP target while `shared` mode is active.
-Grasping always runs in full autonomy: both `target_manager`'s grasp module
-and the arbitrator pause any blending while a grasp is in progress (see
-`shared_autonomy_arbitrator`'s README).
-
-## Package index
-
-| Package | Role |
-| --- | --- |
-| [`triago_teleop_arms`](triago_teleop_arms/README.md) | Multi-device teleoperation (`target_manager`), the autonomous grasp/handover state machine (`grasp_module_manager`), and the teleop workspace limiter. Entry point for both real-hardware and simulation launches. |
-| [`prodmp_processing`](prodmp_processing/README.md) | Learns Probabilistic DMPs from recorded demonstrations (extraction, DTW/DBA alignment, covariance estimation) and rolls them out online as a live, goal-generalized reference. Owns all ProDMP math. |
-| [`shared_autonomy_arbitrator`](shared_autonomy_arbitrator/README.md) | Confidence-based shared-autonomy arbitration: blends the operator's teleoperation twist with an assistive spring toward the ProDMP path, per the adaptive authority-allocation law, before the command reaches the QP. |
-| `triago_qp_controller` | The whole-body QP controller (C++): tracks the pose+twist reference from either teleop or the arbitrator, subject to CBF constraints. Also hosts `send_target`/`simulation`/`robot` launch files and the latency-measurement responder. See `triago_qp_controller/README.txt`. |
-| `triago_cbf_constructor` | Builds the control-barrier-function constraints (collision pairs, joint limits) consumed by the QP controller. |
-| `triago_perception` | Vision pipeline and the bearing-angle head-servoing CBF that keeps a tracked target in the camera field of view. |
-| `haption_interface` | Low-level bridge to the Haption Virtuose 6D device (`virtuose_server_node`), publishing device pose/velocity and forwarding force commands. |
-| `haption_force_manager` | Haptic-feedback policy on top of `haption_interface`: combines joystick centering, optional feedback strategies (`pose_error`, `qp_residual`, `workspace_boundaries`, `trajectory_guidance`, `blended_guidance`), and released-deadman hold into one wrench. See `haption_force_manager/README.md`. |
-| `triago_qp_msgs` | Shared ROS 2 message definitions for the QP interface (`QpTarget`, `QpState`, `WorkspaceBoundaryEvent`, ...). |
-| `triago_cbf_msgs` | Shared message definitions for CBF/grasp-state coordination (`GraspStateUpdate`, ...). |
-| `triago_dashboard` | Offline/replay plotting tools for recorded bags (QP metrics, vision metrics, teleop workspace limiting). |
-| `latency_tools` | Cross-machine latency measurement between the real robot and the Docker teleoperation container. See `latency_tools/README.md`. |
-| `haption_interface`/`IFRA_LinkAttacher` | Gazebo link-attacher service used by the grasp module to rigidly attach/detach objects during simulated grasping. |
-| `pal-packages`, `tsid_ros2` | Third-party / vendored dependencies. |
-
-## Typical launch sequences
-
-### Pure teleoperation (no shared autonomy)
+## Build
 
 ```bash
-# Simulation
-ros2 launch triago_qp_controller simulation.launch.py
-ros2 launch triago_teleop_arms teleop_arms_sim.launch.py strategy:=haption_direct
-
-# Real hardware
-ros2 launch triago_qp_controller robot.launch.py
-ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=haption_direct
+rosdep install --from-paths . --ignore-src -r -y
+colcon build --symlink-install
+source install/setup.bash
 ```
 
-### Shared autonomy (teleoperation + ProDMP-blended assistance)
+## Canonical simulation run
+
+Gazebo perception + QP + Haption teleoperation with or without assistance + human feedback:
 
 ```bash
+# Terminal 1
 ros2 launch triago_qp_controller simulation.launch.py world_name:=handover
+
+# Terminal 2: no assistance
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    strategy:=joypad mode:=shared guidance_mode:=blending_only world_name:=handover
+  world_name:=handover strategy:=haption_clutch mode:=pure feedback:=none
+
+# Terminal 2 alternative: force guidance and blending
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  world_name:=handover strategy:=haption_clutch condition:=CFB \
+  guidance_renderer:=vector_field
+
+# Terminal 3
+ros2 run triago_experiment_manager experiment_manager
 ```
 
-The second command starts `target_manager` (in `teleop.mode='shared'`),
-`prodmp_processing`'s `prodmp_reference_generator`, and
-`shared_autonomy_arbitrator` together. A trained ProDMP model must already
-exist for the driven arm (`prodmp_processing/data/<arm>/...npz`) — see that
-package's README for how to record and extract one. `guidance_mode` selects
-whether the QP receives the blended reference, pure teleop, or both (with
-haptic feedback, once that layer is wired up):
+## Canonical real-robot run
 
-| `guidance_mode` | QP receives |
-| --- | --- |
-| `blending_only` (default) | the confidence-blended reference |
-| `haptic_only` | the operator's raw teleop reference (unblended) |
-| `haptic_and_blending` | the confidence-blended reference |
-
-### Recording and training a new ProDMP model
+RGB-D perception + QP + Haption teleoperation with or without assistance + human feedback:
 
 ```bash
-# 1. record demonstrations while teleoperating normally (pure mode)
-ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/demos
-# 2. extract the model
-ros2 run prodmp_processing extractor_node --ros-args -p arm:=right -p demo_dir:=/path/to/demos
-# 3. validate before using it for shared autonomy
-python3 prodmp_processing/prodmp_processing/validate_prodmp_extraction.py \
-    <data_dir>/right/prodmp_extracted_data_right.npz
+# Terminal 1
+ros2 launch triago_qp_controller robot.launch.py use_vision:=true
+
+# Terminal 2
+ros2 launch triago_perception world_exploration.launch.py \
+  environment:=real expected_objects:=3
+
+# Terminal 3: no assistance
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
+  strategy:=haption_clutch mode:=pure feedback:=none
+
+# Terminal 3 alternative: force guidance and blending
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
+  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field
+
+# Terminal 4
+ros2 run triago_experiment_manager experiment_manager
 ```
 
-See `prodmp_processing`'s README for the full pipeline, the two covariance
--centering modes, and the grasp-derived-goal feature.
+Wait for `/perception/world_snapshot` before perception-dependent grasping. `C`, `CF`, `CB` and `CFB` select baseline, force guidance, command blending, or both. The `.npz` models under `prodmp_processing/data/left` and `data/right` are required runtime assets and remain versioned. Generated figures, reports, videos and bags are ignored.
 
-## Clock policy
+## Packages
 
-All timer-driven nodes in the shared-autonomy pipeline —
-`triago_qp_controller`, `target_manager`, `prodmp_reference_generator`, and
-`shared_autonomy_arbitrator` — must share the same `use_sim_time` setting.
-In simulation this must be `true` for all four; a mismatch desynchronizes
-the reference stream from the QP loop whenever Gazebo's real-time factor is
-not exactly 1. `teleop_arms_sim.launch.py` forwards a single `use_sim_time`
-argument down to every node it starts, so normally you only need to set it
-once at that top level.
-
-## Documentation
-
-- [`Documentation_API_EN.pdf`](Documentation_API_EN.pdf) — API reference.
-- Per-package READMEs linked in the table above cover configuration,
-  topics, and design notes in depth; this file only covers how the packages
-  fit together.
+- [`haption_force_manager`](haption_force_manager/README.md): Composes bounded synchronization, workspace and learned-trajectory feedback for the Haption device.
+- [`haption_interface`](haption_interface/README.md): Low-level ROS 2 bridge for the Haption Virtuose device.
+- [`prodmp_processing`](prodmp_processing/README.md): Records demonstrations, extracts ProDMP models and generates generalized shared-autonomy references.
+- [`shared_autonomy_arbitrator`](shared_autonomy_arbitrator/README.md): Blends operator commands with ProDMP references using confidence-dependent authority.
+- [`triago_cbf_constructor`](triago_cbf_constructor/README.md): Constructs collision and joint-limit control-barrier constraints for the QP.
+- [`triago_cbf_msgs`](triago_cbf_msgs/README.md): Message definitions for CBF, grasp and handover coordination.
+- [`triago_dashboard`](triago_dashboard/README.md): Live and offline plotting tools for control, perception and shared-autonomy experiments.
+- [`triago_experiment_manager`](triago_experiment_manager/README.md): Participant, condition, trial, rosbag and human-feedback manager.
+- [`triago_perception`](triago_perception/README.md): Provides the canonical scene from Gazebo ground truth or RGB-D reconstruction.
+- [`triago_perception_msgs`](triago_perception_msgs/README.md): Typed table, object and scene messages shared by both perception backends.
+- [`triago_qp_controller`](triago_qp_controller/README.md): Whole-body QP controller tracking arm and head targets under CBF constraints.
+- [`triago_qp_msgs`](triago_qp_msgs/README.md): Target, state, workspace and diagnostic messages for the QP stack.
+- [`triago_shared_autonomy_msgs`](triago_shared_autonomy_msgs/README.md): Messages exchanged by ProDMP generation, arbitration and haptic guidance.
+- [`triago_teleop_arms`](triago_teleop_arms/README.md): Haption, joypad, keyboard and RViz arm teleoperation with grasp and handover coordination.

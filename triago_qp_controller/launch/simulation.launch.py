@@ -3,10 +3,10 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
-    IncludeLaunchDescription, 
-    ExecuteProcess, 
-    LogInfo, 
-    RegisterEventHandler, 
+    IncludeLaunchDescription,
+    ExecuteProcess,
+    LogInfo,
+    RegisterEventHandler,
     SetEnvironmentVariable,
     TimerAction,
     DeclareLaunchArgument,
@@ -53,7 +53,6 @@ def _default_world_name():
 # Object discovery is now automatic via SDF parsing (world_sdf_path parameter).
 # A single shared config file provides non-world-specific settings.
 #
-# Single-source convention (engineering brief, Section 1.4): exactly one node
 # may publish /perception/bounding_boxes at a time. `start_groundtruth_obstacles`
 # below is this launch file's half of that contract; the other half is the
 # `perception_source` argument on triago_perception/launch/perception.launch.py
@@ -83,7 +82,7 @@ def generate_launch_description():
     groundtruth_config_path = os.path.join(perception_share, 'config', GROUNDTRUTH_OBSTACLES_CONFIG)
 
     set_gazebo_model_path = SetEnvironmentVariable(
-        name='GAZEBO_MODEL_PATH', 
+        name='GAZEBO_MODEL_PATH',
         value=custom_models_path
     )
 
@@ -91,7 +90,7 @@ def generate_launch_description():
         'use_vision',
         default_value='false',
     )
-    
+
     use_vision = LaunchConfiguration('use_vision')
 
     world_name_arg = DeclareLaunchArgument(
@@ -167,9 +166,9 @@ def generate_launch_description():
     )
 
     rviz_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'), 
-        'rviz',                                  
-        'rviz2.conf.rviz'                             
+        FindPackageShare('triago_qp_controller'),
+        'rviz',
+        'rviz2.conf.rviz'
     ])
 
     rviz_visual = Node(
@@ -242,7 +241,7 @@ def generate_launch_description():
     # 4. Define custom controller nodes
     cbf_node = Node(
         package='triago_cbf_constructor',
-        executable='test1_cbf', 
+        executable='test1_cbf',
         name='cbf_constructor_node',
         output='screen',
         parameters=[{
@@ -257,7 +256,7 @@ def generate_launch_description():
 
     qp_node = Node(
         package='triago_qp_controller',
-        executable='qp_controller_node', 
+        executable='qp_controller_node',
         name='qp_controller_node',
         output='screen',
         # Target positions omitted to remain null by default
@@ -303,7 +302,7 @@ def generate_launch_description():
     groundtruth_obstacles_action = OpaqueFunction(function=_create_groundtruth_node)
 
     # 5. Event Handlers for sequential logic
-    
+
     # Trigger sequence for simulation controllers:
     # Listens to the exit of switch_head_arm to ensure the switching phase is complete.
     start_simulation_controllers = RegisterEventHandler(

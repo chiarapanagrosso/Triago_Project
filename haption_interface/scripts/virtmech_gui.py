@@ -21,10 +21,10 @@ class VirtmechGuiNode(Node):
         # ==========================================
         self.ws_min = np.array([0.118, -0.561, -0.352]) # Min X, Y, Z
         self.ws_max = np.array([0.727,  0.490,  0.424]) # Max X, Y, Z
-        
+
         # Start the target in the center of the workspace
         self.center = (self.ws_max + self.ws_min) / 2.0
-        
+
         # State: [X, Y, Z, Roll, Pitch, Yaw]
         self.target_state = [self.center[0], self.center[1], self.center[2], 0.0, 0.0, 0.0]
         self.current_pose = None
@@ -64,12 +64,12 @@ def draw_bounding_box(ax, min_b, max_b):
                   [max_b[0], max_b[1], min_b[2]], [min_b[0], max_b[1], min_b[2]],
                   [min_b[0], min_b[1], max_b[2]], [max_b[0], min_b[1], max_b[2]],
                   [max_b[0], max_b[1], max_b[2]], [min_b[0], max_b[1], max_b[2]]])
-    
+
     # The fix is in this array (changed 6 to v[6])
-    faces = [[v[0],v[1],v[2],v[3]], [v[4],v[5],v[6],v[7]], 
-             [v[0],v[1],v[5],v[4]], [v[2],v[3],v[7],v[6]], 
+    faces = [[v[0],v[1],v[2],v[3]], [v[4],v[5],v[6],v[7]],
+             [v[0],v[1],v[5],v[4]], [v[2],v[3],v[7],v[6]],
              [v[1],v[2],v[6],v[5]], [v[4],v[7],v[3],v[0]]]
-    
+
     box = Poly3DCollection(faces, alpha=0.1, facecolors='cyan', edgecolors='blue')
     ax.add_collection3d(box)
 
@@ -96,7 +96,7 @@ def update_plot(frame, node, target_dot, actual_dot, ori_lines):
 
     # Publish the target every frame (approx 20Hz)
     node.publish_target()
-    
+
     return target_dot, actual_dot, *ori_lines
 
 def main(args=None):
@@ -110,7 +110,7 @@ def main(args=None):
     # --- Setup Figure Layout ---
     fig = plt.figure(figsize=(14, 7))
     fig.canvas.manager.set_window_title('VIRTMECH Command GUI')
-    
+
     # 3D Translation Plot
     ax_trans = fig.add_axes([0.4, 0.1, 0.3, 0.8], projection='3d')
     ax_trans.set_title('Workspace Tracking')
@@ -118,7 +118,7 @@ def main(args=None):
     ax_trans.set_ylabel('Y')
     ax_trans.set_zlabel('Z')
     draw_bounding_box(ax_trans, node.ws_min, node.ws_max)
-    
+
     # Force proportional axes
     max_range = np.max(node.ws_max - node.ws_min) / 2.0
     ax_trans.set_xlim(node.center[0] - max_range, node.center[0] + max_range)
@@ -150,7 +150,7 @@ def main(args=None):
     s_x = Slider(ax_x, 'X (m)', node.ws_min[0], node.ws_max[0], valinit=node.center[0])
     s_y = Slider(ax_y, 'Y (m)', node.ws_min[1], node.ws_max[1], valinit=node.center[1])
     s_z = Slider(ax_z, 'Z (m)', node.ws_min[2], node.ws_max[2], valinit=node.center[2])
-    
+
     # Orientation sliders (Radians: -Pi to Pi)
     s_r = Slider(ax_r, 'Roll', -3.14, 3.14, valinit=0.0)
     s_p = Slider(ax_p, 'Pitch', -3.14, 3.14, valinit=0.0)
@@ -158,7 +158,7 @@ def main(args=None):
 
     def update_state(val):
         node.target_state = [s_x.val, s_y.val, s_z.val, s_r.val, s_p.val, s_yw.val]
-    
+
     for s in [s_x, s_y, s_z, s_r, s_p, s_yw]:
         s.on_changed(update_state)
 
@@ -175,8 +175,8 @@ def main(args=None):
     fig.canvas.mpl_connect('key_press_event', on_press)
 
     # Start Animation Loop
-    ani = animation.FuncAnimation(
-        fig, update_plot, fargs=(node, target_dot, actual_dot, ori_lines), 
+    animation.FuncAnimation(
+        fig, update_plot, fargs=(node, target_dot, actual_dot, ori_lines),
         interval=50, blit=False, cache_frame_data=False
     )
 

@@ -12,7 +12,7 @@ from .haption_strategy_base import HaptionStrategyBase
 class HaptionStrategyClutch(HaptionStrategyBase):
     """
     Clutch-based teleoperation using Haption Virtuose 6D device.
-    
+
     Behavior:
     - Subscribes to virtuose/velocity (Twist messages from haption_interface)
     - Subscribes to virtuose/button (Bool messages for clutch engagement)
@@ -20,29 +20,29 @@ class HaptionStrategyClutch(HaptionStrategyBase):
     - When clutch is engaged: robot freezes in place, user can reposition hand freely
     - Velocities already in Triago frame (server-side transformation)
     """
-    
+
     def init_strategy(self, manager):
         """
         Initialize clutch teleoperation strategy.
-        
+
         Args:
             manager: TargetManager reference
         """
         super().init_strategy(manager)
-        
+
         # Clutch state
         self.clutch_engaged = False
-        
-        
+
+
         self.manager.get_logger().info("\n✓ HAPTION CLUTCH & REMAP ACTIVE\n"
             "  Button 0: Hold to Clutch (Freeze robot)\n"
             "  Button 1: Press to Switch Arm (Right <-> Left)\n"
         )
-    
+
     # def button_callback(self, msg: Bool):
     #     """
     #     Callback for clutch button state.
-        
+
     #     Args:
     #         msg: std_msgs.msg.Bool (True = clutch engaged, False = clutch released)
     #     """
@@ -56,16 +56,16 @@ class HaptionStrategyClutch(HaptionStrategyBase):
     #             self.manager.get_logger().info(
     #                 "🔓 CLUTCH RELEASED - Teleoperation tracking resumed."
     #             )
-    
+
     def velocity_callback(self, msg: Twist):
         """
         Callback for Haption velocity commands.
-        
+
         Args:
             msg: geometry_msgs.msg.Twist
         """
         super().velocity_callback(msg)
-        
+
         # Initialize reference position on first velocity message
         if not self.target_initialized:
             self.target_initialized = self.initialize_reference()
@@ -83,13 +83,13 @@ class HaptionStrategyClutch(HaptionStrategyBase):
             else:
                 # Continuously enforce zero velocity while the clutch is held down
                 self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    
+
     def on_button_pressed(self, button_index: int):
         if button_index == self.clutch_button:
             # --- CLUTCH ENGAGED ---
             self.clutch_engaged = True
             self.set_feedback_enabled(False)
-            
+
             # Instantly halt the active arm
             self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             self.manager.get_logger().info("🔒 CLUTCH ENGAGED - Robot frozen.")
@@ -142,4 +142,3 @@ class HaptionStrategyClutch(HaptionStrategyBase):
                 "[HAPTION CLUTCH] Waiting for TargetManager to provide initial robot pose..."
             )
             return False
-    

@@ -141,7 +141,7 @@ def main(args=None):
 
         # Keep a strong reference until plt.show() returns; otherwise
         # Matplotlib garbage-collects the animation before its first frame.
-        drift_animation = animation.FuncAnimation(
+        animation.FuncAnimation(
             figure, update, interval=100, cache_frame_data=False)
         plt.tight_layout()
         plt.show()

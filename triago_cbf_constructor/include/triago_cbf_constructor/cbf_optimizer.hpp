@@ -28,9 +28,9 @@
 
 // --- 5. ROS 2 Messages ---
 #include <sensor_msgs/msg/joint_state.hpp>
-#include <std_msgs/msg/string.hpp>        
-#include <std_msgs/msg/float64.hpp>   
-#include <std_msgs/msg/float64_multi_array.hpp> 
+#include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include "triago_cbf_msgs/msg/cbf_params.hpp" // Custom message for QP constraints
 #include "triago_cbf_msgs/msg/grasp_state_update.hpp" // Grasp-phase collision management
 
@@ -67,7 +67,7 @@ public:
      * - dt Control time interval (e.g., 0.01-0.04s).
      * - num_samples Number of samples N (e.g., 400).*/
 
-    CBFConstructor(double dt, 
+    CBFConstructor(double dt,
                    int num_samples);
 
     /* Main loop: computes Reachable Set -> Samples -> Computes SDF -> (SOS Solver).
@@ -75,16 +75,16 @@ public:
      * - q_goal Desired joint configuration [rad] (for smart sampling bias). (Think of a smarter way, q_goal could not be in C reach)
      */
     CBFResult solve();
-    CBFResult solveWLS(); 
+    CBFResult solveWLS();
     CBFResult solveHyperplane();
 
     int getConfigSpaceDim(){return arms_q_indices_.end()-arms_q_indices_.begin();}
 
 private:
     struct ChainConfig {
-        std::string name_id;      
-        std::string search_prefix; 
-        double capsule_radius;  
+        std::string name_id;
+        std::string search_prefix;
+        double capsule_radius;
         bool active_for_control;
         bool use_urdf_geometry;
         double scale_factor = 1.0;
@@ -97,7 +97,7 @@ private:
         Eigen::Vector3d p1, p2, normal;
     };
 
-    void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg); 
+    void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     // Helper: Subscribe to /robot_description and get URDF string
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
 
@@ -165,7 +165,7 @@ private:
     std::vector<std::vector<std::string>> extractChainFromURDF(const std::string& chain_prefix);
 
     // Helper: Wait for TF to stabilize (all links visible in TF tree)
-    bool waitForTFStability(std::shared_ptr<tf2_ros::Buffer> tf_buffer, 
+    bool waitForTFStability(std::shared_ptr<tf2_ros::Buffer> tf_buffer,
                             const std::vector<std::string>& link_names,
                             const std::string& ref_frame);
 
@@ -181,7 +181,7 @@ private:
         const std::map<std::string, std::pair<pinocchio::SE3, double>>& right_offsets,
         const std::map<std::string, std::pair<pinocchio::SE3, double>>& left_offsets,
         double capsule_radius);
-    
+
     // Helper: Define collision pairs for collision checking in FCL
     void defineCollisionPairs();
 
@@ -194,8 +194,8 @@ private:
 
     // Dummy Sampling Strategy: Generates N samples: 70% uniform in C, 30% directed towards q_goal
     std::vector<Eigen::VectorXd> generateSamples(const Eigen::VectorXd& q_k);
-    
-    // Smart Sampling Strategy: Generates N samples: 70% uniform in C, 30% directed towards q_goal 
+
+    // Smart Sampling Strategy: Generates N samples: 70% uniform in C, 30% directed towards q_goal
     // std::vector<Eigen::VectorXd> generateIntelligentSamples(const Eigen::VectorXd& q_k, const Eigen::VectorXd& q_k, double radius);
 
     //SDF Computation Logic: Uses Pinocchio FK + FCL GJK to find min distance h(x) for each sample
@@ -228,7 +228,7 @@ private:
 
     // --- ROS 2 Timer for control loop ---
     rclcpp::TimerBase::SharedPtr timer_;
-    
+
     // --- Current State ---
     Eigen::VectorXd current_q_;
     Eigen::VectorXd current_q_arms_;
@@ -239,9 +239,9 @@ private:
 
     // --- Arms Configuration Space Radius ---
     double reachable_radius_;
-    // --- Arms Extracted 
-    std::vector<int> arms_q_indices_; 
-    std::vector<int> arms_v_indices_; 
+    // --- Arms Extracted
+    std::vector<int> arms_q_indices_;
+    std::vector<int> arms_v_indices_;
 
     // --- Pinocchio Data Structures ---
     pinocchio::Model model_;           // Kinematic model (joints, limits)
@@ -273,13 +273,13 @@ private:
     double safety_margin_ = 0.03;        // raised from 0.01 (1cm -> 3cm standoff)
     double detection_horizon_ = 0.20;    // raised from 0.10 (10cm -> 20cm braking room)
     double k_brake_ = 0.5;               // predictive braking lookahead [s]
-    
+
     // --- Random Number Generator ---
     std::mt19937 gen_;
 
     // --- Visualization ---
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr capsule_pub_;
-    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr distance_marker_pub_;    
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr distance_marker_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr ee_push_pub_;
     Eigen::Vector3d p1_curr_;
     Eigen::Vector3d p2_curr_;
@@ -335,6 +335,6 @@ private:
     std::vector<pinocchio::CollisionPair> baseline_collision_pairs_;
 };
 
-} 
+}
 
-#endif 
+#endif

@@ -40,8 +40,7 @@ if _PKG_MODULE_DIR not in sys.path:
 try:
     from prodmp_extractor import (  # type: ignore
         ProDMPExtractor, trim_leading_dwell,
-        ensure_quaternion_continuity, quaternions_to_relative_rotvec,
-        _quat_conjugate, _quat_multiply, _quat_to_rotvec,
+        ensure_quaternion_continuity, _quat_conjugate, _quat_multiply, _quat_to_rotvec,
     )
     from prodmp_core import ProDMP as CoreProDMP, ProDMPConfig as CoreConfig, required_settle_time  # type: ignore
 except Exception as exc:  # pragma: no cover

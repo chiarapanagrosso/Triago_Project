@@ -2,7 +2,7 @@
 
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import Twist, Wrench
+from geometry_msgs.msg import Wrench
 from triago_qp_msgs.msg import QpTarget, QpState
 # Adjust this import based on your specific custom messages if needed
 # from triago_qp_msgs.msg import QpTarget, QpState
@@ -11,7 +11,6 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 import threading
 from collections import deque
-import numpy as np
 
 class HapticDataCollector(Node):
     """
@@ -20,18 +19,18 @@ class HapticDataCollector(Node):
     """
     def __init__(self):
         super().__init__('haptic_live_plotter_node')
-        
+
         # Max data points to store (Sliding window of approx 10-15 seconds)
-        self.max_data_points = 500 
-        
+        self.max_data_points = 500
+
         # Thread-safe deques for fast append operations
         self.time_data = deque(maxlen=self.max_data_points)
         self.vel_error_x = deque(maxlen=self.max_data_points)
-        
+
         self.force_x = deque(maxlen=self.max_data_points)
         self.force_y = deque(maxlen=self.max_data_points)
         self.force_z = deque(maxlen=self.max_data_points)
-        
+
         self.torque_x = deque(maxlen=self.max_data_points)
         self.torque_y = deque(maxlen=self.max_data_points)
         self.torque_z = deque(maxlen=self.max_data_points)
@@ -45,10 +44,10 @@ class HapticDataCollector(Node):
         # ROS 2 Subscribers
         self.sub_human_right = self.create_subscription(
             QpTarget,  "/qp/target_state/right", self.human_cb, 10)
-            
+
         self.sub_qp = self.create_subscription(
             QpState,  "/qp_debug/ee_real", self.qp_cb, 10)
-            
+
         self.sub_force = self.create_subscription(
             Wrench, '/virtuose/force_cmd', self.force_cb, 10)
 
@@ -62,19 +61,19 @@ class HapticDataCollector(Node):
 
     def force_cb(self, msg: Wrench):
         current_time = (self.get_clock().now().nanoseconds / 1e9) - self.start_time
-        
+
         # Compute kinematic discrepancy (TIAGo Frame)
         current_error_x = self.latest_qp_x - self.latest_human_x
-        
+
         self.time_data.append(current_time)
         self.vel_error_x.append(current_error_x)
-        
+
         # Map-back visualization (reverting the 180 Z-rotation done in C++)
         # This allows visualizing the physical causality in the same reference frame
         self.force_x.append(-msg.force.x)
         self.force_y.append(-msg.force.y)
         self.force_z.append(msg.force.z)
-        
+
         self.torque_x.append(-msg.torque.x)
         self.torque_y.append(-msg.torque.y)
         self.torque_z.append(msg.torque.z)
@@ -87,7 +86,7 @@ def update_plot(frame, ros_node, lines, axes):
     """
     # Convert deques to lists to avoid mutation during iteration
     t = list(ros_node.time_data)
-    
+
     if len(t) < 2:
         return lines
 
@@ -108,7 +107,7 @@ def update_plot(frame, ros_node, lines, axes):
     x_min, x_max = t[0], t[-1]
     # Add a small padding to max X to prevent lines clipping at the edge
     padding = (x_max - x_min) * 0.05 if x_max > x_min else 1.0
-    
+
     for ax in axes:
         ax.set_xlim(x_min, x_max + padding)
         # Dynamically scale the Y axis based on the visible data to maintain focus
@@ -176,11 +175,11 @@ def main():
     # 3. Initialize FuncAnimation
     # interval=50 implies ~20 FPS. Lowering it further might choke Matplotlib.
     # blit=False is safer for axes that dynamically change limits (sliding window).
-    ani = FuncAnimation(
-        fig, 
-        update_plot, 
+    FuncAnimation(
+        fig,
+        update_plot,
         fargs=(ros_node, lines_dict, axes),
-        interval=50, 
+        interval=50,
         blit=False,
         cache_frame_data=False
     )

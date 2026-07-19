@@ -2,9 +2,8 @@
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from std_srvs.srv import Trigger
 import os
-import yaml 
+import yaml
 
 # Import your custom module
 from prodmp_processing.prodmp_extractor import (
@@ -20,7 +19,7 @@ class OfflineExtractorNode(Node):
 
         package_share_dir = get_package_share_directory('prodmp_processing')
         default_yaml_path = os.path.join(package_share_dir, 'config', 'prodmp_params.yaml')
-        
+
         default_params = {}
         if os.path.exists(default_yaml_path):
             with open(default_yaml_path, 'r') as file:
@@ -78,7 +77,7 @@ class OfflineExtractorNode(Node):
                                bool(default_params.get('allow_synthetic_fallback', True)))
         self.declare_parameter('minimum_real_demonstrations',
                                int(default_params.get('minimum_real_demonstrations', 3)))
-        
+
         # expanduser() defensively: "-p data_dir:=~/foo" is NOT expanded by bash
         # (tilde expansion only applies at the start of a shell word, and here
         # the word starts with "data_dir:="), so a literal "~" would otherwise
@@ -185,16 +184,16 @@ class OfflineExtractorNode(Node):
 
             self.get_logger().info('Applying spatial filtering (Savitzky-Golay)...')
             cleaned_dataset = self.extractor.preprocess_dataset(dataset)
-            
+
             self.get_logger().info('Running Dynamic Time Warping (DTW) & DBA...')
             barycenter, tau_avg = self.extractor.run_dba(
                 cleaned_dataset, taus, max_iter=20, epsilon=1e-5,
                 dtw_window=(self.dtw_window or None), n_jobs=self.n_jobs)
-            
+
             self.get_logger().info("\n4. PATH 1: Training Nominal DMP on DBA Barycenter...")
             mu_w, s_phase_nom, f_avg, t_nom, tau_padded = self.extractor.extract_mean_weight_dba(
                 barycenter, tau_avg, self.NUM_BASIS, self.overlap)
-    
+
             print("5. PATH 2: Extracting covariance from DTW-aligned demo weights...")
             sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(
                 cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
@@ -294,10 +293,10 @@ class OfflineExtractorNode(Node):
 
             self.get_logger().info('Saving data to .npz format...')
             nominal_pts = (barycenter[0, :], barycenter[-1, :])
-            self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_padded, 
+            self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_padded,
                            nominal_pts, mu_w, sigma_w, raw_weights, taus, cleaned_dataset,
                            orientation_data=orientation_data)
-            
+
             self.get_logger().info(f"SUCCESS: Extraction complete. Saved to {save_path}.npz")
 
         except Exception as e:

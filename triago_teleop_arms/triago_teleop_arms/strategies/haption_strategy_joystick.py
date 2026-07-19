@@ -1,9 +1,9 @@
 """
 Haption Joystick Teleoperation Strategy - Absolute Rate Control with Haptic Spring.
 
-Upon initialization, this strategy immediately commands a restoring force 
+Upon initialization, this strategy immediately commands a restoring force
 to pull and hold the Virtuose device at its absolute neutral center [0, 0, 0].
-Displacements from this fixed center generate proportional velocity commands 
+Displacements from this fixed center generate proportional velocity commands
 for the TRIAGo arm.
 """
 
@@ -16,22 +16,22 @@ from .haption_strategy_base import HaptionStrategyBase
 class HaptionStrategyJoystick(HaptionStrategyBase):
     """
     Joystick (Rate-Control) teleoperation with absolute active force feedback.
-    
+
     Behavior:
     - Defines an absolute neutral frame (origin) upon startup.
     - Immediately applies a restoring Wrench to hold the device at the origin.
     - Generates robot velocity commands based on operator displacement.
     """
-    
+
     def init_strategy(self, manager):
         """
         Initialize joystick teleoperation strategy and force publisher.
-        
+
         Args:
             manager: TargetManager reference (must be a ROS2 Node)
         """
         super().init_strategy(manager)
-        
+
         self.spring_engaged = True
         self.has_received_pose = False
         self.last_homing_status_time = 0.0
@@ -46,13 +46,13 @@ class HaptionStrategyJoystick(HaptionStrategyBase):
         self.homing_tol_ang = float(self._declare('haption.joystick.homing_orientation_tolerance_rad', 0.08))
         self.require_homing_orientation = bool(
             self._declare('haption.joystick.require_homing_orientation', False))
-        
+
         # Teleoperation Kinematic Gains (Displacement -> Velocity)
         self.deadband_linear = float(self._declare('haption.joystick.linear_deadband_m', 0.02))
         self.deadband_angular = float(self._declare('haption.joystick.angular_deadband_rad', 0.15))
         self.gain_vel_linear = float(self._declare('haption.joystick.linear_gain', 2.5))
         self.gain_vel_angular = float(self._declare('haption.joystick.angular_gain', 1.5))
-        
+
         # Haptic Spring Stiffness Parameters (Displacement -> Force)
         self.stiffness_linear = float(self._declare('haption.joystick.linear_stiffness_n_per_m', 30.0))
         self.stiffness_angular = float(self._declare('haption.joystick.angular_stiffness_nm_per_rad', 0.8))
@@ -62,11 +62,11 @@ class HaptionStrategyJoystick(HaptionStrategyBase):
         self.damping_angular = float(self._declare('haption.joystick.angular_damping_nms_per_rad', 0.012))
         self.max_force = float(self._declare('haption.joystick.max_force_n', 0.0))
         self.max_torque = float(self._declare('haption.joystick.max_torque_nm', 0.0))
-        
+
         # Haption Velocity state variables
         self.current_lin_vel = np.zeros(3)
         self.current_ang_vel = np.zeros(3)
-        
+
         # Define the absolute neutral center of the Virtuose workspace
         self.neutral_pos = np.asarray(self._declare('haption.joystick.neutral_position_m', [0.5, -0.03, -0.03]), dtype=float)
         self.neutral_rot = R.from_quat(self._declare('haption.joystick.neutral_orientation_xyzw', [0.0, 0.7071068, 0.0, 0.7071068]))
@@ -75,10 +75,10 @@ class HaptionStrategyJoystick(HaptionStrategyBase):
         #     even before the first pose message arrives.
         self._cached_pos = self.neutral_pos.copy()
         self._cached_rot = self.neutral_rot
-        
+
         # ROS 2 Publisher for Force Feedback
         self.force_pub = self.manager.create_publisher(
-            Wrench, 
+            Wrench,
             self._declare('haption.joystick.force_topic', 'virtuose/joystick_force_cmd'),
             10
         )
@@ -87,7 +87,7 @@ class HaptionStrategyJoystick(HaptionStrategyBase):
         #     Publishes the restoring spring force until is_homed flips to True,
         #     then cancels itself so pose_callback owns the force loop.
         self._homing_timer = self.manager.create_timer(1.0 / float(self._declare('haption.joystick.homing_rate_hz', 50.0)), self._homing_loop)
-        
+
         self.manager.get_logger().info(
             "\n🕹️ HAPTION ABSOLUTE JOYSTICK ACTIVE\n"
             "  Behavior: Device is being pulled to its neutral position.\n"

@@ -61,7 +61,7 @@ class WorkspaceVisualizer(Node):
         self.center_haption_bridge = np.array([0.4647, -0.0357, 0.0357])
         self.K = 1.0  # Isotropic scale factor
 
-        
+
         # ------------------------------
         # --- subscribers ---
         self.create_subscription(
@@ -95,20 +95,20 @@ class WorkspaceVisualizer(Node):
         self.fig4.suptitle(
             "Window 4 – Unified workspace  (expressed in TIAGo base frame)\n"
             "Haption WS mapped: flip X, flip Y, scale Z", fontsize=9)
-        
+
         self.fig5 = plt.figure(figsize=(7, 6))
         self.ax5  = self.fig5.add_subplot(111, projection='3d')
         self.fig5.suptitle(
             f"Window 5 – Bridge Workspace (Isotropic, K={self.K})\n"
             "Preserves geometry (circles stay circles)", fontsize=9)
-        
+
         self.fig6 = plt.figure(figsize=(7, 6))
         self.ax6  = self.fig6.add_subplot(111, projection='3d')
         self.fig6.suptitle(
             "Window 6 – Pure Orientation Alignment\n"
             "(Solid = TIAGo Gripper, Dashed = Mapped Haption Handle)", fontsize=9)
 
-        
+
         # Tool Frame Alignment: +90 degrees around Y to align Haption handle with TIAGo gripper
         self.R_haption_to_tiago_tool = R.from_euler('y', np.pi/2).as_matrix()
 
@@ -135,8 +135,8 @@ class WorkspaceVisualizer(Node):
     @staticmethod
     def get_rotated_pose(pos, rot_mat):
         """Applies a 180-degree rotation around the Z-axis."""
-        R_z_180 = np.array([[-1.0,  0.0, 0.0], 
-                            [ 0.0, -1.0, 0.0], 
+        R_z_180 = np.array([[-1.0,  0.0, 0.0],
+                            [ 0.0, -1.0, 0.0],
                             [ 0.0,  0.0, 1.0]])
         rotated_pos = R_z_180 @ pos
         rotated_rot = R_z_180 @ rot_mat
@@ -150,7 +150,7 @@ class WorkspaceVisualizer(Node):
         h_range = h_max - h_min
         t_range = t_max - t_min
 
-        norm = (h_pos - h_min) / h_range          
+        norm = (h_pos - h_min) / h_range
 
         t_x = t_max[0] - norm[0] * t_range[0]    # flip X
         t_y = t_max[1] - norm[1] * t_range[1]    # flip Y
@@ -160,17 +160,17 @@ class WorkspaceVisualizer(Node):
 
     def map_haption_to_tiago_bridge(self, h_pos):
         """
-        Applies the exact math from haption_bridge_VIRTMECH.py 
+        Applies the exact math from haption_bridge_VIRTMECH.py
         (Forward mapping: Haption -> TIAGo)
         """
         # Haption displacement from its center, scaled by K
         delta_h = (h_pos - self.center_haption_bridge) * self.K
-        
+
         # Apply to TIAGo center, flipping X and Y (180 deg rot around Z)
         t_x = self.center_tiago_bridge[0] - delta_h[0]
         t_y = self.center_tiago_bridge[1] - delta_h[1]
         t_z = self.center_tiago_bridge[2] + delta_h[2]
-        
+
         return np.array([t_x, t_y, t_z])
     # -----------------------------------------
 
@@ -225,13 +225,13 @@ class WorkspaceVisualizer(Node):
         # ── Window 2 : Haption Rotated ────────────────────────────────── #
         ax = self.ax2
         ax.cla()
-        
+
         # Calculate rotated bounds and ensure min/max alignment
         rot_min, _ = self.get_rotated_pose(HAPTION_MIN, np.eye(3))
         rot_max, _ = self.get_rotated_pose(HAPTION_MAX, np.eye(3))
         r_min = np.minimum(rot_min, rot_max)
         r_max = np.maximum(rot_min, rot_max)
-        
+
         r_center, _ = self.get_rotated_pose(HAPTION_CENTER, np.eye(3))
         r_pos, r_rot = self.get_rotated_pose(self.haption_pos, self.haption_rot)
 
@@ -309,13 +309,13 @@ class WorkspaceVisualizer(Node):
         p2 = self.map_haption_to_tiago_bridge(HAPTION_MAX)
         mn_hb = np.minimum(p1, p2)
         mx_hb = np.maximum(p1, p2)
-        
+
         self._draw_box(ax, mn_hb, mx_hb, 'magenta', alpha=0.07, lw=1.5)
         ax.scatter(*self.center_tiago_bridge, c='k', s=60, marker='+', zorder=4, label='Bridge Center')
 
         # 3. Draw actual TIAGo EE (Cyan)
         ax.scatter(*self.tiago_pos, c='cyan', s=140, marker='o', zorder=6, label='TIAGo EE', edgecolors='k', linewidths=0.6)
-        
+
         # 4. Draw mapped Haption EE (Magenta X)
         h_mapped_bridge = self.map_haption_to_tiago_bridge(self.haption_pos)
         ax.scatter(*h_mapped_bridge, c='magenta', s=140, marker='X', zorder=6, label='Haption EE (Bridge)', edgecolors='k', linewidths=0.6)
@@ -343,7 +343,7 @@ class WorkspaceVisualizer(Node):
         # 2. Apply Base Flip AND Tool Alignment to Haption
         # First: Flip the base frame 180 around Z (like in the bridge)
         R_base_flip = R.from_euler('z', np.pi).as_matrix()
-        
+
         # Math: BaseFlip * HaptionRaw * ToolAlignment
         haption_fixed_rot = R_base_flip @ self.haption_rot @ self.R_haption_to_tiago_tool
 
@@ -362,19 +362,19 @@ class WorkspaceVisualizer(Node):
         for fig in (self.fig1, self.fig2, self.fig3, self.fig4, self.fig5, self.fig6):
             fig.canvas.draw_idle()
         plt.pause(0.01)
-    
+
     def _draw_pure_rotation(self, ax, rot_matrix, scale=1.0, linestyle='-'):
         """Draws a coordinate triad at the origin given a Rotation matrix."""
         origin = np.zeros(3)
         axes = rot_matrix @ (np.eye(3) * scale)
-        
+
         colors = ['r', 'g', 'b']
         labels = ['X', 'Y', 'Z']
-        
+
         for i in range(3):
-            ax.plot([origin[0], axes[0, i]], 
-                    [origin[1], axes[1, i]], 
-                    [origin[2], axes[2, i]], 
+            ax.plot([origin[0], axes[0, i]],
+                    [origin[1], axes[1, i]],
+                    [origin[2], axes[2, i]],
                     color=colors[i], linestyle=linestyle, linewidth=2.5)
             ax.text(axes[0, i]*1.1, axes[1, i]*1.1, axes[2, i]*1.1, labels[i], color=colors[i], fontsize=10)
 

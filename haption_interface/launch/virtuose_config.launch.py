@@ -54,7 +54,7 @@ def generate_launch_description():
     # Add arguments
     ld.add_action(declare_config_file_cmd)
     ld.add_action(declare_debug_cmd)
-    
+
     # Add nodes
     ld.add_action(virtuose_node_debug)
     ld.add_action(virtuose_node_log)

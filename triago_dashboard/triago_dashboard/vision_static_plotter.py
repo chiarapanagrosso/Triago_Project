@@ -7,37 +7,35 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Float64MultiArray
-from triago_qp_msgs.msg import QpState, QpTarget
-from sensor_msgs.msg import JointState
+from triago_qp_msgs.msg import QpTarget
 import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
 import numpy as np
 
 class HeadExperimentLogger(Node):
     def __init__(self):
         super().__init__('head_experiment_logger',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
-        
+
         # 1. Experiment Configuration
         self.total_duration = 15.0  # [s] Total recording time
-        
+
         # Focus strictly on the Head
         self.head_joints = [f'arm_head_{i}_joint' for i in range(1, 8)]
-        
+
         self.reset_buffers()
-        
+
         # 2. State Machine Variables
         self.is_recording = False
         self.start_time = None
         self.stop_timer = None
-        
+
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
-        
+
         # 3. Trigger Subscriber (Starts recording when the arms get a target)
         self.create_subscription(QpTarget, '/qp/target_state/right', self.trigger_callback, 10)
         self.create_subscription(QpTarget, '/qp/target_state/left', self.trigger_callback, 10)
 
         # 4. Head-Specific Data Subscribers
-        self.create_subscription(Float64MultiArray, '/qp/cbf_vision_constraint', self.vision_cbf_callback, qos_profile) 
+        self.create_subscription(Float64MultiArray, '/qp/cbf_vision_constraint', self.vision_cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/slack_vision', self.slack_vision_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_vision_multipliers', self.lagrange_vision_callback, qos_profile)
@@ -49,9 +47,9 @@ class HeadExperimentLogger(Node):
 
     def reset_buffers(self):
         self.data = {
-            'time_joint': [], 
-            'q': {j: [] for j in self.head_joints}, 
-            'dq': {j: [] for j in self.head_joints}, 
+            'time_joint': [],
+            'q': {j: [] for j in self.head_joints},
+            'dq': {j: [] for j in self.head_joints},
             'u_cmd': {j: [] for j in self.head_joints},
             'time_slack': [], 'slack': {'left': [], 'right': []},
             'time_vis_cbf': [], 'vis_cbf': {'left': [], 'right': []},
@@ -83,14 +81,14 @@ class HeadExperimentLogger(Node):
     def vision_cbf_callback(self, msg):
         if self.is_recording:
             self.data['time_vis_cbf'].append(self.get_time())
-            self.data['vis_cbf']['left'].append(msg.data[0]) 
+            self.data['vis_cbf']['left'].append(msg.data[0])
             self.data['vis_cbf']['right'].append(msg.data[1])
 
-    def lagrange_joints_callback(self, msg): 
+    def lagrange_joints_callback(self, msg):
         if not self.is_recording: return
         self.data['time_lag_joints'].append(self.get_time())
         if len(msg.data) > 7:
-            for i, j in enumerate(self.head_joints): 
+            for i, j in enumerate(self.head_joints):
                 self.data['lag_head'][j].append(msg.data[i])
 
     def slack_vision_callback(self, msg):
@@ -100,7 +98,7 @@ class HeadExperimentLogger(Node):
             self.data['slack']['left'].append(msg.data[0])
             self.data['slack']['right'].append(msg.data[1])
 
-    def lagrange_vision_callback(self, msg): 
+    def lagrange_vision_callback(self, msg):
         if not self.is_recording: return
         self.data['time_lag_vision'].append(self.get_time())
         if len(msg.data) > 1:
@@ -109,28 +107,28 @@ class HeadExperimentLogger(Node):
 
     def cmd_head_callback(self, msg):
         if not self.is_recording: return
-        for i, j in enumerate(self.head_joints): 
+        for i, j in enumerate(self.head_joints):
             self.data['u_cmd'][j].append((self.get_time(), msg.data[i]))
 
     def listener_callback(self, msg):
         if not self.is_recording: return
         name_to_idx = {name: i for i, name in enumerate(msg.name)}
         if not all(j in name_to_idx for j in self.head_joints): return
-        
+
         self.data['time_joint'].append(self.get_time())
         for j in self.head_joints:
             idx = name_to_idx[j]
             # [FIXED] Safely bounds-check position and velocity arrays
             pos = msg.position[idx] if idx < len(msg.position) else 0.0
             vel = msg.velocity[idx] if idx < len(msg.velocity) else 0.0
-            
+
             self.data['q'][j].append(pos)
             self.data['dq'][j].append(vel)
 
     # --- PLOTTING ---
     def generate_and_save_plots(self):
         colors = plt.cm.jet(np.linspace(0, 1, 7))
-        
+
         def get_cmd_xy(joint_name):
             if not self.data['u_cmd'][joint_name]: return [], []
             t, y = zip(*self.data['u_cmd'][joint_name])
@@ -157,7 +155,7 @@ class HeadExperimentLogger(Node):
         fig2.suptitle('QP Internal State: Vision CBF Evaluation', fontsize=14)
 
         labels = ['left', 'right']
-        
+
         # Top: Vision Slack Variables (FIXED Buffer extraction)
         for i, label in enumerate(labels):
             if self.data['slack'][label]:
@@ -165,7 +163,7 @@ class HeadExperimentLogger(Node):
         axs2[0].set_ylabel('Slack Value ($\delta$)')
         axs2[0].set_title('Slack Vision Constraint (If > 0, gripper point is out of FOV)')
         axs2[0].legend(loc='center left', bbox_to_anchor=(1, 0.5))
-        
+
         # Middle: Vision CBF Bounds
         for i, label in enumerate(labels):
             if self.data['time_vis_cbf']:
@@ -174,16 +172,16 @@ class HeadExperimentLogger(Node):
         axs2[1].set_ylabel('Vision Boundary ($h_{vision}$)')
         axs2[1].set_title('Vision Constraint Bound (If h_{vision} < 0, hand is out of safe zone)')
         axs2[1].legend(loc='center left', bbox_to_anchor=(1, 0.5))
-        
+
         # Bottom: Head Joint Box Constraints
         axs2[2].set_title('Head Joint Limits (If > 0, a joint is hitting physical speed/position limits)')
         axs2[2].set_ylabel('Joint Multiplier ($\lambda_{box}$)')
         axs2[2].set_xlabel('Time [s]')
-        
-        for i, j in enumerate(self.head_joints): 
+
+        for i, j in enumerate(self.head_joints):
             if self.data['lag_head'][j]:
                 axs2[2].plot(self.data['time_lag_joints'], self.data['lag_head'][j], color=colors[i], label=f'J{i+1}')
-        
+
         axs2[2].legend(loc='center left', bbox_to_anchor=(1, 0.5))
         for ax in axs2: ax.grid(True)
 
@@ -193,10 +191,10 @@ class HeadExperimentLogger(Node):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         exp_dir = os.path.join(save_dir, f"head_debug_{timestamp}")
         os.makedirs(exp_dir, exist_ok=True)
-        
+
         fig1.savefig(os.path.join(exp_dir, 'fig1_head_kinematics.pdf'), format='pdf', bbox_inches='tight')
         fig2.savefig(os.path.join(exp_dir, 'fig2_head_optimization.pdf'), format='pdf', bbox_inches='tight')
-        
+
         self.get_logger().info(f'Plots saved to {exp_dir}')
         plt.show()
 

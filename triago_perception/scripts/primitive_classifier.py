@@ -581,7 +581,6 @@ class PrimitiveClassifier(Node):
         padding = 2.0 * self._marker_padding_m
         full_dimensions = np.asarray(hypothesis.full_dimensions, dtype=float)
 
-        # Do not change marker pose.  The previous implementation shifted the
         # object toward whichever surfaces happened to be visible in one frame.
         if hypothesis.shape == SHAPE_CYLINDER:
             marker.type = Marker.CYLINDER

@@ -47,8 +47,8 @@ namespace triago_qp_controller {
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
 
     // Publishers for Commands
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left; 
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right; 
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right;
 
     // Publishers for Live Plotter
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr slack_pub_;
@@ -91,10 +91,10 @@ namespace triago_qp_controller {
     Eigen::Vector3d pos_left_curr_, pos_right_curr_;
     // Eigen::Vector3d p_start_right_, p_goal_right_;
     // Eigen::Vector3d p_start_left_, p_goal_left_;
-    
+
     // rclcpp::Time traj_start_time_right_;
     // rclcpp::Time traj_start_time_left_;
-    
+
     // bool is_tracking_right_ = false;
     // bool is_tracking_left_ = false;
 
@@ -116,14 +116,14 @@ namespace triago_qp_controller {
     std::vector<int> right_arm_indices_v_;
     std::vector<int> joint_q_indices_;
     std::vector<std::string> joint_names_;
-    
-    std::vector<double> q_min_lims_, q_max_lims_, v_max_lims_; 
+
+    std::vector<double> q_min_lims_, q_max_lims_, v_max_lims_;
     Eigen::VectorXd q_neutral_;
     Eigen::VectorXd u_prev_cmd_;
 
     };
 
 
-} 
+}
 
 #endif

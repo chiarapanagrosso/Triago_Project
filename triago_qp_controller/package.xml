@@ -1,15 +1,12 @@
-<?xml version="1.0"?>
-<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<?xml version='1.0' encoding='utf-8'?>
 <package format="3">
   <name>triago_qp_controller</name>
   <version>0.0.0</version>
-  <description>QP whole-upper-body controller with coordinated head-command ownership.</description>
-  <maintainer email="user@todo.todo">user</maintainer>
-  <license>TODO: License declaration</license>
-
+  <description>Whole-body QP controller tracking arm and head targets under CBF constraints.</description>
+  <maintainer email="chiara.panagrosso@irisa.fr">Chiara Panagrosso</maintainer>
+  <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>rosidl_default_generators</buildtool_depend>
-
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
@@ -22,7 +19,6 @@
   <depend>casadi</depend>
   <depend>urdf</depend>
   <depend>triago_cbf_constructor</depend>
-
   <exec_depend>rclpy</exec_depend>
   <exec_depend>gazebo_msgs</exec_depend>
   <exec_depend>cv_bridge</exec_depend>
@@ -34,11 +30,9 @@
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ros2bag</exec_depend>
-
   <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
-
   <export>
     <build_type>ament_cmake</build_type>
   </export>

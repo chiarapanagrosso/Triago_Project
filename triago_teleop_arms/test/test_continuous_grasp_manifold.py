@@ -547,7 +547,6 @@ class TestRequestGripperPreference:
 
     def _build_mock_manager(self):
         """Build a minimal mock GraspModuleManager-like object for testing."""
-        from triago_teleop_arms.grasp_module_manager import GraspModuleManager
 
         manager = MagicMock()
         manager.param.return_value = 0.3  # generic param fallback
@@ -586,7 +585,7 @@ class TestRequestGripperPreference:
 
     def test_uses_continuous_pose_when_feasible(self):
         """When continuous tracking is feasible, it should be used over discrete."""
-        from triago_teleop_arms.grasp_module_manager import GraspModuleManager, GraspCandidate
+        from triago_teleop_arms.grasp_module_manager import GraspModuleManager
 
         manager = self._build_mock_manager()
         gm = self._build_grasp_module(manager)

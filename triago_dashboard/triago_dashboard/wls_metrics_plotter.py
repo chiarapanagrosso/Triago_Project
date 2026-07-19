@@ -8,30 +8,29 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Float64MultiArray
 import matplotlib.pyplot as plt
 import pandas as pd
-import numpy as np
 
 class WlsMetricsPlotter(Node):
     def __init__(self):
         super().__init__('wls_metrics_plotter',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
-        qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10) 
-        
+        qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
+
         # Data Subscribers
         self.subscription = self.create_subscription(Float64MultiArray, '/triago/wls_metrics', self.metrics_callback, qos_profile)
-        
+
         # Trigger Subscribers (Starts recording when the arms get a target)
         self.create_subscription(Float64MultiArray, '/qp/target_state/left', self.trigger_callback, 10)
         self.create_subscription(Float64MultiArray, '/qp/target_state/right', self.trigger_callback, 10)
-        
+
         # 1. Experiment Configuration
         self.trajectory_duration = 25.0 # [s] Expected minimum jerk duration
         self.settling_duration = 0.0   # [s] Extra time for residual dynamics analysis
         self.total_duration = self.trajectory_duration + self.settling_duration
-        
+
         # State Machine Variables
         self.is_recording = False
         self.start_time = None
         self.stop_timer = None
-        
+
         # Data Buffer
         self.data_buffer = []
         self.get_logger().info('WLS Plotter started. Waiting for Target... ')
@@ -40,9 +39,9 @@ class WlsMetricsPlotter(Node):
         """Returns relative time since the start of the recording."""
         if not self.is_recording: return 0.0
         return (self.get_clock().now().nanoseconds / 1e9) - self.start_time
-    
+
     def metrics_callback(self, msg):
-        # Layout Atteso dal C++ (11 elementi): 
+        # Layout Atteso dal C++ (11 elementi):
         # [H_True, WRMSE, R2_w, Worst_Violation, ESS_Kish, ESS_Rel, Cond_Number, Trace_Var_Ctrl, H_Expected, H_Dot_WLS, H_Dot_True]
         if len(msg.data) == 11:
             current_entry = [self.get_time()] + list(msg.data)
@@ -62,7 +61,7 @@ class WlsMetricsPlotter(Node):
         self.is_recording = False
         if self.stop_timer:
             self.stop_timer.cancel()
-            
+
         # Generate, save and show plots. Then shutdown ROS smoothly.
         self.generate_plots_and_save()
         rclpy.shutdown()
@@ -75,7 +74,7 @@ class WlsMetricsPlotter(Node):
         # Creazione del DataFrame con le colonne aggiornate
         columns = ['Time', 'H_True', 'WRMSE', 'R2_w', 'Worst_Violation', 'ESS', 'ESS_Rel', 'Condition_Number', 'Trace_Var_Ctrl', 'H_Expected', 'H_Dot_WLS', 'H_Dot_True']
         df = pd.DataFrame(self.data_buffer, columns=columns)
-        
+
         # Configurazione directory di salvataggio
         save_dir = os.path.expanduser('~/exchange/ros2_ws/src/triago_dashboard/plot_metrics')
         os.makedirs(save_dir, exist_ok=True)
@@ -98,7 +97,7 @@ class WlsMetricsPlotter(Node):
         axs1_left.set_ylabel('WRMSE (m)', color='b')
         axs1[0,0].set_xlabel('Distance from Nearest Obstacle (m) [Approaching ->]')
         axs1_right.set_ylabel('Weighted R-Squared', color='r')
-        lns_a = [lns1, lns2] 
+        lns_a = [lns1, lns2]
         labs_a = [l.get_label() for l in lns_a]
         axs1_left.legend(lns_a, labs_a, loc='best')
         axs1[0,0].grid(True, alpha=0.3)
@@ -109,7 +108,7 @@ class WlsMetricsPlotter(Node):
         lns4 = axs2_left.plot(df['Time'], df['ESS'], color='green', linewidth=2, label='Effective Sample Size')
         lns5 = axs2_left.axhline(y=800, color='green', linestyle='--', label='Total Samples')
         lns6 = axs2_right.plot(df['Time'], df['ESS_Rel'], color='purple', linewidth=2, label='ESS Relativo')
-        axs2_left.set_ylabel('ESS', color='green') 
+        axs2_left.set_ylabel('ESS', color='green')
         axs2_right.set_ylabel('ESS Relativo', color='purple')
         axs2_left.set_xlabel('Time (s)')
         lns_b = lns4 + [lns5] + lns6
@@ -138,15 +137,15 @@ class WlsMetricsPlotter(Node):
         axs4.set_title('Worst-Case Violation')
         axs4.set_xlabel('Worst Residual Violation (m)')
         axs4.set_ylabel('Frequency (Control Cycles)')
-        
+
         # Colora di rosso scuro (crimson) le barre che cadono nei residui negativi (penetrazione)
         for c, p in zip(bins, patches):
             if c < 0:
                 plt.setp(p, 'facecolor', 'crimson')
-                
+
         axs4.legend()
         axs4.grid(True, alpha=0.3)
-        
+
 
         # # =====================================================================
         # # Geometric Validation (True vs Linearized)
@@ -159,22 +158,22 @@ class WlsMetricsPlotter(Node):
         # axs2.set_xlabel('Time (s)')
         # axs2.set_ylabel('Signed Distance Function (m)')
         # axs2.legend()
-        # axs2.grid(True, alpha=0.3) 
+        # axs2.grid(True, alpha=0.3)
 
         # =====================================================================
         # 2. Geometric Validation (True vs Linearized - Kinematics & Dynamics)
         # =====================================================================
         fig2, axs_geom = plt.subplots(2, 1, figsize=(12, 10))
         fig2.suptitle('WLS CBF Geometric Validation: Spatial and Dynamic', fontsize=16, fontweight='bold')
-        
+
         # Spatial Subplot (H)
         axs_geom[0].plot(df['Time'], df['H_Expected'], color='blue',  linewidth=2, label='Linearized Extrapolation (WLS)')
         axs_geom[0].plot(df['Time'], df['H_True'], color='red', linestyle='--', linewidth=2, label='True Measurement (SDF)')
         axs_geom[0].set_title('Spatial Metric: Distance (h) Evolution')
         axs_geom[0].set_ylabel('Signed Distance (m)')
         axs_geom[0].legend()
-        axs_geom[0].grid(True, alpha=0.3) 
-        
+        axs_geom[0].grid(True, alpha=0.3)
+
         # Dynamic Subplot (H_Dot)
         axs_geom[1].plot(df['Time'], df['H_Dot_WLS'], color='darkblue', linewidth=2, label='Linearized h_dot (WLS Gradient)')
         axs_geom[1].plot(df['Time'], df['H_Dot_True'], color='darkred', linestyle='--', linewidth=2, label='True h_dot (Finite Differences)')
@@ -189,56 +188,56 @@ class WlsMetricsPlotter(Node):
         # =====================================================================
         # Diagnostic Compass (IEG vs IER Matrix)
         # =====================================================================
- 
+
         fig3, ax_diag = plt.subplots(figsize=(8, 8))
-        
+
         # 1. Calculate Percentage Indices (Assuming N = 800)
         N_samples = 800.0
         df['IEG'] = (df['ESS'] / N_samples) * 100.0
         df['IER'] = (df['ESS_Rel'] / N_samples) * 100.0
-        
+
         # 2. Scatter plot: robot's evolution over time (point trail)
         # Using colormap to represent the time evolution
-        scatter = ax_diag.scatter(df['IEG'], df['IER'], c=df['Time'], cmap='turbo_r', 
+        scatter = ax_diag.scatter(df['IEG'], df['IER'], c=df['Time'], cmap='turbo_r',
                                   edgecolor='k', s=40, zorder=3)
         cbar = plt.colorbar(scatter, ax=ax_diag)
         cbar.set_label('Time (s)')
-        
+
         # 3. Axis Configuration (Fixed from 0 to 105%)
         ax_diag.set_xlim(0, 105)
         ax_diag.set_ylim(-5, 105)
         ax_diag.set_xlabel('Geometric Efficiency Index (IEG) [%]')
         ax_diag.set_ylabel('Risk Efficiency Index (IER) [%]')
         ax_diag.set_title('Diagnostic Compass: Trajectory in IEG-IER Plane')
-        
+
         # 4. 4-Quadrant Division (Threshold Lines)
         ieg_thresh = 50.0 # Spatial stability threshold
         ier_thresh = 15.0 # Control stability threshold
-        
+
         ax_diag.axvline(x=ieg_thresh, color='red', linestyle='--', linewidth=2, zorder=4)
         ax_diag.axhline(y=ier_thresh, color='red', linestyle='--', linewidth=2, zorder=4)
-        
+
         # 5. Background Coloring and Zone Labels
         # ZONE 1: Free Navigation (Bottom Right - Green)
         ax_diag.fill_between([ieg_thresh, 105], -5, ier_thresh, color='lightgreen', alpha=0.3, zorder=1)
-        ax_diag.text(ieg_thresh + 2, ier_thresh / 2, 'Free Navigation\n(Zero Risk)', 
+        ax_diag.text(ieg_thresh + 2, ier_thresh / 2, 'Free Navigation\n(Zero Risk)',
                      fontsize=9, color='darkgreen', va='center')
-        
+
         # ZONE 2: Point Degeneracy (Bottom Left - Red)
         ax_diag.fill_between([0, ieg_thresh], -5, ier_thresh, color='lightcoral', alpha=0.4, zorder=1)
-        ax_diag.text(2, ier_thresh / 2, 'Point Degeneracy\n(Warning)', 
+        ax_diag.text(2, ier_thresh / 2, 'Point Degeneracy\n(Warning)',
                      fontsize=9, color='darkred', va='center')
-        
+
         # ZONE 3: Highly Non-Linear Surface (Top Left - Yellow)
         ax_diag.fill_between([0, ieg_thresh], ier_thresh, 105, color='khaki', alpha=0.4, zorder=1)
-        ax_diag.text(2, 98, 'Highly Non-Linear\nSurface', 
+        ax_diag.text(2, 98, 'Highly Non-Linear\nSurface',
                      fontsize=9, color='darkgoldenrod', va='top')
-        
+
         # ZONE 4: Optimal Anchoring (Top Right - Blue)
         ax_diag.fill_between([ieg_thresh, 105], ier_thresh, 105, color='lightblue', alpha=0.4, zorder=1)
-        ax_diag.text(ieg_thresh + 2, 98, 'Optimal Anchoring\n(Robust Control)', 
+        ax_diag.text(ieg_thresh + 2, 98, 'Optimal Anchoring\n(Robust Control)',
                      fontsize=10, fontweight='bold', color='darkblue', va='top')
-        
+
         ax_diag.grid(True, alpha=0.4, zorder=2)
 
         fig1.tight_layout()
@@ -254,7 +253,7 @@ class WlsMetricsPlotter(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = WlsMetricsPlotter()
-    
+
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

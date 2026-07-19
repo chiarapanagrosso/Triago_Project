@@ -14,8 +14,8 @@
 #include <geometry_msgs/msg/wrench.hpp>
 
 #include <triago_cbf_msgs/msg/cbf_params.hpp>
-#include <triago_qp_msgs/msg/qp_target.hpp> 
-#include <triago_qp_msgs/msg/qp_state.hpp> 
+#include <triago_qp_msgs/msg/qp_target.hpp>
+#include <triago_qp_msgs/msg/qp_state.hpp>
 
 #include <casadi/casadi.hpp>
 #include <pinocchio/multibody/model.hpp>
@@ -67,13 +67,13 @@ private:
     // Evaluates the CLF rate term gamma(V) exactly as the solver does (constant vs atan),
     // so it can be published for live monitoring. k1 = outer gain, k2 = inner (atan) gain.
     double computeGammaValue(double V, double k1, double k2) const;
-    void computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id, 
-                                 const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red, 
+    void computeVisionConstraint(const std::string& arm_name, pinocchio::FrameIndex arm_ee_id,
+                                 const Eigen::MatrixXd& J_arm_red, const Eigen::VectorXd& v_arm_red,
                                  Eigen::MatrixXd& A_vis_out, double& b_vis_out);
 
     void injectFrame(const std::string &parent_link_name, const std::string &new_frame_name, const Eigen::Vector3d& translation, const Eigen::Vector3d& rpy);
     void injectFrameWithRotation(const std::string &parent_link_name, const std::string &new_frame_name, const Eigen::Vector3d& translation, const Eigen::Matrix3d& rotation);
-                                 
+
     // ============================================================================
     // ROS SUBSCRIPTIONS & PUBLISHERS
     // ============================================================================
@@ -84,17 +84,17 @@ private:
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr target_sub_left_;
 
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
-    
+
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_head;
     // All'interno della classe QPControllerNode sotto i membri privati (private:)
     rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_left_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_right_pub_;
-    
+
     // Debug/Visualization Publishers
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vis_pub_;  
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vis_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_sing_pub_;
     rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr ref_state_pub_;
     rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr real_state_pub_;
@@ -149,7 +149,7 @@ private:
     int p_ = 4;                                  // Superellipse power
     double alpha_vis_ = 0.5;                    // Vision constraint gain
     double vision_max_rate_ = 0.3;              // Hard cap on demanded barrier rate (rad/s)
-    
+
     // Camera intrinsics (cached for bearing→pixel conversion in debug topics)
     double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
 
@@ -197,7 +197,7 @@ private:
     std::vector<double> prev_x_opt_;
     std::vector<double> prev_lam_g_;
     std::vector<double> prev_lam_x_;
-    
+
     double gamma_param_ = 0.0; // Jankovic gamma function parameter
 
     // ============================================================================
@@ -242,7 +242,7 @@ private:
     const double MAX_E_INT_ROT = 1.0; // Max rotational integral windup (radians)
 
     // Integral Gains
-    double k_i_pos_ = 5.0; //5.0  
+    double k_i_pos_ = 5.0; //5.0
     double k_i_rot_ = 2.0; //2.0
 
 
@@ -251,7 +251,7 @@ private:
     // ============================================================================
     pinocchio::FrameIndex ee_opt_id_, ee_left_id_, ee_right_id_;
     int left_col_offset_ = 0, right_col_offset_ = 0;
-    
+
     Eigen::MatrixXd J_left_full_, J_right_full_, J_tot_;
     Eigen::MatrixXd J_head_optical_local_, J_head_optical_local_red_;
     Eigen::MatrixXd J_left_red_, J_right_red_;

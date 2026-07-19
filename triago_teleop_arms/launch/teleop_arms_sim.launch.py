@@ -225,7 +225,7 @@ def generate_launch_description():
     # Optional CLI switch to turn the workspace clamp on without editing YAML.
     # Defaults to 'false' so behaviour is unchanged. (The boundary-pulse
     # override is read directly inside _create_haption_manager_node.)
-    workspace = LaunchConfiguration('workspace')
+    LaunchConfiguration('workspace')
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
     ])

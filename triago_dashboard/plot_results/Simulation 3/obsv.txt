@@ -1,7 +1,0 @@
-Motion exectued from tuck pose to --ros-args -p left_pos:=[0.5,0.5,0.8] -p left_rpy:=[0.0,1.57,0.0] -p right_pos:=[0.5,-0.5,0.8] -p right_rpy:=[0.0,1.57,0.0]. 
-It needs to be pointed out that trajectories start with a non null zero error (It shouldn't be possible), but it could be due to CBF constraint repulsion at the beginning. The kinematic inputs are very smooth, due to slack variable being not weighted by cost weight, however the trajectory following performance degrades.
-The weights in the QP are set as follows:
-- w_vel_cost = 5.0 
-- w_slack = w_base_slack                             
-- w_smooth = 0.1 
-- w_posture = 0.1

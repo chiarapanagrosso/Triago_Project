@@ -53,9 +53,9 @@ namespace triago_qp_controller {
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_left_;
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
     // Publishers for Commands
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left; 
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right; 
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_head; 
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_head;
 
     // Publishers for Live Plotter
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr slack_pub_;
@@ -93,7 +93,7 @@ namespace triago_qp_controller {
     double alpha_vis_ = 0.5; // To be tuned
 
     Eigen::MatrixXd A_vis_left_joint;
-    Eigen::MatrixXd A_vis_right_joint; 
+    Eigen::MatrixXd A_vis_right_joint;
     double b_vis_left_active = 0.0;
     double b_vis_right_active = 0.0;
     double h_val_left_ = 0.0;
@@ -136,14 +136,14 @@ namespace triago_qp_controller {
     std::vector<int> right_arm_indices_v_;
     std::vector<int> joint_q_indices_;
     std::vector<std::string> joint_names_;
-    
-    std::vector<double> q_min_lims_, q_max_lims_, v_max_lims_; 
+
+    std::vector<double> q_min_lims_, q_max_lims_, v_max_lims_;
     Eigen::VectorXd q_neutral_;
     Eigen::VectorXd u_prev_cmd_;
 
     };
 
 
-} 
+}
 
 #endif

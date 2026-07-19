@@ -5,12 +5,12 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.substitutions import LaunchConfiguration
 from launch.actions import (
-    IncludeLaunchDescription, 
+    IncludeLaunchDescription,
     DeclareLaunchArgument,
-    ExecuteProcess, 
-    RegisterEventHandler, 
-    GroupAction, 
-    EmitEvent, 
+    ExecuteProcess,
+    RegisterEventHandler,
+    GroupAction,
+    EmitEvent,
     LogInfo,
     OpaqueFunction,
     TimerAction
@@ -20,8 +20,8 @@ from launch.events import Shutdown
 from launch.event_handlers import OnProcessExit, OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import (
-    FindExecutable, 
-    PythonExpression, 
+    FindExecutable,
+    PythonExpression,
     PathJoinSubstitution
 )
 from launch_ros.actions import Node
@@ -147,7 +147,7 @@ def generate_launch_description():
     # 2. Define custom controller nodes for the Real Hardware
     cbf_node = Node(
         package='triago_cbf_constructor',
-        executable='test1_cbf', 
+        executable='test1_cbf',
         name='cbf_constructor_node',
         output='screen',
         parameters=[{
@@ -162,7 +162,7 @@ def generate_launch_description():
 
     qp_node = Node(
         package='triago_qp_controller',
-        executable='qp_controller_node', 
+        executable='qp_controller_node',
         name='qp_controller_node',
         output='screen',
         # Target positions omitted to remain null by default
@@ -192,7 +192,7 @@ def generate_launch_description():
         "arm_left_joint_space_controller_vel",
         "arm_head_joint_space_controller_vel"
     ]
-    
+
     deactivated_controllers = [
         "arm_right_controller",
         "arm_left_controller",

@@ -7,7 +7,6 @@ from geometry_msgs.msg import Pose
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
-from mpl_toolkits.mplot3d import Axes3D
 from scipy.spatial.transform import Rotation as R
 import threading
 import sys
@@ -16,13 +15,13 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 class WorkspaceMapperNode(Node):
     def __init__(self):
         super().__init__('haption_workspace_mapper')
-        
+
         # State: 0=Idle, 1=Mapping Bounds, 2=Mapping Volume, 3=Live Plot
-        self.state = 0 
-        
+        self.state = 0
+
         self.point_cloud = []
         self.current_pose = None
-        
+
         # Bounding box variables
         self.min_bounds = np.zeros(3)
         self.max_bounds = np.zeros(3)
@@ -32,12 +31,12 @@ class WorkspaceMapperNode(Node):
 
     def pose_callback(self, msg):
         self.current_pose = msg
-        
+
         # Only record points during state 1 and 2
         if self.state in [1, 2]:
             self.point_cloud.append([
-                msg.position.x, 
-                msg.position.y, 
+                msg.position.x,
+                msg.position.y,
                 msg.position.z
             ])
 
@@ -65,17 +64,17 @@ def terminal_guide(node):
     print("\n" + "="*50)
     print("  HAPTION EMPIRICAL WORKSPACE MAPPER")
     print("="*50)
-    
+
     input("\n[STEP 1] Press ENTER to begin mapping the OUTER BOUNDARIES...")
     node.state = 1
     print(">> RECORDING: Trace the absolute maximum physical reach of the device.")
     print("   (Push it to its mechanical limits in a sphere-like shape).")
-    
+
     input("\n[STEP 2] Press ENTER to switch to INNER VOLUME mapping...")
     node.state = 2
     print(">> RECORDING: Move the handle continuously through the interior space.")
     print("   (This captures the dense, usable core of the workspace).")
-    
+
     input("\n[STEP 3] Press ENTER to finalize and launch the Live Visualizer...")
     node.state = 3
     node.compute_limits()
@@ -89,12 +88,12 @@ def draw_bounding_box(ax, min_b, max_b):
                   [max_b[0], max_b[1], min_b[2]], [min_b[0], max_b[1], min_b[2]],
                   [min_b[0], min_b[1], max_b[2]], [max_b[0], min_b[1], max_b[2]],
                   [max_b[0], max_b[1], max_b[2]], [min_b[0], max_b[1], max_b[2]]])
-    
+
     # Define the 6 faces
-    faces = [[v[0],v[1],v[2],v[3]], [v[4],v[5],v[6],v[7]], 
-             [v[0],v[1],v[5],v[4]], [v[2],v[3],v[7],v[6]], 
+    faces = [[v[0],v[1],v[2],v[3]], [v[4],v[5],v[6],v[7]],
+             [v[0],v[1],v[5],v[4]], [v[2],v[3],v[7],v[6]],
              [v[1],v[2],v[6],v[5]], [v[4],v[7],v[3],v[0]]]
-    
+
     # Add a semi-transparent blue "glass" box
     box = Poly3DCollection(faces, alpha=0.1, facecolors='cyan', edgecolors='blue')
     ax.add_collection3d(box)
@@ -115,11 +114,11 @@ def update_plot(frame, node, dot, ori_lines):
     qy = node.current_pose.orientation.y
     qz = node.current_pose.orientation.z
     qw = node.current_pose.orientation.w
-    
+
     # Convert quaternion to 3x3 Rotation Matrix
     r = R.from_quat([qx, qy, qz, qw])
     rot_mat = r.as_matrix()
-    
+
     # The columns of the rotation matrix represent the local X, Y, Z axes
     axis_length = 0.5
     for i in range(3):
@@ -162,7 +161,7 @@ def main(args=None):
     ax_trans.set_xlabel('X (m)')
     ax_trans.set_ylabel('Y (m)')
     ax_trans.set_zlabel('Z (m)')
-    
+
     # Downsample point cloud for performance (plot max 1000 background points)
     pts = np.array(node.point_cloud)
     if len(pts) > 1000:
@@ -170,10 +169,10 @@ def main(args=None):
         pts_sampled = pts[indices]
     else:
         pts_sampled = pts
-        
-    ax_trans.scatter(pts_sampled[:,0], pts_sampled[:,1], pts_sampled[:,2], 
+
+    ax_trans.scatter(pts_sampled[:,0], pts_sampled[:,1], pts_sampled[:,2],
                      c='cyan', alpha=0.1, s=5, label='Mapped Cloud')
-    
+
     draw_bounding_box(ax_trans, node.min_bounds, node.max_bounds)
     dot, = ax_trans.plot([], [], [], 'ro', markersize=10, label='Current Handle')
     ax_trans.legend()
@@ -196,7 +195,7 @@ def main(args=None):
     ax_ori.set_xlabel('Local X')
     ax_ori.set_ylabel('Local Y')
     ax_ori.set_zlabel('Local Z')
-    
+
     # X (Red), Y (Green), Z (Blue)
     ori_lines = [
         ax_ori.plot([], [], [], color='red', linewidth=4, label='X (Forward)')[0],
@@ -206,8 +205,8 @@ def main(args=None):
     ax_ori.legend()
 
     # Start Animation
-    ani = animation.FuncAnimation(
-        fig, update_plot, fargs=(node, dot, ori_lines), 
+    animation.FuncAnimation(
+        fig, update_plot, fargs=(node, dot, ori_lines),
         interval=50, blit=False, cache_frame_data=False
     )
 
