@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - agent/repository-cleanup-dual-runtime-docs
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -48,7 +51,6 @@ jobs:
 
           root = Path('.')
           tracked = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
-          tracked_set = set(tracked)
 
           italian_terms = re.compile(
               r"\b(questo|questa|questi|queste|quindi|perché|perche|inoltre|attenzione|"
@@ -67,7 +69,7 @@ jobs:
           syntax_errors = []
           for rel in tracked:
               path = root / rel
-              if path.suffix not in {'.py', '.cpp', '.cc', '.cxx', '.hpp', '.h', '.launch.py'}:
+              if path.suffix not in {'.py', '.cpp', '.cc', '.cxx', '.hpp', '.h'} and not rel.endswith('.launch.py'):
                   continue
               try:
                   text = path.read_text(encoding='utf-8')
@@ -86,7 +88,6 @@ jobs:
                   except SyntaxError as exc:
                       syntax_errors.append({'path': rel, 'line': exc.lineno, 'error': exc.msg})
 
-          # Source files that are not mentioned in their package build/entry-point metadata.
           unregistered = []
           for rel in tracked:
               path = Path(rel)
@@ -106,14 +107,12 @@ jobs:
               metadata = '\n'.join(metadata_parts)
               name = path.name
               stem = path.stem
-              # Package library modules and __init__.py are imported rather than registered.
               inside_python_pkg = len(parts) >= 3 and parts[1] == package
               if inside_python_pkg or name == '__init__.py':
                   continue
               if name not in metadata and stem not in metadata:
                   unregistered.append(rel)
 
-          # Markdown planning/debug documents outside README-style user documentation.
           stale_doc_patterns = (
               'CONTEXT.md', 'IMPLEMENTATION_', 'HANDOFF', 'PROGRESS', 'DEBUG',
               '.kiro/specs/',
