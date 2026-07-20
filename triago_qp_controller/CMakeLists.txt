@@ -79,6 +79,9 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_qp_head_exploration
     test/test_qp_head_exploration.py
   )
+  ament_add_pytest_test(test_multi_view_rviz
+    test/test_multi_view_rviz.py
+  )
 
   find_package(ament_lint_auto REQUIRED)
   set(ament_cmake_copyright_FOUND TRUE)

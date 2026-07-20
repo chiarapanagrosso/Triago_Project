@@ -61,7 +61,7 @@
     grasp_module.snapshot_topic: /perception/world_snapshot
     grasp_module.pregrasp_distance_m: 0.15
     grasp_module.release_retreat_distance_m: 0.10
-    grasp_module.top_down_pregrasp_distance_m: 0.15
+    grasp_module.top_down_pregrasp_distance_m: 0.1
     grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]

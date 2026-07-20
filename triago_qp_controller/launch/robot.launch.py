@@ -43,13 +43,20 @@ def generate_launch_description():
 
     use_vision_arg = DeclareLaunchArgument(
         'use_vision',
-        default_value='false'
+        default_value='true'
     )
 
     camera_name_arg = DeclareLaunchArgument(
         'camera_name',
         default_value=qp_controller_params['camera_name_prefix'],
         description='RealSense camera_name used by realsense_camera_cfg/rgbd.launch.py.'
+    )
+
+    multi_view_rviz_arg = DeclareLaunchArgument(
+        'multi_view_rviz',
+        default_value='true',
+        description='Launch table-side and object-front RViz windows in addition '
+                    'to the rear teleoperation view.'
     )
 
     use_vision = LaunchConfiguration('use_vision')
@@ -80,6 +87,16 @@ def generate_launch_description():
         'rviz',
         'rviz2.conf.rviz'
     ])
+    rviz_table_side_config_path = PathJoinSubstitution([
+        FindPackageShare('triago_qp_controller'),
+        'rviz',
+        'rviz2.table_side.rviz'
+    ])
+    rviz_object_front_config_path = PathJoinSubstitution([
+        FindPackageShare('triago_qp_controller'),
+        'rviz',
+        'rviz2.object_front.rviz'
+    ])
 
     rviz_visual = Node(
         package='rviz2',
@@ -87,6 +104,22 @@ def generate_launch_description():
         name='rviz2',
         output='screen',
         arguments=['-d', rviz_config_path]
+    )
+    rviz_table_side = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2_table_side',
+        output='screen',
+        arguments=['-d', rviz_table_side_config_path],
+        condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
+    )
+    rviz_object_front = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2_object_front',
+        output='screen',
+        arguments=['-d', rviz_object_front_config_path],
+        condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
     )
 
     image_visualizer_node = Node(
@@ -331,6 +364,8 @@ def generate_launch_description():
         static_tf_right,
         static_tf_camera,
         rviz_visual,
+        rviz_table_side,
+        rviz_object_front,
         image_visualizer_node,
         cbf_node,
         start_qp_action
@@ -394,6 +429,7 @@ def generate_launch_description():
     # Assemble LaunchDescription
     ld.add_action(use_vision_arg)
     ld.add_action(camera_name_arg)
+    ld.add_action(multi_view_rviz_arg)
     ld.add_action(realsense_camera)
     ld.add_action(tsid_checker)
     ld.add_action(launch_tsid_process)

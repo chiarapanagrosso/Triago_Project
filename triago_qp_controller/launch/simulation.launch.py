@@ -91,6 +91,13 @@ def generate_launch_description():
         'use_vision',
         default_value='false',
     )
+
+    multi_view_rviz_arg = DeclareLaunchArgument(
+        'multi_view_rviz',
+        default_value='true',
+        description='Launch table-side and object-front RViz windows in addition '
+                    'to the rear teleoperation view.',
+    )
     
     use_vision = LaunchConfiguration('use_vision')
 
@@ -171,6 +178,16 @@ def generate_launch_description():
         'rviz',                                  
         'rviz2.conf.rviz'                             
     ])
+    rviz_table_side_config_path = PathJoinSubstitution([
+        FindPackageShare('triago_qp_controller'),
+        'rviz',
+        'rviz2.table_side.rviz'
+    ])
+    rviz_object_front_config_path = PathJoinSubstitution([
+        FindPackageShare('triago_qp_controller'),
+        'rviz',
+        'rviz2.object_front.rviz'
+    ])
 
     rviz_visual = Node(
         package='rviz2',
@@ -178,6 +195,22 @@ def generate_launch_description():
         name='rviz2',
         output='screen',
         arguments=['-d', rviz_config_path]
+    )
+    rviz_table_side = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2_table_side',
+        output='screen',
+        arguments=['-d', rviz_table_side_config_path],
+        condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
+    )
+    rviz_object_front = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2_object_front',
+        output='screen',
+        arguments=['-d', rviz_object_front_config_path],
+        condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
     )
 
     image_visualizer_node = Node(
@@ -330,6 +363,8 @@ def generate_launch_description():
                     switch_left_arm,
                     switch_head_arm,
                     rviz_visual,
+                    rviz_table_side,
+                    rviz_object_front,
                     image_visualizer_node,
                 ]
                 if 'tuck_arm.py' in event.action.cmd[0] or 'tuck_arm' in event.action.name
@@ -341,6 +376,7 @@ def generate_launch_description():
     return LaunchDescription([
         set_gazebo_model_path,
         use_vision_arg,
+        multi_view_rviz_arg,
         world_name_arg,
         gazebo_sim,
         load_tsid_controllers,
