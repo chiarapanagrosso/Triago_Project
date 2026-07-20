@@ -1,9 +1,10 @@
 """Shared-autonomy arbitrator with translational and angular tunnel guidance.
 
 The base arbitrator already owns phase tracking, trajectory tables, confidence,
-and ROS publication. This subclass changes only policy-field generation: the
-existing translational tunnel is preserved and an SO(3) angular tunnel is added
-at the same dedicated policy index j*.
+the shared terminal target lock, and ROS publication. This subclass changes only
+policy-field generation: the translational and SO(3) tunnels keep their own raw-
+operator phase away from the goal, but consume the base arbitrator's terminal
+lock so both haptic renderers use one terminal-state decision.
 """
 from __future__ import annotations
 
@@ -55,6 +56,47 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
             gp('policy_field.max_angular_field_magnitude')
             .get_parameter_value().double_value))
 
+    def _select_policy_geometry_indices(
+        self,
+        ctx,
+        query_position: np.ndarray,
+        trajectory: np.ndarray,
+    ) -> tuple[int, int, int]:
+        """Select stable anchor/tangent/confidence indices for the tunnel.
+
+        Outside the terminal basin the haptic field keeps its independent
+        raw-operator projection, preserving the invariant that explicit haptic
+        guidance does not depend on whether reference blending is enabled.
+
+        Once the base arbitrator's *shared* terminal target lock engages, the
+        policy projection is no longer updated. The corridor anchor becomes
+        the exact final rollout sample (the same pose used by impedance
+        guidance), while tangent and confidence use the final ACTIVE sample so
+        the converged settle tail cannot collapse the local twist to zero.
+
+        On terminal unlock the saved policy phase is discarded before the next
+        projection. That makes the first post-retreat projection global,
+        rather than resuming from a stale pre-lock neighborhood.
+        """
+        terminal_locked = bool(
+            getattr(ctx, 'terminal_target_locked', False))
+        was_terminal_locked = bool(
+            getattr(ctx, '_policy_terminal_locked_last_tick', False))
+
+        if was_terminal_locked and not terminal_locked:
+            ctx.policy_j_prev = None
+
+        ctx._policy_terminal_locked_last_tick = terminal_locked
+
+        if terminal_locked:
+            terminal_anchor = len(trajectory) - 1
+            terminal_active = ctx.n_active - 1
+            return terminal_anchor, terminal_active, terminal_active
+
+        j_policy = self._find_policy_nearest_point(
+            ctx, query_position, trajectory)
+        return j_policy, j_policy, j_policy
+
     def _compute_angular_tunnel(
         self,
         ctx,
@@ -63,9 +105,11 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
         orientation_trajectory: np.ndarray,
         orientation_covariance: np.ndarray,
         q0: np.ndarray,
-        j_policy: int,
+        anchor_index: int,
+        tangent_index: int,
+        confidence_index: int,
     ) -> np.ndarray:
-        """Angular tunnel at the already-selected positional policy index j*."""
+        """Angular tunnel using the selected anchor and stable local twist."""
         if (
             not self.policy_angular_enabled
             or not ctx.has_orientation
@@ -78,13 +122,13 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
         angular_tangent, _angular_speed = trajectory_angular_tangent_and_speed(
             orientation_trajectory,
             q0,
-            j_policy,
+            tangent_index,
             self.dt,
             self.policy_tangent_half_window,
             ctx.n_active,
         )
         nearest_quaternion = rotvec_to_quaternion(
-            orientation_trajectory[j_policy], q0)
+            orientation_trajectory[anchor_index], q0)
         normal_angular_displacement = orientation_normal_error(
             operator_quaternion, nearest_quaternion, angular_tangent)
 
@@ -99,7 +143,7 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
                     self.policy_max_angular_speed_radps / omega_norm)
 
         robot_confidence = self._robot_confidence_scalar(
-            orientation_covariance[j_policy],
+            orientation_covariance[confidence_index],
             ctx.c_r_ang_min,
             ctx.c_r_ang_max,
         )
@@ -140,19 +184,23 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
             ctx.human_target.twist.angular.z,
         ])
 
-        j_policy = self._find_policy_nearest_point(
-            ctx, operator_position, ctx.mu_t)
+        anchor_index, tangent_index, confidence_index = (
+            self._select_policy_geometry_indices(
+                ctx, operator_position, ctx.mu_t))
         tangent, _progress_speed = trajectory_tangent_and_speed(
             ctx.mu_t,
-            j_policy,
+            tangent_index,
             self.dt,
             self.policy_tangent_half_window,
             ctx.n_active,
         )
         normal_displacement = normal_error(
-            operator_position, ctx.mu_t[j_policy], tangent)
+            operator_position, ctx.mu_t[anchor_index], tangent)
         linear_confidence = self._robot_confidence_scalar(
-            ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
+            ctx.sigma_t[confidence_index],
+            ctx.c_r_lin_min,
+            ctx.c_r_lin_max,
+        )
         policy_linear = compute_tunnel_field(
             tangent=tangent,
             operator_velocity=operator_linear_velocity,
@@ -171,7 +219,9 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
             orientation_trajectory=ctx.mu_t_ori,
             orientation_covariance=ctx.sigma_t_ori,
             q0=ctx.q0_nom,
-            j_policy=j_policy,
+            anchor_index=anchor_index,
+            tangent_index=tangent_index,
+            confidence_index=confidence_index,
         )
 
         ctx.policy_field_linear_base = policy_linear
@@ -223,22 +273,23 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
         operator_angular_velocity_object = R_BO.inv().apply(
             operator_angular_velocity_base)
 
-        j_policy = self._find_policy_nearest_point(
-            ctx, operator_position_object, ctx.mu_t_object)
+        anchor_index, tangent_index, confidence_index = (
+            self._select_policy_geometry_indices(
+                ctx, operator_position_object, ctx.mu_t_object))
         tangent, _progress_speed = trajectory_tangent_and_speed(
             ctx.mu_t_object,
-            j_policy,
+            tangent_index,
             self.dt,
             self.policy_tangent_half_window,
             ctx.n_active,
         )
         normal_displacement = normal_error(
             operator_position_object,
-            ctx.mu_t_object[j_policy],
+            ctx.mu_t_object[anchor_index],
             tangent,
         )
         linear_confidence = self._robot_confidence_scalar(
-            ctx.sigma_t_object[j_policy],
+            ctx.sigma_t_object[confidence_index],
             ctx.c_r_lin_min,
             ctx.c_r_lin_max,
         )
@@ -259,7 +310,9 @@ class SharedAutonomyArbitrator(BaseSharedAutonomyArbitrator):
             orientation_trajectory=ctx.mu_t_ori_object,
             orientation_covariance=ctx.sigma_t_ori_object,
             q0=ctx.q0_object,
-            j_policy=j_policy,
+            anchor_index=anchor_index,
+            tangent_index=tangent_index,
+            confidence_index=confidence_index,
         )
 
         policy_linear_base = R_BO.apply(policy_linear_object)
