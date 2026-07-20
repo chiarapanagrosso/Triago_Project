@@ -8,8 +8,7 @@
 // Rewritten for the component's NEW contract: it now renders an
 // already-computed trajectory-flow policy field (linear_field/angular_field
 // only -- no stiffness/authority scaling inputs) via a direction-preserving
-// smooth norm limit, rather than the OLD per-axis tanh saturation of
-// assist_lin/assist_ang with optional covariance/authority scaling.
+// smooth norm limit and an immediate-release magnitude envelope.
 //
 // SANDBOX NOTE: see test_first_order_filter.cpp's header comment -- this
 // file was sanity-compiled/run in this session against a local,
@@ -46,7 +45,7 @@ TEST(PolicyFieldGuidanceComponent, SmallFieldIsApproximatelyGainTimesField) {
     PolicyFieldGuidanceConfig config;
     config.linear_field_gain = 10.0;
     config.max_force = 100.0;  // large limit => small-signal regime is tiny
-    config.lpf_alpha = 1.0;    // isolate the raw law from filter history
+    config.lpf_alpha = 1.0;    // isolate the raw law from envelope history
     PolicyFieldGuidanceComponent component(config);
 
     PolicyFieldGuidanceInput input;
@@ -96,7 +95,7 @@ TEST(PolicyFieldGuidanceComponent, SaturatedForcePreservesFieldDirection) {
     EXPECT_LE(result_norm, config.max_force + 1e-9);
 }
 
-TEST(PolicyFieldGuidanceComponent, LpfResetClearsResidualGuidance) {
+TEST(PolicyFieldGuidanceComponent, ResetClearsMagnitudeEnvelope) {
     PolicyFieldGuidanceConfig config;
     config.lpf_alpha = 0.2;
     PolicyFieldGuidanceComponent component(config);
@@ -104,17 +103,56 @@ TEST(PolicyFieldGuidanceComponent, LpfResetClearsResidualGuidance) {
     PolicyFieldGuidanceInput input;
     input.linear_field = Eigen::Vector3d(2.0, 2.0, 2.0);
     for (int i = 0; i < 50; ++i) {
-        component.compute(input);  // build up filter state
+        component.compute(input);  // build up envelope state
     }
     component.reset();
 
     PolicyFieldGuidanceInput zero_input;  // zero field
     const Wrench6d result = component.compute(zero_input);
-    // After reset, one tick with a zero field must produce exactly zero
-    // (state was zeroed, not merely decayed).
     EXPECT_EQ(result.force.x(), 0.0);
     EXPECT_EQ(result.force.y(), 0.0);
     EXPECT_EQ(result.force.z(), 0.0);
+}
+
+TEST(PolicyFieldGuidanceComponent, ZeroFieldReleasesImmediatelyWithoutResidualForce) {
+    PolicyFieldGuidanceConfig config;
+    config.linear_field_gain = 1.0;
+    config.max_force = 100.0;
+    config.lpf_alpha = 0.1;  // deliberately slow attack
+    PolicyFieldGuidanceComponent component(config);
+
+    PolicyFieldGuidanceInput active;
+    active.linear_field = Eigen::Vector3d(1.0, 0.0, 0.0);
+    const Wrench6d engaged = component.compute(active);
+    ASSERT_GT(engaged.force.norm(), 0.0);
+
+    PolicyFieldGuidanceInput released;
+    const Wrench6d result = component.compute(released);
+    EXPECT_EQ(result.force.x(), 0.0);
+    EXPECT_EQ(result.force.y(), 0.0);
+    EXPECT_EQ(result.force.z(), 0.0);
+}
+
+TEST(PolicyFieldGuidanceComponent, DirectionChangeNeverMixesWithOldDirection) {
+    PolicyFieldGuidanceConfig config;
+    config.linear_field_gain = 1.0;
+    config.max_force = 100.0;
+    config.lpf_alpha = 0.1;
+    PolicyFieldGuidanceComponent component(config);
+
+    PolicyFieldGuidanceInput first;
+    first.linear_field = Eigen::Vector3d(1.0, 0.0, 0.0);
+    ASSERT_GT(component.compute(first).force.x(), 0.0);
+
+    PolicyFieldGuidanceInput second;
+    second.linear_field = Eigen::Vector3d(0.0, 1.0, 0.0);
+    const Wrench6d result = component.compute(second);
+
+    // A vector LPF would retain an x component here. The magnitude envelope
+    // always applies its scalar state to the CURRENT field direction.
+    EXPECT_NEAR(result.force.x(), 0.0, 1e-12);
+    EXPECT_GT(result.force.y(), 0.0);
+    EXPECT_NEAR(result.force.z(), 0.0, 1e-12);
 }
 
 TEST(PolicyFieldGuidanceComponent, TorqueRemainsExactlyZeroWhenDisabled) {
