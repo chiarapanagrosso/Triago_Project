@@ -205,8 +205,10 @@ def _start_recorder(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
-            'output_root', default_value='~/triago_bags',
-            description='Directory containing bags and trial metadata sidecars.'),
+            'output_root', default_value='./Triago_Real_Bags',
+            description=(
+                'Directory containing bags and trial metadata sidecars. '
+                'Defaults to Triago_Real_Bags under the current working directory.')),
         DeclareLaunchArgument(
             'trial_id', default_value='T001'),
         DeclareLaunchArgument(
