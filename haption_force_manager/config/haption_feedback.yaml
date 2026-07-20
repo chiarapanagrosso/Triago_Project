@@ -118,12 +118,11 @@
     # max_force_n caps how hard the walls may push -- keep it comfortably
     # BELOW the peak W_sync magnitude so W_sync stays dominant (raise
     # sync.linear_stiffness_n_per_m, or lower this, to shift the balance).
-    # lpf_alpha smooths the rendered force: too high (~1.0) lets device/
-    # velocity noise buzz through; too low adds lag that can make a damper
-    # feel mushy or, in the worst case, oscillate. If you still see
-    # oscillation, first LOWER max_force_n and lateral_damping_gain; the
-    # position-spring oscillation source was removed upstream (there is no
-    # centering spring any more).
+    # lpf_alpha is retained as the tuning/API name, but now smooths only
+    # force/torque BUILDUP. Magnitude decreases, zero-field release, and field
+    # direction changes are immediate, so old wall directions are never held
+    # after the operator starts returning. Lower values produce a softer wall
+    # engagement without adding release delay.
     feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 1.0
     feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain: 1.0
     feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 4.0
