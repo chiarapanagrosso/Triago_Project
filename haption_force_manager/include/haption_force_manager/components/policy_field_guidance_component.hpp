@@ -36,7 +36,6 @@
 // architectural decision ("Do not reconstruct trajectory geometry inside
 // PolicyFieldGuidanceComponent").
 
-#include "haption_force_manager/components/first_order_filter.hpp"
 #include "haption_force_manager/model/haptic_types.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
@@ -73,8 +72,46 @@ struct PolicyFieldGuidanceConfig {
     double angular_field_gain{0.5};
     double max_force{2.0};
     double max_torque{0.10};
+    // Backward-compatible parameter name: this now controls only the ATTACK
+    // smoothing of the rendered magnitude. Magnitude decreases and zero-field
+    // release are immediate, and the current field direction is never mixed
+    // with an old direction.
     double lpf_alpha{0.09};
     bool enable_torque{false};
+};
+
+// Smooth only the scalar magnitude while preserving the current desired
+// direction exactly. Rising magnitudes use a first-order attack; falling
+// magnitudes (including zero) release immediately. Therefore the renderer
+// cannot keep pushing in a stale direction after the unilateral tunnel wall
+// switches off or reverses.
+class ImmediateReleaseMagnitudeFilter {
+public:
+    explicit ImmediateReleaseMagnitudeFilter(double attack_alpha)
+    : attack_alpha_(std::clamp(attack_alpha, 0.0, 1.0)) {}
+
+    Eigen::Vector3d update(const Eigen::Vector3d & desired) {
+        const double desired_magnitude = desired.norm();
+        if (desired_magnitude < 1e-12) {
+            magnitude_ = 0.0;
+            return Eigen::Vector3d::Zero();
+        }
+
+        if (desired_magnitude > magnitude_) {
+            magnitude_ = attack_alpha_ * desired_magnitude
+                       + (1.0 - attack_alpha_) * magnitude_;
+        } else {
+            magnitude_ = desired_magnitude;
+        }
+
+        return desired * (magnitude_ / desired_magnitude);
+    }
+
+    void reset() { magnitude_ = 0.0; }
+
+private:
+    double attack_alpha_;
+    double magnitude_{0.0};
 };
 
 class PolicyFieldGuidanceComponent {
@@ -87,14 +124,14 @@ public:
     // supplied policy velocity field (handoff Section 7.2):
     //   scaled       = gain * field
     //   bounded_norm = limit * tanh(||scaled|| / limit)
-    //   result       = scaled * (bounded_norm / ||scaled||)
+    //   bounded      = scaled * (bounded_norm / ||scaled||)
+    //   result       = attack-smoothed magnitude * CURRENT bounded direction
     // Unlike the OLD per-axis tanh saturation (which could rotate a
     // multi-axis vector's direction whenever different axes saturated by
     // different amounts), this bounds the VECTOR NORM while preserving
     // direction exactly -- important here because the tangent-plus-normal
-    // field's DIRECTION is itself meaningful (it encodes "which way to
-    // move"), not just its magnitude. A first-order LPF is applied
-    // afterward, matching every other component's structure.
+    // field's DIRECTION is itself meaningful. The magnitude envelope then
+    // smooths engagement without delaying wall release or direction changes.
     Wrench6d compute(const PolicyFieldGuidanceInput & input) {
         Wrench6d result;
         result.force = linear_filter_.update(smooth_norm_bounded(
@@ -110,7 +147,7 @@ public:
         return result;
     }
 
-    // reset(): clears both internal LPF states to exactly zero, mirroring
+    // reset(): clears both magnitude states to exactly zero, mirroring
     // GuidanceFeedbackComponent::reset() -- called by the composite strategy
     // whenever guidance becomes stale/disabled.
     void reset() {
@@ -143,8 +180,8 @@ private:
     }
 
     PolicyFieldGuidanceConfig config_;
-    FirstOrderVectorFilter linear_filter_;
-    FirstOrderVectorFilter angular_filter_;
+    ImmediateReleaseMagnitudeFilter linear_filter_;
+    ImmediateReleaseMagnitudeFilter angular_filter_;
 };
 
 }  // namespace haption_force_manager
