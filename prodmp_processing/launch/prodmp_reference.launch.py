@@ -28,8 +28,7 @@ integrates the learned ProDMP and publishes:
         moving target and the travelled path.
 
 Arguments:
-    arm:=left|right     which arm to drive (default: right, the only arm with
-                        recorded demonstrations right now)
+    arm:=left|right     which arm to drive (default: right)
     both_arms:=true     launch a second generator for the left arm too. For the
                         left-handover shared-autonomy skill (see the repo's
                         left-handover implementation notes), the second
@@ -60,6 +59,9 @@ Arguments:
     pick_object_id:=black_box  required object ID in object_id mode.
 """
 
+import os
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
@@ -69,6 +71,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
+    model_data_dir = os.path.join(
+        get_package_share_directory('prodmp_processing'), 'data')
     arm = LaunchConfiguration("arm")
     both_arms = LaunchConfiguration("both_arms")
     rviz_phase_gripper_source = LaunchConfiguration("rviz_phase_gripper_source")
@@ -79,16 +83,11 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument("arm", default_value="right",
-                              description="Arm to drive: left or right. Defaults to "
-                                          "right (the only arm with recorded "
-                                          "demonstrations right now); left has no "
-                                          "trained .npz model unless you have run the "
-                                          "offline extractor for it."),
+                              description="Arm to drive: left or right. Trained models for "
+                                          "the right pick and left handover are installed."),
         DeclareLaunchArgument("both_arms", default_value="false",
-                              description="Also start a second generator for the LEFT "
-                                          "arm (only useful once left-arm demos/model "
-                                          "exist; do not enable this otherwise). For "
-                                          "the left-handover shared-autonomy skill, "
+                              description="Also start the learned LEFT handover generator. "
+                                          "For the shared-autonomy skill, "
                                           "leave left_grasp_goal_source at its default "
                                           "'held_object' so this second instance waits "
                                           "for an explicit HandoverSkillActivation "
@@ -116,10 +115,14 @@ def generate_launch_description():
                                           "QP controller and target_manager so the "
                                           "generator's timer, header stamps, and the "
                                           "generalization broadcast are on the same clock."),
-        DeclareLaunchArgument("top_down_pregrasp_distance_m", default_value="0.10",
+        DeclareLaunchArgument("top_down_pregrasp_distance_m", default_value="0.15",
                               description="Top-down pregrasp standoff distance [m]. "
                                           "Should match grasp_module.top_down_pregrasp_distance_m "
                                           "in the teleop config (single source of truth)."),
+        DeclareLaunchArgument("pregrasp_distance_m", default_value="0.15",
+                              description="Lateral pregrasp standoff distance [m]. "
+                                          "The parent teleop launch passes the same value to "
+                                          "the grasp manager and handover coordinator."),
         DeclareLaunchArgument(
             "pick_selection_mode", default_value="object_id",
             choices=["single_box", "object_id"],
@@ -147,13 +150,20 @@ def generate_launch_description():
             name="prodmp_reference_generator",
             output="screen",
             parameters=[{"arm": arm,
+                         "data_dir": model_data_dir,
                          "rviz_phase_gripper_source": rviz_phase_gripper_source,
                          "use_sim_time": ParameterValue(
                              use_sim_time, value_type=bool),
                          "grasp_goal.selection_mode": pick_selection_mode,
                          "grasp_goal.object_id": pick_object_id,
+                         "grasp_goal.pregrasp_distance_m": ParameterValue(
+                             LaunchConfiguration("pregrasp_distance_m"),
+                             value_type=float),
                          "grasp_goal.top_down_pregrasp_distance_m":
-                             LaunchConfiguration("top_down_pregrasp_distance_m")}],
+                             ParameterValue(
+                                 LaunchConfiguration(
+                                     "top_down_pregrasp_distance_m"),
+                                 value_type=float)}],
         ),
 
         Node(
@@ -162,12 +172,22 @@ def generate_launch_description():
             name="prodmp_reference_generator_left",
             output="screen",
             parameters=[{"arm": "left",
+                         "data_dir": model_data_dir,
+                         "arbitrator_phase_topic": "/arbitrator/left/j_star",
+                         "blended_reference_topic":
+                             "/arbitrator/blended_reference/left",
                          "rviz_phase_gripper_source": rviz_phase_gripper_source,
                          "use_sim_time": ParameterValue(
                              use_sim_time, value_type=bool),
                          "grasp_goal.source": left_grasp_goal_source,
+                         "grasp_goal.pregrasp_distance_m": ParameterValue(
+                             LaunchConfiguration("pregrasp_distance_m"),
+                             value_type=float),
                          "grasp_goal.top_down_pregrasp_distance_m":
-                             LaunchConfiguration("top_down_pregrasp_distance_m")}],
+                             ParameterValue(
+                                 LaunchConfiguration(
+                                     "top_down_pregrasp_distance_m"),
+                                 value_type=float)}],
             condition=IfCondition(both_arms),
         ),
     ])

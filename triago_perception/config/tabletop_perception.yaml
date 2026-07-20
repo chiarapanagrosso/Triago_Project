@@ -119,6 +119,7 @@ world_explorer:
   ros__parameters:
     input_scene_topic: /perception/tracked_scene
     snapshot_topic: /perception/world_snapshot
+    snapshot_markers_topic: /perception/world_snapshot_markers
     owner_topic: /perception/head_control_owner
     state_topic: /perception/world_state
     integration_enabled_topic: /perception/integration_enabled

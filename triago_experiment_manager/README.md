@@ -6,6 +6,11 @@ processes independent from the recorder, while managing participant metadata,
 reproducible randomized trial order, rosbag recording, post-trial feedback,
 session ranking, automatic participant reports, and software/ROS snapshots.
 
+It also owns the lightweight standalone recorder used for a single real-robot
+handover or an ad-hoc simulation trial. Use
+[`EXPERIMENT_RECORDING.md`](EXPERIMENT_RECORDING.md) when the full participant
+session GUI is not needed.
+
 ## Experimental modalities
 
 The default study configuration randomizes these six meaningful modalities:
@@ -120,6 +125,15 @@ server.
 colcon build --symlink-install --packages-up-to triago_experiment_manager
 source install/setup.bash
 ros2 run triago_experiment_manager experiment_manager
+```
+
+For one standalone bag, start this launch file before scene exploration and
+stop it with `Ctrl-C` after the task finishes:
+
+```bash
+ros2 launch triago_experiment_manager experiment_record.launch.py \
+  trial_id:=T001 condition:=CF \
+  include_rgbd:=false notes:="real RGB-D right pick, left handover"
 ```
 
 Typical workflow:

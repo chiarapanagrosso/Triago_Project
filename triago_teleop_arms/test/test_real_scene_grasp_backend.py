@@ -51,3 +51,28 @@ def test_real_release_preserves_hand_derived_object_pose() -> None:
     assert backend._request_open('right')
     assert backend.model_states['object_12'] is pose
     backend._initiate_release_retreat.assert_called_once_with('right', candidate)
+
+
+def test_real_handover_transfers_assumed_owner_and_departs_giver() -> None:
+    backend = RealSceneGraspModuleManager.__new__(RealSceneGraspModuleManager)
+    backend.manager = MagicMock()
+    candidate = _candidate()
+    candidate.held_by = 'right'
+    backend.state = {'left': backend.CLOSE, 'right': backend.HOLD}
+    backend.attached = {'left': None, 'right': candidate}
+    backend.attach_transform = {'left': None, 'right': object()}
+    backend._capture_attach_transform = MagicMock()
+    backend._publish_grasp_state = MagicMock()
+    backend._enter_hold = MagicMock()
+    backend._initiate_handover_departure = MagicMock()
+
+    backend._complete_real_handover('left', candidate)
+
+    assert backend.attached == {'left': candidate, 'right': None}
+    assert backend.attach_transform['right'] is None
+    backend._capture_attach_transform.assert_called_once_with('left', candidate)
+    backend._enter_hold.assert_called_once_with('left', candidate)
+    backend.manager.release_motion.assert_called_once_with(
+        'left', 'grasp_module')
+    backend._initiate_handover_departure.assert_called_once_with(
+        'right', candidate)

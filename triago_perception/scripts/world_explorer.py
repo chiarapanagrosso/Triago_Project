@@ -15,6 +15,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, JointState
 from std_msgs.msg import Bool, String
+from visualization_msgs.msg import Marker, MarkerArray
 
 from triago_perception.head_motion_manager import HeadMotionManager
 from triago_perception.head_motion_geometry import quaternion_xyzw_to_matrix
@@ -36,6 +37,9 @@ class WorldExplorer(Node):
         self.declare_parameter("owner_topic", "/perception/head_control_owner")
         self.declare_parameter("state_topic", "/perception/world_state")
         self.declare_parameter("snapshot_topic", "/perception/world_snapshot")
+        self.declare_parameter(
+            "snapshot_markers_topic", "/perception/world_snapshot_markers"
+        )
         self.declare_parameter(
             "integration_enabled_topic", "/perception/integration_enabled"
         )
@@ -293,6 +297,11 @@ class WorldExplorer(Node):
             str(self.get_parameter("snapshot_topic").value),
             snapshot_qos,
         )
+        self._snapshot_markers_pub = self.create_publisher(
+            MarkerArray,
+            str(self.get_parameter("snapshot_markers_topic").value),
+            snapshot_qos,
+        )
 
         self.create_subscription(
             PerceivedScene,
@@ -454,8 +463,9 @@ class WorldExplorer(Node):
             if not self._waiting_for_close_objects_reported:
                 self.get_logger().info(
                     "Close-inspection Phase 1: waiting for "
-                    f"{self._close_required_objects} confirmed, classified "
-                    "graspable object(s)."
+                    f"{self._close_required_objects} confirmed graspable "
+                    "object track(s). Shape classification is deferred until "
+                    "the close view."
                 )
                 self._waiting_for_close_objects_reported = True
             return
@@ -496,7 +506,14 @@ class WorldExplorer(Node):
         )
 
     def _close_inspect_objects(self) -> Optional[List[PerceivedObject]]:
-        """Select the expected objects confidence-first, generalizing main_head."""
+        """Select bootstrap tracks without requiring an initial-view shape.
+
+        The elevated view is what provides enough geometric evidence for shape
+        classification on real hardware. Requiring a known shape here creates
+        a bootstrap deadlock, so Phase 1 uses only confirmed graspable tracks
+        that pass the existing object-confidence gate. Final convergence still
+        applies the shape type and shape-confidence gates.
+        """
 
         scene = self._latest_scene
         if not self._scene_is_current() or scene is None or scene.stale:
@@ -507,8 +524,6 @@ class WorldExplorer(Node):
             if obj.lifecycle_state == PerceivedObject.STATE_CONFIRMED
             and obj.role == PerceivedObject.ROLE_GRASPABLE
             and float(obj.confidence) >= self._minimum_confidence
-            and obj.shape_type != PerceivedObject.SHAPE_UNKNOWN
-            and float(obj.shape_confidence) >= self._minimum_shape_confidence
         ]
         if len(candidates) < self._close_required_objects:
             return None
@@ -637,6 +652,9 @@ class WorldExplorer(Node):
             raise RuntimeError("No frozen world snapshot is available after exploration")
         if not self._snapshot_published:
             self._snapshot_pub.publish(self._pending_snapshot)
+            self._snapshot_markers_pub.publish(
+                self._snapshot_to_markers(self._pending_snapshot)
+            )
             self._snapshot_published = True
         self._start_motion("RETURNING_HOME", reset_fusion=False)
         self.get_logger().info(
@@ -645,6 +663,85 @@ class WorldExplorer(Node):
             "Returning the camera to its initial pose before releasing head "
             "ownership to the normal QP."
         )
+
+    @staticmethod
+    def _snapshot_to_markers(scene: PerceivedScene) -> MarkerArray:
+        """Render the immutable final scene without sharing the live CBF topic."""
+
+        result = MarkerArray()
+
+        for index, surface in enumerate(scene.surfaces):
+            marker = Marker()
+            marker.header = copy.deepcopy(scene.header)
+            marker.ns = "world_snapshot/surfaces"
+            marker.id = index
+            marker.type = Marker.CUBE
+            marker.action = Marker.ADD
+            marker.pose.position = copy.deepcopy(surface.centroid)
+            marker.pose.position.z = float(surface.surface_height_m)
+            marker.pose.orientation = copy.deepcopy(surface.orientation)
+            marker.scale.x = max(0.01, 2.0 * float(surface.half_extent_u))
+            marker.scale.y = max(0.01, 2.0 * float(surface.half_extent_v))
+            marker.scale.z = 0.01
+            marker.color.r = 0.10
+            marker.color.g = 0.85
+            marker.color.b = 0.20
+            marker.color.a = 0.35
+            result.markers.append(marker)
+
+        for obj in scene.objects:
+            dimensions = [float(value) for value in obj.dimensions]
+            marker = Marker()
+            marker.header = copy.deepcopy(scene.header)
+            marker.ns = "world_snapshot/objects"
+            marker.id = int(obj.track_id)
+            marker.action = Marker.ADD
+            marker.pose = copy.deepcopy(obj.pose)
+
+            if obj.shape_type == PerceivedObject.SHAPE_CYLINDER:
+                if len(dimensions) < 2:
+                    continue
+                marker.type = Marker.CYLINDER
+                marker.scale.x = max(0.01, dimensions[0])
+                marker.scale.y = max(0.01, dimensions[0])
+                marker.scale.z = max(0.01, dimensions[1])
+            elif obj.shape_type == PerceivedObject.SHAPE_SPHERE:
+                if not dimensions:
+                    continue
+                marker.type = Marker.SPHERE
+                diameter = max(0.01, dimensions[0])
+                marker.scale.x = diameter
+                marker.scale.y = diameter
+                marker.scale.z = diameter
+            else:
+                # UNKNOWN objects retain their conservative three-axis OBB.
+                if len(dimensions) < 3:
+                    continue
+                marker.type = Marker.CUBE
+                marker.scale.x = max(0.01, dimensions[0])
+                marker.scale.y = max(0.01, dimensions[1])
+                marker.scale.z = max(0.01, dimensions[2])
+
+            if obj.role == PerceivedObject.ROLE_OBSTACLE:
+                marker.color.r = 0.90
+                marker.color.g = 0.25
+                marker.color.b = 0.10
+            elif obj.shape_type == PerceivedObject.SHAPE_UNKNOWN:
+                marker.color.r = 0.65
+                marker.color.g = 0.65
+                marker.color.b = 0.65
+            elif obj.shape_type == PerceivedObject.SHAPE_CYLINDER:
+                marker.color.r = 0.15
+                marker.color.g = 0.45
+                marker.color.b = 0.95
+            else:
+                marker.color.r = 0.95
+                marker.color.g = 0.60
+                marker.color.b = 0.10
+            marker.color.a = 0.70
+            result.markers.append(marker)
+
+        return result
 
     def _return_home_after_freeze(self) -> None:
         """Return home with integration closed, then release QP ownership."""

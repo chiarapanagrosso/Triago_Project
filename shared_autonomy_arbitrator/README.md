@@ -492,9 +492,20 @@ practice and are worth understanding before tuning:
   disambiguate.
 - **`phase_forward_only`** (default `false`) optionally clamps `j*` to be
   monotone non-decreasing, for a hard guarantee that the assist target never
-  rewinds. With the settle-tail exclusion above, bidirectional tracking
-  (`false`) is safe and lets the assistance follow the operator both ways
-  along the path.
+  rewinds. Bidirectional tracking (`false`) lets the geometric phase follow a
+  deliberate retreat. Near the final grasp it is paired with the terminal
+  target latch below, so a small alignment correction may move `j*` backward
+  without making the commanded position or wrist orientation replay the path.
+- **The terminal command target is hysteretically latched.** Once look-ahead
+  reaches the active endpoint and `x_ref` is within
+  `terminal_target_lock_radius_m`, the assist targets the exact last ProDMP
+  sample (not the slightly pre-goal active endpoint). It remains there until a
+  deliberate retreat exceeds `terminal_target_unlock_radius_m` or the skill
+  resets. Position and orientation share this stable terminal target.
+
+Angular assistance uses the shortest quaternion error on SO(3), rather than
+subtracting principal rotation vectors. This prevents a physically small wrist
+correction across the +/-pi coordinate branch from becoming a near-full roll.
 
 ### Pausing arbitration for full autonomy (grasping)
 
@@ -594,10 +605,12 @@ ROS parameter -- see the launch file's inline comment).
 | `human_velocity_deadband` | `0.001` | Below this speed [m/s or rad/s] the operator counts as idle. Only needs to filter genuine device noise while the handle IS held -- "not touching" publishes an exact hardcoded zero twist (see `haption_strategy_*.py`), not noise. |
 | `human_input_timeout_s` | `0.2` | Stale teleop input is treated as idle. |
 | `spring_gain_lin`, `spring_gain_ang` | `3.0` | Assistive spring gain [1/s]. |
-| `lookahead_steps` | `20` | How far ahead of the nearest point the spring targets, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
+| `lookahead_steps` | `3` | How far ahead of the nearest point the spring targets, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
 | `nearest_search_window` | `20` | Half-width of the windowed nearest-point search, in samples. |
 | `settle_motion_tol_m` | `0.0001` | Per-sample motion below this marks the trajectory as converged; the settle tail beyond it is excluded from the search. |
 | `phase_forward_only` | `false` | Clamp `j*` monotone non-decreasing. |
+| `terminal_target_lock_enabled` | `true` | Hold the command at the exact final ProDMP position/orientation during local terminal grasp corrections while leaving geometric phase bidirectional elsewhere. |
+| `terminal_target_lock_radius_m`, `terminal_target_unlock_radius_m` | `0.05`, `0.10` | Hysteretic distances for entering/leaving the terminal command lock. |
 | `orientation_weight` | `0.0` | Weight of the orientation term in the nearest-point search. Keep at `0.0` (see above). |
 | `q_lin`, `q_ang` | `15.0` | Mahalanobis-distance scale in `C_H = exp(-M_Da/q)`. |
 | `T_f` | `20` | Running-average window (ticks) for `M_Da`. |

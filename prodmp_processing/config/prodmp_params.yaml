@@ -45,18 +45,11 @@ shared_prodmp_params: &shared_params
   data_dir: "/home/user/exchange/ros2_ws_sim_force_manager/src/prodmp_processing/data"
   
   output_filename: "prodmp_extracted_data"
-  # Only the right arm has recorded demonstrations right now. Left is
-  # intentionally NOT run with this shared "arm: right" default: extraction/
-  # rollout for the left-handover skill overrides arm to "left" explicitly
-  # (see prodmp_reference_generator_left in prodmp_reference.launch.py, and
-  # run the offline extractor with -p arm:=left -p demo_dir:=<left demos> once
-  # real left-handover demonstrations have been recorded with the standard
-  # data_recorder_node.py, -p arm:=left -- the held object should be
-  # stationary during each demonstrated approach; the moving-anchor behavior
-  # at deployment time is handled entirely by the held_object goal source
-  # below, not by anything in the training data). allow_synthetic_fallback
-  # below controls whether an under-populated demo set for the CONFIGURED arm
-  # silently trains a fake model or fails loudly; see its own comment.
+  # Right remains the shared default for the pick generator. The launch starts
+  # the shipped position-and-orientation left handover model with arm:="left"
+  # explicitly. Its held object should be stationary in demonstrations; live
+  # anchor motion at deployment is handled by the object-frame arbitrator,
+  # not by retraining or online trajectory regeneration.
   arm: "right"
   # Silent synthetic-data fallback control (handoff Section 8.5). Set false
   # for ANY production left-handover extraction run so a missing/incomplete
@@ -105,11 +98,9 @@ prodmp_reference_generator:
     # target_topic (see below) -- this is NEVER /qp/target_state/<arm> directly;
     # that topic is reserved for whichever node feeds the QP controller (either
     # target_manager in teleop.mode='pure', or shared_autonomy_arbitrator's
-    # blended output in teleop.mode='shared'). Do NOT override arm back to
-    # "left" here: there is no recorded left-arm data, and
-    # prodmp_reference_generator.py raises FileNotFoundError if the
-    # corresponding .npz is missing (it does not fall back to synthetic data
-    # the way the offline extractor does).
+    # blended output in teleop.mode='shared'). Keep this shared/default
+    # instance on "right"; prodmp_reference.launch.py starts the separate
+    # shipped position-and-orientation handover model with arm:="left".
     # Empty string -> derived as /prodmp/target_state/<arm>, which must match
     # shared_autonomy_arbitrator's prodmp_target_topic parameter.
     target_topic: ""
@@ -277,8 +268,7 @@ prodmp_reference_generator_left:
 prodmp_data_recorder:
   ros__parameters:
     # Record ONE arm at a time (run a separate instance for left and right).
-    # Defaults to "right" to match the rest of this file, since that is the
-    # only arm with recorded demonstrations right now.
+    # Defaults to "right" to match the primary pick workflow.
     arm: "right"
     output_dir: "/tmp/prodmp_demos"
     state_topic: "/qp_debug/ee_real"

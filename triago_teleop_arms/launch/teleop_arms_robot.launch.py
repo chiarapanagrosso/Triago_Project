@@ -247,8 +247,18 @@ def generate_launch_description():
                                           "by condition:=."),
         DeclareLaunchArgument('arbitrator_arm', default_value='right',
                               description="Arm driven by the ProDMP reference generator + "
-                                          "arbitrator in mode:=shared (only right has a trained "
-                                          "model by default)."),
+                                          "arbitrator at task startup. Keep 'right' for the "
+                                          "right-pick/left-handover workflow."),
+        DeclareLaunchArgument(
+            'left_handover', default_value='false', choices=['true', 'false'],
+            description="If true (and mode:=shared), start the learned left-arm "
+                        "handover reference generator and task coordinator. The "
+                        "right arm remains the pick/giver arm."),
+        DeclareLaunchArgument(
+            'left_handover_object_id', default_value='',
+            description="Restrict handover activation to one RGB-D object ID. "
+                        "Leave empty on hardware so the coordinator follows the "
+                        "single box actually held by the giver."),
         DeclareLaunchArgument('guidance_mode', default_value='haptic_only',
                               description="Arbitrator guidance mode (only used when mode:=shared): "
                                           "'haptic_only' (QP follows human target, blend only "
@@ -274,7 +284,9 @@ def generate_launch_description():
                              PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool),
                          'teleop.mode': LaunchConfiguration('mode'),
                          'use_sim_time': ParameterValue(
-                             LaunchConfiguration('use_sim_time'), value_type=bool)}],
+                             LaunchConfiguration('use_sim_time'), value_type=bool),
+                         'grasp_module.pregrasp_distance_m': 0.15,
+                         'grasp_module.top_down_pregrasp_distance_m': 0.15}],
         ),
         Node(
             package='triago_teleop_arms', executable='held_object_tracker',
@@ -292,6 +304,12 @@ def generate_launch_description():
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
                 'pick_selection_mode': 'single_box',
                 'pick_object_id': '',
+                'pregrasp_distance_m': '0.15',
+                'top_down_pregrasp_distance_m': '0.15',
+                # The second generator is the left held-object-relative skill.
+                # It remains inert until the coordinator publishes an explicit
+                # HandoverSkillActivation after the right-arm lift completes.
+                'both_arms': LaunchConfiguration('left_handover'),
                 'rviz_phase_gripper_source': PythonExpression([
                     "'blended_reference' if '",
                     LaunchConfiguration('guidance_mode'),
@@ -308,13 +326,35 @@ def generate_launch_description():
                 'guidance_mode': LaunchConfiguration('guidance_mode'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
                 # Always launches exactly ONE arbitrator process owning both
-                # arm contexts (single-arbitrator-dual-arm refactor). Seeds
-                # its initial assistance selection from arbitrator_arm until
-                # a task coordinator (not wired up on the real-robot launch
-                # yet) publishes otherwise.
+                # arm contexts. The coordinator publishes the right -> none ->
+                # left task-assistance lifecycle when handover is enabled.
                 'initial_assistance_arm': LaunchConfiguration('arbitrator_arm'),
             }.items(),
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('mode'), "' == 'shared'"])),
+        ),
+        Node(
+            package='triago_teleop_arms',
+            executable='handover_task_coordinator',
+            name='handover_task_coordinator',
+            output='screen',
+            emulate_tty=True,
+            parameters=[{
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool),
+                'giver_arm': LaunchConfiguration('arbitrator_arm'),
+                'receiver_arm': 'left',
+                'target_object_id': LaunchConfiguration(
+                    'left_handover_object_id'),
+                # RGB-D exploration freezes this transient-local snapshot
+                # before teleoperation normally starts.
+                'snapshot_topic': '/perception/world_snapshot',
+                'pregrasp_distance_m': 0.15,
+                'top_down_pregrasp_distance_m': 0.15,
+            }],
+            condition=IfCondition(PythonExpression([
+                "'", LaunchConfiguration('left_handover'), "' == 'true' and '",
+                LaunchConfiguration('mode'), "' == 'shared'",
+            ])),
         ),
         Node(
             package='joy', executable='joy_node', name='joy_node', output='screen',

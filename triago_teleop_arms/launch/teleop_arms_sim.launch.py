@@ -190,6 +190,8 @@ def _create_target_manager_node(context, *args, **kwargs):
     # sim-time fix; every timer-driven node feeding the QP must share this policy.
     use_sim_time = context.perform_substitution(
         LaunchConfiguration('use_sim_time')).lower() == 'true'
+    pregrasp_distance = 0.15
+    top_down_pregrasp_distance = 0.15
 
     return [Node(
         package='triago_teleop_arms', executable='target_manager', name='target_manager',
@@ -201,6 +203,9 @@ def _create_target_manager_node(context, *args, **kwargs):
                      'workspace.enabled': workspace == 'true',
                      'teleop.mode': mode,
                      'use_sim_time': use_sim_time,
+                     'grasp_module.pregrasp_distance_m': pregrasp_distance,
+                     'grasp_module.top_down_pregrasp_distance_m':
+                         top_down_pregrasp_distance,
                      'grasp_module.world_sdf_path': runtime_world_sdf_path}],
     )]
 
@@ -326,7 +331,7 @@ def generate_launch_description():
                                           "/qp/target_state/<arm>)."),
         DeclareLaunchArgument('arbitrator_arm', default_value='right',
                               description="Arm driven by the RIGHT ProDMP reference generator "
-                                          "(only right has a trained model by default). "
+                                          "at task startup. "
                                           "Also seeds the single arbitrator's "
                                           "initial_assistance_arm before "
                                           "handover_task_coordinator's first publish on "
@@ -394,7 +399,8 @@ def generate_launch_description():
                 # object, but consumes its canonical PerceivedScene geometry.
                 'pick_selection_mode': 'object_id',
                 'pick_object_id': 'black_box',
-                'top_down_pregrasp_distance_m': '0.10',
+                'pregrasp_distance_m': '0.15',
+                'top_down_pregrasp_distance_m': '0.15',
                 # When the arbitrator blends the input to the QP, the RViz
                 # gripper should show the BLENDED pose (where the arm actually
                 # goes), not the pure ProDMP rollout.
@@ -453,6 +459,8 @@ def generate_launch_description():
                 'giver_arm': LaunchConfiguration('arbitrator_arm'),
                 'receiver_arm': 'left',
                 'target_object_id': LaunchConfiguration('left_handover_object_id'),
+                'pregrasp_distance_m': 0.15,
+                'top_down_pregrasp_distance_m': 0.15,
             }],
             condition=IfCondition(LaunchConfiguration('left_handover')),
         ),

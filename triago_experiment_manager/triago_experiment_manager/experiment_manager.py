@@ -370,6 +370,10 @@ class ExperimentApp:
         self.current_trial_text.set(f"{prefix}: {trial['trial_id']} — {trial['label']}  (renderer: {renderer})")
         launch_file = 'teleop_arms_sim.launch.py' if self.environment.get() == 'simulation' else 'teleop_arms_robot.launch.py'
         parts = ['ros2', 'launch', 'triago_teleop_arms', launch_file, 'strategy:=haption_clutch', f"condition:={trial['condition']}"]
+        if 'handover' in self.task.get().strip().lower():
+            parts.append('left_handover:=true')
+            if self.environment.get() == 'simulation':
+                parts.append('left_handover_object_id:=black_box')
         if trial.get('renderer'):
             parts.append(f"guidance_renderer:={trial['renderer']}")
         if self.environment.get() == 'simulation' and self.world.get().strip():

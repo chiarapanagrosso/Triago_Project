@@ -54,6 +54,10 @@ topic_groups:
     - /arbitrator/C_Hs_lin
     - /arbitrator/C_Hs_ang
     - /arbitrator/j_star
+    - /arbitrator/right/j_star
+    - /arbitrator/left/j_star
+    - /arbitrator/policy_field/right
+    - /arbitrator/policy_field/left
     - /arbitrator/confidence_debug_lin
     - /arbitrator/confidence_debug_ang
   prodmp:
@@ -79,6 +83,28 @@ topic_groups:
   task_and_safety:
     - /grasp_module/grasp_state
     - /teleop/workspace_boundary_event
+  perception:
+    - /perception/bounding_boxes
+    - /perception/tracked_scene
+    - /perception/world_snapshot
+    - /perception/shape_debug
+    - /perception/world_state
+    - /perception/world_exploration_debug
+    - /perception/integration_enabled
+    - /perception/head_control_owner
+  handover:
+    - /grasp_module/error/left
+    - /grasp_module/error/right
+    - /handover/held_object_pose
+    - /handover/held_object_twist
+    - /handover/held_object_valid
+    - /handover/held_object_id
+    - /handover/held_object_owner
+    - /handover/assistance_arm
+    - /handover/left_skill_command
+    - /handover/left_skill_ready
+    - /prodmp/learned_terminal_orientation/left
+    - /prodmp/learned_terminal_orientation/right
   experiment:
     - /experiment/events
   transforms:
@@ -93,11 +119,11 @@ topic_groups:
     - /rosout
 profiles:
   full:
-    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, experiment, transforms, simulation_clock, system_diagnostics]
+    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, perception, handover, experiment, transforms, simulation_clock, system_diagnostics]
   full_with_logs:
-    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, experiment, transforms, simulation_clock, system_diagnostics, system_logs]
+    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, perception, handover, experiment, transforms, simulation_clock, system_diagnostics, system_logs]
   lightweight:
-    groups: [human_input, shared_autonomy, haption_device, haptic_feedback, task_and_safety, experiment]
+    groups: [human_input, shared_autonomy, haption_device, haptic_feedback, task_and_safety, handover, experiment]
 preflight:
   core_topics:
     - /qp_debug/ee_real
@@ -106,6 +132,7 @@ preflight:
     - /joint_states
     - /virtuose/pose
     - /virtuose/force_cmd
+    - /perception/world_snapshot
   f_condition_topics:
     - /arbitrator/guidance_target/right
     - /haption_force_manager/debug/guidance_wrench

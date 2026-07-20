@@ -1,17 +1,36 @@
-# Perception, shared autonomy, grasp and handover recording
+# Simple perception, shared-autonomy, grasp and handover recording
 
 Build and source the workspace, then start the recorder before scene
 exploration. Stop it with `Ctrl-C` only after the handover is complete.
 
 ```bash
-ros2 launch triago_teleop_arms experiment_record.launch.py \
-  participant_id:=P001 trial_id:=T001 condition:=CF \
+ros2 launch triago_experiment_manager experiment_record.launch.py \
+  trial_id:=T001 condition:=CF \
   include_rgbd:=true notes:="right pick then left handover"
 ```
 
 For the blended trial use `condition:=CFB`. The output defaults to
-`~/triago_bags/<timestamp>_<participant>_<condition>_<trial>` and a neighboring
+`~/triago_bags/<timestamp>_<condition>_<trial>` and a neighboring
 `*_trial.yaml` records the trial labels and exact topic list.
+
+After the real RGB-D explorer reports `FROZEN`, launch the matching task in a
+separate terminal:
+
+```bash
+# Human motion with learned-trajectory haptic feedback
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
+  strategy:=haption_clutch condition:=CF left_handover:=true \
+  use_sim_time:=false
+
+# Blended motion with the same feedback law
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
+  strategy:=haption_clutch condition:=CFB left_handover:=true \
+  use_sim_time:=false
+```
+
+Do not pass `left_handover_object_id` on the robot: the RGB-D track ID may vary
+between trials, and the real profile deterministically selects the single
+graspable box. Simulation retains its explicit `black_box` contract.
 
 `include_rgbd:=false` keeps the control/perception-result bag relatively small.
 Use `true` for perception validation: it adds raw RGB-D, throttled/filtered

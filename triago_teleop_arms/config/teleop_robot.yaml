@@ -53,13 +53,53 @@
     # as simulation. The real backend replaces only Gazebo attach/detach calls
     # and assumes the commanded finger closure successfully holds the object.
     grasp_module.enabled: true
+    grasp_module.robot_model: triago
+    grasp_module.model_states_topic: /model_states
+    grasp_module.left.ee_link: gripper_left_base_link
+    grasp_module.right.ee_link: gripper_right_base_link
     grasp_module.scene_topic: /perception/tracked_scene
     grasp_module.snapshot_topic: /perception/world_snapshot
+    grasp_module.pregrasp_distance_m: 0.15
+    grasp_module.release_retreat_distance_m: 0.10
+    grasp_module.top_down_pregrasp_distance_m: 0.15
+    grasp_module.lift_distance_m: 0.05
+    grasp_module.table_normal: [0.0, 0.0, 1.0]
+    grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
+    grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
+    grasp_module.position_tolerance_m: 0.015
+    grasp_module.orientation_tolerance_rad: 0.05
+    grasp_module.approach_duration_s: 2.0
+    grasp_module.final_approach_duration_s: 5.0
+    grasp_module.align_duration_s: 2.5
+    grasp_module.lift_duration_s: 1.5
+    grasp_module.timeout_scale: 1.0
+    grasp_module.min_timeout_margin_s: 1.0
+    grasp_module.pregrasp_timeout_s: 30.0
+    grasp_module.final_approach_timeout_s: 30.0
+    grasp_module.close_timeout_s: 5.0
+    grasp_module.lift_timeout_s: 5.0
     grasp_module.reference_frame: base_footprint
+    grasp_module.visualization_topic: /grasp_module/markers
     grasp_module.grasp_state_topic: /grasp_module/grasp_state
-    grasp_module.pregrasp_distance_m: 0.18
-    grasp_module.release_retreat_distance_m: 0.22
-    grasp_module.top_down_pregrasp_distance_m: 0.18
+    grasp_module.manifold_activation_radius_m: 0.35
+    grasp_module.grasp_position_threshold_m: 0.04
+    grasp_module.grasp_orientation_threshold_rad: 0.15
+    grasp_module.grasp_position_threshold_stay_m: 0.06
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.22
+    grasp_module.axis_alignment_threshold_rad: 0.12
+    grasp_module.axis_alignment_threshold_stay_rad: 0.20
+    grasp_module.plane_perpendicularity_threshold_rad: 0.12
+    grasp_module.plane_perpendicularity_threshold_stay_rad: 0.20
+    grasp_module.centering_threshold_m: 0.015
+    grasp_module.centering_threshold_stay_m: 0.025
+    grasp_module.manifold_update_every_n_ticks: 1
+    grasp_module.manifold_height_margin_m: 0.02
+    grasp_module.handover_trigger_radius_m: 0.30
+    grasp_module.align_centering_tol_m: 0.02
+    grasp_module.align_orientation_tol_rad: 0.15
+    grasp_module.align_standoff_m: 0.03
+    grasp_module.align_timeout_s: 8.0
+    grasp_module.world_sdf_path: ""
     grasp_module.grasp_strategies_yaml: |
       grasp_strategies:
         cylinder:
@@ -71,6 +111,13 @@
           - generator: top_down_only
         box:
           - generator: discrete_box
+      visualization_defaults:
+        cylinder:
+          color: [0.7, 0.0, 0.0, 0.65]
+        box:
+          color: [0.0, 0.7, 0.0, 0.65]
+    grasp_module.registry_yaml: ""
+    grasp_module.scene_yaml: ""
 
     safety.target_policy: disabled  # disabled or hold
     safety.max_position_error_m: 0.10

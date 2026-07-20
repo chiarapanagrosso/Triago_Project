@@ -1,4 +1,4 @@
-"""Record a complete TRIAGo perception/shared-autonomy experiment.
+"""Record a simple TRIAGo perception/shared-autonomy experiment bag.
 
 The default topic set is deliberately source-independent and low enough in
 bandwidth for every trial. Set ``include_rgbd:=true`` when perception itself
@@ -163,10 +163,9 @@ def _start_recorder(context):
     output_root.mkdir(parents=True, exist_ok=True)
 
     condition = _safe_label(value('condition'), 'unknown-condition')
-    participant = _safe_label(value('participant_id'), 'unknown-participant')
     trial = _safe_label(value('trial_id'), 'trial')
     timestamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S_%z')
-    bag_path = output_root / f'{timestamp}_{participant}_{condition}_{trial}'
+    bag_path = output_root / f'{timestamp}_{condition}_{trial}'
 
     topics = list(CORE_TOPICS)
     if include_rgbd:
@@ -177,7 +176,6 @@ def _start_recorder(context):
         'bag_path': str(bag_path),
         'recording_started_local': datetime.now().astimezone().isoformat(),
         'hostname': socket.gethostname(),
-        'participant_id': value('participant_id'),
         'trial_id': value('trial_id'),
         'condition': value('condition'),
         'notes': value('notes'),
@@ -209,8 +207,6 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'output_root', default_value='~/triago_bags',
             description='Directory containing bags and trial metadata sidecars.'),
-        DeclareLaunchArgument(
-            'participant_id', default_value='P000'),
         DeclareLaunchArgument(
             'trial_id', default_value='T001'),
         DeclareLaunchArgument(

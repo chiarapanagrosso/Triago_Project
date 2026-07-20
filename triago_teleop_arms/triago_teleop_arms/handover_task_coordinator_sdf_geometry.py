@@ -21,7 +21,8 @@ import math
 
 import numpy as np
 import rclpy
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import (
+    DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
 from std_msgs.msg import String
 from triago_cbf_msgs.msg import GraspStateUpdate
 from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
@@ -42,11 +43,13 @@ class SceneGeometryHandoverTaskCoordinator(HandoverTaskCoordinator):
         self._active_arm: str | None = None
         self._held_object_pose_stamp = None
         self._scene_stale = True
+        self._snapshot_received = False
         super().__init__()
 
         self.declare_parameter('active_arm_topic', 'virtuose/active_arm')
         self.declare_parameter('held_object_pose_timeout_s', 0.25)
         self.declare_parameter('scene_topic', '/perception/tracked_scene')
+        self.declare_parameter('snapshot_topic', '/perception/world_snapshot')
         self.declare_parameter('scene_reference_frame', 'base_footprint')
         self.declare_parameter('scene_min_object_confidence', 0.0)
         self.declare_parameter('scene_min_shape_confidence', 0.0)
@@ -56,6 +59,7 @@ class SceneGeometryHandoverTaskCoordinator(HandoverTaskCoordinator):
         self.held_object_pose_timeout_s = max(
             0.0, float(self.get_parameter('held_object_pose_timeout_s').value))
         self.scene_topic = str(self.get_parameter('scene_topic').value)
+        self.snapshot_topic = str(self.get_parameter('snapshot_topic').value)
         self.scene_reference_frame = str(
             self.get_parameter('scene_reference_frame').value)
         self.scene_min_object_confidence = max(
@@ -76,11 +80,22 @@ class SceneGeometryHandoverTaskCoordinator(HandoverTaskCoordinator):
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
         self.sub_scene = self.create_subscription(
-            PerceivedScene, self.scene_topic, self._scene_callback, scene_qos)
+            PerceivedScene, self.scene_topic, self._live_scene_callback,
+            scene_qos)
+        snapshot_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.sub_snapshot = self.create_subscription(
+            PerceivedScene, self.snapshot_topic, self._snapshot_callback,
+            snapshot_qos)
 
         self.get_logger().info(
             "Handover geometry source: detected PerceivedObject.dimensions from "
-            f"canonical scene '{self.scene_topic}'. Left-skill activation also "
+            f"canonical live scene '{self.scene_topic}' and frozen snapshot "
+            f"'{self.snapshot_topic}'. Left-skill activation also "
             f"requires active_arm == receiver_arm on '{self.active_arm_topic}'. "
             "GraspStateUpdate geometry and legacy object_half_extents_m are ignored.")
 
@@ -121,6 +136,21 @@ class SceneGeometryHandoverTaskCoordinator(HandoverTaskCoordinator):
     # ------------------------------------------------------------------
     # Canonical detected-scene geometry.
     # ------------------------------------------------------------------
+    def _live_scene_callback(self, scene: PerceivedScene) -> None:
+        if self._snapshot_received:
+            return
+        self._scene_callback(scene)
+
+    def _snapshot_callback(self, scene: PerceivedScene) -> None:
+        if scene.stale:
+            return
+        if (scene.header.frame_id
+                and scene.header.frame_id != self.scene_reference_frame):
+            self._scene_callback(scene)
+            return
+        self._scene_callback(scene)
+        self._snapshot_received = True
+
     @staticmethod
     def _validated_detected_geometry(
         obj: PerceivedObject,

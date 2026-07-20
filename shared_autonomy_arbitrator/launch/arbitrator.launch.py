@@ -27,6 +27,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 def generate_launch_description() -> LaunchDescription:
     package_share = get_package_share_directory("shared_autonomy_arbitrator")
     default_params = os.path.join(package_share, "config", "arbitrator_params.yaml")
+    prodmp_data_dir = os.path.join(
+        get_package_share_directory("prodmp_processing"), "data")
 
     params_file_arg = DeclareLaunchArgument(
         "params_file",
@@ -119,7 +121,8 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
         parameters=[
             LaunchConfiguration("params_file"),
-            {"initial_assistance_arm": LaunchConfiguration("initial_assistance_arm"),
+            {"data_dir": prodmp_data_dir,
+             "initial_assistance_arm": LaunchConfiguration("initial_assistance_arm"),
              "assistance_arm_topic": LaunchConfiguration("assistance_arm_topic"),
              "guidance_mode": LaunchConfiguration("guidance_mode"),
              "policy_field.angular_enabled": ParameterValue(

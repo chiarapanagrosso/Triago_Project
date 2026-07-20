@@ -5,6 +5,8 @@
 # derives BOTH downstream contracts from one in-memory PerceivedScene:
 #   - /perception/tracked_scene for grasping and semantic consumers;
 #   - /perception/bounding_boxes for the existing CBF collision interface.
+# It also publishes transient-local scene and marker snapshots for late-joining
+# semantic consumers and RViz.
 #
 # Set enabled:=false when the RGB-D classifier is authoritative.
 /**:
@@ -15,6 +17,7 @@
     reference_frame: base_footprint
     tracked_scene_topic: /perception/tracked_scene
     world_snapshot_topic: /perception/world_snapshot
+    world_snapshot_markers_topic: /perception/world_snapshot_markers
     bounding_boxes_topic: /perception/bounding_boxes
     publish_rate_hz: 5.0
     model_to_base_translation: [0.0, 0.0, 0.0]

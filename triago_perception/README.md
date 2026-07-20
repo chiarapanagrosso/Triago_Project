@@ -42,7 +42,8 @@ primitive_classifier (BOX / CYLINDER / UNKNOWN)
        v
 world_explorer (one elevated view + settled EMA + convergence)
        |  /qp/head_tracking/target    ---> triago_qp_controller
-       `- /perception/world_snapshot  (final latched scene)
+       |- /perception/world_snapshot  (final latched scene)
+       `- /perception/world_snapshot_markers (final latched RViz geometry)
 ```
 
 `perception.launch.py` derives the camera namespace from the QP environment
@@ -79,7 +80,10 @@ ros2 launch triago_perception world_exploration.launch.py \
 
 `expected_objects` is the number of highest-confidence confirmed objects used
 to compute the close-view centroid and the minimum number required before the
-world can freeze. It accepts any integer greater than zero.
+world can freeze. Initial close-view planning requires confirmed graspable
+tracks but deliberately does not require an initial-view shape classification;
+the final frozen world still requires known shapes and the configured shape
+confidence. It accepts any integer greater than zero.
 
 Run perception without moving the head:
 
@@ -146,6 +150,7 @@ Core outputs:
 | `/perception/bounding_boxes` | `visualization_msgs/msg/MarkerArray` | sole canonical RGB-D collision geometry |
 | `/perception/tracked_scene` | `triago_perception_msgs/msg/PerceivedScene` | live typed table and object tracks |
 | `/perception/world_snapshot` | `triago_perception_msgs/msg/PerceivedScene` | converged transient-local snapshot |
+| `/perception/world_snapshot_markers` | `visualization_msgs/msg/MarkerArray` | transient-local RViz rendering of the frozen table and objects |
 | `/qp/head_tracking/target` | `geometry_msgs/msg/PoseStamped` | desired optical pose; not a velocity command |
 | `/perception/head_control_owner` | `std_msgs/msg/String` | `EXPLORING` or `QP` heartbeat |
 | `/perception/world_state` | `std_msgs/msg/String` | exploration state machine |

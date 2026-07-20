@@ -44,9 +44,11 @@ Per tick, at rate_hz, for the currently blending arm ONLY:
      mean of the learned ProDMP trajectory distribution, generalized to the
      live start/goal, see the generalization dependency below).
 
-  3. assistive_twist -- a spring that pulls x_ref onto the desired path:
-         assistive_twist = K * (x_near - x_ref)
-     (full vector toward the nearest point; K = spring_gain_*).
+  3. assistive_twist -- a spring toward a look-ahead sample on the desired
+     path. In the terminal grasp basin that command sample is latched to the
+     exact final ProDMP position/orientation, while the diagnostic nearest
+     phase may remain bidirectional. Angular error uses the shortest
+     quaternion path on SO(3), never principal-rotation-vector subtraction.
 
   4. alpha -- the arbitration weight, computed from the robot confidence
      C_R = -log(trace(Sigma_j*)) and the human confidence
@@ -280,7 +282,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
 from prodmp_processing.prodmp_extractor import (
     _quat_conjugate, _quat_multiply, _quat_to_rotvec,
-    rotvec_rate_to_angular_velocity, rotvec_to_quaternion)
+    rotvec_to_quaternion)
 
 from shared_autonomy_arbitrator.policy_field import (
     compute_tunnel_field, normal_error, trajectory_tangent_and_speed)
@@ -435,6 +437,12 @@ class ArmContext:
     x_ref: Optional[np.ndarray] = None
     q_ref: Optional[np.ndarray] = None
     j_prev: Optional[int] = None
+    # Once the blended reference enters the terminal grasp basin, keep the
+    # commanded look-ahead at the exact final ProDMP sample.  The geometric
+    # nearest phase may still move backward (when phase_forward_only=false),
+    # but small final alignment corrections must not replay earlier position
+    # and wrist-orientation samples.  Reset at skill lifecycle boundaries.
+    terminal_target_locked: bool = False
     M_Da_lin: float = 0.0
     M_Da_ang: float = 0.0
     alpha_lin: float = 0.0
@@ -863,6 +871,14 @@ class SharedAutonomyArbitrator(Node):
         # the start), which feels less like the assist fighting a deliberate
         # retreat.
         self.declare_parameter('phase_forward_only', False)
+        # Bidirectional phase is useful when an operator deliberately retreats,
+        # but it is undesirable once they are refining the terminal grasp.  The
+        # terminal target latch decouples those two concerns: j* remains a local
+        # geometric projection while the commanded spring target stays at the
+        # exact final ProDMP sample inside a hysteretic goal basin.
+        self.declare_parameter('terminal_target_lock_enabled', True)
+        self.declare_parameter('terminal_target_lock_radius_m', 0.05)
+        self.declare_parameter('terminal_target_unlock_radius_m', 0.10)
 
         # Maximum robot authority in [0, 1]. alpha is capped at this so the
         # operator always keeps (1 - alpha_max) authority. Prevents the
@@ -1051,6 +1067,13 @@ class SharedAutonomyArbitrator(Node):
         self.settle_motion_tol_m = float(
             gp('settle_motion_tol_m').get_parameter_value().double_value)
         self.phase_forward_only = gp('phase_forward_only').get_parameter_value().bool_value
+        self.terminal_target_lock_enabled = gp(
+            'terminal_target_lock_enabled').get_parameter_value().bool_value
+        self.terminal_target_lock_radius_m = float(max(
+            0.0, gp('terminal_target_lock_radius_m').get_parameter_value().double_value))
+        self.terminal_target_unlock_radius_m = float(max(
+            self.terminal_target_lock_radius_m,
+            gp('terminal_target_unlock_radius_m').get_parameter_value().double_value))
         self.alpha_max = float(max(0.0, min(1.0,
             gp('alpha_max').get_parameter_value().double_value)))
 
@@ -1514,6 +1537,7 @@ class SharedAutonomyArbitrator(Node):
             ctx.x_ref = None
             ctx.q_ref = None
             ctx.j_prev = None
+            ctx.terminal_target_locked = False
             # New ProDMP generalization installed (TRIAGo Trajectory-Flow
             # Policy-Field Guidance handoff, Section 6.2): the haptic
             # policy-field phase must restart from a global search too --
@@ -1626,6 +1650,7 @@ class SharedAutonomyArbitrator(Node):
             ctx.x_ref = None
             ctx.q_ref = None
             ctx.j_prev = None
+            ctx.terminal_target_locked = False
             # New skill activation (TRIAGo Trajectory-Flow Policy-Field
             # Guidance handoff, Section 6.2): the haptic policy-field phase
             # must restart too -- see the symmetric reset in
@@ -1679,6 +1704,7 @@ class SharedAutonomyArbitrator(Node):
         ctx.x_ref = None
         ctx.q_ref = None
         ctx.j_prev = None
+        ctx.terminal_target_locked = False
         # Skill invalidated (TRIAGo Trajectory-Flow Policy-Field Guidance
         # handoff, Section 6.2): the haptic policy-field phase is meaningless
         # once the trajectory it was tracking is gone.
@@ -1755,6 +1781,7 @@ class SharedAutonomyArbitrator(Node):
             ctx.x_ref = None
             ctx.q_ref = None
             ctx.j_prev = None
+            ctx.terminal_target_locked = False
             # New handover activation effectively replaces the previous
             # skill's tracking context here too (TRIAGo Trajectory-Flow
             # Policy-Field Guidance handoff, Section 6.2) -- the haptic
@@ -1927,6 +1954,52 @@ class SharedAutonomyArbitrator(Node):
             j = max(j, ctx.j_prev)
         ctx.j_prev = j
         return j
+
+    def _select_command_target_index(self, ctx: ArmContext, j_star: int,
+                                     query_position: np.ndarray,
+                                     trajectory: np.ndarray) -> int:
+        """Select the spring-command index without making phase irreversible.
+
+        ``j_star`` remains the bidirectional geometric projection used for
+        confidence and diagnostics.  Ordinarily its look-ahead target is
+        restricted to the active (non-settled) portion of the rollout.  Once
+        that target reaches the active endpoint *and* the reference is inside
+        the terminal basin, latch the command to the exact final rollout sample
+        (including its final orientation).  A small grasp-pose correction can
+        then move ``j_star`` backward without replaying the demonstrated motion.
+
+        The larger unlock radius preserves deliberate retreat: leaving the
+        terminal basin by a meaningful distance releases the latch and resumes
+        normal bidirectional look-ahead.
+        """
+        active_endpoint = ctx.n_active - 1
+        ordinary_target = min(j_star + self.lookahead_steps, active_endpoint)
+        if not self.terminal_target_lock_enabled:
+            ctx.terminal_target_locked = False
+            return ordinary_target
+
+        terminal_endpoint = len(trajectory) - 1
+        distance_to_goal = float(np.linalg.norm(
+            np.asarray(query_position) - trajectory[terminal_endpoint]))
+
+        if ctx.terminal_target_locked:
+            if distance_to_goal <= self.terminal_target_unlock_radius_m:
+                return terminal_endpoint
+            ctx.terminal_target_locked = False
+            self.get_logger().info(
+                f"[{ctx.arm}] Terminal command target unlocked after retreating "
+                f"{distance_to_goal:.3f} m from the learned goal.")
+
+        if (ordinary_target == active_endpoint
+                and distance_to_goal <= self.terminal_target_lock_radius_m):
+            ctx.terminal_target_locked = True
+            self.get_logger().info(
+                f"[{ctx.arm}] Terminal command target locked at the exact ProDMP "
+                "goal; local grasp corrections may move j* backward without "
+                "rewinding the commanded position or orientation.")
+            return terminal_endpoint
+
+        return ordinary_target
 
     def _find_policy_nearest_point(self, ctx: ArmContext, query_position: np.ndarray,
                                    trajectory: np.ndarray) -> int:
@@ -2161,6 +2234,24 @@ class SharedAutonomyArbitrator(Node):
         return q_new / n if n > 1e-12 else q_new
 
     @staticmethod
+    def _shortest_spatial_rotation_error(q_target: np.ndarray,
+                                         q_current: np.ndarray) -> np.ndarray:
+        """Shortest spatial rotation taking ``q_current`` to ``q_target``.
+
+        The old controller subtracted two principal rotation vectors.  Those
+        coordinates jump at +/-pi and can therefore request an almost-full
+        revolution for two physically close orientations.  Quaternion
+        composition followed by the logarithm is sign-invariant and always
+        returns the geodesic error with magnitude <= pi.  Its spatial-frame
+        convention matches ``_integrate_quaternion``'s left multiplication.
+        """
+        q_error = _quat_multiply(q_target, _quat_conjugate(q_current))
+        norm = float(np.linalg.norm(q_error))
+        if norm < 1e-12:
+            return np.zeros(3)
+        return Rotation.from_quat(q_error / norm).as_rotvec()
+
+    @staticmethod
     def _ref_rotvec(ctx: ArmContext) -> np.ndarray:
         """Rotation vector of ctx's current reference orientation relative to
         ctx.q0_nom (matches the ctx.mu_t_ori convention)."""
@@ -2338,7 +2429,8 @@ class SharedAutonomyArbitrator(Node):
                 f"[{ctx.arm}][j* TRACK] j*={j_star}/{ctx.n_active-1} (active), "
                 f"x_ref={np.round(ctx.x_ref, 3)}")
 
-        j_target = min(j_star + self.lookahead_steps, ctx.n_active - 1)
+        j_target = self._select_command_target_index(
+            ctx, j_star, ctx.x_ref, ctx.mu_t)
 
         # ---- LINEAR channel -------------------------------------------------
         (alpha_lin, ctx.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,
@@ -2358,8 +2450,9 @@ class SharedAutonomyArbitrator(Node):
                 ctx.c_r_ang_min, ctx.c_r_ang_max, self.q_ang,
                 ctx.M_Da_ang, human_active, self.sigma_floor_rad)
             ctx.alpha_ang = alpha_ang
-            rv_dot = self.spring_gain_ang * (ctx.mu_t_ori[j_target] - rv_ref)
-            assist_ang = rotvec_rate_to_angular_velocity(rv_ref, rv_dot, ctx.q0_nom)
+            q_target = rotvec_to_quaternion(ctx.mu_t_ori[j_target], ctx.q0_nom)
+            assist_ang = self.spring_gain_ang * self._shortest_spatial_rotation_error(
+                q_target, ctx.q_ref)
             v_blend_ang = (1.0 - alpha_ang) * user_ang + alpha_ang * assist_ang
         else:
             ctx.alpha_ang = 0.0
@@ -2544,7 +2637,8 @@ class SharedAutonomyArbitrator(Node):
                 f"[{ctx.arm}][j* TRACK][object-frame] j*={j_star}/{ctx.n_active-1} (active), "
                 f"x_ref_object={np.round(x_ref_object, 3)}")
 
-        j_target = min(j_star + self.lookahead_steps, ctx.n_active - 1)
+        j_target = self._select_command_target_index(
+            ctx, j_star, x_ref_object, ctx.mu_t_object)
 
         # ---- 7.4: transform the selected target back to base ----------------
         target_object = ctx.mu_t_object[j_target]
@@ -2586,13 +2680,12 @@ class SharedAutonomyArbitrator(Node):
             alpha_ang = self._scale_alpha_for_tracking_speed(alpha_ang, ctx, linear=False)
             ctx.alpha_ang = alpha_ang
 
-            # Relative angular correction computed in the OBJECT frame, then
-            # transformed to base (Section 7.5).
-            rv_dot_object = self.spring_gain_ang * (
-                ctx.mu_t_ori_object[j_target] - rv_ref_object)
-            relative_omega_object = rotvec_rate_to_angular_velocity(
-                rv_ref_object, rv_dot_object, ctx.q0_object)
-            relative_omega_base = R_BO.apply(relative_omega_object)
+            # Correct orientation along the shortest SO(3) path in the BASE
+            # frame.  Subtracting principal object-frame rotation vectors can
+            # cross their +/-pi branch and request a full wrist roll.
+            relative_omega_base = (
+                self.spring_gain_ang
+                * self._shortest_spatial_rotation_error(q_target_base, ctx.q_ref))
             anchor_feedforward_angular = self._object_feedforward_angular(ctx)
             assist_ang = relative_omega_base + anchor_feedforward_angular
             v_blend_ang = (1.0 - alpha_ang) * user_ang + alpha_ang * assist_ang
@@ -2675,8 +2768,9 @@ class SharedAutonomyArbitrator(Node):
         feels free rather than being resisted as lateral drift. The
         autonomous blending path's object-motion feedforward
         (object_feedforward_enabled) is a separate mechanism, unaffected
-        either way. NOTE: the object-frame path is not yet validated on
-        hardware (no trained left-arm model / live handover run to date)."""
+        either way. NOTE: the shipped position-and-orientation left model and
+        this object-frame path still require a supervised live-hardware
+        validation run."""
         if ctx.human_target is None:
             return
         operator_position_base = np.array([

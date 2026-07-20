@@ -8,6 +8,8 @@ from the same in-memory :class:`PerceivedScene`:
 
 * ``/perception/tracked_scene`` for semantic consumers such as grasp planning;
 * ``/perception/bounding_boxes`` for the existing CBF collision interface.
+* ``/perception/world_snapshot`` and ``/perception/world_snapshot_markers`` as
+  durable semantic and RViz snapshots for late-joining consumers.
 
 Only one external-scene provider may run at a time.  In particular, do not run
 this node together with the RGB-D classifier on the canonical
@@ -115,6 +117,9 @@ class GazeboGroundTruthObstacles(Node):
         self.declare_parameter('reference_frame', 'base_footprint')
         self.declare_parameter('tracked_scene_topic', '/perception/tracked_scene')
         self.declare_parameter('world_snapshot_topic', '/perception/world_snapshot')
+        self.declare_parameter(
+            'world_snapshot_markers_topic',
+            '/perception/world_snapshot_markers')
         self.declare_parameter('bounding_boxes_topic', '/perception/bounding_boxes')
         self.declare_parameter('publish_rate_hz', 5.0)
         self.declare_parameter('model_to_base_translation', [0.0, 0.0, 0.0])
@@ -162,6 +167,11 @@ class GazeboGroundTruthObstacles(Node):
         self.snapshot_pub = self.create_publisher(
             PerceivedScene,
             str(self.get_parameter('world_snapshot_topic').value),
+            snapshot_qos,
+        )
+        self.snapshot_markers_pub = self.create_publisher(
+            MarkerArray,
+            str(self.get_parameter('world_snapshot_markers_topic').value),
             snapshot_qos,
         )
         self.bbox_pub = self.create_publisher(
@@ -311,12 +321,15 @@ class GazeboGroundTruthObstacles(Node):
         return scene
 
     @staticmethod
-    def _scene_to_markers(scene: PerceivedScene) -> MarkerArray:
+    def _scene_to_markers(
+        scene: PerceivedScene,
+        namespace: str | None = None,
+    ) -> MarkerArray:
         markers = MarkerArray()
         for index, obj in enumerate(scene.objects):
             marker = Marker()
             marker.header = scene.header
-            marker.ns = obj.object_id
+            marker.ns = obj.object_id if namespace is None else namespace
             marker.id = index
             marker.action = Marker.ADD
             marker.pose = obj.pose
@@ -353,9 +366,13 @@ class GazeboGroundTruthObstacles(Node):
         scene = self._build_scene()
         if not scene.objects:
             return
+        live_markers = self._scene_to_markers(scene)
+        snapshot_markers = self._scene_to_markers(
+            scene, namespace='world_snapshot/objects')
         self.scene_pub.publish(scene)
         self.snapshot_pub.publish(scene)
-        self.bbox_pub.publish(self._scene_to_markers(scene))
+        self.snapshot_markers_pub.publish(snapshot_markers)
+        self.bbox_pub.publish(live_markers)
 
 
 def main() -> None:

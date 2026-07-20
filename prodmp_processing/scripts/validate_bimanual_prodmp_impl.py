@@ -494,36 +494,52 @@ def validate_model(model: ArmModel, cfg: ValidationConfig) -> List[str]:
 def save_model(model: ArmModel, out_dir: str) -> str:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}.npz")
-    np.savez_compressed(
-        path,
-        arm=model.arm,
-        mu_w=model.mu_w,
-        sigma_w=model.sigma_w,
-        sigma_w_sample_centered=model.sigma_w_sample_centered,
-        sigma_w_dba_centered=model.sigma_w_dba_centered,
-        demo_weight_mean=model.demo_weight_mean,
-        sample_mean_mu_w_relative_bias=model.sample_mean_mu_w_relative_bias,
-        sample_centered_mean_trace=model.sample_centered_mean_trace,
-        dba_centered_mean_trace=model.dba_centered_mean_trace,
-        barycenter=model.barycenter,
-        tau_avg=model.tau_avg,
-        tau_demo=model.tau_demo,
-        y0_nom=model.y0_nom,
-        g_nom=model.g_nom,
-        time=model.time,
-        mu_t=model.mu_t,
-        mu_dot_t=model.mu_dot_t,
-        sigma_t=model.sigma_t,
-        sigma_dot_t=model.sigma_dot_t,
-        sigma_t_sample=model.sigma_t_sample,
-        sigma_dot_t_sample=model.sigma_dot_t_sample,
-        sigma_t_dba=model.sigma_t_dba,
-        sigma_dot_t_dba=model.sigma_dot_t_dba,
-        raw_weights=model.raw_weights,
-        s_phase=model.s_phase,
-        aligned_trajectories=model.aligned_trajectories,
-        s_phase_aligned=model.s_phase_aligned,
-    )
+    payload = {
+        'arm': model.arm,
+        'mu_w': model.mu_w,
+        'sigma_w': model.sigma_w,
+        'sigma_w_sample_centered': model.sigma_w_sample_centered,
+        'sigma_w_dba_centered': model.sigma_w_dba_centered,
+        'demo_weight_mean': model.demo_weight_mean,
+        'sample_mean_mu_w_relative_bias':
+            model.sample_mean_mu_w_relative_bias,
+        'sample_centered_mean_trace': model.sample_centered_mean_trace,
+        'dba_centered_mean_trace': model.dba_centered_mean_trace,
+        'barycenter': model.barycenter,
+        'tau_avg': model.tau_avg,
+        'tau_demo': model.tau_demo,
+        'y0_nom': model.y0_nom,
+        'g_nom': model.g_nom,
+        'time': model.time,
+        'mu_t': model.mu_t,
+        'mu_dot_t': model.mu_dot_t,
+        'sigma_t': model.sigma_t,
+        'sigma_dot_t': model.sigma_dot_t,
+        'sigma_t_sample': model.sigma_t_sample,
+        'sigma_dot_t_sample': model.sigma_dot_t_sample,
+        'sigma_t_dba': model.sigma_t_dba,
+        'sigma_dot_t_dba': model.sigma_dot_t_dba,
+        'raw_weights': model.raw_weights,
+        's_phase': model.s_phase,
+        'aligned_trajectories': model.aligned_trajectories,
+        's_phase_aligned': model.s_phase_aligned,
+    }
+    orientation_payload = {
+        'mu_w_ori': model.mu_w_ori,
+        'sigma_w_ori': model.sigma_w_ori,
+        'barycenter_ori': model.barycenter_ori,
+        'q0_nom': model.q0_nom,
+        'g_ori_nom': model.g_ori_nom,
+        'mu_t_ori': model.mu_t_ori,
+        'sigma_t_ori': model.sigma_t_ori,
+        'aligned_trajectories_ori': model.aligned_trajectories_ori,
+        'raw_weights_ori': model.raw_weights_ori,
+    }
+    payload.update({
+        key: value for key, value in orientation_payload.items()
+        if value is not None
+    })
+    np.savez_compressed(path, **payload)
     return path
 
 

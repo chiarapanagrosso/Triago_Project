@@ -1537,6 +1537,22 @@ class GraspModuleManager:
             return 2.0 * float(dims[0])
         return None
 
+    def _override_continuous_tracking_candidate(
+        self,
+        arm: str,
+        result: dict | None,
+        object_orientation: np.ndarray | None,
+        grasp_type: str,
+    ) -> tuple[dict | None, np.ndarray | None, str]:
+        """Allow a geometry backend to replace the selected grasp candidate.
+
+        The default manager uses the nearest locally generated candidate.  A
+        backend with an explicit task-level candidate contract can override it
+        here, before feasibility, diagnostics, pose locking and visualization
+        are computed.
+        """
+        return result, object_orientation, grasp_type
+
     def _update_continuous_tracking(self) -> None:
         """Recompute the continuous manifold tracking for each arm.
 
@@ -1789,6 +1805,17 @@ class GraspModuleManager:
                         'grasp_type': 'top_down',
                     }
 
+            # Scene-backed handover execution may provide an explicit
+            # object-relative candidate selected by the learned-skill
+            # coordinator. Apply that contract before every downstream
+            # consumer (feasibility, diagnostics, locking and markers).
+            best_result, best_object_orientation, best_grasp_type = (
+                self._override_continuous_tracking_candidate(
+                    arm,
+                    best_result,
+                    best_object_orientation,
+                    best_grasp_type,
+                ))
             self.continuous_tracking[arm] = best_result
             # GRASP READY is feasible ONLY if the EE pose error relative to the
             # PRE-GRASP (standoff) pose is within thresholds (see position_error

@@ -19,7 +19,9 @@ from typing import Any
 import numpy as np
 import yaml
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from scipy.spatial.transform import Rotation
 
+from triago_cbf_msgs.msg import HandoverSkillActivation
 from triago_perception_msgs.msg import PerceivedObject, PerceivedScene
 
 from .grasp_module_manager import (
@@ -38,6 +40,12 @@ class SceneGraspModuleManager(GraspModuleManager):
         self._scene_signature: tuple | None = None
         self._shape_strategies: dict[str, list[dict[str, Any]]] = {}
         self._scene_stale = True
+        self._snapshot_received = False
+        # The handover coordinator publishes the exact object-relative
+        # pre-grasp used to generalize the receiver's learned ProDMP.  Cache it
+        # per receiver so grasp execution cannot independently choose another
+        # face, height, orientation branch, or standoff at button press.
+        self._handover_candidate_locks: dict[str, dict[str, Any]] = {}
 
         # The base constructor calls the virtual methods overridden below.
         # Returning empty registries prevents its legacy SDF discovery, and the
@@ -56,7 +64,7 @@ class SceneGraspModuleManager(GraspModuleManager):
         self.scene_subscription = manager.create_subscription(
             PerceivedScene,
             str(manager.get_parameter('grasp_module.scene_topic').value),
-            self._scene_callback,
+            self._live_scene_callback,
             10,
         )
         snapshot_qos = QoSProfile(depth=1)
@@ -65,8 +73,17 @@ class SceneGraspModuleManager(GraspModuleManager):
         self.snapshot_subscription = manager.create_subscription(
             PerceivedScene,
             str(manager.get_parameter('grasp_module.snapshot_topic').value),
-            self._scene_callback,
+            self._snapshot_callback,
             snapshot_qos,
+        )
+        handover_qos = QoSProfile(depth=1)
+        handover_qos.reliability = ReliabilityPolicy.RELIABLE
+        handover_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        self.handover_skill_subscription = manager.create_subscription(
+            HandoverSkillActivation,
+            str(manager.get_parameter('grasp_module.handover_skill_topic').value),
+            self._handover_skill_callback,
+            handover_qos,
         )
         manager.get_logger().info(
             "Grasp geometry sources: live '%s', frozen '%s'. Legacy SDF "
@@ -80,6 +97,7 @@ class SceneGraspModuleManager(GraspModuleManager):
         defaults = {
             'grasp_module.scene_topic': '/perception/tracked_scene',
             'grasp_module.snapshot_topic': '/perception/world_snapshot',
+            'grasp_module.handover_skill_topic': 'handover/left_skill_command',
             # Zero preserves compatibility with the current RGB-D tracker while
             # its primitive-confidence estimator is still being tuned.
             'grasp_module.scene_min_object_confidence': 0.0,
@@ -116,9 +134,238 @@ class SceneGraspModuleManager(GraspModuleManager):
         """Scene poses already use the grasp/QP reference frame."""
         return np.asarray(position, dtype=float), np.asarray(orientation, dtype=float)
 
+    def _refresh_attached_object_states(self) -> None:
+        """Keep receiver grasp candidates on the live held-object pose."""
+        for arm in ('left', 'right'):
+            candidate = self.attached[arm]
+            if candidate is None:
+                continue
+            position, orientation = self._attached_object_pose(arm)
+            if position is None or orientation is None:
+                continue
+            pose = (
+                np.asarray(position, dtype=float).copy(),
+                np.asarray(orientation, dtype=float).copy(),
+            )
+            self.model_states[candidate.model] = pose
+            self.model_states[candidate.object_id] = pose
+
+    def _update_continuous_tracking(self) -> None:
+        self._refresh_attached_object_states()
+        # The task-level handover target follows the held object. Do not let
+        # the base tracker's ordinary world-fixed hysteresis lock bypass the
+        # candidate override on the next update.
+        for arm in self._handover_candidate_locks:
+            self._locked_tracking[arm] = None
+            self._locked_object_orientation[arm] = None
+        super()._update_continuous_tracking()
+
+    def _handover_skill_callback(self, msg: HandoverSkillActivation) -> None:
+        """Cache/clear the coordinator's immutable receiver pre-grasp."""
+        arm = str(msg.receiver_arm).strip().lower()
+        if arm not in ('left', 'right'):
+            return
+        if not msg.active:
+            self._handover_candidate_locks.pop(arm, None)
+            if hasattr(self, '_locked_tracking'):
+                self._locked_tracking[arm] = None
+                self._locked_object_orientation[arm] = None
+            return
+
+        transform = msg.candidate_object_to_pregrasp
+        relative_position = np.array([
+            transform.translation.x,
+            transform.translation.y,
+            transform.translation.z,
+        ], dtype=float)
+        relative_orientation = np.array([
+            transform.rotation.x,
+            transform.rotation.y,
+            transform.rotation.z,
+            transform.rotation.w,
+        ], dtype=float)
+        norm = float(np.linalg.norm(relative_orientation))
+        if (not msg.object_id or not np.all(np.isfinite(relative_position))
+                or not np.all(np.isfinite(relative_orientation)) or norm < 1e-6):
+            self.manager.get_logger().error(
+                'Ignoring invalid handover candidate lock for receiver %s.' % arm)
+            return
+
+        self._handover_candidate_locks[arm] = {
+            'object_id': str(msg.object_id),
+            'candidate_id': int(msg.candidate_id),
+            'relative_position': relative_position,
+            'relative_orientation': relative_orientation / norm,
+        }
+        if hasattr(self, '_locked_tracking'):
+            self._locked_tracking[arm] = None
+            self._locked_object_orientation[arm] = None
+        self.manager.get_logger().info(
+            "Locked handover candidate %d for %s/%s; the grasp tracker and "
+            "left ProDMP now share the same object-relative pre-grasp."
+            % (int(msg.candidate_id), arm, msg.object_id))
+
+    def _compose_handover_candidate(self, arm: str) -> dict[str, Any] | None:
+        """Compose one active handover candidate with the live object pose."""
+        lock = self._handover_candidate_locks.get(arm)
+        if lock is None or self.state.get(arm) != self.IDLE:
+            return None
+        object_id = lock['object_id']
+        held_by = self._object_holder(object_id)
+        if held_by is None or held_by == arm:
+            return None
+
+        solver_entry = self._box_solvers.get(object_id)
+        object_config = self.registry.get(object_id)
+        if solver_entry is None or object_config is None:
+            return None
+        model = str(object_config.get('gazebo_model', object_id))
+        state = self.model_states.get(model)
+        if state is None:
+            state = self.model_states.get(object_id)
+        if state is None:
+            return None
+        pose = self._world_to_base_pose(*state)
+        if pose is None:
+            return None
+        object_position, object_orientation = pose
+
+        object_rotation = Rotation.from_quat(object_orientation)
+        pregrasp_position = (
+            object_position + object_rotation.apply(lock['relative_position']))
+        pregrasp_orientation = (
+            object_rotation
+            * Rotation.from_quat(lock['relative_orientation'])).as_quat()
+
+        _object_config, solver, box_dimensions = solver_entry
+        candidates = solver.solve(
+            object_position,
+            object_orientation,
+            box_dimensions,
+            ee_position=pregrasp_position,
+        )[:8]
+        if not candidates:
+            return None
+
+        # The activation transform is authoritative. Candidate matching is
+        # used only to recover the corresponding contact position.
+        def candidate_error(candidate):
+            candidate_pregrasp, candidate_orientation, _grasp = candidate
+            position_error = float(np.linalg.norm(
+                np.asarray(candidate_pregrasp) - pregrasp_position))
+            orientation_error = float((
+                Rotation.from_quat(pregrasp_orientation).inv()
+                * Rotation.from_quat(candidate_orientation)).magnitude())
+            return position_error + 0.1 * orientation_error
+
+        _solver_pregrasp, _solver_orientation, grasp_position = min(
+            candidates, key=candidate_error)
+        ee_position = getattr(self.manager, f'p_real_{arm}')
+        ee_orientation = getattr(self.manager, f'q_real_{arm}')
+        if ee_position is None or ee_orientation is None:
+            return None
+        position_error = float(np.linalg.norm(
+            ee_position - pregrasp_position))
+        orientation_error = float((
+            Rotation.from_quat(pregrasp_orientation).inv()
+            * Rotation.from_quat(ee_orientation)).magnitude())
+
+        return {
+            'object_id': object_id,
+            'model': model,
+            'link': str(object_config.get('gazebo_link', 'link')),
+            'object_position': object_position,
+            'object_orientation': object_orientation,
+            'pregrasp_position': pregrasp_position,
+            'pregrasp_orientation': pregrasp_orientation,
+            'grasp_position': np.asarray(grasp_position, dtype=float),
+            'position_error': position_error,
+            'orientation_error': orientation_error,
+            'grasp_type': 'lateral',
+            'handover_candidate_id': lock['candidate_id'],
+        }
+
+    def _override_continuous_tracking_candidate(
+        self,
+        arm: str,
+        result: dict | None,
+        object_orientation: np.ndarray | None,
+        grasp_type: str,
+    ) -> tuple[dict | None, np.ndarray | None, str]:
+        if arm not in self._handover_candidate_locks:
+            return result, object_orientation, grasp_type
+        locked_result = self._compose_handover_candidate(arm)
+        if locked_result is None:
+            # Never silently fall back to a separately selected target while
+            # an explicit learned-skill contract is active. Wait until the
+            # held-object pose/geometry needed to compose it is available.
+            return None, None, 'lateral'
+        return locked_result, locked_result['object_orientation'], 'lateral'
+
+    def _apply_handover_candidate_locks(self) -> None:
+        """Apply active locks directly (used by focused contract tests).
+
+        The ordinary tracker remains unchanged outside an active handover.  For
+        the receiver, recompose the activation's object-relative pre-grasp with
+        the live held-object pose every update, and use the box solver only to
+        recover the matching contact point.  This prevents the tracker from
+        reselecting a different face/Z branch or applying a different standoff.
+        """
+        for arm in tuple(self._handover_candidate_locks):
+            locked_result = self._compose_handover_candidate(arm)
+            if locked_result is None:
+                continue
+            self.continuous_tracking[arm] = locked_result
+
+            object_position = locked_result['object_position']
+            object_orientation = locked_result['object_orientation']
+            ee_position = getattr(self.manager, f'p_real_{arm}')
+            ee_orientation = getattr(self.manager, f'q_real_{arm}')
+            position_error = locked_result['position_error']
+            orientation_error = locked_result['orientation_error']
+
+            axis_error, plane_error, centering_error = (
+                self._check_lateral_grasp_alignment(
+                    ee_position,
+                    ee_orientation,
+                    object_orientation,
+                    object_position,
+                ))
+            self.continuous_feasible[arm] = bool(
+                position_error <= self.grasp_position_threshold_enter
+                and orientation_error <= self.grasp_orientation_threshold_enter
+                and axis_error <= self.axis_alignment_threshold_enter
+                and plane_error <= self.plane_perpendicularity_threshold_enter
+                and centering_error <= self.centering_threshold_enter)
+
+            error_msg = self._float64_multi_array_msg_type()
+            error_msg.data = [
+                position_error,
+                orientation_error,
+                1.0 if self.continuous_feasible[arm] else 0.0,
+                1.0,
+            ]
+            self.grasp_error_pub[arm].publish(error_msg)
+
     # ------------------------------------------------------------------
     # Canonical scene ingestion.
     # ------------------------------------------------------------------
+    def _live_scene_callback(self, scene: PerceivedScene) -> None:
+        """Use live geometry only until the explorer publishes its snapshot."""
+        if self._snapshot_received:
+            return
+        self._scene_callback(scene)
+
+    def _snapshot_callback(self, scene: PerceivedScene) -> None:
+        """Lock the final valid geometry against delayed live-scene samples."""
+        if scene.stale:
+            return
+        if scene.header.frame_id and scene.header.frame_id != self.reference_frame:
+            self._scene_callback(scene)
+            return
+        self._scene_callback(scene)
+        self._snapshot_received = True
+
     def _scene_callback(self, scene: PerceivedScene) -> None:
         if scene.header.frame_id and scene.header.frame_id != self.reference_frame:
             self.manager.get_logger().error(

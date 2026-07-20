@@ -144,10 +144,12 @@
     # Physical Gazebo links used by the link-attacher.
     grasp_module.left.ee_link: arm_left_7_link
     grasp_module.right.ee_link: arm_right_7_link
+    grasp_module.scene_topic: /perception/tracked_scene
+    grasp_module.snapshot_topic: /perception/world_snapshot
 
-    grasp_module.pregrasp_distance_m: 0.1
+    grasp_module.pregrasp_distance_m: 0.15
     grasp_module.release_retreat_distance_m: 0.10
-    grasp_module.top_down_pregrasp_distance_m: 0.1
+    grasp_module.top_down_pregrasp_distance_m: 0.15
     grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
@@ -155,18 +157,18 @@
 
     # Closure precision: how precisely the EE must sit on the grasp pose before
     # the fingers close.
-    grasp_module.position_tolerance_m: 0.02
+    grasp_module.position_tolerance_m: 0.015
     grasp_module.orientation_tolerance_rad: 0.05
 
     # --- Approach trajectory (linear, constant velocity) ---
     grasp_module.approach_duration_s: 2.0
     grasp_module.final_approach_duration_s: 5.0
     grasp_module.align_duration_s: 2.5
-    grasp_module.lift_duration_s: 0.6
+    grasp_module.lift_duration_s: 1.5
 
     # --- Phase timeouts ---
     grasp_module.timeout_scale: 1.0
-    grasp_module.min_timeout_margin_s: 2.0
+    grasp_module.min_timeout_margin_s: 1.0
     grasp_module.pregrasp_timeout_s: 30.0
     grasp_module.final_approach_timeout_s: 30.0
     grasp_module.close_timeout_s: 5.0

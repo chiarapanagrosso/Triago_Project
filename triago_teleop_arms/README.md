@@ -69,9 +69,75 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=keyboard
 The keyboard strategy needs a terminal. Launch it in a terminal which accepts
 keyboard input; its existing bindings are unchanged.
 
-For experiment bags covering RGB-D perception, QP/CBF, Haption, arbitration,
-grasp and handover, see [`EXPERIMENT_RECORDING.md`](EXPERIMENT_RECORDING.md) and
-launch `experiment_record.launch.py`.
+The experiment manager owns both structured user-study recording and the
+standalone bag launcher covering RGB-D perception, QP/CBF, Haption,
+arbitration, grasp and handover. See the experiment manager's
+[`EXPERIMENT_RECORDING.md`](../triago_experiment_manager/EXPERIMENT_RECORDING.md)
+and launch `triago_experiment_manager experiment_record.launch.py`.
+
+### Complete real RGB-D pick and handover
+
+Build the packages that own the installed models, launch wiring and grasp
+runtime, then source the resulting overlay:
+
+```bash
+colcon build --packages-select prodmp_processing shared_autonomy_arbitrator \
+  triago_teleop_arms triago_experiment_manager --symlink-install
+source install/setup.bash
+```
+
+Start these commands in separate sourced terminals. The recorder is started
+before perception so the exploration and frozen scene are part of the bag.
+
+```bash
+# 1. Real QP/controller stack and RealSense camera.
+ros2 launch triago_qp_controller robot.launch.py use_vision:=true
+
+# 2. Complete low-bandwidth trial recorder (set include_rgbd:=true when needed).
+ros2 launch triago_experiment_manager experiment_record.launch.py \
+  trial_id:=T001 condition:=CF \
+  include_rgbd:=false notes:="real RGB-D right pick, left handover"
+
+# 3. Detect the single parallelepiped, inspect it, return the head and freeze.
+ros2 launch triago_perception world_exploration.launch.py \
+  environment:=real expected_objects:=1
+
+# 4. After /perception/world_state reports FROZEN, start the full task.
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
+  strategy:=haption_clutch condition:=CF left_handover:=true \
+  use_sim_time:=false
+```
+
+Use `condition:=CFB` in both the recorder metadata and teleoperation command
+for the blended-motion trial. `CF` retains learned-trajectory haptic guidance
+but passes the human target to the QP; `CFB` also sends the blended target.
+On real hardware the pick target is selected as the only graspable box, so its
+RGB-D track ID is deliberately not configured.
+
+The shipped left model contains both position and orientation ProDMP channels.
+After the operator selects the receiver, the coordinator compares the learned
+terminal quaternion with the valid lateral box-grasp orientations and locks
+the compatible object-relative candidate. The arbitrator then provides both
+linear and angular learned assistance; the grasp manager retains ownership of
+the final alignment, closing and transfer transaction.
+
+The operator sequence is:
+
+1. With the right arm active, approach until `GRASP READY`, then single-click
+   the gripper button. Wait for the right arm to close, lift and enter `HOLD`.
+2. Move the held object to a comfortable transfer region. Double-click the
+   arm-switch button to select the left arm.
+3. Wait for `/handover/left_skill_ready.ready=true` and
+   `/handover/assistance_arm: left`, then follow the learned left-arm approach.
+4. Once the receiver is within the handover trigger region, single-click its
+   gripper button. The left gripper closes, ownership changes to `left`, the
+   right gripper opens and the right arm retreats.
+
+Completion is observable on `/handover/held_object_owner` (`left`) and
+`/grasp_module/grasp_state` (left `HOLDING`). Stop the recorder only after
+those events. The hardware backend currently verifies commanded state, not
+physical contact: gripper calibration and a supervised dry run remain required
+before handling a valuable object.
 
 ## Configuration
 
@@ -80,7 +146,7 @@ The shipped files are deliberately small and editable:
 | File | Purpose |
 | --- | --- |
 | `config/teleop_robot.yaml` | Real-hardware TargetManager profile: robot endpoints, RGB-D scene grasping, calibrated gripper positions, safety, and joystick tuning. |
-| `config/teleop_sim.yaml` | Standalone simulation TargetManager profile: grasp module, object registry, and all teleoperation settings for any Gazebo world. This is also the single source of truth for grasp *execution* distances (`grasp_module.pregrasp_distance_m`, `grasp_module.top_down_pregrasp_distance_m`); `prodmp_processing`'s grasp-derived goal reads the top-down one via a forwarded launch argument rather than its own copy. |
+| `config/teleop_sim.yaml` | Standalone simulation TargetManager profile: grasp module, object registry, and all teleoperation settings for any Gazebo world. |
 | `config/grasp_strategies.yaml` | Per-shape grasp generator selection (`cylinder_lateral`, `top_down_only`, `discrete_box`, ...), applied to every dynamic object of that shape discovered in the SDF world, plus default visualization colors. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
 
@@ -95,6 +161,15 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
   strategy:=haption_clutch \
   config:=$PWD/src/triago_teleop_arms/config/teleop_sim.yaml
 ```
+
+The parent teleop launches own the shared `pregrasp_distance_m` and
+`top_down_pregrasp_distance_m` arguments. They pass those values to the grasp
+manager, ProDMP generator and handover coordinator together (simulation
+defaults: `0.10 m`; hardware defaults: `0.18 m`). During an active learned
+handover, the coordinator's `candidate_object_to_pregrasp` transform is the
+stronger contract: the receiver tracker composes that exact transform with the
+live held-object pose, so its readiness gate, marker and grasp transaction
+cannot independently select a different face, wrist branch, height or standoff.
 
 The `/**` YAML root intentionally applies the file even if the node is launched
 in a namespace.
@@ -288,6 +363,11 @@ assumes the calibrated close command grasped the selected `object_<id>` and
 keeps the same approach, lift, hold, release, QP-ownership and CBF lifecycle.
 It consumes both live `/perception/tracked_scene` and transient-local
 `/perception/world_snapshot`, so it may start after exploration has frozen.
+After attachment, the frozen object's pose is replaced on every grasp-tracking
+update by the stored gripper-to-object transform composed with the live
+end-effector pose. Receiver grasp candidates, held-object tracking, collision
+updates and the object-relative left ProDMP therefore all follow the moving
+object.
 
 ### Continuous grasp tracking ("GRASP READY")
 

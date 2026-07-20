@@ -62,7 +62,8 @@ if(BUILD_TESTING)
       test_head_motion_geometry
       test_primitive_shapes
       test_shape_synchronization
-      test_table_explorer)
+      test_table_explorer
+      test_world_snapshot_markers)
     ament_add_pytest_test(${test_name}
       test/${test_name}.py
       APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}

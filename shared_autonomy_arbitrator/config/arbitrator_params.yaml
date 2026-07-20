@@ -237,6 +237,17 @@ shared_autonomy_arbitrator:
     # near the goal. Set true if you want a hard forward-only guarantee.
     phase_forward_only: false
 
+    # Keep bidirectional nearest-phase tracking, but stop small terminal
+    # alignment corrections from replaying earlier learned position/orientation
+    # samples. Once look-ahead reaches the active endpoint inside lock_radius,
+    # the spring target is latched to the exact final ProDMP sample (past the
+    # excluded settle tail). A deliberate retreat beyond unlock_radius releases
+    # it. This prevents near-grasp reference/wrist "rolling" while retaining
+    # the ability to move backward elsewhere on the path.
+    terminal_target_lock_enabled: true
+    terminal_target_lock_radius_m: 0.05
+    terminal_target_unlock_radius_m: 0.10
+
     # Maximum robot authority in [0, 1]. alpha is capped here so the operator
     # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this
     # cap the low-covariance start/goal regions (where all demos agree) drive
