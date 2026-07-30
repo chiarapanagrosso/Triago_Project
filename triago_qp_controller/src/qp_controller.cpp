@@ -467,9 +467,12 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
 
     // Run the QP at a fixed 100 Hz, independently of the /joint_states publication
     // rate. jointStateCallback() only refreshes the cached state consumed here.
-    timer_ = this->create_wall_timer(
-        std::chrono::milliseconds(10),
-        std::bind(&QPControllerNode::controlLoop, this));
+ timer_ = rclcpp::create_timer(
+    this->get_node_base_interface(),
+    this->get_node_timers_interface(),
+    this->get_clock(),
+    rclcpp::Duration::from_seconds(0.01),
+    std::bind(&QPControllerNode::controlLoop, this));
 
     // Steady-rate ee_real publisher. The control loop CACHES the latest EE
     // state; this timer delivers it to consumers (especially the real-time Haption
@@ -976,7 +979,7 @@ void QPControllerNode::controlLoop() {
     Eigen::VectorXd u_ref_null = Eigen::VectorXd::Zero(n_dof_);
     Eigen::VectorXd q_manip_ref = Eigen::VectorXd::Zero(n_dof_);
 
-    const double k_manip = 10.0; 
+    const double k_manip = 0.0; 
     
     double w_left = std::sqrt(std::max(0.0, (J_left_active * J_left_active.transpose()).determinant()));
     double w_right = std::sqrt(std::max(0.0, (J_right_active * J_right_active.transpose()).determinant()));
