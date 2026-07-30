@@ -565,35 +565,118 @@ class TriagoExperimentLogger(Node):
         # =======================================================
         # WINDOW 1: JOINTS
         # =======================================================
-        fig1, axs1 = plt.subplots(2, 2, figsize=(12, 8))
-        fig1.suptitle('Bimanual State: $q$, $\dot{q}$ and $u_{cmd}$', fontsize=14)
-        axs1[0, 0].set_title('Left Joint Position'); axs1[0, 1].set_title('Right Joint Position')
-        axs1[1, 0].set_title('Left Joint Velocity'); axs1[1, 1].set_title('Right Joint Velocity')
-        axs1[1, 0].set_xlabel('Time [s]'); axs1[1, 1].set_xlabel('Time [s]')
-        for ax in axs1.flatten(): 
-            ax.grid(True)
-            ax.set_xlim(0, plot_duration)
-            ax.axvline(x=self.trajectory_duration, color='gray', linestyle='--', linewidth=1.5, alpha=0.8)
-        
-        for i, j in enumerate(self.left_joints):
-            if len(self.data['time_joint'][j]) > 0:
-                axs1[0, 0].plot(self.data['time_joint'][j], self.data['q'][j], color=colors[i])
-                axs1[1, 0].plot(self.data['time_joint'][j], self.data['dq'][j], color=colors[i])
-            t_c, y_c = get_cmd_xy(j)
-            axs1[1, 0].plot(t_c, y_c, color=colors[i], linestyle='--', alpha=0.5, linewidth=2)
-            
-        for i, j in enumerate(self.right_joints):
-            if len(self.data['time_joint'][j]) > 0:
-                axs1[0, 1].plot(self.data['time_joint'][j], self.data['q'][j], color=colors[i])
-                axs1[1, 1].plot(self.data['time_joint'][j], self.data['dq'][j], color=colors[i])
-            t_c, y_c = get_cmd_xy(j)
-            axs1[1, 1].plot(t_c, y_c, color=colors[i], linestyle='--', alpha=0.5, linewidth=2)
+        fig1, axs1 = plt.subplots(
+            3,
+            3,
+            figsize=(16, 11),
+            sharex='col',
+            gridspec_kw={'width_ratios': [1.0, 1.0, 0.32]},
+        )
+        fig1.suptitle(
+            'Bimanual Joint State and QP Velocity Solution',
+            fontsize=14,
+        )
 
-        fig1.subplots_adjust(right=0.85, hspace=0.3)
-        joint_lines = [Line2D([0], [0], color=colors[i], lw=2) for i in range(7)]
-        fig1.legend(joint_lines, [f'Joint {i+1}' for i in range(7)], loc='center right', title='Joints')
-        style_lines = [Line2D([0], [0], color='k', ls='-', lw=1.5), Line2D([0], [0], color='k', ls='--', alpha=0.6, lw=2)]
-        fig1.legend(style_lines, ['Actual State', r'QP Cmd ($u_{cmd}$)'], loc='lower right', title='Styles')
+        axs1[0, 0].set_title('Left Joint Position')
+        axs1[0, 1].set_title('Right Joint Position')
+        axs1[1, 0].set_title('Left Measured Joint Velocity')
+        axs1[1, 1].set_title('Right Measured Joint Velocity')
+        axs1[2, 0].set_title('Left QP Velocity Solution')
+        axs1[2, 1].set_title('Right QP Velocity Solution')
+
+        axs1[0, 0].set_ylabel('Position [rad]')
+        axs1[1, 0].set_ylabel('Measured velocity [rad/s]')
+        axs1[2, 0].set_ylabel('QP command [rad/s]')
+        axs1[2, 0].set_xlabel('Time [s]')
+        axs1[2, 1].set_xlabel('Time [s]')
+
+        for row in range(3):
+            for col in range(2):
+                ax = axs1[row, col]
+                ax.grid(True)
+                ax.set_xlim(0, plot_duration)
+                ax.axvline(
+                    x=self.trajectory_duration,
+                    color='gray',
+                    linestyle='--',
+                    linewidth=1.5,
+                    alpha=0.8,
+                )
+
+        for ax in axs1[:, 2]:
+            ax.axis('off')
+
+        for i, joint_name in enumerate(self.left_joints):
+            joint_time = self.data['time_joint'][joint_name]
+            if joint_time:
+                axs1[0, 0].plot(
+                    joint_time,
+                    self.data['q'][joint_name],
+                    color=colors[i],
+                )
+                axs1[1, 0].plot(
+                    joint_time,
+                    self.data['dq'][joint_name],
+                    color=colors[i],
+                )
+
+            command_time, command_value = get_cmd_xy(joint_name)
+            axs1[2, 0].plot(
+                command_time,
+                command_value,
+                color=colors[i],
+            )
+
+        for i, joint_name in enumerate(self.right_joints):
+            joint_time = self.data['time_joint'][joint_name]
+            if joint_time:
+                axs1[0, 1].plot(
+                    joint_time,
+                    self.data['q'][joint_name],
+                    color=colors[i],
+                )
+                axs1[1, 1].plot(
+                    joint_time,
+                    self.data['dq'][joint_name],
+                    color=colors[i],
+                )
+
+            command_time, command_value = get_cmd_xy(joint_name)
+            axs1[2, 1].plot(
+                command_time,
+                command_value,
+                color=colors[i],
+            )
+
+        joint_lines = [
+            Line2D([0], [0], color=colors[i], lw=2)
+            for i in range(7)
+        ]
+        joint_labels = [f'Joint {i + 1}' for i in range(7)]
+        axs1[0, 2].legend(
+            joint_lines,
+            joint_labels,
+            loc='center',
+            title='Joints',
+        )
+        axs1[1, 2].text(
+            0.5,
+            0.5,
+            'Measured velocity\nfrom /joint_states',
+            ha='center',
+            va='center',
+            fontsize=10,
+        )
+        axs1[2, 2].text(
+            0.5,
+            0.5,
+            'QP solution\nfrom joint_velocity_cmd',
+            ha='center',
+            va='center',
+            fontsize=10,
+        )
+
+        fig1.subplots_adjust(hspace=0.35, wspace=0.25)
 
         # =======================================================
         # WINDOW 2: SAFETY & QP CONSTRAINTS
