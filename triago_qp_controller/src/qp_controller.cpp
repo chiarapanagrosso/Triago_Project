@@ -979,7 +979,7 @@ void QPControllerNode::controlLoop() {
     Eigen::VectorXd u_ref_null = Eigen::VectorXd::Zero(n_dof_);
     Eigen::VectorXd q_manip_ref = Eigen::VectorXd::Zero(n_dof_);
 
-    const double k_manip = 10.0; 
+    const double k_manip = 0.0;
     
     double w_left = std::sqrt(std::max(0.0, (J_left_active * J_left_active.transpose()).determinant()));
     double w_right = std::sqrt(std::max(0.0, (J_right_active * J_right_active.transpose()).determinant()));

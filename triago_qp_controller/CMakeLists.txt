@@ -54,13 +54,29 @@ find_package(casadi REQUIRED)
 find_package(urdf)
 
 add_library(qp_controller src/qp_controller.cpp)
+add_library(qp_controller_diagnostic src/qp_controller_diagnostic.cpp)
 
 target_include_directories(qp_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   ${EIGEN3_INCLUDE_DIR}
   $<INSTALL_INTERFACE:include>)
 
+target_include_directories(qp_controller_diagnostic PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  ${EIGEN3_INCLUDE_DIR}
+  $<INSTALL_INTERFACE:include>)
+
 ament_target_dependencies(qp_controller
+  rclcpp
+  triago_cbf_msgs
+  triago_qp_msgs
+  sensor_msgs
+  std_msgs
+  geometry_msgs
+  urdf
+)
+
+ament_target_dependencies(qp_controller_diagnostic
   rclcpp
   triago_cbf_msgs
   triago_qp_msgs
@@ -77,8 +93,20 @@ target_link_libraries(qp_controller
   casadi
 )
 
+target_link_libraries(qp_controller_diagnostic
+  rclcpp::rclcpp
+  Eigen3::Eigen
+  pinocchio::pinocchio
+  casadi
+)
+
 add_executable(qp_controller_node src/qp_controller_node.cpp)
 target_link_libraries(qp_controller_node qp_controller)
+
+# Drop-in diagnostic variant: identical subscriptions, QP formulation and
+# command topics, with additional full-rate /qp_diagnostic/* publishers.
+add_executable(qp_controller_diagnostic_node src/qp_controller_node.cpp)
+target_link_libraries(qp_controller_diagnostic_node qp_controller_diagnostic)
 
 add_executable(send_target src/send_target.cpp)
 ament_target_dependencies(send_target
@@ -91,6 +119,7 @@ target_link_libraries(send_target qp_controller)
 
 install(TARGETS
   qp_controller_node
+  qp_controller_diagnostic_node
   send_target
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -109,6 +138,10 @@ install(DIRECTORY launch rviz worlds models config
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(FILES DIAGNOSTICS.md
+  DESTINATION share/${PROJECT_NAME}
+)
+
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_qp_head_exploration
@@ -116,6 +149,9 @@ if(BUILD_TESTING)
   )
   ament_add_pytest_test(test_multi_view_rviz
     test/test_multi_view_rviz.py
+  )
+  ament_add_pytest_test(test_qp_diagnostic
+    test/test_qp_diagnostic.py
   )
 
   find_package(ament_lint_auto REQUIRED)

@@ -92,6 +92,13 @@ def generate_launch_description():
         default_value='false',
     )
 
+    qp_controller_executable_arg = DeclareLaunchArgument(
+        'qp_controller_executable',
+        default_value='qp_controller_diagnostic_node',
+        description='QP executable to launch. The diagnostic controller is the '
+                    'default and provides full-rate /qp_diagnostic/* instrumentation.',
+    )
+
     multi_view_rviz_arg = DeclareLaunchArgument(
         'multi_view_rviz',
         default_value='true',
@@ -290,7 +297,7 @@ def generate_launch_description():
 
     qp_node = Node(
         package='triago_qp_controller',
-        executable='qp_controller_node', 
+        executable=LaunchConfiguration('qp_controller_executable'),
         name='qp_controller_node',
         output='screen',
         # Target positions omitted to remain null by default
@@ -376,6 +383,7 @@ def generate_launch_description():
     return LaunchDescription([
         set_gazebo_model_path,
         use_vision_arg,
+        qp_controller_executable_arg,
         multi_view_rviz_arg,
         world_name_arg,
         gazebo_sim,

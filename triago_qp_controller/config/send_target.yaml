@@ -27,3 +27,14 @@ record_topics:
   - /qp/cbf_vision_constraint
   - /qp_debug/slack_vision
   - /qp_debug/lagrange_vision_multipliers
+  - /qp_debug/clf_gamma
+  - /qp_diagnostic/metadata
+  - /qp_diagnostic/state
+  - /qp_diagnostic/velocity_sources
+  - /qp_diagnostic/ee_twist
+  - /qp_diagnostic/vision_velocity
+  - /qp_diagnostic/joint_limits
+  - /qp_diagnostic/clf
+  - /qp_diagnostic/collision_cbf
+  - /qp_diagnostic/solver
+  - /qp_diagnostic/solver_status

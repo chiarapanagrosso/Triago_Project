@@ -23,6 +23,7 @@
 #include <pinocchio/autodiff/casadi.hpp>
 #include <urdf/model.h>
 #include <chrono>
+#include <cstdint>
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
 #include <Eigen/SVD>
@@ -129,6 +130,31 @@ private:
     bool urdf_received_ = false;
     bool state_received_ = false;
 
+    // Velocity-provider abstraction. The simulation configuration reconstructs
+    // velocity from stamped joint positions; real hardware uses the velocity
+    // state interface. Both providers are retained for diagnostics and the
+    // selected vector is the only one exposed to kinematics/CBF consumers.
+    std::string joint_velocity_source_ = "joint_state";
+    double joint_velocity_filter_cutoff_hz_ = 3.0;
+    double joint_velocity_estimator_max_dt_ = 0.1;
+    double joint_velocity_message_limit_scale_ = 1.5;
+    double joint_velocity_message_uncertainty_ = 0.03;
+    double joint_velocity_estimate_uncertainty_ = 0.10;
+    bool vision_velocity_robust_margin_ = true;
+    Eigen::VectorXd v_from_message_;
+    Eigen::VectorXd v_from_position_;
+    Eigen::VectorXd v_position_filter_stage_one_;
+    Eigen::VectorXd q_previous_velocity_estimate_;
+    bool velocity_estimator_initialized_ = false;
+    bool message_velocity_valid_ = false;
+    bool position_velocity_valid_ = false;
+    int64_t previous_joint_state_stamp_ns_ = 0;
+    double velocity_estimator_dt_ = 0.0;
+    double selected_velocity_uncertainty_ = 0.10;
+    // 0=uninitialized, 1=joint_state, 2=position_derivative,
+    // 3=position-derivative fallback for an invalid joint_state velocity.
+    int velocity_source_code_ = 0;
+
     // ============================================================================
     // CONTROL BARRIER FUNCTION (CBF) DATA
     // ============================================================================
@@ -156,6 +182,8 @@ private:
     Eigen::MatrixXd A_vis_left_joint, A_vis_right_joint;
     double b_vis_left_active = 0.0, b_vis_right_active = 0.0;
     double h_val_left_ = 0.0, h_val_right_ = 0.0;  // CBF values for debugging
+    double vision_velocity_margin_left_ = 0.0, vision_velocity_margin_right_ = 0.0;
+    double vision_arm_disturbance_left_ = 0.0, vision_arm_disturbance_right_ = 0.0;
 
     // ============================================================================
     // TARGET POSES & VELOCITIES (from ROS messages)

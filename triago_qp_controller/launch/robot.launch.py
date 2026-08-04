@@ -46,6 +46,13 @@ def generate_launch_description():
         default_value='true'
     )
 
+    qp_controller_executable_arg = DeclareLaunchArgument(
+        'qp_controller_executable',
+        default_value='qp_controller_diagnostic_node',
+        description='QP executable to launch. The diagnostic controller is the '
+                    'default and provides full-rate /qp_diagnostic/* instrumentation.'
+    )
+
     camera_name_arg = DeclareLaunchArgument(
         'camera_name',
         default_value=qp_controller_params['camera_name_prefix'],
@@ -195,7 +202,7 @@ def generate_launch_description():
 
     qp_node = Node(
         package='triago_qp_controller',
-        executable='qp_controller_node', 
+        executable=LaunchConfiguration('qp_controller_executable'),
         name='qp_controller_node',
         output='screen',
         # Target positions omitted to remain null by default
@@ -428,6 +435,7 @@ def generate_launch_description():
 
     # Assemble LaunchDescription
     ld.add_action(use_vision_arg)
+    ld.add_action(qp_controller_executable_arg)
     ld.add_action(camera_name_arg)
     ld.add_action(multi_view_rviz_arg)
     ld.add_action(realsense_camera)

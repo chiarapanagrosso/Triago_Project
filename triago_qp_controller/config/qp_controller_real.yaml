@@ -1,5 +1,16 @@
 qp_controller_node:
   ros__parameters:
+    # Real hardware provides a valid velocity state interface. A causal
+    # position-derived estimator is still maintained as a diagnostic and as a
+    # fail-safe fallback for malformed/non-finite velocity messages.
+    joint_velocity_source: joint_state
+    joint_velocity_filter_cutoff_hz: 3.0
+    joint_velocity_estimator_max_dt: 0.1
+    joint_velocity_message_limit_scale: 1.5
+    joint_velocity_message_uncertainty: 0.03
+    joint_velocity_estimate_uncertainty: 0.10
+    vision_velocity_robust_margin: true
+
     camera_mount_parent_frame: arm_head_tool_link
     camera_mount_translation: [-0.056783, 0.034171, 0.011676]
     camera_mount_quaternion_xyzw: [0.00914972, -0.71833972, 0.00987883, 0.69556217]
