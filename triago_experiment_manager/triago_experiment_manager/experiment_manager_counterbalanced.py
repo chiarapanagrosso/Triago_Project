@@ -42,12 +42,19 @@ class ExperimentApp(RatingResetExperimentApp):
 
         self.seed.set(str(int(randomization.get('base_seed', 0))))
         seed_variable_name = str(self.seed)
+        repetitions_variable_name = str(self.repetitions)
         for widget in self._walk_widgets(self.root):
             if isinstance(widget, ttk.Label):
-                if str(widget.cget('text')) == 'Random seed (blank=random)':
+                text = str(widget.cget('text'))
+                if text == 'Random seed (blank=random)':
                     widget.configure(text='Study sequence seed (read-only)')
+                elif text == 'Repetitions':
+                    widget.configure(text='Repetitions (study-locked)')
             elif isinstance(widget, ttk.Entry):
                 if str(widget.cget('textvariable')) == seed_variable_name:
+                    widget.configure(state='readonly')
+            elif isinstance(widget, ttk.Spinbox):
+                if str(widget.cget('textvariable')) == repetitions_variable_name:
                     widget.configure(state='readonly')
             elif isinstance(widget, ttk.Button):
                 if str(widget.cget('text')) == 'Create Session + Randomize Order':
