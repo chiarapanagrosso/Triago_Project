@@ -61,9 +61,12 @@ def build_williams_design(
     *,
     design_id: str,
     base_seed: int,
+    repetitions: int,
     randomize_sequence_assignment_order: bool = True,
 ) -> dict[str, Any]:
     """Build the immutable study design stored in ``counterbalancing.yaml``."""
+    if repetitions <= 0:
+        raise ValueError('repetitions must be positive')
     rows = build_williams_square(conditions)
     sequence_ids = [f'LS{index:02d}' for index in range(1, len(rows) + 1)]
     sequences = {
@@ -80,6 +83,7 @@ def build_williams_design(
         'design_type': DESIGN_TYPE,
         'condition_labels': [condition.label for condition in conditions],
         'base_seed': int(base_seed),
+        'repetitions': int(repetitions),
         'randomize_sequence_assignment_order': bool(
             randomize_sequence_assignment_order
         ),
@@ -93,7 +97,10 @@ def validate_williams_design(design: dict[str, Any]) -> None:
     """Raise if a generated or loaded design is not position/carry-over balanced."""
     labels = list(design.get('condition_labels') or [])
     sequences = design.get('sequences') or {}
-    rows = [list(sequences.get(f'LS{index:02d}') or []) for index in range(1, len(labels) + 1)]
+    rows = [
+        list(sequences.get(f'LS{index:02d}') or [])
+        for index in range(1, len(labels) + 1)
+    ]
     if len(rows) != len(labels) or any(len(row) != len(labels) for row in rows):
         raise ValueError('Counterbalancing design has an invalid square shape.')
 
@@ -110,7 +117,10 @@ def validate_williams_design(design: dict[str, Any]) -> None:
         for source, target in zip(row, row[1:]):
             transitions[(source, target)] = transitions.get((source, target), 0) + 1
     expected_transition_count = len(labels) * (len(labels) - 1)
-    if len(transitions) != expected_transition_count or set(transitions.values()) != {1}:
+    if (
+        len(transitions) != expected_transition_count
+        or set(transitions.values()) != {1}
+    ):
         raise ValueError('Williams first-order carry-over balance validation failed.')
 
 
@@ -131,6 +141,8 @@ def build_counterbalanced_schedule(
     """
     if repetitions <= 0:
         raise ValueError('repetitions must be positive')
+    if int(design.get('repetitions', repetitions)) != repetitions:
+        raise ValueError('Session repetitions do not match the locked study design.')
     validate_williams_design(design)
 
     by_label = {condition.label: condition for condition in conditions}
@@ -141,7 +153,9 @@ def build_counterbalanced_schedule(
 
     schedule: list[dict[str, Any]] = []
     for block in range(1, repetitions + 1):
-        block_sequence_id = sequence_ids[(assigned_index + block - 1) % len(sequence_ids)]
+        block_sequence_id = sequence_ids[
+            (assigned_index + block - 1) % len(sequence_ids)
+        ]
         labels = list(design['sequences'][block_sequence_id])
         for sequence_position, label in enumerate(labels, start=1):
             trial_number = len(schedule) + 1
