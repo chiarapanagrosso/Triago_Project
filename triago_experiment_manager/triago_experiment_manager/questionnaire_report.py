@@ -15,6 +15,8 @@ RATING_FIELDS = [
     ('safety_1_7', 'Safety'),
 ]
 
+_ORIGINAL_LOAD_CSV = _base._load_csv
+
 
 def _bar_1_to_7(value: float | None) -> str:
     if value is None:
@@ -30,8 +32,19 @@ def _bar_1_to_7(value: float | None) -> str:
     )
 
 
+def _load_questionnaire_csv(path):
+    """Expose ratings only for explicitly completed questionnaire rows."""
+    rows = _ORIGINAL_LOAD_CSV(path)
+    for row in rows:
+        if str(row.get('questionnaire_status') or '').lower() != 'complete':
+            for field, _label in RATING_FIELDS:
+                row[field] = ''
+    return rows
+
+
 def generate_participant_report(participant_dir):
     """Generate the existing report using the configured 1-7 item schema."""
     _base.RATING_FIELDS = list(RATING_FIELDS)
     _base._bar = _bar_1_to_7
+    _base._load_csv = _load_questionnaire_csv
     return _base.generate_participant_report(participant_dir)
