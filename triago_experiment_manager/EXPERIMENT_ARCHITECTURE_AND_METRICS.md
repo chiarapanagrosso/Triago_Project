@@ -1,42 +1,44 @@
 # TRIAGo shared-autonomy experiment architecture and metrics
 
-This page describes the experiment infrastructure currently available on the
-`main` branch, the data captured by `triago_experiment_manager`, and the metrics
+This page describes the experiment infrastructure available on the `main`
+branch, the study-level counterbalancing guaranteed by
+`triago_experiment_manager`, the data captured in each attempt, and the metrics
 that can be derived for a shared-autonomy teleoperation study.
 
-> Scope: this document describes the current implementation. Metrics marked
-> **available in the participant report** are already computed automatically.
-> Metrics marked **derived from rosbag** are supported by the recorded signals
-> but still require an offline analysis pipeline.
+> Metrics marked **available now** are already present in metadata, CSV files,
+> events, or the participant report. Metrics marked **derived from rosbag** are
+> supported by the recorded signals but still require an offline analysis
+> pipeline.
 
-## 1. Purpose and system boundary
+## 1. System boundary
 
-`triago_experiment_manager` is the experimenter's control panel around the
-TRIAGo teleoperation stack. It manages participant/session metadata,
-experimental-condition scheduling, trial recording, post-trial feedback,
-preference ranking, reproducibility snapshots, and participant-level reports.
+The experiment manager is the experimenter's control panel around the TRIAGo
+teleoperation stack. It owns participant/session metadata, Williams Latin-square
+allocation, trial recording, experiment events, post-trial feedback, preference
+ranking, reproducibility snapshots, and participant reports.
 
-The manager intentionally does **not** own the robot or simulation processes.
-The robot/simulation stack and the teleoperation launch are started separately.
-For each randomized trial, the GUI displays the expected teleoperation launch
-command and records the resulting ROS graph with `ros2 bag record`.
+The manager intentionally does not own the robot or simulation processes. The
+robot/simulation stack and the condition-specific teleoperation launch are
+started separately. The manager displays the expected launch command and
+records the resulting ROS graph with `ros2 bag record`.
 
 ```mermaid
 flowchart LR
     P[Participant] --> H[Haption device]
-    H --> T[Teleoperation targets]
-    D[ProDMP / learned reference] --> A[Shared-autonomy arbitrator]
+    H --> T[Raw teleoperation target]
+    D[ProDMP learned reference] --> A[Shared-autonomy arbitrator]
     T --> A
     A --> Q[QP controller]
     Q --> R[TRIAGo robot or simulation]
     A --> F[Haptic force manager]
     F --> H
 
-    E[Experiment manager GUI] --> S[Randomized schedule]
+    L[counterbalancing.yaml] --> E[Experiment manager GUI]
+    E --> S[Assigned Williams sequence]
     E --> M[Participant / session / trial metadata]
     E --> B[ros2 bag record]
-    E --> X[System and parameter snapshot]
-    E --> V[Post-trial ratings and ranking]
+    E --> X[Git / ROS / parameter snapshot]
+    E --> V[Ratings and modality ranking]
 
     T --> B
     D --> B
@@ -47,117 +49,176 @@ flowchart LR
     H --> B
 ```
 
-## 2. Experimental factors and supported modalities
+## 2. Experimental factors and modalities
 
-The canonical condition mapping uses two experimental factors:
+The canonical conditions use two primary factors:
 
 - **F — explicit haptic guidance**: learned-trajectory guidance forces are
   enabled or disabled;
 - **B — robot-motion blending**: the robot command is human-only or blended
   with the learned reference.
 
-The feedback strategy remains `clutch_shared_autonomy` in every condition, so
-the same architecture stays active and only the F/B factors change.
+The feedback strategy remains `clutch_shared_autonomy` in every cell, reducing
+structural differences between conditions.
 
-| Condition | Haptic guidance F | Robot blending B | Robot command | Guidance renderer |
-| --- | ---: | ---: | --- | --- |
-| `C` | off | off | human command through the common arbitrator pipeline | none |
-| `CF-impedance` | on | off | human command | impedance |
-| `CF-vector_field` | on | off | human command | vector field |
-| `CB` | off | on | human/learned-reference blend | none |
-| `CFB-impedance` | on | on | human/learned-reference blend | impedance |
-| `CFB-vector_field` | on | on | human/learned-reference blend | vector field |
+| Modality | Haptic guidance F | Robot blending B | Renderer |
+| --- | ---: | ---: | --- |
+| `C` | off | off | none |
+| `CF-impedance` | on | off | impedance |
+| `CF-vector_field` | on | off | vector field |
+| `CB` | off | on | none |
+| `CFB-impedance` | on | on | impedance |
+| `CFB-vector_field` | on | on | vector field |
 
-This is a core 2 × 2 F/B design with the haptic renderer as a sub-factor that
-exists only when F is enabled. The default configuration contains one
-repetition of all six modalities; the repetition count is configurable.
+This is a core F × B design with renderer nested inside F-enabled conditions.
+Renderer is undefined for `C` and `CB`, so the six modalities are not a fully
+crossed F × B × renderer design.
 
-## 3. What the experiment manager currently supports
+## 3. Study-level Williams Latin square
 
-### 3.1 Participant and session management
+### 3.1 Why independent randomization is not used
 
-The GUI currently supports:
+A random order generated separately for each participant may be reproducible,
+but it does not guarantee that conditions are balanced across ordinal positions
+or first-order carry-over transitions. The formal study therefore uses a
+Williams balanced Latin square.
 
-- automatic pseudonymous participant IDs (`P0001`, `P0002`, ...);
-- age, teleoperation arm, robotics experience, haptics experience, and notes;
-- simulation or real-robot environment selection;
-- world, task, repository path, recording profile, repetition count, and random
-  seed selection;
-- one participant directory containing one or more timestamped sessions.
+For six modalities, the generated canonical rows are:
 
-Only pseudonymous IDs should be stored in the experiment dataset. Consent forms
-and identity mappings must remain outside the recorded data.
+| Sequence | Order |
+| --- | --- |
+| `LS01` | `C → CF-impedance → CFB-vector_field → CF-vector_field → CFB-impedance → CB` |
+| `LS02` | `CF-impedance → CF-vector_field → C → CB → CFB-vector_field → CFB-impedance` |
+| `LS03` | `CF-vector_field → CB → CF-impedance → CFB-impedance → C → CFB-vector_field` |
+| `LS04` | `CB → CFB-impedance → CF-vector_field → CFB-vector_field → CF-impedance → C` |
+| `LS05` | `CFB-impedance → CFB-vector_field → CB → C → CF-vector_field → CF-impedance` |
+| `LS06` | `CFB-vector_field → C → CFB-impedance → CF-impedance → CB → CF-vector_field` |
 
-### 3.2 Reproducible condition scheduling
+Across every complete cohort of six participants:
 
-For every repetition block, the six configured modalities are independently
-shuffled. The manager:
+- each modality appears once in each sequence position;
+- each modality immediately precedes every other modality once;
+- each Williams row is assigned once.
 
-- stores the random seed;
-- writes the complete schedule before the first trial;
-- avoids repeating the same condition across consecutive block boundaries when
-  possible;
-- keeps a stable scheduled-trial ID such as `trial_003`;
-- assigns a unique physical-attempt ID such as `trial_003_attempt_02`.
+At intermediate sample sizes the sequence-count difference is at most one. Full
+balance is restored at 6, 12, 18, ... allocated participants.
 
-An aborted attempt is preserved but does not consume its scheduled condition.
-The same condition remains pending and can be retried.
+### 3.2 Persistent allocation
 
-### 3.3 Trial lifecycle and experiment events
+The condition-to-sequence rows are deterministic. The order in which sequence
+IDs are assigned to participants is shuffled once with the study-level
+`base_seed` and stored in:
 
-The active entry point is:
-
-```bash
-ros2 run triago_experiment_manager experiment_manager
+```text
+<output_root>/<study_name>/counterbalancing.yaml
 ```
 
-It uses the following lifecycle:
+The ledger stores:
 
-1. **Create Session + Randomize Order** creates participant/session metadata and
-   the persisted randomized schedule.
-2. **Start Trial** performs the topic preflight, creates a unique attempt
-   directory, captures the system snapshot, starts rosbag, and publishes
-   `TRIAL_START`.
+- design schema, ID, type and SHA-256 hash;
+- ordered modality labels;
+- repetition count;
+- base seed and assignment policy;
+- every Williams row;
+- seeded participant-assignment order;
+- next global allocation index;
+- one assignment record per participant.
+
+Participant allocation is protected by an exclusive filesystem lock. Two GUI
+instances cannot consume the same slot. The manager also checks that participant
+folders and ledger assignments match before allocating another participant.
+
+### 3.3 Immutable study design
+
+After the first allocation, the manager refuses to continue if any hashed design
+property changes, including:
+
+- modality labels/order;
+- design ID or design type;
+- base seed;
+- sequence-assignment randomization policy;
+- repetition count.
+
+The GUI exposes the study seed and repetition count as read-only fields in
+Latin-square mode.
+
+The formal default study name is
+`triago_shared_autonomy_latin_square_v1`. A changed protocol must use a new
+versioned study name or output root.
+
+A dataset containing participant folders but no `counterbalancing.yaml` is
+rejected. Historical pilot/randomized data are never silently treated as valid
+Latin-square allocations.
+
+### 3.4 Repetitions, aborts and retries
+
+With one repetition, each participant follows the assigned row directly. With
+multiple locked repetitions, successive blocks use successive Williams rows
+cyclically. Each repetition block is therefore balanced across a complete
+participant cohort.
+
+An aborted physical attempt:
+
+- keeps its bag and metadata;
+- receives `status: aborted`;
+- does not consume the scheduled position;
+- does not alter the participant's assigned sequence;
+- is retried with a new attempt ID at the same sequence position.
+
+## 4. What the manager currently supports
+
+### 4.1 Participant and session management
+
+The GUI supports:
+
+- automatic pseudonymous IDs (`P0001`, `P0002`, ...);
+- age, teleoperation arm, robotics experience, haptics experience and notes;
+- simulation or real-robot environment selection;
+- world, task, repository path and recording profile;
+- automatic sequence allocation and cohort progress;
+- one participant directory with timestamped session data.
+
+Only pseudonymous IDs should be stored in the dataset. Consent forms and any
+identity mapping must remain outside the experiment directory.
+
+### 4.2 Trial lifecycle
+
+1. **Create Session + Assign Latin Square** allocates and persists the next
+   sequence, then writes participant, session and trial-schedule metadata.
+2. **Start Trial** checks expected topics, creates a unique attempt directory,
+   captures reproducibility data, starts rosbag, and publishes `TRIAL_START`.
 3. **Finish: Success** publishes `TASK_SUCCESS` and `TRIAL_END`, stops rosbag,
-   and marks the scheduled trial complete.
+   and completes the scheduled position.
 4. **Finish: Failure** publishes `TASK_FAILURE` and `TRIAL_END`, stops rosbag,
-   and marks the scheduled trial complete.
-5. **Abort Trial** publishes `TRIAL_ABORT` and `TRIAL_END`, preserves the bag and
-   metadata, and leaves the scheduled condition pending for a new attempt.
-6. After a completed trial, ratings and notes remain editable until the next
-   trial starts.
+   and completes the scheduled position.
+5. **Abort Trial** publishes `TRIAL_ABORT` and `TRIAL_END`, preserves the
+   attempt, and leaves the same position pending.
+6. Post-trial ratings and notes remain editable until the next trial starts.
+7. A provisional modality ranking may be changed between completed trials; the
+   final ranking is saved only after the schedule is complete.
 
-Experiment events contain ROS time, wall time, participant/session/trial IDs,
-condition, renderer, and event-specific fields. They are both published on
-`/experiment/events` and appended to `events.jsonl` in the attempt directory.
+Every scheduled position has a stable ID such as `trial_003`. Every physical
+recording has a unique ID such as `trial_003_attempt_02`.
 
-### 3.4 Preflight checks
+### 4.3 Preflight and recording profiles
 
-Before recording, the manager checks topic visibility. It separates missing
-signals into:
+Before recording, the manager checks:
 
-- core topics expected in every condition;
-- F-specific topics expected when haptic guidance is active;
-- B-specific topics expected when blending is active.
+- core topics expected in all modalities;
+- F-specific topics when haptic guidance is active;
+- B-specific topics when blending is active.
 
-Missing topics produce a warning rather than a hard failure because some
-signals appear only after the active arm and learned reference are ready. The
-missing-topic result is saved in `trial.yaml` for later data-quality filtering.
+Missing topics produce an explicit warning and are saved in `trial.yaml`.
 
-### 3.5 Rosbag profiles
+Topic selection is centralized in `config/experiment_topics.yaml`:
 
-Topic selection is centralized in `config/experiment_topics.yaml`.
+| Profile | Intended use |
+| --- | --- |
+| `full` | default scientific recording |
+| `full_with_logs` | full recording plus `/rosout` |
+| `lightweight` | smaller pilot/debug recording |
 
-| Profile | Intended use | Content |
-| --- | --- | --- |
-| `full` | default scientific recording | all analysis groups except `/rosout` |
-| `full_with_logs` | debugging-heavy recording | `full` plus `/rosout` |
-| `lightweight` | smaller bags / pilot trials | human input, arbitration, Haption, haptic feedback, task/handover and experiment events |
-
-A standalone recorder is also available for a single ad-hoc real or simulated
-trial when the complete participant-session GUI is unnecessary.
-
-### 3.6 Post-trial feedback and preference ranking
+### 4.4 Subjective feedback and reports
 
 The current 1–100 post-trial ratings are:
 
@@ -166,56 +227,16 @@ The current 1–100 post-trial ratings are:
 - comfort;
 - physical effort.
 
-Ratings are saved live to `trial.yaml` and the corresponding `trials.csv` row.
-Timestamped post-trial notes are stored in the trial metadata and appended as
-`POST_TRIAL_NOTE` events.
+The participant report currently displays attempt counts, outcomes, retries,
+durations, individual ratings, condition-wise mean ratings and final modality
+ranking. Objective rosbag-derived metrics are not yet computed automatically.
 
-A provisional best-to-worst ranking can be updated between completed trials.
-The final ranking can be saved only after every scheduled condition is
-complete. It is stored independently from the randomized presentation order.
-
-### 3.7 Automatic participant report
-
-Each participant directory contains a self-contained HTML report:
+## 5. Dataset structure
 
 ```text
-P0001/participant_report.html
-```
-
-The report is regenerated after session creation, attempt completion/abort,
-rating or note changes, and final ranking changes.
-
-The report currently computes and displays:
-
-- number of recorded attempts;
-- success, failure, and abort counts;
-- attempt IDs, scheduled-trial IDs, retry numbers, conditions, outcomes and
-  durations;
-- individual post-trial ratings;
-- mean post-trial ratings by condition;
-- final modality ranking.
-
-The report does **not yet compute objective rosbag-derived metrics** such as
-trajectory error, smoothness, autonomy use, force exposure, or safety margins.
-The signals required for those analyses are already included in the recording
-profiles described below.
-
-### 3.8 Reproducibility snapshot
-
-Before every recording, the manager captures best-effort:
-
-- host/platform, ROS distribution, ROS domain ID, and RMW implementation;
-- Git branch, commit, dirty state, and uncommitted diff;
-- ROS node, topic, and service graph;
-- package installation prefixes;
-- parameter dumps for the arbitrator, force manager/router, target manager, and
-  QP controller when available;
-- exact topic list and rosbag command used for the attempt.
-
-## 4. Dataset structure
-
-```text
-<output_root>/triago_shared_autonomy/
+<output_root>/triago_shared_autonomy_latin_square_v1/
+  counterbalancing.yaml
+  .counterbalancing.lock
   P0001/
     participant.yaml
     participant_report.html
@@ -230,439 +251,266 @@ Before every recording, the manager captures best-effort:
         events.jsonl
         recorder.log
         system_snapshot.yaml
-        uncommitted_changes.diff       # only when relevant
+        uncommitted_changes.diff       # when relevant
         parameters/
         ros_graph/
         bag/
 ```
 
-The files serve different levels of analysis:
+Important analysis fields are repeated in participant/session/trial metadata and
+`trials.csv`:
 
-- `participant.yaml`: participant covariates;
-- `session.yaml`: environment, task, seed, repetitions, profile and ranking;
-- `trial_schedule.yaml`: randomized order and completion state;
-- `trials.csv`: one analysis-friendly row per physical attempt;
-- `trial.yaml`: complete attempt metadata, preflight result, launch command,
-  outcome, timing, ratings and notes;
-- `events.jsonl`: timestamped experiment annotations;
-- `bag/`: synchronized high-rate experimental signals;
-- `system_snapshot.yaml`, `parameters/`, `ros_graph/`: reproducibility and
-  confound diagnosis.
+- `counterbalancing_design_id` and `counterbalancing_design_hash`;
+- `assigned_sequence_id`;
+- `block_sequence_id`;
+- `sequence_position`;
+- `assignment_index`;
+- `cohort_cycle` and `slot_in_cycle`;
+- `repetition_block` and `trial_number`;
+- stable scheduled-trial ID and unique attempt ID.
 
-## 5. What is recorded
+These fields allow order and carry-over effects to be modeled explicitly.
 
-The default `full` profile attempts to record the same schema in all
-conditions. A topic that is not published in a particular condition is simply
-absent from that bag.
+## 6. What is recorded
 
-### 5.1 QP performance and robot execution
+The `full` profile attempts to record a common schema in every modality. Topics
+not published in a given condition remain absent from that bag.
 
-Representative topics:
+### 6.1 Human input and Haption state
 
-- `/qp/target_state/right`, `/qp/target_state/left`;
-- `/qp_debug/ee_real`;
-- `/joint_states` and per-arm joint-velocity commands;
-- CLF/CBF slacks and Lagrange multipliers;
-- vision-CBF constraint, slack and multipliers;
-- QP and CBF update frequencies;
-- CLF parameters and manipulability information.
+- raw per-arm teleoperation targets;
+- device pose and velocity;
+- buttons, deadman and active arm;
+- feedback-enable and joystick-mode gates.
 
-These signals support executed-motion reconstruction, target tracking,
-constraint activity, safety-margin, smoothness, and controller timing metrics.
+These support operator path length, speed, pauses, clutch/deadman usage,
+workspace interactions and movement-smoothness metrics.
 
-### 5.2 Raw human input
+### 6.2 Learned reference and shared autonomy
 
-Representative topics:
-
-- `/teleop/target_state/right`;
-- `/teleop/target_state/left`.
-
-These are the operator-generated targets before shared-autonomy modification.
-They are essential for separating human intent from the command executed by the
-robot.
-
-### 5.3 Shared-autonomy state
-
-Representative topics:
-
+- ProDMP generalizations and target states;
 - per-arm guidance targets;
-- per-arm linear/angular blending authority `alpha`;
-- per-arm guidance-stiffness scaling;
+- linear/angular authority `alpha`;
 - human and robot confidence terms;
-- selected learned-reference index `j_star`;
-- per-arm policy fields;
-- linear and angular confidence diagnostics.
+- policy fields and selected reference index `j_star`;
+- guidance-stiffness scaling.
 
-Both legacy unqualified and per-arm authority topics are recorded. In dual-arm
-analysis, the per-arm topics should be treated as authoritative.
+These support authority exposure, confidence/authority consistency, human–robot
+disagreement, phase progression and guidance convergence metrics.
 
-### 5.4 ProDMP context
-
-Representative topics:
-
-- per-arm ProDMP generalizations;
-- per-arm ProDMP target states.
-
-These signals provide the learned nominal trajectory and its current target,
-which can be compared with operator intent and executed robot motion.
-
-### 5.5 Haption device state
-
-Representative topics:
-
-- pose and velocity;
-- buttons and deadman state;
-- active arm;
-- feedback-enabled gate;
-- joystick-mode state.
-
-These signals support device-motion, clutch/deadman usage, interaction-time and
-human-effort analyses.
-
-### 5.6 Haptic force chain
-
-Representative topics:
+### 6.3 Haptic-force chain
 
 - synchronization wrench;
 - guidance wrench;
 - composed wrench;
-- external-force command;
-- joystick-force command;
-- final device-force command.
+- external, joystick and final device-force commands.
 
-Recording the complete chain makes it possible to distinguish synchronization,
-guidance and final rendered-force contributions instead of analyzing only the
-final wrench.
+The complete chain supports force/torque RMS and peaks, impulse, power, work,
+component contribution, directional alignment and oscillation analyses.
 
-### 5.7 Task, safety, grasp and handover
+### 6.4 QP execution and safety
 
-Representative topics:
+- QP target states and measured end-effector state;
+- joint states and commanded joint velocities;
+- CLF/CBF slacks and multipliers;
+- vision-CBF diagnostics;
+- QP/CBF update frequencies;
+- manipulability information.
 
+These support tracking error, path efficiency, jerk, constraint activity,
+safety margins, controller timing and manipulability metrics.
+
+### 6.5 Perception, grasp and handover
+
+- tracked scene, frozen world snapshot and perception diagnostics;
 - grasp state and per-arm grasp error;
 - workspace-boundary events;
 - held-object pose, twist, validity, identity and owner;
-- selected assistance arm;
-- left-skill command/readiness handshake;
-- learned terminal orientation.
+- assistance-arm and skill-ready handshakes.
 
-These support task-phase segmentation, grasp/handover quality, object stability
-and failure-cause analysis.
+These support phase segmentation, scene stability, grasp quality, object
+stability, handover timing and failure-cause analysis.
 
-### 5.8 Perception
+### 6.6 Synchronization and reproducibility
 
-Representative topics:
+- experiment events;
+- `/tf`, `/tf_static` and `/clock`;
+- parameter events and diagnostics;
+- Git branch/commit/dirty state and uncommitted diff;
+- ROS node/topic/service graph;
+- package prefixes and selected node parameter dumps.
 
-- bounding boxes and tracked scene;
-- frozen world snapshot;
-- shape/classifier diagnostics;
-- world and exploration state;
-- perception-integration gate;
-- head-control owner.
-
-The default profile records perception results, not raw RGB-D streams. The
-standalone recorder can optionally include raw RGB-D and intermediate point
-clouds for perception-validation trials.
-
-### 5.9 Synchronization and diagnostics
-
-The profiles can also record:
-
-- `/experiment/events`;
-- `/tf` and `/tf_static`;
-- `/clock`;
-- `/parameter_events` and `/diagnostics`;
-- `/rosout` only in `full_with_logs`.
-
-## 6. Metrics available for a shared-autonomy study
-
-### 6.1 Metrics already available without rosbag processing
-
-These are directly available in `trials.csv`, YAML metadata, events, or the
-participant report:
+## 7. Metrics available now
 
 | Family | Metric | Source |
 | --- | --- | --- |
-| task outcome | success rate, failure rate, abort rate | `trials.csv` |
-| retry burden | attempts per scheduled trial, aborted-attempt count | `trials.csv`, `trial_schedule.yaml` |
-| efficiency | trial completion duration | `trials.csv`, `trial.yaml` |
+| outcome | success, failure and abort counts/rates | `trials.csv`, report |
+| retry burden | attempts per scheduled position | `trials.csv` |
+| efficiency | attempt duration | `trials.csv`, `trial.yaml` |
 | subjective | helpfulness, predictability, comfort, physical effort | `trials.csv` |
-| preference | final rank and provisional changes | `session_ranking.yaml`, experiment events |
-| order effects | trial number, repetition block, randomized order | `trial_schedule.yaml` |
+| preference | final and provisional rank information | ranking/event files |
+| order effects | sequence ID, position, assignment index, block | metadata/CSV |
 | data quality | missing preflight topics, rosbag return code | `trial.yaml` |
-| reproducibility | code version, parameters, ROS graph and host | snapshot files |
+| reproducibility | code, parameters, ROS graph and host | snapshot files |
 
-### 6.2 Human-input metrics — derived from rosbag
+## 8. Recommended rosbag-derived metrics
 
-Using Haption pose/velocity and raw teleoperation targets:
+### Human behavior
 
 - operator path length;
-- translation and rotation completion time;
-- mean, RMS and peak operator speed;
-- acceleration and jerk RMS;
-- spectral-arc-length or another validated smoothness measure;
-- number and duration of motion pauses;
-- deadman-active ratio and inactive time;
-- clutch/button activation count and duration, where message fields expose it;
-- workspace-boundary event count;
-- bimanual coordination lag when both arms are active.
+- velocity, acceleration and jerk;
+- pauses and deadman-active ratio;
+- clutch/button usage;
+- bimanual coordination lag.
 
-These metrics describe workload and movement quality before the robot modifies
-the command.
+### Robot performance
 
-### 6.3 Robot execution and tracking metrics — derived from rosbag
-
-Using raw human targets, ProDMP targets, QP targets and measured end-effector
-state:
-
-- executed end-effector path length;
-- translational and angular tracking error to the QP target;
-- integrated absolute error and RMS error;
+- completion time and success probability;
+- executed path length and path efficiency;
+- translational and geodesic angular tracking error;
 - final pose error;
-- human-to-executed-command deviation;
-- learned-reference-to-executed-command deviation;
-- joint-velocity RMS and peak;
-- robot Cartesian velocity/acceleration/jerk;
-- command-to-motion latency through timestamped cross-correlation;
-- path efficiency: straight-line distance divided by executed path length.
+- Cartesian and joint-level smoothness;
+- command-to-motion latency.
 
-For orientation errors, use a quaternion/geodesic angular distance rather than
-subtracting Euler angles.
+### Shared autonomy and agency
 
-### 6.4 Arbitration and authority metrics — derived from rosbag
+- mean/integrated linear and angular authority;
+- time in low/medium/high autonomy ranges;
+- authority transitions and response delay;
+- human–reference and human–executed disagreement;
+- confidence margin and authority/confidence consistency;
+- similarity between human command and executed command.
 
-Using per-arm `alpha`, confidence terms, guidance targets and policy fields:
+### Guidance quality
 
-- mean, median and time distribution of linear/angular authority;
-- fraction of trial spent in low, medium and high autonomy;
-- authority variation and number of significant authority transitions;
-- integrated autonomy exposure: time integral of `alpha`;
-- human/robot confidence margin and disagreement duration;
-- correlation between confidence difference and selected authority;
-- authority response delay after confidence changes;
-- operator-versus-reference disagreement angle;
-- fraction of disagreement resolved in the learned-reference direction;
-- per-arm differences and authority handoff during bimanual phases.
+- cross-track and along-trajectory error;
+- `j_star` progression/regression;
+- velocity/policy-field alignment;
+- convergence time after deviation;
+- time inside a preregistered trajectory tube;
+- impedance versus vector-field differences.
 
-Report linear and angular authority separately; combining them prematurely can
-hide condition-specific effects.
+### Haptic interaction
 
-### 6.5 Guidance-quality metrics — derived from rosbag
+- force/torque RMS, peak and percentiles;
+- wrench impulse and guidance dose;
+- synchronization versus guidance contribution;
+- mechanical power and positive/negative/absolute work;
+- time above preregistered comfort/safety thresholds;
+- wrench/error directional alignment.
 
-Using guidance targets, policy fields, `j_star`, ProDMP states and human motion:
+### QP safety
 
-- distance from the operator/device state to the guidance trajectory;
-- along-trajectory and cross-track errors;
-- phase/index progression and regressions in `j_star`;
-- alignment between human velocity and policy-field direction;
-- guidance convergence rate after a deviation;
-- time spent inside a chosen trajectory tube;
-- guidance-stiffness exposure, separately for translation and rotation;
-- renderer comparison: impedance versus vector-field convergence, overshoot and
-  residual cross-track error.
+- minimum CBF value;
+- CBF/CLF slack RMS, peak and integral;
+- duration/count of safety violations;
+- active-constraint fraction and multiplier integral;
+- joint-limit proximity and command saturation;
+- QP/CBF rate, jitter and deadline misses;
+- manipulability minimum and time below threshold.
 
-### 6.6 Haptic-interaction metrics — derived from rosbag
+### Grasp, handover and perception
 
-Using device velocity and the synchronization/guidance/composed/final wrenches:
-
-- force and torque RMS, mean, peak and percentile values;
-- force/torque impulse: integral of wrench magnitude over time;
-- synchronization-force and guidance-force contributions;
-- composed-to-commanded wrench consistency;
-- rendered mechanical power `P = force · linear_velocity + torque · angular_velocity`;
-- positive, negative and absolute haptic work;
-- time above comfort/safety force thresholds;
-- force-direction alignment with trajectory error or desired correction;
-- oscillation/content in selected frequency bands;
-- force onset latency after a guidance error.
-
-Thresholds must be defined from the device specification and the approved
-experimental safety protocol rather than selected after inspecting outcomes.
-
-### 6.7 QP safety and controller metrics — derived from rosbag
-
-Using CBF values, slacks, multipliers, command rates and joint states:
-
-- minimum CBF value and minimum distance-to-boundary proxy;
-- number and total duration of CBF violations;
-- CBF slack peak, RMS and integral;
-- CLF slack peak, RMS and integral;
-- fraction of samples with active safety constraints;
-- CBF and joint-constraint multiplier magnitude/integral;
-- vision-CBF activation and violation duration;
-- joint-limit proximity and commanded-velocity saturation;
-- QP/CBF mean frequency, jitter and deadline-miss fraction;
-- manipulability minimum, mean and time below threshold.
-
-The sign convention of each CBF topic must be verified once in the controller
-implementation before interpreting a negative or positive value as unsafe.
-
-### 6.8 Task, grasp and handover metrics — derived from rosbag/events
-
-Using grasp state, errors, held-object state and skill handshakes:
-
-- time to first grasp;
-- grasp-phase and handover-phase durations;
-- grasp error at closure and over the hold phase;
-- number of grasp retries;
+- time to grasp and handover-phase duration;
+- grasp retries and grasp error;
 - held-object pose/twist stability;
-- invalid-held-object duration and ownership transitions;
-- assistance-arm selection correctness;
-- skill-command-to-ready latency;
-- task success conditioned on grasp/handover phase;
-- failure taxonomy from events and experimenter notes.
-
-### 6.9 Perception metrics — derived from rosbag
-
-Using tracked scene, frozen snapshot and diagnostics:
-
-- scene-exploration and freeze time;
-- number of detected/tracked objects;
-- track-ID continuity and identity switches;
-- pose/size jitter before freeze;
-- classifier confidence and shape-consistency statistics;
-- integration-gate availability;
-- perception-to-control readiness latency;
-- pose/geometry error against Gazebo ground truth in simulation;
-- downstream effect of perception uncertainty on CBF activation and task
+- skill command-to-ready latency;
+- scene freeze time, track continuity and identity switches;
+- downstream relationship between perception uncertainty, CBF activation and
   outcome.
 
-### 6.10 Subjective and preference metrics
+## 9. Recommended primary endpoints
 
-From the four 1–100 ratings and final ranking:
+A compact preregistered primary set is:
 
-- condition-wise mean/median and confidence intervals;
-- within-participant condition differences;
-- helpfulness-versus-authority and effort-versus-force correlations;
-- renderer preference within F-enabled conditions;
-- rank scores, pairwise preference counts or a Plackett–Luce ranking model;
-- agreement between objective performance and subjective preference.
+1. success probability and completion time;
+2. executed path efficiency and Cartesian jerk;
+3. minimum CBF value and integrated CBF slack;
+4. human-to-executed-command deviation;
+5. integrated linear/angular authority;
+6. haptic force RMS, peak and absolute work;
+7. helpfulness, predictability, comfort and physical effort;
+8. final modality ranking.
 
-Do not treat repeated trials from the same participant as statistically
-independent.
+Secondary metrics should explain why a primary outcome changed rather than
+replace it.
 
-### 6.11 Useful composite metrics
+## 10. Statistical design
 
-Composite metrics can be useful, but should be preregistered and reported with
-their components. Candidate definitions include:
+Every participant experiences repeated conditions, so analyses should use
+within-participant or mixed-effects methods.
 
-- **path efficiency** = direct start-to-goal distance / executed path length;
-- **assistance exposure** = integral of authority over trial duration;
-- **guidance dose** = integral of guidance-wrench magnitude over time;
-- **intervention efficiency** = reduction in task error per unit assistance
-  exposure;
-- **safety-normalized completion time** = completion time plus a preregistered
-  penalty for CBF violations/slack;
-- **agency preservation** = similarity between raw human command and executed
-  command, interpreted together with task success and safety;
-- **handover quality score** = preregistered combination of success, duration,
-  object stability and grasp error.
+Recommended fixed effects:
 
-A composite score should not replace the underlying outcome, safety, workload
-and agency metrics.
+- F, B and F × B;
+- renderer nested within F-enabled modalities;
+- sequence position and repetition block;
+- previous modality or explicit first-order carry-over term when supported by
+  sample size;
+- cohort cycle when recruitment spans multiple complete squares.
 
-## 7. Recommended primary study endpoints
+Recommended random effects:
 
-A compact analysis set that avoids excessive metric fishing is:
+- participant intercept;
+- participant slopes when sample size supports them.
 
-1. **Task performance**: success probability and completion time.
-2. **Motion quality**: executed path efficiency and Cartesian jerk.
-3. **Safety**: minimum CBF value and integrated CBF slack.
-4. **Human contribution / agency**: human-to-executed-command deviation.
-5. **Autonomy use**: mean/integrated per-arm linear and angular authority.
-6. **Haptic burden**: force RMS, peak and absolute haptic work.
-7. **Subjective response**: helpfulness, predictability, comfort and physical
-   effort.
-8. **Preference**: final modality ranking.
+Use logistic mixed models for binary success, suitable transformed/generalized
+models for skewed duration/work metrics, and mixed or ordinal models for rating
+scales. Report participant-level paired data, effect sizes and uncertainty
+intervals in addition to p-values.
 
-Secondary metrics can then explain *why* a condition improved or degraded a
-primary endpoint.
+## 11. Preprocessing and quality rules
 
-## 8. Suggested statistical design
+Define before final analysis:
 
-Because every participant experiences multiple conditions, analyses should be
-within-participant or mixed-effects rather than independent-sample tests.
+- segment with `TRIAL_START` and `TRIAL_END`;
+- use task events as authoritative outcomes;
+- retain aborted attempts but analyze them separately;
+- flag missing core topics or failed rosbag return codes;
+- use per-arm authority topics in dual-arm trials;
+- separate translation and rotation;
+- use geodesic quaternion orientation errors;
+- document every filter and resampling operation;
+- retain participant, modality, renderer, sequence, position, previous modality,
+  repetition block and attempt number in each derived row.
 
-Recommended model structure:
+The recommended offline output is one tidy table per physical attempt plus an
+optional per-sample/per-phase time-series table.
 
-- fixed effects: F, B, F × B, renderer nested within F-enabled trials, trial
-  order and repetition block;
-- random effects: participant intercept, with participant slopes when the sample
-  size supports them;
-- binary outcomes: logistic mixed-effects model;
-- positive/skewed durations and force/work metrics: transformed linear mixed
-  model or an appropriate generalized mixed model;
-- 1–100 ratings: mixed-effects model with residual checks, or an ordinal model
-  if the scale is treated ordinally;
-- final ranking: pairwise/rank model or descriptive within-participant rank
-  summaries.
+## 12. Current limitations and next priorities
 
-The six default modalities are not a fully crossed F × B × renderer design,
-because renderer is undefined when F is off. Renderer comparisons should
-therefore be restricted to `CF-*` and `CFB-*` trials or represented as nested
-within F.
-
-Always report participant-level points or paired changes in addition to group
-means. Include effect sizes and uncertainty intervals, not only p-values.
-
-## 9. Preprocessing and data-quality rules
-
-Define these rules before the final analysis:
-
-- use `/clock` consistently for simulation and ROS timestamps for signal
-  alignment;
-- segment trials with `TRIAL_START` and `TRIAL_END`, not bag start/stop alone;
-- use `TASK_SUCCESS`, `TASK_FAILURE` and `TRIAL_ABORT` as authoritative outcome
-  annotations;
-- preserve aborted attempts but analyze them separately from completed trials;
-- exclude or flag attempts with missing core topics, failed rosbag return codes,
-  severe frequency loss or invalid device gates;
-- resample signals only after checking native publication rates;
-- unwrap quaternion signs and compute geodesic orientation errors;
-- filter only when justified, and report filter type/cutoff;
-- separate translation and rotation metrics;
-- use per-arm arbitration topics for dual-arm experiments;
-- retain condition label, renderer, participant, trial order, repetition block
-  and attempt number in every derived-metric row.
-
-A recommended offline output is one tidy table with one row per physical
-attempt and columns for metadata, subjective ratings, and every derived metric.
-Time-series features can be stored in a separate per-sample or per-phase table.
-
-## 10. Current limitations and next implementation priorities
-
-The current manager provides strong recording and reproducibility support, but
-the following study components are not yet automatic:
+Not yet automatic:
 
 1. objective metric extraction from rosbag;
-2. bag integrity/rate validation after each trial;
-3. automated task-phase segmentation and failure taxonomy;
-4. group-level reports across participants;
+2. post-recording bag integrity/rate validation;
+3. task-phase segmentation and failure taxonomy;
+4. study-level reports across participants;
 5. statistical tests and publication-ready plots;
-6. standardized questionnaires beyond the four custom 1–100 ratings;
-7. explicit device/robot calibration metadata and threshold validation;
-8. a machine-readable metric-definition file with units, formulas and required
-   topics.
+6. standardized questionnaires beyond the four custom ratings;
+7. explicit calibration/threshold metadata;
+8. withdrawal/recruitment status management in the allocation ledger.
 
-The highest-value next component is an offline analysis package that reads each
-session, validates required topics, segments attempts from experiment events,
-computes the recommended primary metrics, and writes a single study-level CSV
-plus participant- and condition-level plots.
+The highest-value next component is an offline analyzer that validates every
+attempt, computes preregistered metrics, and writes one study-level table with
+participant- and condition-level plots.
 
-## 11. Relevant implementation files
+## 13. Relevant implementation files
 
-- `setup.py`: active console entry point;
-- `config/study_config.yaml`: participant fields, conditions, ratings,
-  repetitions and snapshot nodes;
+- `config/study_config.yaml`: formal study name, modalities, design ID, seed and
+  locked repetitions;
+- `latin_square.py`: Williams construction, validation, design hash and schedule
+  expansion;
+- `counterbalancing_manager.py`: filesystem lock, ledger validation and
+  participant allocation;
+- `experiment_manager_counterbalanced.py`: GUI integration and sequence fields
+  in `trials.csv`;
+- `experiment_manager_report.py`: active executable layer and report refresh;
+- `condition_scheduler.py`: condition parsing and legacy randomized scheduler;
+- `experiment_manager_ranking_refined.py`: attempt IDs, preserved aborts and
+  ranking workflow;
 - `config/experiment_topics.yaml`: recording groups and profiles;
-- `condition_scheduler.py`: reproducible randomized schedule;
-- `experiment_manager.py`: base GUI, preflight, events and recording lifecycle;
-- `experiment_manager_refactored.py`: strict post-trial state machine;
-- `experiment_manager_ranking_refined.py`: preserved aborted attempts, unique
-  attempt IDs and ranking workflow;
-- `experiment_manager_rating_reset.py`: rating reset at the next successful
-  trial start;
-- `experiment_manager_report.py`: active GUI and automatic HTML-report updates;
-- `metadata_manager.py`: dataset structure and metadata persistence;
-- `bag_manager.py`: rosbag process management;
-- `system_snapshot.py`: Git/ROS/system reproducibility snapshot;
-- `report_generator.py`: current participant-level descriptive report.
+- `metadata_manager.py`: dataset/YAML persistence;
+- `system_snapshot.py`: Git/ROS/parameter snapshot;
+- `report_generator.py`: participant-level descriptive report;
+- `test/test_latin_square_counterbalancing.py`: balance, persistence and design
+  locking tests.
