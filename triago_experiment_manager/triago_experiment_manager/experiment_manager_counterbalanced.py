@@ -50,11 +50,11 @@ class ExperimentApp(RatingResetExperimentApp):
                     widget.configure(text='Study sequence seed (read-only)')
                 elif text == 'Repetitions':
                     widget.configure(text='Repetitions (study-locked)')
-            elif isinstance(widget, ttk.Entry):
-                if str(widget.cget('textvariable')) == seed_variable_name:
-                    widget.configure(state='readonly')
             elif isinstance(widget, ttk.Spinbox):
                 if str(widget.cget('textvariable')) == repetitions_variable_name:
+                    widget.configure(state='readonly')
+            elif isinstance(widget, ttk.Entry):
+                if str(widget.cget('textvariable')) == seed_variable_name:
                     widget.configure(state='readonly')
             elif isinstance(widget, ttk.Button):
                 if str(widget.cget('text')) == 'Create Session + Randomize Order':
