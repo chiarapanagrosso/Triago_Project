@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from triago_experiment_manager import report_generator as _base
 
 
@@ -22,7 +20,7 @@ def _bar_1_to_7(value: float | None) -> str:
     if value is None:
         return '<span class="muted">N/A</span>'
     bounded = max(1.0, min(7.0, value))
-    percentage = (bounded - 1.0) / 6.0 * 100.0
+    percentage = bounded / 7.0 * 100.0
     return (
         '<div class="rating-cell">'
         f'<span class="rating-number">{bounded:.1f}</span>'
