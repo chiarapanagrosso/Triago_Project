@@ -44,14 +44,14 @@ def _participant():
     }
 
 
-def _session(index: int):
+def _session(index: int, repetitions: int = 1):
     return {
         'session_id': f'session_{index:03d}',
         'environment': 'simulation',
         'world': 'handover',
         'task': 'right_arm_handover',
         'recording_profile': 'full',
-        'repetitions': 1,
+        'repetitions': repetitions,
         'modality_ranking': None,
     }
 
@@ -83,12 +83,14 @@ def test_design_is_deterministic_and_valid():
         conditions,
         design_id='test',
         base_seed=42,
+        repetitions=1,
         randomize_sequence_assignment_order=True,
     )
     second = build_williams_design(
         conditions,
         design_id='test',
         base_seed=42,
+        repetitions=1,
         randomize_sequence_assignment_order=True,
     )
     assert first == second
@@ -101,6 +103,7 @@ def test_multiple_repetitions_use_successive_balanced_rows():
         conditions,
         design_id='test',
         base_seed=42,
+        repetitions=2,
         randomize_sequence_assignment_order=False,
     )
     assignment = {
@@ -174,6 +177,32 @@ def test_changed_design_is_rejected_after_first_allocation(tmp_path):
             session=_session(1),
             conditions=changed_conditions,
             repetitions=1,
+            participant_prefix='P',
+            participant_width=4,
+            randomization_config=RANDOMIZATION,
+        )
+
+
+def test_changed_repetition_count_is_rejected_after_first_allocation(tmp_path):
+    conditions = parse_condition_specs(SPECS)
+    metadata = MetadataManager(tmp_path, 'study')
+    CounterbalancedSessionAllocator(metadata).create_session(
+        participant=_participant(),
+        session=_session(0),
+        conditions=conditions,
+        repetitions=1,
+        participant_prefix='P',
+        participant_width=4,
+        randomization_config=RANDOMIZATION,
+    )
+
+    restarted = MetadataManager(tmp_path, 'study')
+    with pytest.raises(CounterbalancingError, match='design mismatch'):
+        CounterbalancedSessionAllocator(restarted).create_session(
+            participant=_participant(),
+            session=_session(1, repetitions=2),
+            conditions=conditions,
+            repetitions=2,
             participant_prefix='P',
             participant_width=4,
             randomization_config=RANDOMIZATION,
