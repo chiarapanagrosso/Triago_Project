@@ -11,13 +11,13 @@ import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
 from triago_experiment_manager.experiment_manager import ExperimentEventNode
-from triago_experiment_manager.experiment_manager_rating_reset import (
-    ExperimentApp as RatingResetExperimentApp,
+from triago_experiment_manager.experiment_manager_counterbalanced import (
+    ExperimentApp as CounterbalancedExperimentApp,
 )
 from triago_experiment_manager.report_generator import generate_participant_report
 
 
-class ExperimentApp(RatingResetExperimentApp):
+class ExperimentApp(CounterbalancedExperimentApp):
     """Keep a self-contained HTML report synchronized with participant data."""
 
     def __init__(self, root: tk.Tk, node: ExperimentEventNode) -> None:
