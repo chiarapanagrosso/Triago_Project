@@ -11,13 +11,15 @@ import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
 from triago_experiment_manager.experiment_manager import ExperimentEventNode
-from triago_experiment_manager.experiment_manager_counterbalanced import (
-    ExperimentApp as CounterbalancedExperimentApp,
+from triago_experiment_manager.experiment_manager_questionnaire import (
+    ExperimentApp as QuestionnaireExperimentApp,
 )
-from triago_experiment_manager.report_generator import generate_participant_report
+from triago_experiment_manager.questionnaire_report import (
+    generate_participant_report,
+)
 
 
-class ExperimentApp(CounterbalancedExperimentApp):
+class ExperimentApp(QuestionnaireExperimentApp):
     """Keep a self-contained HTML report synchronized with participant data."""
 
     def __init__(self, root: tk.Tk, node: ExperimentEventNode) -> None:
@@ -100,6 +102,12 @@ class ExperimentApp(CounterbalancedExperimentApp):
     def _finish_trial(self, outcome: str) -> None:
         super()._finish_trial(outcome)
         self._regenerate_report()
+
+    def _save_post_trial_questionnaire(self) -> None:
+        was_pending = self.last_completed_trial is not None
+        super()._save_post_trial_questionnaire()
+        if was_pending and self.questionnaire_confirmed:
+            self._regenerate_report()
 
     def _on_rating_var_changed(self, *_args) -> None:
         had_post_trial_target = self.last_completed_trial is not None
