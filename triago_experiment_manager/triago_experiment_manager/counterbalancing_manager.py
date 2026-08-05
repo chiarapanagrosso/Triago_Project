@@ -111,6 +111,7 @@ class CounterbalancedSessionAllocator:
             conditions,
             design_id=design_id,
             base_seed=base_seed,
+            repetitions=repetitions,
             randomize_sequence_assignment_order=randomize_order,
         )
         validate_williams_design(design)
@@ -139,9 +140,9 @@ class CounterbalancedSessionAllocator:
                 if registry.get('design_hash') != design['design_hash']:
                     raise CounterbalancingError(
                         'Counterbalancing design mismatch. The condition set, '
-                        'design ID, seed, or assignment policy changed after the '
-                        'study began. Restore the original configuration or create '
-                        'a new versioned study dataset.'
+                        'design ID, seed, repetitions, or assignment policy '
+                        'changed after the study began. Restore the original '
+                        'configuration or create a new versioned study dataset.'
                     )
                 validate_williams_design(registry)
                 _validate_registry_filesystem(
@@ -191,6 +192,7 @@ class CounterbalancedSessionAllocator:
                         design['sequence_assignment_order']
                     ),
                     'condition_labels': list(design['condition_labels']),
+                    'repetitions': int(design['repetitions']),
                 },
             })
 
