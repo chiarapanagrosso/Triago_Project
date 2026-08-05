@@ -48,18 +48,63 @@ randomization:
   default_repetitions: 1
 
 post_trial_ratings:
+  questionnaire_id: reduced_nasa_tlx_control_trust_comfort_v1
+  administration: gui
   minimum: 1
-  maximum: 100
-  default: 50
+  maximum: 7
+  default: 4
   categories:
-    - key: guidance_helpfulness
-      label: Guidance / assistance helpfulness
-    - key: predictability
-      label: Predictability
-    - key: comfort
-      label: Comfort
-    - key: physical_effort
-      label: Physical effort
+    - key: mental_demand
+      field: mental_demand_1_7
+      section: A
+      item_number: 1
+      label: "A1. Mental Demand - How mentally demanding was the task?"
+      low_anchor: Very Low
+      high_anchor: Very High
+    - key: physical_demand
+      field: physical_demand_1_7
+      section: A
+      item_number: 2
+      label: "A2. Physical Demand - How physically demanding was the task?"
+      low_anchor: Very Low
+      high_anchor: Very High
+    - key: performance
+      field: performance_1_7
+      section: A
+      item_number: 4
+      label: "A4. Performance - How successful were you in accomplishing the task?"
+      low_anchor: Perfect
+      high_anchor: Failure
+      direction: lower_is_better
+    - key: control
+      field: control_1_7
+      section: B
+      item_number: 7
+      label: "B7. I felt in control of the robot's motion."
+      low_anchor: Strongly Disagree
+      high_anchor: Strongly Agree
+    - key: trust
+      field: trust_1_7
+      section: B
+      item_number: 8
+      label: "B8. I trusted the robot to do what I intended."
+      low_anchor: Strongly Disagree
+      high_anchor: Strongly Agree
+      not_applicable_when_no_assistance: true
+    - key: smoothness_comfort
+      field: smoothness_comfort_1_7
+      section: B
+      item_number: 9
+      label: "B9. The robot's motion felt smooth and comfortable."
+      low_anchor: Strongly Disagree
+      high_anchor: Strongly Agree
+    - key: safety
+      field: safety_1_7
+      section: B
+      item_number: 10
+      label: "B10. I felt safe during this trial."
+      low_anchor: Strongly Disagree
+      high_anchor: Strongly Agree
 
 session_ranking:
   title: Session modality ranking
