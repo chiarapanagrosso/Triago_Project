@@ -11,6 +11,11 @@ handover or an ad-hoc simulation trial. Use
 [`EXPERIMENT_RECORDING.md`](EXPERIMENT_RECORDING.md) when the full participant
 session GUI is not needed.
 
+For a study-facing description of the full architecture, recorded signals,
+objective and subjective metrics, preprocessing rules, and suggested
+statistical models, see
+[`EXPERIMENT_ARCHITECTURE_AND_METRICS.md`](EXPERIMENT_ARCHITECTURE_AND_METRICS.md).
+
 ## Experimental modalities
 
 The default study configuration randomizes these six meaningful modalities:
