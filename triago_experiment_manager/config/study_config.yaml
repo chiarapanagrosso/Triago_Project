@@ -1,5 +1,5 @@
 study:
-  name: triago_shared_autonomy
+  name: triago_shared_autonomy_latin_square_v1
   default_output_root: ~/exchange/user_experiment_data
   default_environment: simulation
   default_world: handover
@@ -41,8 +41,11 @@ conditions:
     renderer: vector_field
 
 randomization:
+  mode: balanced_latin_square
+  design_id: triago-six-modality-williams-v1
+  base_seed: 20260805
+  randomize_sequence_assignment_order: true
   default_repetitions: 1
-  fixed_seed: null
 
 post_trial_ratings:
   minimum: 1
