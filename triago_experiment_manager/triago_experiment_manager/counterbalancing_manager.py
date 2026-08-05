@@ -51,6 +51,29 @@ def _existing_participants(study_dir: Path, prefix: str) -> list[str]:
     )
 
 
+def _validate_registry_filesystem(
+    registry: dict[str, Any],
+    study_dir: Path,
+    participant_prefix: str,
+) -> None:
+    """Reject partial/corrupt allocations instead of silently skipping them."""
+    folders = set(_existing_participants(study_dir, participant_prefix))
+    assignments = set((registry.get('assignments') or {}).keys())
+    if folders == assignments:
+        return
+    only_folders = sorted(folders - assignments)
+    only_registry = sorted(assignments - folders)
+    details = []
+    if only_folders:
+        details.append('folders without assignments: ' + ', '.join(only_folders))
+    if only_registry:
+        details.append('assignments without folders: ' + ', '.join(only_registry))
+    raise CounterbalancingError(
+        'Counterbalancing ledger/filesystem mismatch; allocation is stopped to '
+        'protect the study sequence. ' + '; '.join(details)
+    )
+
+
 class CounterbalancedSessionAllocator:
     """Allocate exactly one persisted Williams row to each participant."""
 
@@ -69,7 +92,7 @@ class CounterbalancedSessionAllocator:
         participant_width: int,
         randomization_config: dict[str, Any],
     ) -> tuple[str, Path, list[dict[str, Any]], dict[str, Any]]:
-        """Allocate, persist and create one participant/session atomically enough.
+        """Allocate, persist and create one participant/session safely.
 
         The filesystem lock prevents two GUI instances from consuming the same
         sequence slot. A new formal cohort is refused when participant folders
@@ -121,6 +144,9 @@ class CounterbalancedSessionAllocator:
                         'a new versioned study dataset.'
                     )
                 validate_williams_design(registry)
+                _validate_registry_filesystem(
+                    registry, self.metadata.study_dir, participant_prefix
+                )
 
             participant_id = self.metadata.next_matriculus(
                 participant_prefix, participant_width
