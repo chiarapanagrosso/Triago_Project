@@ -2,8 +2,8 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>triago_experiment_manager</name>
-  <version>0.5.0</version>
-  <description>Separate local and Google Forms GUIs for Latin-square, questionnaire, ranking, and rosbag TRIAGo experiments.</description>
+  <version>0.5.1</version>
+  <description>Separate local and Google Forms GUIs with Latin-square allocation, inline QR workflow, questionnaires, ranking, and rosbag recording.</description>
   <maintainer email="user@todo.todo">user</maintainer>
   <license>Apache-2.0</license>
 
