@@ -46,7 +46,7 @@ interfaces:
 Participant intake and post-trial ratings are collected through token-bound
 Google Forms and imported into the same local YAML/CSV dataset. The GUI retains:
 
-- Google Forms status and QR controls;
+- a permanent **Current Google Form** section inside the main window;
 - session and recording configuration;
 - Williams Latin-square schedule;
 - current-trial controls and rosbag recording;
@@ -55,8 +55,33 @@ Google Forms and imported into the same local YAML/CSV dataset. The GUI retains:
 - final ranking Google Form confirmation;
 - participant report access.
 
-The intake QR opens automatically when Google Forms intake is enabled and no
-intake response has yet been imported.
+The inline Google Form section occupies the space used by the participant panel
+in the local GUI. It updates in place through the workflow:
+
+1. participant-intake QR;
+2. post-trial questionnaire QR for the current completed attempt;
+3. final-ranking confirmation QR;
+4. idle/completed state when no response is pending.
+
+No separate Tk window is opened. The section displays:
+
+- the current form title and instructions;
+- the QR code;
+- a read-only responder URL;
+- **Open Form**, **Copy Link**, and **Check Now** actions;
+- polling/import status;
+- the exact ranking to copy for the final-ranking form;
+- **Cancel and Edit Ranking** only during final ranking confirmation.
+
+The intake QR is generated automatically when Google Forms intake is enabled and
+no intake response has yet been imported.
+
+The Google GUI intentionally cannot fall back to hidden local questionnaire
+controls. If Google Forms cannot be used, restart the local GUI with:
+
+```bash
+ros2 run triago_experiment_manager experiment_manager
+```
 
 ## Why the GUIs are separate
 
@@ -85,8 +110,8 @@ triago_experiment_manager experiment_manager_google
 triago_experiment_manager google_forms_inspect
 ```
 
-Package version for this split:
+Package version for the inline QR panel:
 
 ```text
-0.5.0
+0.5.1
 ```
