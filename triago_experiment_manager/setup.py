@@ -6,7 +6,7 @@ package_name = 'triago_experiment_manager'
 
 setup(
     name=package_name,
-    version='0.5.2',
+    version='0.5.3',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
@@ -14,6 +14,7 @@ setup(
             'package.xml',
             'README.md',
             'GUI_VARIANTS.md',
+            'SEQUENCE_GRID.md',
             'EXPERIMENT_RECORDING.md',
             'EXPERIMENT_ARCHITECTURE_AND_METRICS.md',
         ]),
