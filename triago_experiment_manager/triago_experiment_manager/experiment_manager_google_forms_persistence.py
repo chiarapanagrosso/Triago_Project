@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import csv
+from tkinter import messagebox
 from typing import Any
 
 from triago_experiment_manager.experiment_manager_google_forms import (
     ExperimentApp as GoogleFormsExperimentApp,
-    GoogleFormsError,
     _load_yaml,
     parse_final_ranking_response,
 )
 from triago_experiment_manager.experiment_manager_questionnaire import (
+    ExperimentApp as QuestionnaireExperimentApp,
     QUESTIONNAIRE_TRIAL_CSV_FIELDS,
 )
+from triago_experiment_manager.google_forms_client import GoogleFormsError
 from triago_experiment_manager.metadata_manager import now_iso
 
 
@@ -195,9 +197,10 @@ class ExperimentApp(GoogleFormsExperimentApp):
         self.final_ranking_google_metadata = metadata
         self._cancel_pending_google_form(close_window=True)
 
-        # Skip the Google Forms override and save through the existing ranking
-        # state machine now that the external response has been validated.
-        super(GoogleFormsExperimentApp, self)._save_ranking(False)
+        # Save through the existing ranking state machine now that the external
+        # response has been validated. This deliberately skips only the Google
+        # QR gate to avoid issuing a second form.
+        QuestionnaireExperimentApp._save_ranking(self, False)
 
         ranking_path = self.metadata.session_dir / "session_ranking.yaml"
         ranking_data = _load_yaml(ranking_path)
@@ -227,8 +230,6 @@ class ExperimentApp(GoogleFormsExperimentApp):
             "Final ranking matches the GUI and has been saved with its Google "
             "Forms confirmation."
         )
-        from tkinter import messagebox
-
         messagebox.showinfo(
             "Final ranking confirmed",
             "The Google Form ranking matches the GUI and the session ranking "
