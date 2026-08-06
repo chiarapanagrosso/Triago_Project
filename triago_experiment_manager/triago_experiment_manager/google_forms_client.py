@@ -50,23 +50,38 @@ class _StrictTemplateValues(dict[str, str]):
 
 
 def render_prefilled_url(template: str, values: dict[str, Any]) -> str:
-    """Substitute URL-encoded values into a Google-generated prefilled URL."""
-    if not template or "{" not in template:
+    """Substitute URL-encoded values into a Google-generated prefilled URL.
+
+    Google may percent-encode braces in a prefilled marker. Both
+    ``{response_token}`` and ``%7Bresponse_token%7D`` are therefore accepted.
+    """
+    if not template:
         raise GoogleFormsConfigurationError(
-            "prefilled_url_template must be a Google Forms prefilled URL "
-            "containing at least {response_token}."
+            "prefilled_url_template cannot be empty."
         )
+
+    normalized = str(template)
+    for key in values:
+        literal = "{" + str(key) + "}"
+        normalized = normalized.replace(quote_plus(literal), literal)
+        normalized = normalized.replace(quote_plus(literal).lower(), literal)
+
+    if "{" not in normalized:
+        raise GoogleFormsConfigurationError(
+            "prefilled_url_template must contain at least {response_token}."
+        )
+
     encoded = _StrictTemplateValues({
         str(key): quote_plus("" if value is None else str(value))
         for key, value in values.items()
     })
     try:
-        rendered = template.format_map(encoded)
+        rendered = normalized.format_map(encoded)
     except ValueError as exc:
         raise GoogleFormsConfigurationError(
             f"Invalid prefilled_url_template: {exc}"
         ) from exc
-    if "{response_token}" in template and not values.get("response_token"):
+    if "{response_token}" in normalized and not values.get("response_token"):
         raise GoogleFormsConfigurationError("response_token cannot be empty.")
     return rendered
 
