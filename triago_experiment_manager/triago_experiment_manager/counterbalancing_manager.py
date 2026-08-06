@@ -18,6 +18,7 @@ from triago_experiment_manager.latin_square import (
     validate_williams_design,
 )
 from triago_experiment_manager.metadata_manager import MetadataManager, now_iso
+from triago_experiment_manager.sequence_grid import write_sequence_grid
 
 
 class CounterbalancingError(RuntimeError):
@@ -205,6 +206,7 @@ class CounterbalancedSessionAllocator:
                 registry['next_allocation_index'] = allocation_zero_based + 1
                 registry['updated_at'] = now_iso()
                 MetadataManager.write_yaml(self.registry_path, registry)
+                write_sequence_grid(self.metadata.study_dir, registry)
             except Exception:
                 if participant_dir.exists():
                     shutil.rmtree(participant_dir, ignore_errors=True)
