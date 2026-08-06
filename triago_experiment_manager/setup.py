@@ -13,6 +13,7 @@ setup(
         ('share/' + package_name, [
             'package.xml',
             'README.md',
+            'GUI_VARIANTS.md',
             'EXPERIMENT_RECORDING.md',
             'EXPERIMENT_ARCHITECTURE_AND_METRICS.md',
         ]),
