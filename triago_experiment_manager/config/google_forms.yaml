@@ -1,0 +1,77 @@
+google_forms:
+  # Keep disabled until the three forms, OAuth client and question IDs below
+  # have been configured. When disabled, the direct GUI questionnaire and
+  # ranking workflow continue to work.
+  enabled: false
+
+  # Create a Google Cloud Desktop OAuth client with the Google Forms API
+  # enabled. Keep both files outside the repository and experiment dataset.
+  credentials_file: ${HOME}/.config/triago/google_forms/credentials.json
+  token_file: ${HOME}/.config/triago/google_forms/token.json
+
+  # The GUI polls forms.responses.list without blocking the ROS/Tk event loop.
+  poll_interval_s: 5.0
+
+  forms:
+    intake:
+      enabled: true
+      form_id: REPLACE_WITH_INTAKE_FORM_ID
+
+      # Generate this URL in Google Forms:
+      # More > Pre-fill form > fill the response-token field with
+      # {response_token} > Get link.
+      #
+      # Available substitutions:
+      # {response_token}, {study_name}, {participant_id}, {session_id}
+      prefilled_url_template: >-
+        https://docs.google.com/forms/d/e/REPLACE_WITH_PUBLIC_ID/viewform?usp=pp_url&entry.REPLACE_TOKEN_ENTRY={response_token}
+
+      # API question IDs are not the entry.* IDs in the prefilled URL.
+      # Run:
+      # ros2 run triago_experiment_manager google_forms_inspect --form intake
+      token_question_id: REPLACE_WITH_TOKEN_QUESTION_ID
+      questions:
+        age: REPLACE_WITH_AGE_QUESTION_ID
+        teleoperation_arm: REPLACE_WITH_ARM_QUESTION_ID
+        robotics_experience: REPLACE_WITH_ROBOTICS_EXPERIENCE_QUESTION_ID
+        haptics_experience: REPLACE_WITH_HAPTICS_EXPERIENCE_QUESTION_ID
+        notes: REPLACE_WITH_OPTIONAL_NOTES_QUESTION_ID
+
+    post_trial:
+      enabled: true
+      form_id: REPLACE_WITH_POST_TRIAL_FORM_ID
+
+      # Additional available substitutions:
+      # {trial_id}, {schedule_trial_id}, {condition}, {renderer}, {modality},
+      # {sequence_position}, {assigned_sequence_id}
+      prefilled_url_template: >-
+        https://docs.google.com/forms/d/e/REPLACE_WITH_PUBLIC_ID/viewform?usp=pp_url&entry.REPLACE_TOKEN_ENTRY={response_token}
+      token_question_id: REPLACE_WITH_TOKEN_QUESTION_ID
+      questions:
+        mental_demand_1_7: REPLACE_WITH_MENTAL_DEMAND_QUESTION_ID
+        physical_demand_1_7: REPLACE_WITH_PHYSICAL_DEMAND_QUESTION_ID
+        performance_1_7: REPLACE_WITH_PERFORMANCE_QUESTION_ID
+        control_1_7: REPLACE_WITH_CONTROL_QUESTION_ID
+        trust_1_7: REPLACE_WITH_TRUST_QUESTION_ID
+        smoothness_comfort_1_7: REPLACE_WITH_SMOOTHNESS_QUESTION_ID
+        safety_1_7: REPLACE_WITH_SAFETY_QUESTION_ID
+
+    final_ranking:
+      enabled: true
+      form_id: REPLACE_WITH_FINAL_RANKING_FORM_ID
+
+      # The participant manually copies the ranking shown in the GUI/QR window.
+      # Use six required dropdown questions named Rank 1 (best) ... Rank 6
+      # (worst), each containing the exact six modality labels. The manager
+      # rejects duplicates, missing modalities, unknown text and any order that
+      # differs from the current GUI ranking.
+      prefilled_url_template: >-
+        https://docs.google.com/forms/d/e/REPLACE_WITH_PUBLIC_ID/viewform?usp=pp_url&entry.REPLACE_TOKEN_ENTRY={response_token}
+      token_question_id: REPLACE_WITH_TOKEN_QUESTION_ID
+      rank_question_ids:
+        - REPLACE_WITH_RANK_1_QUESTION_ID
+        - REPLACE_WITH_RANK_2_QUESTION_ID
+        - REPLACE_WITH_RANK_3_QUESTION_ID
+        - REPLACE_WITH_RANK_4_QUESTION_ID
+        - REPLACE_WITH_RANK_5_QUESTION_ID
+        - REPLACE_WITH_RANK_6_QUESTION_ID
