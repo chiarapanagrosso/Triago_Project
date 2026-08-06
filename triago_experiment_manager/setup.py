@@ -6,7 +6,7 @@ package_name = 'triago_experiment_manager'
 
 setup(
     name=package_name,
-    version='0.4.0',
+    version='0.4.1',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
@@ -38,7 +38,8 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'experiment_manager = triago_experiment_manager.experiment_manager_report:main',
+            'experiment_manager = triago_experiment_manager.experiment_manager_google_entry:main',
+            'experiment_manager_google = triago_experiment_manager.experiment_manager_google_entry:main',
             'google_forms_inspect = triago_experiment_manager.google_forms_inspect:main',
         ],
     },
