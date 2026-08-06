@@ -93,8 +93,7 @@ class ExperimentApp(GoogleFormsExperimentApp):
         path = self._participant_report_path()
         if path is None:
             return
-        if not path.exists():
-            self._regenerate_report()
+        self._regenerate_report()
         if not path.exists():
             messagebox.showerror(
                 "Report unavailable",
