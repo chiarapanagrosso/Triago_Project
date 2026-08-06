@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 import fcntl
 from pathlib import Path
 import re
@@ -18,7 +19,11 @@ from triago_experiment_manager.latin_square import (
     validate_williams_design,
 )
 from triago_experiment_manager.metadata_manager import MetadataManager, now_iso
-from triago_experiment_manager.sequence_grid import write_sequence_grid
+from triago_experiment_manager.sequence_grid import (
+    SEQUENCE_GRID_CSV,
+    SEQUENCE_GRID_MARKDOWN,
+    write_sequence_grid,
+)
 
 
 class CounterbalancingError(RuntimeError):
@@ -82,6 +87,26 @@ class CounterbalancedSessionAllocator:
         self.metadata = metadata
         self.registry_path = metadata.study_dir / 'counterbalancing.yaml'
 
+    def _restore_study_views(
+        self,
+        previous_registry: dict[str, Any] | None,
+    ) -> None:
+        """Best-effort rollback after a failed session/grid transaction."""
+        if previous_registry is not None:
+            MetadataManager.write_yaml(self.registry_path, previous_registry)
+            write_sequence_grid(self.metadata.study_dir, previous_registry)
+            return
+
+        for path in (
+            self.registry_path,
+            self.metadata.study_dir / SEQUENCE_GRID_CSV,
+            self.metadata.study_dir / SEQUENCE_GRID_MARKDOWN,
+        ):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
     def create_session(
         self,
         *,
@@ -118,7 +143,10 @@ class CounterbalancedSessionAllocator:
         validate_williams_design(design)
 
         with _exclusive_study_lock(self.metadata.study_dir):
+            registry_existed = self.registry_path.exists()
             registry = _load_yaml(self.registry_path)
+            previous_registry = deepcopy(registry) if registry_existed else None
+
             if not registry:
                 existing = _existing_participants(
                     self.metadata.study_dir, participant_prefix
@@ -212,6 +240,10 @@ class CounterbalancedSessionAllocator:
                     shutil.rmtree(participant_dir, ignore_errors=True)
                 self.metadata.participant_dir = None
                 self.metadata.session_dir = None
+                try:
+                    self._restore_study_views(previous_registry)
+                except Exception:
+                    pass
                 raise
 
         return participant_id, session_dir, schedule, assignment
