@@ -5,7 +5,6 @@ from __future__ import annotations
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
-import webbrowser
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
@@ -17,6 +16,7 @@ from triago_experiment_manager.experiment_manager_google_forms_persistence impor
 from triago_experiment_manager.questionnaire_report import (
     generate_participant_report,
 )
+from triago_experiment_manager.report_viewer import open_participant_report
 
 
 class ExperimentApp(GoogleFormsExperimentApp):
@@ -99,9 +99,20 @@ class ExperimentApp(GoogleFormsExperimentApp):
             messagebox.showerror(
                 "Report unavailable",
                 "The participant report could not be generated.",
+                parent=self.root,
             )
             return
-        webbrowser.open(path.resolve().as_uri())
+        try:
+            mode = open_participant_report(self.root, path)
+        except OSError as exc:
+            messagebox.showerror("Report unavailable", str(exc), parent=self.root)
+            return
+        if mode == "browser":
+            self.status_text.set(f"Participant report opened in browser: {path}")
+        else:
+            self.status_text.set(
+                f"Participant report opened in the built-in viewer: {path}"
+            )
 
     def _create_session(self) -> None:
         super()._create_session()
