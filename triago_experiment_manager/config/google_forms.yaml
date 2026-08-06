@@ -18,8 +18,10 @@ google_forms:
       form_id: REPLACE_WITH_INTAKE_FORM_ID
 
       # Generate this URL in Google Forms:
-      # More > Pre-fill form > fill the response-token field with
-      # {response_token} > Get link.
+      # More > Pre-fill form > enter TRIAGO_RESPONSE_TOKEN in the required
+      # response-token field > Get link. Replace TRIAGO_RESPONSE_TOKEN in the
+      # copied URL with {response_token}. Both literal and URL-encoded braces
+      # are accepted by the manager.
       #
       # Available substitutions:
       # {response_token}, {study_name}, {participant_id}, {session_id}
