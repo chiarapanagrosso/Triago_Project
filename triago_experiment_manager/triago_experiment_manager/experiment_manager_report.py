@@ -8,6 +8,7 @@ from tkinter import messagebox, ttk
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
+import yaml
 
 from triago_experiment_manager.experiment_manager import ExperimentEventNode
 from triago_experiment_manager.experiment_manager_google_forms_persistence import (
@@ -59,10 +60,56 @@ class ExperimentApp(GoogleFormsExperimentApp):
             return None
         return self.metadata.participant_dir / "participant_report.html"
 
+    def _sync_participant_metadata(self) -> None:
+        if self.metadata is None or self.metadata.participant_dir is None:
+            return
+        path = self.metadata.participant_dir / "participant.yaml"
+        participant = {}
+        if path.exists():
+            try:
+                with path.open("r", encoding="utf-8") as stream:
+                    participant = yaml.safe_load(stream) or {}
+            except OSError:
+                participant = {}
+
+        participant_id = self.participant_id.get().strip()
+        age = self.age.get().strip()
+        arm = self.handedness.get().strip()
+        robotics = self.robotics_experience.get().strip()
+        haptics = self.haptics_experience.get().strip()
+        notes = self.participant_notes.get().strip()
+
+        if participant_id:
+            participant["participant_id"] = participant_id
+            participant["matriculus"] = participant_id
+        if age:
+            try:
+                participant["age"] = int(age)
+            except ValueError:
+                participant["age"] = age
+        if arm:
+            participant["teleoperation_arm"] = arm
+            participant["handedness"] = arm
+        experience = dict(participant.get("experience") or {})
+        if robotics:
+            experience["robotics"] = robotics
+        if haptics:
+            experience["haptics"] = haptics
+        if experience:
+            participant["experience"] = experience
+        if notes:
+            participant["notes"] = notes
+        if self.intake_google_metadata is not None:
+            participant["google_forms_intake"] = dict(
+                self.intake_google_metadata
+            )
+        self.metadata.write_yaml(path, participant)
+
     def _regenerate_report(self, *, update_status: bool = False) -> None:
         if self.metadata is None or self.metadata.participant_dir is None:
             return
         try:
+            self._sync_participant_metadata()
             path = generate_participant_report(self.metadata.participant_dir)
         except Exception as exc:
             self.status_text.set(f"Participant report generation failed: {exc}")
