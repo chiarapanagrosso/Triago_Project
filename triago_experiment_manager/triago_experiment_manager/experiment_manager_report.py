@@ -11,7 +11,7 @@ import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
 from triago_experiment_manager.experiment_manager import ExperimentEventNode
-from triago_experiment_manager.experiment_manager_google_forms import (
+from triago_experiment_manager.experiment_manager_google_forms_persistence import (
     ExperimentApp as GoogleFormsExperimentApp,
 )
 from triago_experiment_manager.questionnaire_report import (
