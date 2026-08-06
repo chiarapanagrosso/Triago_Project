@@ -11,15 +11,15 @@ import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
 from triago_experiment_manager.experiment_manager import ExperimentEventNode
-from triago_experiment_manager.experiment_manager_questionnaire import (
-    ExperimentApp as QuestionnaireExperimentApp,
+from triago_experiment_manager.experiment_manager_google_forms import (
+    ExperimentApp as GoogleFormsExperimentApp,
 )
 from triago_experiment_manager.questionnaire_report import (
     generate_participant_report,
 )
 
 
-class ExperimentApp(QuestionnaireExperimentApp):
+class ExperimentApp(GoogleFormsExperimentApp):
     """Keep a self-contained HTML report synchronized with participant data."""
 
     def __init__(self, root: tk.Tk, node: ExperimentEventNode) -> None:
@@ -31,22 +31,25 @@ class ExperimentApp(QuestionnaireExperimentApp):
     def _install_report_button(self) -> None:
         participant_frame = None
         for widget in self._walk_widgets(self.root):
-            if isinstance(widget, ttk.LabelFrame) and str(widget.cget('text')) == 'Participant':
+            if (
+                isinstance(widget, ttk.LabelFrame)
+                and str(widget.cget("text")) == "Participant"
+            ):
                 participant_frame = widget
                 break
         if participant_frame is None:
             return
         self._report_button = ttk.Button(
             participant_frame,
-            text='Open Participant Report',
+            text="Open Participant Report",
             command=self._open_report,
-            state='disabled',
+            state="disabled",
         )
         self._report_button.grid(
             row=6,
             column=0,
             columnspan=3,
-            sticky='ew',
+            sticky="ew",
             padx=4,
             pady=(8, 3),
         )
@@ -54,7 +57,7 @@ class ExperimentApp(QuestionnaireExperimentApp):
     def _participant_report_path(self):
         if self.metadata is None or self.metadata.participant_dir is None:
             return None
-        return self.metadata.participant_dir / 'participant_report.html'
+        return self.metadata.participant_dir / "participant_report.html"
 
     def _regenerate_report(self, *, update_status: bool = False) -> None:
         if self.metadata is None or self.metadata.participant_dir is None:
@@ -62,12 +65,12 @@ class ExperimentApp(QuestionnaireExperimentApp):
         try:
             path = generate_participant_report(self.metadata.participant_dir)
         except Exception as exc:
-            self.status_text.set(f'Participant report generation failed: {exc}')
+            self.status_text.set(f"Participant report generation failed: {exc}")
             return
         if self._report_button is not None:
-            self._report_button.configure(state='normal')
+            self._report_button.configure(state="normal")
         if update_status:
-            self.status_text.set(f'Participant report updated: {path}')
+            self.status_text.set(f"Participant report updated: {path}")
 
     def _schedule_report_refresh(self) -> None:
         if self.metadata is None or self.metadata.participant_dir is None:
@@ -77,7 +80,10 @@ class ExperimentApp(QuestionnaireExperimentApp):
                 self.root.after_cancel(self._report_refresh_job)
             except tk.TclError:
                 pass
-        self._report_refresh_job = self.root.after(250, self._run_scheduled_report_refresh)
+        self._report_refresh_job = self.root.after(
+            250,
+            self._run_scheduled_report_refresh,
+        )
 
     def _run_scheduled_report_refresh(self) -> None:
         self._report_refresh_job = None
@@ -90,7 +96,10 @@ class ExperimentApp(QuestionnaireExperimentApp):
         if not path.exists():
             self._regenerate_report()
         if not path.exists():
-            messagebox.showerror('Report unavailable', 'The participant report could not be generated.')
+            messagebox.showerror(
+                "Report unavailable",
+                "The participant report could not be generated.",
+            )
             return
         webbrowser.open(path.resolve().as_uri())
 
@@ -109,6 +118,9 @@ class ExperimentApp(QuestionnaireExperimentApp):
         if was_pending and self.questionnaire_confirmed:
             self._regenerate_report()
 
+    def _after_google_data_changed(self) -> None:
+        self._regenerate_report()
+
     def _on_rating_var_changed(self, *_args) -> None:
         had_post_trial_target = self.last_completed_trial is not None
         super()._on_rating_var_changed(*_args)
@@ -116,12 +128,16 @@ class ExperimentApp(QuestionnaireExperimentApp):
             self._schedule_report_refresh()
 
     def _add_note(self) -> None:
-        before = None if self.last_completed_trial is None else list(
-            self.last_completed_trial.get('post_trial_notes', [])
+        before = (
+            None
+            if self.last_completed_trial is None
+            else list(self.last_completed_trial.get("post_trial_notes", []))
         )
         super()._add_note()
-        after = None if self.last_completed_trial is None else list(
-            self.last_completed_trial.get('post_trial_notes', [])
+        after = (
+            None
+            if self.last_completed_trial is None
+            else list(self.last_completed_trial.get("post_trial_notes", []))
         )
         if before != after:
             self._regenerate_report()
@@ -151,5 +167,5 @@ def main(args=None) -> None:
         spin_thread.join(timeout=2.0)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
