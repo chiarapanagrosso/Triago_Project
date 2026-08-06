@@ -7,6 +7,10 @@ from triago_experiment_manager.experiment_manager_google_forms import (
     parse_intake_response,
     parse_post_trial_response,
 )
+from triago_experiment_manager.experiment_manager_google_forms_persistence import (
+    ExperimentApp as PersistentGoogleFormsExperimentApp,
+    GOOGLE_FORMS_TRIAL_CSV_FIELDS,
+)
 from triago_experiment_manager.google_forms_client import (
     render_prefilled_url,
     response_matches_token,
@@ -34,6 +38,14 @@ def test_prefilled_url_encodes_token_and_metadata():
     query = parse_qs(urlparse(url).query)
     assert query["entry.1"] == ["abc / 123"]
     assert query["entry.2"] == ["CFB-vector field"]
+
+
+def test_prefilled_url_accepts_google_encoded_braces():
+    url = render_prefilled_url(
+        "https://example.test/viewform?entry.1=%7Bresponse_token%7D",
+        {"response_token": "secret token"},
+    )
+    assert parse_qs(urlparse(url).query)["entry.1"] == ["secret token"]
 
 
 def test_response_token_match_uses_api_question_id():
@@ -155,3 +167,33 @@ def test_final_ranking_must_be_complete_unique_permutation():
             rank_question_ids=[f"rank-{index}" for index in range(1, 7)],
             modality_labels=labels,
         )
+
+
+def test_csv_row_contains_google_audit_fields():
+    trial = {
+        "participant_id": "P0001",
+        "session_id": "session_001",
+        "trial_id": "trial_001_attempt_01",
+        "questionnaire_source": "google_form",
+        "subjective": {
+            "mental_demand_1_7": 5,
+            "physical_demand_1_7": 3,
+            "performance_1_7": 2,
+            "control_1_7": 6,
+            "trust_1_7": 6,
+            "smoothness_comfort_1_7": 7,
+            "safety_1_7": 7,
+        },
+        "google_forms_post_trial": {
+            "form_id": "form-1",
+            "response_id": "response-1",
+            "submitted_at": "2026-08-06T08:00:00Z",
+            "imported_at": "2026-08-06T10:00:03+02:00",
+            "token_sha256": "abc123",
+        },
+    }
+    row = PersistentGoogleFormsExperimentApp._row_from_trial(trial)
+    assert set(row) == set(GOOGLE_FORMS_TRIAL_CSV_FIELDS)
+    assert row["questionnaire_source"] == "google_form"
+    assert row["google_response_id"] == "response-1"
+    assert row["mental_demand_1_7"] == 5
