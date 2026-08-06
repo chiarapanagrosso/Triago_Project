@@ -6,7 +6,7 @@ package_name = 'triago_experiment_manager'
 
 setup(
     name=package_name,
-    version='0.4.1',
+    version='0.5.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
@@ -31,14 +31,15 @@ setup(
     maintainer='user',
     maintainer_email='user@todo.todo',
     description=(
-        'GUI-driven participant/session/trial manager with Latin-square, '
-        'Google Forms QR workflow, rosbag recording, ratings, and ranking.'
+        'Local and Google Forms experiment GUIs with Latin-square, rosbag, '
+        'questionnaire, iterative ranking, and participant reports.'
     ),
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'experiment_manager = triago_experiment_manager.experiment_manager_google_entry:main',
+            'experiment_manager = triago_experiment_manager.experiment_manager_local_entry:main',
+            'experiment_manager_local = triago_experiment_manager.experiment_manager_local_entry:main',
             'experiment_manager_google = triago_experiment_manager.experiment_manager_google_entry:main',
             'google_forms_inspect = triago_experiment_manager.google_forms_inspect:main',
         ],
