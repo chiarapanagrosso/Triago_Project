@@ -1,38 +1,43 @@
 # TRIAGo shared-autonomy experiment architecture and metrics
 
-This page describes the formal experiment infrastructure on `main`, including
-Williams Latin-square counterbalancing, trial recording, the mandatory
-post-trial questionnaire, final modality ranking, and metrics available for a
-shared-autonomy teleoperation study.
+This page describes the formal experiment infrastructure on `main`: Williams
+Latin-square counterbalancing, trial recording, optional Google Forms/QR
+administration, the local questionnaire fallback, iterative/final ranking, and
+the metrics available for a shared-autonomy teleoperation study.
 
 > **Available now** means the value is already stored in metadata, CSV, events,
-> or the participant report. **Derived from rosbag** means the necessary signals
-> are recorded but an offline analysis pipeline is still required.
+> or the participant report. **Derived from rosbag** means the required signals
+> are recorded but still need an offline analysis pipeline.
 
 ## 1. System architecture
 
-The experiment manager surrounds, but does not launch or own, the robot and
-teleoperation processes. Robot/simulation and condition-specific teleoperation
-are started separately; the GUI displays the expected launch command and
-records the resulting ROS graph.
+The manager surrounds, but does not launch or own, the robot and teleoperation
+processes.
 
 ```mermaid
 flowchart LR
-    P[Participant] --> H[Haption device]
-    H --> U[Raw human target]
-    D[ProDMP learned reference] --> A[Shared-autonomy arbitrator]
+    P[Participant phone / tablet] --> GI[Intake Google Form]
+    P --> GQ[Post-trial Google Form]
+    P --> GR[Final ranking Google Form]
+
+    H[Haption device] --> U[Raw human target]
+    D[ProDMP reference] --> A[Shared-autonomy arbitrator]
     U --> A
     A --> Q[QP controller]
     Q --> R[TRIAGo robot / simulation]
     A --> F[Haptic force manager]
     F --> H
 
-    L[counterbalancing.yaml] --> E[Experiment manager]
+    L[counterbalancing.yaml] --> E[Experiment manager GUI]
+    GI --> API[Google Forms API]
+    GQ --> API
+    GR --> API
+    API --> E
+
     E --> S[Assigned Williams sequence]
     E --> B[ros2 bag record]
-    E --> M[Participant / session / trial metadata]
-    E --> N[Mandatory 1-7 questionnaire]
-    E --> K[Final modality ranking]
+    E --> M[Local participant/session/trial metadata]
+    E --> K[Iterative GUI ranking]
     E --> X[Git / ROS / parameter snapshot]
 
     U --> B
@@ -44,14 +49,13 @@ flowchart LR
     H --> B
 ```
 
+The local dataset is authoritative. Google Forms are an asynchronous response
+channel: a response must match a random token, pass validation, and be copied
+to local YAML/CSV before the experiment state advances.
+
 ## 2. Experimental modalities
 
-The six tested modalities represent two main factors:
-
-- **F - explicit haptic guidance**;
-- **B - robot-motion blending with the learned reference**.
-
-| Modality | F | B | Guidance renderer |
+| Modality | Haptic guidance F | Robot blending B | Renderer |
 | --- | ---: | ---: | --- |
 | `C` | off | off | none |
 | `CF-impedance` | on | off | impedance |
@@ -60,19 +64,12 @@ The six tested modalities represent two main factors:
 | `CFB-impedance` | on | on | impedance |
 | `CFB-vector_field` | on | on | vector field |
 
-Renderer is defined only when F is enabled. It should therefore be modeled as
-nested inside F-enabled conditions rather than as a fully crossed third factor.
+Renderer exists only when F is enabled and should be modeled as nested inside
+F-enabled conditions.
 
 ## 3. Williams Latin-square counterbalancing
 
-For six modalities, the manager creates six Williams rows. Across every
-complete cohort of six participants:
-
-- every modality appears exactly once in every ordinal position;
-- every modality immediately precedes every other modality exactly once;
-- every sequence is assigned exactly once.
-
-The canonical rows are:
+For six modalities, the manager generates six Williams rows:
 
 | Sequence | Order |
 | --- | --- |
@@ -83,82 +80,129 @@ The canonical rows are:
 | `LS05` | `CFB-impedance -> CFB-vector_field -> CB -> C -> CF-vector_field -> CF-impedance` |
 | `LS06` | `CFB-vector_field -> C -> CFB-impedance -> CF-impedance -> CB -> CF-vector_field` |
 
-Participant allocation is persisted in `counterbalancing.yaml` under an
-exclusive filesystem lock. The immutable design hash covers modality order,
-design ID, seed, assignment policy, and repetition count. The manager stops
-allocation when the configuration changes or when the ledger and participant
-folders disagree.
+Across each complete six-participant cohort:
 
-Aborted attempts preserve their data and do not consume the assigned position.
-The same position is retried with a new physical attempt ID.
+- every modality appears once in every ordinal position;
+- every modality immediately precedes every other modality once;
+- every sequence is assigned once.
 
-## 4. Trial and questionnaire lifecycle
+Allocation is persisted in `counterbalancing.yaml` under an exclusive lock.
+The design hash covers modality order, design ID, seed, assignment policy and
+repetition count.
 
-1. **Create Session + Assign Latin Square** reserves the next sequence.
-2. **Start Trial** performs preflight checks, captures reproducibility data,
-   starts rosbag, and publishes `TRIAL_START`.
-3. **Finish: Success/Failure** publishes the task outcome and `TRIAL_END`, stops
-   rosbag, and opens the post-trial questionnaire.
-4. The participant completes all applicable 1-7 items and clicks
-   **Save Post-Trial Questionnaire**.
-5. Only after that save can the next condition start or ranking controls become
-   available.
-6. **Abort Trial** preserves the attempt and allows a retry without requiring a
-   questionnaire.
-7. After the final trial and questionnaire, the participant saves the final
-   best-to-worst ranking of all six modalities.
+## 4. Online form and GUI state machine
 
-Unsaved answers are not treated as completed responses. The attempt stores
-`questionnaire_status: pending` or `draft`; saved responses store
-`questionnaire_status: complete`, a version ID, and completion timestamp.
-Changing a saved slider invalidates the response until it is saved again.
+### 4.1 Participant intake
+
+1. The manager issues an intake token and QR code.
+2. The form collects age, teleoperation arm, experience fields and notes.
+3. The manager polls the Forms API for the matching token.
+4. Values are checked against `study_config.yaml`.
+5. Only after import can a Latin-square participant/session be created.
+
+The form should not collect name, email or another direct identity field.
+
+### 4.2 Post-trial questionnaire
+
+After every Success or Failure:
+
+1. rosbag and trial metadata are closed;
+2. a token specific to the physical attempt is generated;
+3. the QR URL may be prefilled with participant/session/trial/condition data;
+4. the participant completes the form while the operator prepares the next
+   condition;
+5. background polling retrieves responses submitted after token issue;
+6. the token and seven values are validated;
+7. the accepted response is copied to `trial.yaml` and `trials.csv`;
+8. the next trial and provisional ranking are unlocked.
+
+An invalid or mismatching response is rejected without advancing the state. The
+participant may submit a corrected response through the same QR. The direct GUI
+questionnaire remains an explicit offline fallback.
+
+### 4.3 Iterative ranking
+
+After every accepted questionnaire, the participant may move modalities up or
+down in the GUI. Each change is persisted in `session.yaml` as
+`provisional_modality_ranking` and emits `PROVISIONAL_RANKING_UPDATED`.
+
+No Google ranking form is required between trials.
+
+### 4.4 Final ranking confirmation
+
+After the final questionnaire:
+
+1. the participant completes the GUI best-to-worst order;
+2. **Save Session Ranking** freezes that order and shows a QR;
+3. the QR window displays the order as a manual copying reference;
+4. the participant fills six required rank dropdowns;
+5. the manager requires a complete permutation of the exact modality labels;
+6. the submitted order must exactly match the frozen GUI order;
+7. `session_ranking.yaml` is finalized only after confirmation.
+
+This deliberately avoids attempting to reconstruct an evolving ranking from
+multiple external form submissions.
 
 ## 5. Post-trial questionnaire
 
-The supplied questionnaire is administered directly in the GUI using a reduced
-NASA-TLX section plus all Control/Trust/Comfort items. Every scale is 1-7.
+The protocol retains NASA-TLX Section A items 1, 2 and 4, plus every Section B
+item, on the original adapted 1–7 scales.
 
-### 5.1 Section A - retained workload items
-
-| Field | Prompt | 1 anchor | 7 anchor | Interpretation |
+| Field | Prompt | 1 anchor | 7 anchor | Direction |
 | --- | --- | --- | --- | --- |
-| `mental_demand_1_7` | How mentally demanding was the task? | Very Low | Very High | lower workload is normally preferable |
-| `physical_demand_1_7` | How physically demanding was the task? | Very Low | Very High | lower workload is normally preferable |
-| `performance_1_7` | How successful were you in accomplishing the task? | Perfect | Failure | **lower is better** |
+| `mental_demand_1_7` | How mentally demanding was the task? | Very Low | Very High | lower demand |
+| `physical_demand_1_7` | How physically demanding was the task? | Very Low | Very High | lower demand |
+| `performance_1_7` | How successful were you? | Perfect | Failure | **lower is better** |
+| `control_1_7` | I felt in control of the robot's motion. | Strongly Disagree | Strongly Agree | higher is better |
+| `trust_1_7` | I trusted the robot to do what I intended. | Strongly Disagree | Strongly Agree | higher is better |
+| `smoothness_comfort_1_7` | The motion felt smooth and comfortable. | Strongly Disagree | Strongly Agree | higher is better |
+| `safety_1_7` | I felt safe during this trial. | Strongly Disagree | Strongly Agree | higher is better |
 
-Temporal Demand, Effort, and Frustration are intentionally not administered in
-this protocol.
+Trust is N/A for `C`, where neither F nor B assistance is active. It is required
+for every other modality.
 
-### 5.2 Section B - all retained items
+Do not collapse these items into an unvalidated total. Performance has the
+opposite coding direction and Trust is structurally missing in `C`.
 
-| Field | Statement | 1 anchor | 7 anchor |
-| --- | --- | --- | --- |
-| `control_1_7` | I felt in control of the robot's motion. | Strongly Disagree | Strongly Agree |
-| `trust_1_7` | I trusted the robot to do what I intended. | Strongly Disagree | Strongly Agree |
-| `smoothness_comfort_1_7` | The robot's motion felt smooth and comfortable. | Strongly Disagree | Strongly Agree |
-| `safety_1_7` | I felt safe during this trial. | Strongly Disagree | Strongly Agree |
+## 6. Google Forms join and audit data
 
-Trust is automatically blank/N/A for `C`, where neither F nor B assistance is
-active. It is required for all other modalities. Missing Trust values from
-no-assistance trials must be excluded from Trust means, not imputed as a neutral
-score.
+The random response token is the authoritative join key. Visible prefilled
+participant/trial fields are convenience fields only.
 
-Optional qualitative observations are stored as post-trial notes.
+Local metadata stores:
 
-## 6. Final modality ranking
+```text
+form_id
+response_id
+token_sha256
+issued_at
+submitted_at
+imported_at
+source
+status
+```
 
-The participant arranges all tested modalities from best to worst. Provisional
-movement may occur between trials after the current questionnaire is saved, but
-**Save Session Ranking** is available only after the final trial and final
-questionnaire.
+`trials.csv` additionally includes:
 
-The ranking is stored in:
+```text
+questionnaire_source
+google_form_id
+google_response_id
+google_submitted_at
+questionnaire_imported_at
+questionnaire_token_sha256
+```
 
-- `session_ranking.yaml`;
-- `session.yaml` under `modality_ranking`.
+Accepted events include:
 
-The presentation sequence and preference ranking are different variables and
-must never be conflated.
+```text
+POST_TRIAL_QUESTIONNAIRE_IMPORTED
+PROVISIONAL_RANKING_UPDATED
+FINAL_RANKING_GOOGLE_FORM_CONFIRMED
+```
+
+OAuth credentials and refresh tokens remain outside Git and outside the
+participant dataset.
 
 ## 7. Dataset structure
 
@@ -185,22 +229,9 @@ must never be conflated.
         bag/
 ```
 
-### Trial-level analysis fields
-
-`trials.csv` contains:
-
-- participant/session and attempt IDs;
-- condition, renderer, outcome, duration, attempt number;
-- assigned sequence, block sequence, sequence position, cohort cycle, slot;
-- questionnaire version/status/completion timestamp;
-- all seven questionnaire fields;
-- optional notes.
-
-`trial.yaml` additionally stores preflight results, launch command, rosbag
-return code, and the complete questionnaire payload.
-
-`events.jsonl` contains timestamped trial and note events, including
-`POST_TRIAL_QUESTIONNAIRE_SAVED`.
+Important order-analysis fields include sequence ID, block sequence, sequence
+position, assignment index, cohort cycle, slot, repetition and previous
+modality.
 
 ## 8. Recorded rosbag signals
 
@@ -215,7 +246,7 @@ return code, and the complete questionnaire payload.
 - ProDMP generalizations and target states;
 - guidance targets and policy fields;
 - per-arm linear/angular authority;
-- human/robot confidence terms;
+- human/robot confidence;
 - `j_star` and guidance-stiffness scaling.
 
 ### Haptic force chain
@@ -231,11 +262,11 @@ return code, and the complete questionnaire payload.
 - joint states and velocity commands;
 - CLF/CBF slacks and multipliers;
 - vision-CBF diagnostics;
-- QP/CBF rates and manipulability information.
+- controller rates and manipulability.
 
 ### Perception, grasp and handover
 
-- tracked/frozen scene and perception diagnostics;
+- tracked/frozen scene and diagnostics;
 - grasp states and errors;
 - held-object state and ownership;
 - handover assistance/skill handshakes;
@@ -254,143 +285,126 @@ return code, and the complete questionnaire payload.
 | outcome | success/failure/abort rates | CSV/report |
 | retry burden | attempts per assigned position | CSV/schedule |
 | efficiency | trial duration | CSV/YAML |
-| counterbalancing | sequence, position, previous modality, cohort cycle | CSV/schedule |
+| counterbalancing | sequence, position, previous modality, cohort | CSV/schedule |
 | workload | Mental Demand, Physical Demand | questionnaire |
-| perceived performance | Performance, where lower is better | questionnaire |
+| perceived performance | Performance, lower is better | questionnaire |
 | HRI experience | Control, Trust, Smoothness/Comfort, Safety | questionnaire |
-| preference | final modality ranking | ranking files |
-| data quality | missing topics, rosbag return code, questionnaire status | trial YAML/CSV |
-| reproducibility | code, ROS graph, parameters, host | snapshots |
+| preference | provisional and final rank | session/ranking files |
+| online data quality | source, token hash, Google response ID/status | YAML/CSV |
+| recording quality | missing topics and rosbag return code | trial YAML |
+| reproducibility | code, ROS graph, parameters and host | snapshots |
 
 ## 10. Recommended rosbag-derived metrics
 
-### Task performance
+### Task and motion
 
 - success probability and completion time;
 - executed path length and path efficiency;
-- translational/angular tracking error and final pose error;
+- translational/angular tracking and final error;
 - Cartesian velocity, acceleration and jerk;
 - command-to-motion latency.
 
 ### Human contribution and agency
 
-- human target path length and smoothness;
+- human target path and smoothness;
 - deadman-active ratio and pauses;
 - human-to-executed-command deviation;
-- human-to-learned-reference disagreement;
+- human-to-reference disagreement;
 - bimanual coordination lag.
 
 ### Autonomy behavior
 
-- mean and integrated linear/angular authority;
+- mean/integrated linear and angular authority;
 - time in low/medium/high authority bands;
-- authority transitions and response delay;
-- confidence margin and confidence-authority consistency;
-- fraction of disagreement resolved toward the learned reference.
+- transitions and response delay;
+- confidence-authority consistency;
+- resolution of human/reference disagreement.
 
-### Guidance and haptic interaction
+### Guidance and haptics
 
-- cross-track/along-trajectory error;
-- trajectory convergence time and `j_star` regressions;
+- cross-track and along-trajectory error;
+- convergence time and `j_star` regressions;
 - force/torque RMS, peak and percentiles;
-- guidance dose, impulse, power and absolute work;
-- synchronization versus guidance contribution;
-- time above preregistered comfort/safety thresholds.
+- guidance dose, impulse, power and work;
+- synchronization/guidance contribution;
+- time above preregistered thresholds.
 
 ### QP safety
 
 - minimum CBF value;
 - CBF/CLF slack peak, RMS and integral;
-- active-constraint and violation duration;
+- active-constraint/violation duration;
 - joint-limit proximity and saturation;
-- QP/CBF rate, jitter and deadline misses;
-- minimum manipulability and time below threshold.
+- controller rate, jitter and deadline misses;
+- manipulability minimum and low-manipulability duration.
 
 ### Grasp, handover and perception
 
 - time to grasp and handover duration;
-- grasp retries and grasp error;
+- grasp retries/error;
 - held-object stability and ownership transitions;
-- skill command-to-ready latency;
+- skill-ready latency;
 - scene freeze time, track continuity and identity switches.
 
 ## 11. Recommended primary endpoints
 
-A compact preregistered primary set is:
-
 1. success probability and completion time;
 2. executed path efficiency and Cartesian jerk;
-3. minimum CBF value and integrated CBF slack;
+3. minimum CBF and integrated CBF slack;
 4. human-to-executed-command deviation;
 5. integrated linear/angular authority;
 6. haptic force RMS, peak and absolute work;
-7. the seven post-trial questionnaire items;
+7. the seven questionnaire items;
 8. final modality ranking.
-
-Do not collapse the seven questionnaire items into one unvalidated total score.
-In particular, Performance is reverse-direction and Trust is structurally
-missing for no-assistance trials.
 
 ## 12. Statistical analysis
 
-Because every participant experiences repeated modalities, use
-within-participant or mixed-effects methods.
+Use within-participant or mixed-effects models.
 
 Recommended fixed effects:
 
-- F, B and F x B;
+- F, B and F × B;
 - renderer nested within F-enabled conditions;
-- sequence position and repetition block;
-- previous modality / first-order carry-over;
-- cohort cycle when recruitment spans multiple squares.
+- sequence position and repetition;
+- previous modality / carry-over;
+- cohort cycle.
 
 Recommended random effects:
 
 - participant intercept;
-- participant slopes when sample size supports them.
+- participant slopes where supported.
 
-Use logistic mixed models for binary success, suitable transformed/generalized
-models for skewed time/work metrics, and mixed or ordinal models for 1-7
-questionnaire items. Analyze each questionnaire item according to its direction.
-For ranking, use descriptive paired ranks, pairwise preference models, or a
-Plackett-Luce model.
-
-Report participant-level paired points, effect sizes, and uncertainty intervals
-rather than p-values alone.
+Use logistic mixed models for success, suitable transformed/generalized models
+for skewed duration/work, and mixed or ordinal models for 1–7 items. Ranking can
+be analyzed with paired ranks, pairwise preference models or Plackett–Luce
+models.
 
 ## 13. Preprocessing and quality rules
 
-- Segment trials with `TRIAL_START` and `TRIAL_END`.
-- Use task events as authoritative outcomes.
-- Analyze aborted attempts separately.
-- Include only `questionnaire_status: complete` responses in questionnaire
-  analyses.
-- Treat blank Trust in `C` as N/A, not zero or neutral.
-- Preserve the original 1=Perfect, 7=Failure Performance coding, or explicitly
-  document any reversed analysis copy.
-- Retain participant, sequence, position, previous modality, repetition block,
-  condition, renderer, and attempt number in every derived row.
-- Use per-arm arbitration topics in dual-arm analyses.
-- Compute orientation errors geodesically rather than subtracting Euler angles.
-- Flag missing core topics, recorder failures, severe rate loss, or invalid
-  device gates before inferential analysis.
-
-The recommended offline output is one tidy row per physical attempt containing
-metadata, questionnaire responses, and derived objective metrics, with separate
-time-series/phase tables when needed.
+- segment with `TRIAL_START` and `TRIAL_END`;
+- analyze aborted attempts separately;
+- include only questionnaire rows with complete status;
+- distinguish `google_form`, `gui_fallback` and `gui`;
+- de-duplicate by Google `response_id`;
+- treat Trust N/A in `C` as structural missingness;
+- preserve Performance's original 1=Perfect, 7=Failure coding;
+- retain sequence, position, previous modality and attempt number;
+- use per-arm arbitration topics;
+- compute orientation error geodesically;
+- flag missing topics, recorder failures and invalid device gates.
 
 ## 14. Current limitations and next priorities
 
-The manager now guarantees counterbalancing, recording, mandatory questionnaire
-completion, and final ranking. It does not yet automatically provide:
+The manager now covers counterbalancing, recording, online/local questionnaire
+administration, iterative ranking and final external confirmation. It does not
+yet automatically provide:
 
 1. objective rosbag metric extraction;
-2. post-recording bag integrity and publication-rate validation;
-3. automated task-phase segmentation and failure taxonomy;
+2. post-recording bag integrity/rate validation;
+3. automated task-phase segmentation;
 4. study-level reports across participants;
-5. mixed-effects models and publication-ready figures;
-6. a machine-readable metric-definition registry with units and formulas.
+5. mixed-effects analyses and publication-ready figures;
+6. automated creation/publication of the three Google Forms.
 
-The next high-value component is an offline analyzer that validates each bag,
-segments task phases, computes preregistered metrics, and writes one study-level
-analysis table plus participant- and modality-level plots.
+The forms themselves must be created and published by the study owner, then
+mapped in `config/google_forms.yaml`.
