@@ -1,3 +1,4 @@
+import inspect
 from pathlib import Path
 
 from triago_experiment_manager.experiment_manager_google_entry import (
@@ -21,6 +22,20 @@ def test_local_gui_does_not_inherit_google_forms_state_machine():
 
 def test_google_gui_inherits_google_forms_state_machine():
     assert issubclass(GoogleExperimentApp, GoogleFormsBaseApp)
+
+
+def test_google_gui_renders_qr_inline_without_toplevel():
+    source = inspect.getsource(GoogleExperimentApp._show_google_window)
+    assert "_inline_qr_frame" in source
+    assert "tk.Toplevel" not in source
+
+
+def test_google_gui_replaces_participant_panel_with_qr_section():
+    source = inspect.getsource(
+        GoogleExperimentApp._configure_operator_only_layout
+    )
+    assert 'text="Current Google Form"' in source
+    assert "participant_frame.grid_remove()" in source
 
 
 def test_console_entry_points_keep_variants_separate():
