@@ -6,7 +6,7 @@ package_name = 'triago_experiment_manager'
 
 setup(
     name=package_name,
-    version='0.3.0',
+    version='0.4.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
@@ -19,16 +19,27 @@ setup(
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
     ],
-    install_requires=['setuptools'],
+    install_requires=[
+        'setuptools',
+        'PyYAML',
+        'qrcode[pil]>=7.4',
+        'google-api-python-client>=2.100',
+        'google-auth-httplib2>=0.2',
+        'google-auth-oauthlib>=1.1',
+    ],
     zip_safe=True,
     maintainer='user',
     maintainer_email='user@todo.todo',
-    description='GUI-driven participant/session/trial manager for TRIAGo experiments.',
+    description=(
+        'GUI-driven participant/session/trial manager with Latin-square, '
+        'Google Forms QR workflow, rosbag recording, ratings, and ranking.'
+    ),
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'experiment_manager = triago_experiment_manager.experiment_manager_report:main',
+            'google_forms_inspect = triago_experiment_manager.google_forms_inspect:main',
         ],
     },
 )
