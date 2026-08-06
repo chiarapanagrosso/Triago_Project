@@ -2,8 +2,8 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>triago_experiment_manager</name>
-  <version>0.2.0</version>
-  <description>GUI-driven participant, session, trial, ranking, and rosbag manager for TRIAGo shared-autonomy experiments.</description>
+  <version>0.4.0</version>
+  <description>GUI-driven Latin-square, Google Forms QR, questionnaire, ranking, and rosbag manager for TRIAGo shared-autonomy experiments.</description>
   <maintainer email="user@todo.todo">user</maintainer>
   <license>Apache-2.0</license>
 
@@ -14,6 +14,8 @@
   <exec_depend>triago_teleop_arms</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-tk</exec_depend>
+  <exec_depend>python3-pil</exec_depend>
+  <exec_depend>python3-qrcode</exec_depend>
   <exec_depend>ros2bag</exec_depend>
   <exec_depend>ros2launch</exec_depend>
 
