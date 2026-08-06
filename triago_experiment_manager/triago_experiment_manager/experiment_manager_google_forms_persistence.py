@@ -10,6 +10,7 @@ from triago_experiment_manager.experiment_manager_google_forms import (
     ExperimentApp as GoogleFormsExperimentApp,
     _load_yaml,
     parse_final_ranking_response,
+    parse_intake_response,
 )
 from triago_experiment_manager.experiment_manager_questionnaire import (
     ExperimentApp as QuestionnaireExperimentApp,
@@ -36,6 +37,22 @@ class ExperimentApp(GoogleFormsExperimentApp):
     def __init__(self, root, node) -> None:
         self._google_poll_job: str | None = None
         super().__init__(root, node)
+
+    def _import_intake_response(
+        self,
+        context: dict[str, Any],
+        response: dict[str, Any],
+    ) -> None:
+        participant_cfg = self.study_config["participant"]
+        payload = parse_intake_response(
+            response,
+            question_ids=dict(context["spec"].get("questions") or {}),
+            arm_options=list(participant_cfg["handedness_options"]),
+            experience_options=list(participant_cfg["experience_options"]),
+        )
+        super()._import_intake_response(context, response)
+        if self.intake_google_metadata is not None:
+            self.intake_google_metadata["payload"] = dict(payload)
 
     @staticmethod
     def _row_from_trial(trial: dict[str, Any]) -> dict[str, Any]:
@@ -197,9 +214,6 @@ class ExperimentApp(GoogleFormsExperimentApp):
         self.final_ranking_google_metadata = metadata
         self._cancel_pending_google_form(close_window=True)
 
-        # Save through the existing ranking state machine now that the external
-        # response has been validated. This deliberately skips only the Google
-        # QR gate to avoid issuing a second form.
         QuestionnaireExperimentApp._save_ranking(self, False)
 
         ranking_path = self.metadata.session_dir / "session_ranking.yaml"
@@ -207,8 +221,6 @@ class ExperimentApp(GoogleFormsExperimentApp):
         ranking_data["google_forms_confirmation"] = dict(metadata)
         self.metadata.write_yaml(ranking_path, ranking_data)
 
-        # Reload after save_session_ranking() so the final modality_ranking is
-        # never overwritten by an older in-memory session dictionary.
         session_path = self.metadata.session_dir / "session.yaml"
         session_data = _load_yaml(session_path)
         session_data["provisional_modality_ranking"] = list(submitted_ranking)
