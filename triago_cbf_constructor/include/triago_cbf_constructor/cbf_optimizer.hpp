@@ -4,10 +4,10 @@
 // --- 1. Standard C++ Libraries ---
 #include <vector>
 #include <string>
+#include <cstdint>
 #include <set>
 #include <map>
 #include <memory>       // std::shared_ptr, std::unique_ptr
-#include <random>       // std::mt19937, distributions
 #include <mutex>        // std::mutex (Required for thread safety)
 
 // --- 2. Linear Algebra (Eigen) ---
@@ -43,10 +43,6 @@
 #include <visualization_msgs/msg/marker.hpp>
 
 // --- Environment & Geometry ---
-#include <octomap/octomap.h>
-#include <octomap_msgs/msg/octomap.hpp>
-#include <octomap_msgs/conversions.h>
-#include <hpp/fcl/octree.h>
 
 
 
@@ -68,14 +64,10 @@ public:
      * - num_samples Number of samples N (e.g., 400).*/
 
     CBFConstructor(double dt, 
-                   int num_samples);
+                   int num_samples,
+                   const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
 
-    /* Main loop: computes Reachable Set -> Samples -> Computes SDF -> (SOS Solver).
-     * - q_k Current joint configuration [rad].
-     * - q_goal Desired joint configuration [rad] (for smart sampling bias). (Think of a smarter way, q_goal could not be in C reach)
-     */
-    CBFResult solve();
-    CBFResult solveWLS(); 
+    // Production dynamic-hyperplane CBF construction.
     CBFResult solveHyperplane();
 
     int getConfigSpaceDim(){return arms_q_indices_.end()-arms_q_indices_.begin();}
@@ -98,11 +90,11 @@ private:
     };
 
     void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg); 
+    void qpSelectedVelocityCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
     // Helper: Subscribe to /robot_description and get URDF string
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
 
     void obstacleCallback(const visualization_msgs::msg::MarkerArray::SharedPtr msg);
-    void octomapCallback(const octomap_msgs::msg::Octomap::SharedPtr msg);
 
     // --- Grasp-State Collision Management ---
     // Callback for grasp-phase transitions from the grasp module.
@@ -189,19 +181,6 @@ private:
     void buildAutoCapsules();
 
 
-    // Computes the radius of the ball C: ||delta_x|| = max_vel * dt
-    double computeReachableRadius();
-
-    // Dummy Sampling Strategy: Generates N samples: 70% uniform in C, 30% directed towards q_goal
-    std::vector<Eigen::VectorXd> generateSamples(const Eigen::VectorXd& q_k);
-    
-    // Smart Sampling Strategy: Generates N samples: 70% uniform in C, 30% directed towards q_goal 
-    // std::vector<Eigen::VectorXd> generateIntelligentSamples(const Eigen::VectorXd& q_k, const Eigen::VectorXd& q_k, double radius);
-
-    //SDF Computation Logic: Uses Pinocchio FK + FCL GJK to find min distance h(x) for each sample
-    std::vector<double> computeSDF(const std::vector<Eigen::VectorXd>& samples);
-    std::vector<double> computeSDFparallel(const std::vector<Eigen::VectorXd>& samples);
-
     // Visualization Helpers
     void publishCollisionMarkers(const Eigen::VectorXd& q);
     void publishDistanceMarker(const Eigen::Vector3d& p1, const Eigen::Vector3d& p2, double distance);
@@ -214,16 +193,15 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
     rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr obstacle_sub_;
-    //rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr octomap_sub_;
 
     // --- Grasp-State Subscriber ---
     rclcpp::Subscription<triago_cbf_msgs::msg::GraspStateUpdate>::SharedPtr grasp_state_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr qp_selected_velocity_sub_;
     // --- ROS 2 Publisher ---
     rclcpp::Publisher<triago_cbf_msgs::msg::CBFParams>::SharedPtr cbf_result_pub_;
 
-    // Publishers for Live Plotter
+    // Optional lightweight runtime observability.
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr cbf_value_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr wls_metrics_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr freq_cbf_pub_;
 
     // --- ROS 2 Timer for control loop ---
@@ -232,13 +210,13 @@ private:
     // --- Current State ---
     Eigen::VectorXd current_q_;
     Eigen::VectorXd current_q_arms_;
-    Eigen::VectorXd current_v_;
+    Eigen::VectorXd qp_selected_v_;
+    bool qp_selected_velocity_received_ = false;
+    int64_t qp_selected_velocity_receipt_ns_ = 0;
     // --- Mutex for accessing joint states from callbacks and main loop ---
     std::mutex state_mutex_;
     std::mutex geom_mutex_; // Protects geom_model_ and geom_data_ during async updates
 
-    // --- Arms Configuration Space Radius ---
-    double reachable_radius_;
     // --- Arms Extracted 
     std::vector<int> arms_q_indices_; 
     std::vector<int> arms_v_indices_; 
@@ -261,7 +239,6 @@ private:
 
     // --- Parameters ---
     double dt_;
-    int N_;
     // --- CBF safety parameters (exposed as ROS params; see constructor) ---
     // alpha_            : class-K gain. Allowed approach rate = alpha*(h - margin).
     // safety_margin_    : hard standoff distance kept from contact [m].
@@ -273,25 +250,15 @@ private:
     double safety_margin_ = 0.03;        // raised from 0.01 (1cm -> 3cm standoff)
     double detection_horizon_ = 0.20;    // raised from 0.10 (10cm -> 20cm braking room)
     double k_brake_ = 0.5;               // predictive braking lookahead [s]
-    
-    // --- Random Number Generator ---
-    std::mt19937 gen_;
+    double selected_velocity_timeout_ = 0.10;
 
     // --- Visualization ---
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr capsule_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr distance_marker_pub_;    
-    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr ee_push_pub_;
     Eigen::Vector3d p1_curr_;
     Eigen::Vector3d p2_curr_;
     std::string closest_geom1_;
     std::string closest_geom2_;
-
-    // --- Member for h_wls Calculationd
-    bool is_first_iter_ = true;
-    double prev_h_ = 0.0;
-    double expected_h_ = 0.0;
-    Eigen::VectorXd prev_q_;
-    Eigen::VectorXd prev_gradient_;
 
     // =========================================================================
     // WORLD OBJECT & GRASP-STATE COLLISION MANAGEMENT
@@ -335,6 +302,6 @@ private:
     std::vector<pinocchio::CollisionPair> baseline_collision_pairs_;
 };
 
-} 
+}
 
-#endif 
+#endif

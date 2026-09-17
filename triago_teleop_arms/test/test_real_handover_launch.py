@@ -75,13 +75,18 @@ def test_pregrasp_arguments_are_forwarded_to_every_target_consumer() -> None:
 
 
 def test_experiment_command_and_bag_profile_include_handover() -> None:
-    manager = _text(
+    command_builder = _text(
         'triago_experiment_manager/triago_experiment_manager/'
-        'experiment_manager.py')
+        'launch_command.py')
+    sim_launch = _text(
+        'triago_teleop_arms/launch/teleop_arms_sim.launch.py')
     topics = _text(
         'triago_experiment_manager/config/experiment_topics.yaml')
 
-    assert "parts.append('left_handover:=true')" in manager
+    assert "'teleop_device:=haption'" in command_builder
+    assert "'haption_mode:=clutch'" in command_builder
+    assert "'both_arms': 'true'" in sim_launch
+    assert "executable='handover_task_coordinator'" in sim_launch
     assert '/perception/world_snapshot' in topics
     assert '/handover/held_object_pose' in topics
     assert '/handover/left_skill_ready' in topics

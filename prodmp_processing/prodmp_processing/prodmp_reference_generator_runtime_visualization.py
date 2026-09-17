@@ -6,6 +6,8 @@ from __future__ import annotations
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Point
+from rclpy.qos import (
+    DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
 from scipy.spatial.transform import Rotation
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
@@ -24,10 +26,17 @@ class RuntimeVisualizationProDMPReferenceGenerator(
         self._arrow_pose_object: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         super().__init__()
 
-        self.declare_parameter('active_arm_topic', 'virtuose/active_arm')
+        self.declare_parameter('active_arm_topic', '/teleop/active_arm')
         self.active_arm_topic = str(self.get_parameter('active_arm_topic').value)
+        active_arm_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         self.sub_runtime_active_arm = self.create_subscription(
-            String, self.active_arm_topic, self._active_arm_callback, 10)
+            String, self.active_arm_topic, self._active_arm_callback,
+            active_arm_qos)
         self.get_logger().info(
             f"RViz phase marker visibility follows active arm on "
             f"'{self.active_arm_topic}'.")

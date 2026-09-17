@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>prodmp_learning</name>
+  <version>0.1.0</version>
+  <description>
+    Probabilistic Dynamic Movement Primitives (ProDMP) learned from demonstrations:
+    closed-form ProDMP solution (Li et al., 2023) of the DMP transformation system
+    (Ijspeert et al., 2013) with rotation-based global spatial scaling (Cai and Liu,
+    2023, Sec. 2.2). Time alignment (duration normalisation vs DTW) and weight
+    fitting (forcing-term vs position) are each built two ways behind a config
+    switch and compared before one is kept. Built from scratch as a replacement
+    candidate for prodmp_processing, which is kept unchanged alongside it.
+  </description>
+  <maintainer email="chiara.panagrosso@gmail.com">Chiara Panagrosso</maintainer>
+  <license>TODO: choose a license</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-matplotlib</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>triago_qp_msgs</exec_depend>
+  <exec_depend>triago_shared_autonomy_msgs</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

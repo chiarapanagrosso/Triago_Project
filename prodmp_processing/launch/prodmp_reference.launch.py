@@ -17,12 +17,21 @@ either:
 
 The generator anchors to the current end-effector pose (``/qp_debug/ee_real``),
 integrates the learned ProDMP and publishes:
-  * ``/prodmp/target_state/<arm>``        (QpTarget)          -> shared_autonomy_arbitrator
-        This is the RAW autonomous reference only -- it is NOT sent to the QP
-        controller directly. In the shared-autonomy architecture,
-        shared_autonomy_arbitrator subscribes to this topic (its
-        prodmp_target_topic parameter), blends it with the human's teleop
-        target, and publishes the final command on ``/qp/target_state/<arm>``.
+  * ``/prodmp/generalization/<arm>``      (ProDMPGeneralization) -> shared_autonomy_arbitrator
+        The ONLY channel from this node into the control graph, published once
+        per generalization on a latched topic. It carries the generalization
+        SPECIFICATION (start, goal, tau, orientation goal, trajectory frame,
+        anchor), from which the arbitrator rebuilds the full trajectory
+        distribution -- mean path AND per-step covariance -- using the same
+        .npz weights. The arbitrator blends that with the human's teleop
+        target and publishes the final command on ``/qp/target_state/<arm>``.
+
+        A previous ``/prodmp/target_state/<arm>`` QpTarget topic was removed:
+        it was documented here as the arbitrator's input, but the arbitrator
+        never subscribed to it and has no prodmp_target_topic parameter. For
+        the per-tick autonomous contribution, use
+        ``/arbitrator/guidance_target/<arm>`` -- same message type, and it is
+        the look-ahead target that actually blends.
   * ``/rviz/prodmp_reference_<arm>``      (MarkerArray)       -> RViz live view
         planned mean path, +/-2 sigma uncertainty tube, start/goal, the live
         moving target and the travelled path.

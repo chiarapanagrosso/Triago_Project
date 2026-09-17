@@ -4,9 +4,9 @@ qp_controller_node:
     # World selection. Read by both simulation.launch.py and
     # teleop_arms_sim.launch.py so they agree on the same world without
     # needing to pass world_name:= on both command lines.
-    # Valid values: tutorial, handover
+    # Valid values: tutorial
     # ------------------------------------------------------------------
-    world_name: handover
+    world_name: tutorial
 
     # The simulated TSID stack exposes a position command/state path whose
     # JointState.velocity values do not represent the observed joint motion.
@@ -135,3 +135,10 @@ qp_controller_node:
     # Hard cap on the demanded barrier convergence rate (rad/s).
     # Prevents the head from straining at joint limits when h is deeply negative.
     vision_max_rate: 0.3
+
+    # Active hand tracking: while teleoperating (i.e. the explorer does not
+    # own the head), the head CLF actively keeps the currently active arm
+    # (/teleop/active_arm) centered in the image at this standoff distance
+    # from the camera, in meters. Soft objective; the vision CBF above still
+    # runs concurrently as the hard FOV safety backstop for that same arm.
+    hand_tracking_distance_m: 0.5

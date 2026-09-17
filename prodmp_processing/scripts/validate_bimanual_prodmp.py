@@ -39,12 +39,17 @@ class _ArmIsolatedDemos:
     ) -> None:
         self.by_arm = demos_by_arm
         self.files_by_arm = files_by_arm
+        # Which arms this run actually needs; main() overwrites it from --arm.
+        # Defaults to both, preserving the previous behaviour for callers that
+        # never set it.
+        self.arms = tuple(ARMS)
 
     def __len__(self) -> int:
-        # The existing main() uses one length check. Returning the minimum means
-        # validation proceeds only when BOTH isolated arm datasets contain the
-        # required number of real demonstrations.
-        return min((len(self.by_arm[arm]) for arm in ARMS), default=0)
+        # main() uses one length check to decide whether there is enough real
+        # data. Count only the arms being validated: taking the minimum over
+        # BOTH arms meant a single-arm folder reported 0 -- and aborted -- even
+        # after listing the demonstrations it had just loaded for that arm.
+        return min((len(self.by_arm[arm]) for arm in self.arms), default=0)
 
 
 def load_demo_csvs(demo_dir: str):

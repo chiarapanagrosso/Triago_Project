@@ -2,6 +2,7 @@ from triago_experiment_manager.condition_scheduler import (
     build_randomized_schedule,
     parse_condition_specs,
 )
+from triago_experiment_manager.launch_command import build_teleop_launch_command
 from triago_experiment_manager.metadata_manager import MetadataManager
 
 
@@ -43,3 +44,33 @@ def test_matriculus_increments_existing_participant_directories(tmp_path):
     (manager.study_dir / 'P0007').mkdir()
     (manager.study_dir / 'notes').mkdir()
     assert manager.next_matriculus('P', 4) == 'P0008'
+
+
+def test_simulation_launch_command_uses_public_teleop_interface():
+    command = build_teleop_launch_command(
+        environment='simulation',
+        task='right_arm_handover',
+        world='tutorial',
+        condition='CFB',
+        renderer='vector_field',
+    )
+    assert command == (
+        'ros2 launch triago_teleop_arms teleop_arms_sim.launch.py '
+        'teleop_device:=haption haption_mode:=clutch condition:=CFB '
+        'guidance_renderer:=vector_field world_name:=tutorial')
+    assert 'left_handover:=' not in command
+    assert 'strategy:=' not in command
+
+
+def test_robot_launch_command_keeps_existing_interface():
+    command = build_teleop_launch_command(
+        environment='robot',
+        task='right_arm_handover',
+        world='unused',
+        condition='CF',
+        renderer='impedance',
+    )
+    assert command == (
+        'ros2 launch triago_teleop_arms teleop_arms_robot.launch.py '
+        'strategy:=haption_clutch condition:=CF left_handover:=true '
+        'guidance_renderer:=impedance')

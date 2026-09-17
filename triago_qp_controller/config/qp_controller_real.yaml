@@ -117,3 +117,8 @@ qp_controller_node:
     use_vision: true
     vision_alpha: 0.5
     vision_max_rate: 0.3
+
+    # Active hand tracking: while teleoperating, the head CLF actively keeps
+    # the currently active arm (/teleop/active_arm) centered in the image at
+    # this standoff distance from the camera, in meters.
+    hand_tracking_distance_m: 0.5

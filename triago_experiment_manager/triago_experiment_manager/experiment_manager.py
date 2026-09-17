@@ -16,6 +16,9 @@ from std_msgs.msg import String
 import yaml
 from triago_experiment_manager.bag_manager import BagManager
 from triago_experiment_manager.condition_scheduler import build_randomized_schedule, parse_condition_specs
+from triago_experiment_manager.launch_command import (
+    build_teleop_launch_command,
+)
 from triago_experiment_manager.metadata_manager import MetadataManager, now_iso
 from triago_experiment_manager.system_snapshot import capture_snapshot
 
@@ -368,17 +371,13 @@ class ExperimentApp:
         prefix = 'RECORDING' if self.current_trial else 'NEXT'
         renderer = trial.get('renderer') or 'N/A'
         self.current_trial_text.set(f"{prefix}: {trial['trial_id']} — {trial['label']}  (renderer: {renderer})")
-        launch_file = 'teleop_arms_sim.launch.py' if self.environment.get() == 'simulation' else 'teleop_arms_robot.launch.py'
-        parts = ['ros2', 'launch', 'triago_teleop_arms', launch_file, 'strategy:=haption_clutch', f"condition:={trial['condition']}"]
-        if 'handover' in self.task.get().strip().lower():
-            parts.append('left_handover:=true')
-            if self.environment.get() == 'simulation':
-                parts.append('left_handover_object_id:=black_box')
-        if trial.get('renderer'):
-            parts.append(f"guidance_renderer:={trial['renderer']}")
-        if self.environment.get() == 'simulation' and self.world.get().strip():
-            parts.append(f"world_name:={self.world.get().strip()}")
-        self.launch_command.set(' '.join(parts))
+        self.launch_command.set(build_teleop_launch_command(
+            environment=self.environment.get(),
+            task=self.task.get(),
+            world=self.world.get(),
+            condition=trial['condition'],
+            renderer=trial.get('renderer'),
+        ))
 
     def _profile_topics(self) -> list[str]:
         groups = self.topics_config['profiles'][self.recording_profile.get()]['groups']

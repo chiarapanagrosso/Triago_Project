@@ -20,8 +20,8 @@ for AT MOST ONE arm per tick, selected by two independent signals:
     receive assistance -- right, left, or none. This is the task-lifecycle
     source of truth (e.g. right during pick approach, left only after the
     right arm's LIFT has completed and the held-object tracker is valid).
-  * active_arm (Haption input strategy, active_arm_topic, default
-    'virtuose/active_arm'): which arm the OPERATOR is currently controlling.
+  * active_arm (teleoperation input strategy, active_arm_topic, default
+    '/teleop/active_arm'): which arm the OPERATOR is currently controlling.
 
 Blending for arm X only runs when task_assistance_arm == active_arm == X.
 Every other combination (including "the operator switched to the
@@ -54,10 +54,24 @@ Per tick, at rate_hz, for the currently blending arm ONLY:
      C_R = -log(trace(Sigma_j*)) and the human confidence
      C_H = exp(-M_Da/q) evaluated at the SAME nearest point j* and with the
      Mahalanobis distance of x_ref relative to N(mu_t[j*], Sigma_t[j*]).
-     Unchanged from the paper:
-         C_Rs   = scale(C_R) in [-10, 10]
+     BOTH confidences read the EIGENVALUE-FLOORED covariance (sigma_floor_m
+     / sigma_floor_rad): C_H via _regularize_covariance, C_R via
+     _floored_trace. Without that, the two terms describe different
+     covariances at the same point, and C_R diverges outright at the start,
+     where every demonstration coincides and trace(Sigma) is exactly 0.
+     Structurally as in the paper, with two deliberate departures:
+         C_Rs   = scale(C_R) in [-gain, +gain]   (gain = c_r_sigmoid_gain_*,
+                  default 10 to match the paper's [-10, 10])
          C_Hs   = 0.5 * (1 - C_H)          (0 when on-path, 0.5 when off-path)
-         alpha  = 0.5 * sigmoid(C_Rs) + C_Hs
+         alpha  = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)
+
+     Departure 1 -- scale() is MEDIAN-CENTRED (_scale_C_R_median), not
+     centred on the geometric midpoint of [C_R_min, C_R_max] as a plain
+     linear map would be. C_R is right-skewed along a trajectory, so a
+     midpoint centre puts the sigmoid's 50% point at a tighter tube width
+     than most of the path ever reaches, pinning the robot term near 0.
+     Departure 2 -- alpha_max caps robot authority so the operator always
+     retains (1 - alpha_max); the paper has no such cap.
 
   5. Blend and integrate:
          v_blend = (1 - alpha) * user_twist + alpha * assistive_twist
@@ -254,7 +268,7 @@ TOPIC WIRING
         teleop.mode='shared' is active, for BOTH arms, at all times.
   * assistance_arm_topic (/handover/assistance_arm, String, TRANSIENT_LOCAL)
         -- the task-lifecycle assistance selector (see module docstring).
-  * active_arm_topic     (virtuose/active_arm, String) -- the Haption
+  * active_arm_topic     (/teleop/active_arm, String) -- the device-independent
         runtime gate (see module docstring). Kept as a single subscription;
         NOT the task-phase source of truth.
 """
@@ -316,6 +330,13 @@ class _ReconstructedTables:
     goal_orientation_rotvec: np.ndarray
     tau: float
     has_orientation: bool
+    # Settle-tail-excluded bound, computed ONCE in _reconstruct_generalized_tables from the
+    # integrated path before its final sample is pinned to the goal. Both
+    # installers copy it rather than recomputing: they used to derive it
+    # independently from mu_pos and from its rigid-transformed object-frame
+    # counterpart, which are mathematically identical (rotation and
+    # translation preserve segment lengths) but were never cross-checked.
+    n_active: int
 
 
 @dataclass
@@ -480,6 +501,11 @@ class ArmContext:
     c_r_lin_max: float = 10.0
     c_r_ang_min: float = -10.0
     c_r_ang_max: float = 10.0
+    # Median C_R over the same active range, used to center the C_Rs
+    # sigmoid on what's TYPICAL for this trajectory instead of the
+    # geometric midpoint of [c_r_*_min, c_r_*_max] (see _scale_C_R_median).
+    c_r_lin_med: float = 0.0
+    c_r_ang_med: float = 0.0
 
     # Bookkeeping (per-arm throttling/dedupe, previously node-level statics).
     marker_tick: int = 0
@@ -493,7 +519,7 @@ class SharedAutonomyArbitrator(Node):
     Maintains one ArmContext per configured arm (see module docstring). Runs
     the confidence-weighted blending law for at most one arm per tick,
     selected by task_assistance_arm (task lifecycle) AND active_arm
-    (Haption runtime gate) agreeing; every other arm/combination is
+    (teleoperation runtime gate) agreeing; every other arm/combination is
     pass-through. See the module docstring for the full law and the three
     guidance modes.
     """
@@ -512,9 +538,13 @@ class SharedAutonomyArbitrator(Node):
 
         self._dt_loop = 1.0 / self.rate_hz
 
-        # --- Task-assistance / Haption-active-arm gating ---------------------
+        # --- Task-assistance / operator-active-arm gating --------------------
         self.task_assistance_arm = self.initial_assistance_arm
         self.active_arm: Optional[str] = None
+        self._gate_decision: dict[str, Optional[str]] = {
+            arm: None for arm in self.arms}
+        self._last_gate_debug: dict[str, float] = {
+            arm: -float('inf') for arm in self.arms}
 
         # --- Build one ArmContext per configured arm, load its model ---------
         self.contexts: dict[str, ArmContext] = {}
@@ -584,8 +614,12 @@ class SharedAutonomyArbitrator(Node):
         # --- Shared (single) subscriptions ------------------------------------
         self.sub_ee = self.create_subscription(
             QpState, self.ee_state_topic, self._ee_callback, 10)
+        active_arm_qos = QoSProfile(
+            depth=1, history=HistoryPolicy.KEEP_LAST,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.sub_active_arm = self.create_subscription(
-            String, self.active_arm_topic, self._active_arm_callback, 10)
+            String, self.active_arm_topic, self._active_arm_callback,
+            active_arm_qos)
         # Task-lifecycle assistance selector (handover_task_coordinator.py).
         # TRANSIENT_LOCAL so a late-joining arbitrator still receives the
         # coordinator's last published selection instead of defaulting to
@@ -676,15 +710,30 @@ class SharedAutonomyArbitrator(Node):
         'arms' list and the two task/gating topics are new relative to the
         single-arm version of this node.
         """
-        # ProDMP model (must match the trained/extracted model for EACH arm;
-        # arm-specific model FILES are still per-arm via <data_dir>/<arm>/...).
+        # ProDMP model. alpha_z/alpha_s/num_basis/basis_width MUST match the
+        # values used at extraction for EACH arm; arm-specific model FILES are
+        # still per-arm via <data_dir>/<arm>/... .
+        # dt is the EXCEPTION and is NOT an extraction parameter: the basis
+        # centres depend only on num_basis/alpha_s, and mu_w/sigma_w are
+        # dt-independent, so the model can be resampled at any density without
+        # re-extracting. dt is purely the ROLLOUT SAMPLING PERIOD -- it sets
+        # how finely the tube tables are discretised (n_steps =
+        # int((tau+settle)/dt)+1) and therefore how long each tube sample is
+        # held by the rate_hz loop. See arbitrator_params.yaml's dt block.
+        # WARNING: every parameter expressed in TRAJECTORY SAMPLES scales
+        # INVERSELY with dt -- lookahead_steps, nearest_search_window,
+        # policy_field.tangent_half_window, and settle_motion_tol_m (a
+        # PER-SAMPLE motion threshold). _validate_dt_coupled_params() below
+        # warns if they look inconsistent with dt.
         self.declare_parameter('data_dir', '/tmp/prodmp_data')
         self.declare_parameter('output_filename', 'prodmp_extracted_data')
         self.declare_parameter('alpha_z', 30.0)
         self.declare_parameter('alpha_s', 4.0)
-        self.declare_parameter('num_basis', 700)
+        self.declare_parameter('num_basis', 80)
         self.declare_parameter('basis_width', 1.0)
-        self.declare_parameter('dt', 0.1)
+        # Defaults below track config/arbitrator_params.yaml so that running
+        # this node WITHOUT the params file behaves like the shipped config.
+        self.declare_parameter('dt', 0.01)
 
         # Which arms this single node owns a context for. Order does not
         # matter; both are processed every tick regardless of order.
@@ -757,11 +806,15 @@ class SharedAutonomyArbitrator(Node):
 
         # Shared topics.
         self.declare_parameter('ee_state_topic', '/qp_debug/ee_real')
-        self.declare_parameter('active_arm_topic', 'virtuose/active_arm')
+        self.declare_parameter('active_arm_topic', '/teleop/active_arm')
 
         # Behaviour.
         self.declare_parameter('rate_hz', 200.0)
         self.declare_parameter('human_input_timeout_s', 0.2)
+        # Grep-friendly decision/command diagnostics. Decision changes log
+        # immediately; snapshots are rate bounded per arm.
+        self.declare_parameter('debug.gating.enabled', True)
+        self.declare_parameter('debug.gating.period_s', 0.5)
         # Minimum device speed [m/s or rad/s] to be considered "active". Below
         # it the operator is idle: alpha=0 and user_twist=0, so v_blend=0 and
         # x_ref freezes -- if the operator stops, the assistance stops.
@@ -783,13 +836,34 @@ class SharedAutonomyArbitrator(Node):
 
         # Confidence / arbitration tuning (independent per channel, shared
         # across both arm contexts).
-        self.declare_parameter('q_lin', 15.0)
-        self.declare_parameter('q_ang', 15.0)
-        self.declare_parameter('T_f', 20)
-        self.declare_parameter('C_R_lin_min', -5.0)
-        self.declare_parameter('C_R_lin_max', 5.0)
-        self.declare_parameter('C_R_ang_min', -5.0)
-        self.declare_parameter('C_R_ang_max', 5.0)
+        self.declare_parameter('q_lin', 3.0)
+        self.declare_parameter('q_ang', 3.0)
+        self.declare_parameter('T_f', 200)
+        # Steepness of the C_Rs sigmoid: C_Rs is scaled onto [-gain, +gain]
+        # before sigmoid(C_Rs) (see _scale_C_R_median), so gain directly sets
+        # how quickly the robot-confidence term saturates as C_R moves away
+        # from the trajectory's median. DEFAULT 10.0 matches the original
+        # paper-derived steepness (saturates within roughly +-40% of the
+        # calibrated range around the median). Lower it (e.g. 3.0-5.0) for a
+        # more GRADED response across the full trajectory instead of a near-
+        # binary on/off transition -- the median-centering (C_R_med) still
+        # decides WHERE the 50% point sits; this decides how sharply it
+        # transitions on either side of that point.
+        self.declare_parameter('c_r_sigmoid_gain_lin', 10.0)
+        self.declare_parameter('c_r_sigmoid_gain_ang', 10.0)
+        # Manual C_R bounds, used ONLY when auto_calibrate_cr_bounds is
+        # false. These are bounds on the RAW C_R = -log(trace Sigma), which
+        # for a real tube (trace far below 1 m^2 / rad^2) is strongly
+        # POSITIVE -- roughly 5..12 on the trained right-arm model. A
+        # symmetric-about-zero range like [-10, 10] therefore does NOT
+        # bracket the data sensibly, and the sigmoid centre C_R_med stays at
+        # its 0.0 initialiser because only _calibrate_cr_bounds ever assigns
+        # it. _warn_cr_bounds reports both failures at startup with the
+        # measured range to copy in. Prefer auto_calibrate_cr_bounds.
+        self.declare_parameter('C_R_lin_min', -10.0)
+        self.declare_parameter('C_R_lin_max', 10.0)
+        self.declare_parameter('C_R_ang_min', -10.0)
+        self.declare_parameter('C_R_ang_max', 10.0)
         # If true, IGNORE the C_R_*_min/max above and set them online, PER
         # ARM CONTEXT, every time that context's trajectory tables are
         # (re)built, to the actual per-trajectory min/max of
@@ -798,24 +872,37 @@ class SharedAutonomyArbitrator(Node):
         # Percentile used to clip the C_R auto-calibration bounds (see
         # _cr_calibration_bounds), instead of the strict min/max, within the
         # runtime-reachable range (ctx.n_active).
-        # DEFAULT 5.0: use the 5th/95th percentile as (lo, hi). Verified on
-        #   the trained right-arm model: C_R is NOT monotonic along the
-        #   trajectory -- it peaks right after the start (all demos agree
-        #   there), t=1 sample C_R=14.30, dips through the middle of the
-        #   motion (min C_R=5.40), then climbs again toward the goal but
-        #   only recovers to C_R=11.63 -- never back up to the post-start
-        #   peak. Under strict min/max (percentile=0.0), that single
-        #   post-start sample sets c_r_lin_max=14.30, so even the goal
-        #   region (a genuinely high-confidence point) only reaches
-        #   C_Rs~=4, not +10. With percentile=5.0, lo/hi become the
-        #   5th/95th percentiles ([5.49, 11.22] on that model): the
-        #   post-start transient spike now simply CLAMPS to C_Rs=+10
-        #   (correct: "at least as confident as the bulk of the trajectory
-        #   gets") instead of stretching the scale, and the goal region
-        #   reaches C_Rs=+10 as well. Set to 0.0 to restore strict min/max.
-        #   p must be in [0, 49]; tune per model if the 5%/95% tails feel
-        #   too aggressive or too lax.
-        self.declare_parameter('cr_calibration_percentile', 5.0)
+        # DEFAULT 0.0 (strict min/max), because the problem this clipping
+        #   existed to solve is now solved at its source by flooring.
+        #   History: C_R is NOT monotonic along the trajectory -- it peaks
+        #   right after the start, where all demos agree so trace(Sigma)
+        #   collapses toward 0 and -log diverges (46.05 on the trained
+        #   right-arm model), dips through the middle of the motion, then
+        #   climbs again toward the goal without recovering that peak.
+        #   Under strict min/max that divergent head set c_r_lin_max for
+        #   the WHOLE trajectory, so even the goal region only reached
+        #   C_Rs~=4 instead of +10. percentile=5.0 was the workaround: drop
+        #   the top and bottom 5% of samples BY RANK.
+        #
+        #   _cr_raw_values now floors the covariance first (see
+        #   _floored_trace), which removes the same head BY CAUSE -- a tube
+        #   narrower than the physical noise floor is reported AS the noise
+        #   floor -- capping C_R at 11.33 where the raw value reached
+        #   46.05. Measured on that model: the degenerate head is 101 of
+        #   2432 active samples (4.15%), and percentile=5.0 happened to
+        #   land at 11.25, within 0.08 of the floored ceiling. The two
+        #   agreed only by coincidence of magnitude; a model whose
+        #   degenerate head exceeds 5% would leak singular values into the
+        #   bound and collapse the scale again.
+        #
+        #   Keeping BOTH is the configuration to avoid: the clipping also
+        #   clamped the bottom 5%, manufacturing a hard floor on C_Rs
+        #   exactly where the tube is widest and the operator should have
+        #   the most freedom. Measured over a full traversal, dropping it
+        #   took C_Rs pinned at the -10 rail from 17.6% of the run to 1.5%.
+        #   Set back to 5.0 only if the flooring is reverted.
+        #   p must be in [0, 49].
+        self.declare_parameter('cr_calibration_percentile', 0.0)
         # Weight of the orientation term (radians^2) added to the position term
         # (meters^2) in the nearest-point search: dist = pos_dist_sq +
         # orientation_weight * ori_dist_sq.
@@ -832,12 +919,34 @@ class SharedAutonomyArbitrator(Node):
         # and you need orientation to disambiguate.
         self.declare_parameter('orientation_weight', 0.0)
         # Covariance floor for the human-confidence Mahalanobis distance: the
-        # minimum tube std the metric will trust. Sigma_eff = Sigma + floor^2*I,
-        # so a razor-thin covariance at the start/goal cannot blow M_D up on a
-        # tiny deviation and collapse C_H (which would spuriously saturate
-        # alpha). sigma_floor_m in meters, sigma_floor_rad in radians.
-        self.declare_parameter('sigma_floor_m', 0.01)          # ~1 cm
-        self.declare_parameter('sigma_floor_rad', 0.1745)      # ~10 deg
+        # minimum EIGENVALUE (per-axis variance, in the demonstrations' own
+        # principal directions) the metric will trust. _regularize_covariance
+        # eigen-decomposes Sigma_j and clamps each eigenvalue individually to
+        # at least floor^2, i.e. Sigma_eff = V @ diag(max(lambda_i, floor^2))
+        # @ V^T -- NOT an additive Sigma + floor^2*I. This is deliberate: an
+        # additive floor shifts EVERY eigenvalue (even large, well-estimated
+        # ones) and washes the demonstrations' real anisotropic shape toward
+        # isotropic as floor dominates; eigenvalue clamping leaves any axis
+        # ABOVE the floor completely untouched, so a genuinely tight-in-X,
+        # wide-in-Y tube stays tight-in-X, wide-in-Y after regularization --
+        # only axes that are near-singular get floored.
+        #
+        # This is now a PURE NUMERICAL/PHYSICAL NOISE FLOOR (guards Sigma^-1
+        # against exploding on an exactly- or near-zero eigenvalue, e.g. the
+        # t=0 artifact where position_basis() integrates from a zero initial
+        # condition), NOT a statement about "the smallest tracking error a
+        # human can reasonably hold" -- that was the OLD (~1cm/~10deg)
+        # rationale, and it backfired: a floor that big neglects any real
+        # tracking error up to its own size, in every direction, everywhere
+        # the true tube happens to be tighter than the floor. Keep this well
+        # below any deviation magnitude you actually want the confidence law
+        # to register. Defaults below are a first-pass guess at a genuine
+        # tremor/measurement-noise floor (an order of magnitude under the
+        # old values) -- validate against real noise-floor measurements the
+        # same way human_velocity_deadband's value was empirically re-tuned,
+        # rather than treating these as final.
+        self.declare_parameter('sigma_floor_m', 0.002)          # ~2 mm
+        self.declare_parameter('sigma_floor_rad', 0.0349)       # ~2 deg
 
         # Assistive spring gains [1/s]: assistive_twist = gain * (x_target - x_ref).
         # Simplest choice: one constant gain per channel (alpha already
@@ -850,20 +959,20 @@ class SharedAutonomyArbitrator(Node):
         # toward the goal instead of only correcting cross-track error. 0
         # restores the pure nearest-point (cross-track-only) spring. Larger =
         # stronger/farther-ahead forward pull (more autonomy on progress).
-        self.declare_parameter('lookahead_steps', 5)
+        self.declare_parameter('lookahead_steps', 30)      # 0.3 s at dt=0.01
         # Half-width (in trajectory samples) of the windowed nearest-point
         # search around the previous index. Restricting the search keeps j* from
         # teleporting to a far part of the path (notably the start), which would
         # otherwise let the look-ahead spring drag x_ref backward. Large enough
         # to cover the operator's per-tick progress; the first search after a
         # (re)seed is global regardless.
-        self.declare_parameter('nearest_search_window', 20)
+        self.declare_parameter('nearest_search_window', 200)  # 2.0 s at dt=0.01
         # Per-sample motion below this [m] marks the trajectory as SETTLED. The
         # active trajectory ends at the last sample moving more than this; the
         # converged settle tail beyond it is excluded from the nearest-point
         # search (it is a large cluster of near-identical goal points that makes
         # the search degenerate and causes j* to run away to an extreme).
-        self.declare_parameter('settle_motion_tol_m', 1e-4)
+        self.declare_parameter('settle_motion_tol_m', 1e-5)   # 1 mm/s at dt=0.01
         # If true, clamp j* monotone non-decreasing (never rewinds). Hard
         # guarantee that the assist target only ever moves forward along the
         # path. Default false: j* may follow the operator locally backward
@@ -883,8 +992,10 @@ class SharedAutonomyArbitrator(Node):
         # Maximum robot authority in [0, 1]. alpha is capped at this so the
         # operator always keeps (1 - alpha_max) authority. Prevents the
         # low-covariance start/goal regions from saturating alpha to 1 and
-        # locking the operator out. Set 1.0 to disable the cap.
-        self.declare_parameter('alpha_max', 1.0)
+        # locking the operator out. Set 1.0 to disable the cap -- note that
+        # 1.0 leaves the operator with NO guaranteed authority, so the
+        # DEFAULT is the shipped 0.8 rather than the disabled value.
+        self.declare_parameter('alpha_max', 0.8)
 
         # Guidance mode (see module docstring). Set from the launch file.
         self.declare_parameter('guidance_mode', 'blending_only')
@@ -904,7 +1015,7 @@ class SharedAutonomyArbitrator(Node):
         # renderer's linear_field_gain is now just a unitless master trim
         # (default 1.0), and the renderer's max_force_n is the operative
         # force cap.
-        self.declare_parameter('policy_field.tangent_half_window', 2)
+        self.declare_parameter('policy_field.tangent_half_window', 20)  # 0.2 s at dt=0.01
         # Resist LATERAL operator velocity (the tunnel walls) [N per m/s,
         # before the renderer's linear_field_gain trim]. This is the primary
         # "tunnelized" knob -- raise it for firmer walls.
@@ -1044,10 +1155,16 @@ class SharedAutonomyArbitrator(Node):
         self.rate_hz = gp('rate_hz').get_parameter_value().double_value
         self.human_input_timeout_s = gp('human_input_timeout_s').get_parameter_value().double_value
         self.human_velocity_deadband = gp('human_velocity_deadband').get_parameter_value().double_value
+        self.gating_debug_enabled = bool(
+            gp('debug.gating.enabled').get_parameter_value().bool_value)
+        self.gating_debug_period_s = max(
+            0.1, gp('debug.gating.period_s').get_parameter_value().double_value)
 
         self.q_lin = gp('q_lin').get_parameter_value().double_value
         self.q_ang = gp('q_ang').get_parameter_value().double_value
         self.T_f = gp('T_f').get_parameter_value().integer_value
+        self.c_r_sigmoid_gain_lin = gp('c_r_sigmoid_gain_lin').get_parameter_value().double_value
+        self.c_r_sigmoid_gain_ang = gp('c_r_sigmoid_gain_ang').get_parameter_value().double_value
         self._c_r_lin_min_default = gp('C_R_lin_min').get_parameter_value().double_value
         self._c_r_lin_max_default = gp('C_R_lin_max').get_parameter_value().double_value
         self._c_r_ang_min_default = gp('C_R_ang_min').get_parameter_value().double_value
@@ -1114,6 +1231,64 @@ class SharedAutonomyArbitrator(Node):
             gp('policy_field.angular_enabled').get_parameter_value().bool_value)
         self.policy_max_angular_speed_radps = max(0.0, float(
             gp('policy_field.max_angular_speed_radps').get_parameter_value().double_value))
+
+        self._validate_dt_coupled_params()
+
+    def _validate_dt_coupled_params(self):
+        """Warn when a parameter expressed in TRAJECTORY SAMPLES has not been
+        rescaled to match dt.
+
+        dt is the rollout sampling period: the tube tables are built with
+        n_steps = int((tau + settle)/dt) + 1 samples, so HALVING dt doubles
+        the number of samples describing the same physical motion. Four
+        parameters are counts of (or per-) those samples, and every one of
+        them therefore has to move INVERSELY with dt to keep its physical
+        meaning fixed:
+
+            lookahead_steps              * dt = look-ahead horizon      [s]
+            nearest_search_window        * dt = search half-width       [s]
+            policy_field.tangent_half_window * dt = tangent window      [s]
+            settle_motion_tol_m          / dt = settle speed threshold  [m/s]
+
+        None of this is enforced by ROS parameter typing, and getting it
+        wrong FAILS SILENTLY. The concrete case that motivated this check:
+        dt was lowered 0.1 -> 0.01 while settle_motion_tol_m was left at
+        1e-4. Per-sample motion shrinks tenfold with dt, so the unchanged
+        threshold now marked the trajectory "converged" ten times too early
+        and n_active collapsed from 2432 samples (33.2% of the rollout) to
+        1626 (22.2%) -- a third of the reference silently amputated, with no
+        error anywhere. Restoring 1e-5 restored n_active.
+
+        Bounds below are deliberately wide: this flags a MISSED RESCALE
+        (which is off by the dt ratio, typically 10x), not a tuning choice.
+        Warn-only -- never block startup on a heuristic."""
+        dt = self.dt
+        if not (dt > 0.0):
+            self.get_logger().error(f"dt={dt} is not positive; tube tables cannot be built.")
+            return
+        checks = (
+            # (label, physical value, unit, sane lo, sane hi, how to fix)
+            ("lookahead_steps", self.lookahead_steps * dt, "s look-ahead horizon",
+             0.05, 2.0, "lookahead_steps"),
+            ("nearest_search_window", self.nearest_search_window * dt, "s search half-width",
+             0.2, 10.0, "nearest_search_window"),
+            ("policy_field.tangent_half_window", self.policy_tangent_half_window * dt,
+             "s tangent window", 0.02, 1.0, "policy_field.tangent_half_window"),
+            ("settle_motion_tol_m", self.settle_motion_tol_m / dt,
+             "m/s settle speed threshold", 1e-5, 5e-3, "settle_motion_tol_m"),
+        )
+        summary = ", ".join(f"{name}->{value:.4g} {unit}"
+                            for name, value, unit, _, _, _ in checks)
+        self.get_logger().info(f"[dt coupling] dt={dt}: {summary}")
+        for name, value, unit, lo, hi, fix in checks:
+            if lo <= value <= hi:
+                continue
+            direction = "too small" if value < lo else "too large"
+            self.get_logger().warn(
+                f"[dt coupling] {name} gives {value:.4g} {unit}, which is {direction} "
+                f"(expected roughly {lo:g}..{hi:g}). This usually means dt was changed "
+                f"without rescaling {fix} -- every sample-indexed parameter must scale "
+                f"inversely with dt. See arbitrator_params.yaml's dt block.")
 
     # ------------------------------------------------------------------
     # Model loading (per arm)
@@ -1211,8 +1386,30 @@ class SharedAutonomyArbitrator(Node):
         start = 1 if end > 1 else 0
         return start, end
 
+    @staticmethod
+    def _floored_trace(sigma, sigma_floor: float):
+        """trace() of the EIGENVALUE-FLOORED covariance, for one (3,3) or a
+        batch (n,3,3).
+
+        C_R = -log(trace Sigma) previously used the RAW trace, while M_D used
+        the floored covariance (_regularize_covariance). That inconsistency
+        mattered: where every demonstration starts from the same point the
+        covariance is EXACTLY zero, so the raw -log(trace) diverges. On the
+        trained right-arm model that put C_R's maximum at 69.08 against a
+        median of 7.70, leaving the median at 3.6% of the min-max range and
+        pinning the scaled C_Rs near its floor for essentially the whole
+        trajectory. Flooring here (with the same sigma_floor M_D already
+        uses) bounds C_R at -log(3*floor^2) and restores a usable range.
+        """
+        sigma = np.asarray(sigma, dtype=float)
+        floor_var = max(sigma_floor ** 2, 0.0)
+        if floor_var <= 0.0:
+            return np.trace(sigma, axis1=-2, axis2=-1)
+        eig = np.linalg.eigvalsh(0.5 * (sigma + np.swapaxes(sigma, -1, -2)))
+        return np.clip(eig, floor_var, None).sum(axis=-1)
+
     @classmethod
-    def _cr_raw_values(cls, sigma_t, n_active):
+    def _cr_raw_values(cls, sigma_t, n_active, sigma_floor: float = 0.0):
         """1-D array of every C_R = -log(trace Sigma) sample over the active,
         runtime-reachable, artifact-excluded range (see
         _cr_active_range_indices). Shared helper for both the raw min/median/
@@ -1220,21 +1417,31 @@ class SharedAutonomyArbitrator(Node):
         they are always computed over the IDENTICAL sample set."""
         start, end = cls._cr_active_range_indices(n_active, sigma_t.shape[0])
         sigma_active = sigma_t[start:end]
-        traces = np.clip(np.trace(sigma_active, axis1=1, axis2=2), 1e-20, None)
+        traces = np.clip(cls._floored_trace(sigma_active, sigma_floor), 1e-20, None)
         return -np.log(traces)
 
     @classmethod
-    def _cr_stats(cls, sigma_t, n_active):
+    def _cr_median(cls, sigma_t, n_active, sigma_floor: float = 0.0) -> float:
+        """Median C_R over the same active, runtime-reachable,
+        artifact-excluded range used by _cr_calibration_bounds (see
+        _cr_active_range_indices), so the median-centering point and the
+        [lo, hi] scaling bounds are always computed over the IDENTICAL
+        sample set."""
+        return float(np.median(cls._cr_raw_values(sigma_t, n_active, sigma_floor)))
+
+    @classmethod
+    def _cr_stats(cls, sigma_t, n_active, sigma_floor: float = 0.0):
         """(lo, median, hi) -- the RAW min/median/max of C_R over the active,
         runtime-reachable, artifact-excluded range. Used only for the
         diagnostic [C_R range] log (_report_confidence_range); calibration
         itself uses _cr_calibration_bounds below, which may clip these same
         raw extremes via percentiles."""
-        cr = cls._cr_raw_values(sigma_t, n_active)
+        cr = cls._cr_raw_values(sigma_t, n_active, sigma_floor)
         return float(np.min(cr)), float(np.median(cr)), float(np.max(cr))
 
     @classmethod
-    def _cr_calibration_bounds(cls, sigma_t, n_active, percentile: float = 0.0):
+    def _cr_calibration_bounds(cls, sigma_t, n_active, percentile: float = 0.0,
+                               sigma_floor: float = 0.0):
         """Return (lo, hi) calibration bounds for scaling C_R into [-10, 10].
 
         percentile == 0.0 (default): strict min/max over the active,
@@ -1246,18 +1453,21 @@ class SharedAutonomyArbitrator(Node):
         percentile == p in (0, 50): use the p-th and (100-p)-th percentiles
             of the C_R distribution instead of the strict min/max. The most
             extreme p% of samples on EACH side no longer stretch the scale --
-            they simply CLAMP to +-10 in _scale_C_R (correct semantically:
-            "at least as confident/unconfident as the bulk of the trajectory
-            gets"), while the middle (100 - 2p)% of samples -- the bulk of
-            the motion -- get spread across the FULL [-10, 10] range instead
-            of a compressed sliver of it. See cr_calibration_percentile's
+            they simply CLAMP to +-gain in _scale_C_R_median (correct
+            semantically: "at least as confident/unconfident as the bulk of
+            the trajectory gets"), while the middle (100 - 2p)% of samples
+            -- the bulk of the motion -- get spread across the FULL
+            [-gain, +gain] range instead of a compressed sliver of it.
+            NOTE the shipped default is now 0.0: the divergent head this
+            clipping existed to suppress is removed at its source by
+            eigenvalue flooring (_floored_trace). See cr_calibration_percentile's
             parameter doc for the concrete right-arm-model numbers that
             motivated this (median C_Rs was stuck around +4 near the goal
             under strict min/max, because one early-trajectory sample right
             after the start set a ceiling the goal region could never reach).
         Values outside [0, 49] are clamped defensively (50 would collapse
         lo/hi to the same point)."""
-        cr = cls._cr_raw_values(sigma_t, n_active)
+        cr = cls._cr_raw_values(sigma_t, n_active, sigma_floor)
         p = float(np.clip(percentile, 0.0, 49.0))
         if p <= 0.0:
             lo, hi = float(np.min(cr)), float(np.max(cr))
@@ -1310,17 +1520,26 @@ class SharedAutonomyArbitrator(Node):
                 f"covariance for trajectory_frame='{ctx.trajectory_frame}' is "
                 "not installed.")
         ctx.c_r_lin_min, ctx.c_r_lin_max = self._cr_calibration_bounds(
-            sigma_lin, ctx.n_active, self.cr_calibration_percentile)
+            sigma_lin, ctx.n_active, self.cr_calibration_percentile,
+            self.sigma_floor_m)
+        ctx.c_r_lin_med = self._cr_median(sigma_lin, ctx.n_active,
+                                          self.sigma_floor_m)
         if ctx.has_orientation and sigma_ang is not None:
             ctx.c_r_ang_min, ctx.c_r_ang_max = self._cr_calibration_bounds(
-                sigma_ang, ctx.n_active, self.cr_calibration_percentile)
+                sigma_ang, ctx.n_active, self.cr_calibration_percentile,
+                self.sigma_floor_rad)
+            ctx.c_r_ang_med = self._cr_median(sigma_ang, ctx.n_active,
+                                              self.sigma_floor_rad)
         self.get_logger().info(
             f"[C_R auto-calibrate:{ctx.arm}] (trajectory_frame="
             f"'{ctx.trajectory_frame}') linear bounds set to "
-            f"[{ctx.c_r_lin_min:.2f}, {ctx.c_r_lin_max:.2f}], angular "
-            f"[{ctx.c_r_ang_min:.2f}, {ctx.c_r_ang_max:.2f}] (n_active={ctx.n_active}, "
-            f"percentile={self.cr_calibration_percentile:.1f} -- 0.0 means strict "
-            f"min/max; the same runtime-reachable bound j*/lookahead are capped at).")
+            f"[{ctx.c_r_lin_min:.2f}, {ctx.c_r_lin_max:.2f}] (median="
+            f"{ctx.c_r_lin_med:.2f}), angular [{ctx.c_r_ang_min:.2f}, "
+            f"{ctx.c_r_ang_max:.2f}] (median={ctx.c_r_ang_med:.2f}) "
+            f"(n_active={ctx.n_active}, percentile={self.cr_calibration_percentile:.1f} "
+            f"-- 0.0 means strict min/max; the same runtime-reachable bound "
+            f"j*/lookahead are capped at). C_Rs is now centered on the median, "
+            f"not the [min, max] midpoint -- see _scale_C_R_median.")
 
     def _report_confidence_range(self, ctx: ArmContext):
         """Log the min/median/max of C_R over the SAME active,
@@ -1342,19 +1561,64 @@ class SharedAutonomyArbitrator(Node):
                 f"covariance for trajectory_frame='{ctx.trajectory_frame}' is "
                 "not installed.")
             return
-        lo, med, hi = self._cr_stats(sigma_lin, ctx.n_active)
+        lo, med, hi = self._cr_stats(sigma_lin, ctx.n_active, self.sigma_floor_m)
         self.get_logger().info(
             f"[C_R range:{ctx.arm}] linear: min={lo:.2f}, median={med:.2f}, max={hi:.2f} "
-            f"| configured bounds=[{ctx.c_r_lin_min}, {ctx.c_r_lin_max}]")
-        if ctx.c_r_lin_max <= lo or ctx.c_r_lin_min >= hi:
-            self.get_logger().warn(
-                f"[C_R range:{ctx.arm}] linear bounds do NOT overlap the real C_R range -> "
-                f"alpha is pinned. Set C_R_lin_min/max to about [{lo:.1f}, {hi:.1f}].")
+            f"| configured bounds=[{ctx.c_r_lin_min}, {ctx.c_r_lin_max}] "
+            f"centre={ctx.c_r_lin_med}")
+        self._warn_cr_bounds(ctx, 'linear', lo, med, hi,
+                             ctx.c_r_lin_min, ctx.c_r_lin_max, ctx.c_r_lin_med,
+                             'C_R_lin_min/max')
         if ctx.has_orientation and sigma_ang is not None:
-            loa, meda, hia = self._cr_stats(sigma_ang, ctx.n_active)
+            loa, meda, hia = self._cr_stats(sigma_ang, ctx.n_active, self.sigma_floor_rad)
             self.get_logger().info(
                 f"[C_R range:{ctx.arm}] angular: min={loa:.2f}, median={meda:.2f}, max={hia:.2f} "
-                f"| configured bounds=[{ctx.c_r_ang_min}, {ctx.c_r_ang_max}]")
+                f"| configured bounds=[{ctx.c_r_ang_min}, {ctx.c_r_ang_max}] "
+                f"centre={ctx.c_r_ang_med}")
+            self._warn_cr_bounds(ctx, 'angular', loa, meda, hia,
+                                 ctx.c_r_ang_min, ctx.c_r_ang_max, ctx.c_r_ang_med,
+                                 'C_R_ang_min/max')
+
+    def _warn_cr_bounds(self, ctx: ArmContext, label: str,
+                        lo: float, med: float, hi: float,
+                        cfg_min: float, cfg_max: float, cfg_med: float,
+                        param_names: str):
+        """Warn when the configured C_R bounds cannot produce a graded C_Rs
+        for THIS model. Applied identically to both channels -- the angular
+        channel previously logged its range but was never checked.
+
+        Two distinct failures, both of which pin the robot term:
+
+        1. NO OVERLAP -- the configured [min, max] and the model's real
+           [lo, hi] are disjoint, so _scale_C_R_median clamps every sample
+           to one rail.
+
+        2. CENTRE OUTSIDE THE RANGE -- the sigmoid's 50% point (C_R_med)
+           lies below lo or above hi. This is the failure the overlap test
+           MISSES, and it is the default when auto_calibrate_cr_bounds is
+           false: ArmContext.c_r_*_med is only ever assigned by
+           _calibrate_cr_bounds, so it keeps its 0.0 initialiser. A real
+           trace(Sigma) in m^2 is far below 1, so C_R = -log(trace) is
+           strongly POSITIVE (~5..12 on the trained right-arm model) and a
+           centre of 0.0 sits below the entire range -- every sample maps to
+           C_Rs >= 0 and the robot term saturates near its 0.5 ceiling for
+           the whole trajectory, i.e. maximum assistance everywhere, with no
+           overlap warning to say so."""
+        if cfg_max <= lo or cfg_min >= hi:
+            self.get_logger().warn(
+                f"[C_R range:{ctx.arm}] {label} bounds do NOT overlap the real C_R "
+                f"range -> the robot term is pinned. Set {param_names} to about "
+                f"[{lo:.1f}, {hi:.1f}] (centre {med:.1f}), or enable "
+                f"auto_calibrate_cr_bounds.")
+        elif not (lo <= cfg_med <= hi):
+            self.get_logger().warn(
+                f"[C_R range:{ctx.arm}] {label} sigmoid centre C_R_med={cfg_med:.2f} "
+                f"lies OUTSIDE the model's real C_R range [{lo:.2f}, {hi:.2f}] -> the "
+                f"robot term saturates {'high' if cfg_med < lo else 'low'} for the "
+                f"whole trajectory. This is the expected result of running with "
+                f"auto_calibrate_cr_bounds:=false, which never assigns a centre. "
+                f"Enable auto_calibrate_cr_bounds, or set {param_names} to about "
+                f"[{lo:.1f}, {hi:.1f}] and accept the midpoint centre.")
 
     # ------------------------------------------------------------------
     # Unified ProDMP generalization ingestion (triago-unified-prodmp-
@@ -1471,7 +1735,11 @@ class SharedAutonomyArbitrator(Node):
         tau = float(msg.tau)
         has_orientation = bool(msg.has_orientation) and ctx.has_orientation
 
-        settle = required_settle_time(self.alpha_s, tau, 1e-4)
+        # No s_floor literal here: prodmp_core.required_settle_time owns the
+        # canonical value. This used to hardcode 1e-4 alongside an independent
+        # 1e-4 in prodmp_params.yaml, so editing the YAML would desynchronise
+        # this rollout's length from the reference generator's.
+        settle = required_settle_time(self.alpha_s, tau)
         n_steps = int((tau + settle) / self.dt) + 1
 
         _, mu_pos, sigma_pos = self.core.generalized_trajectory_distribution(
@@ -1486,10 +1754,49 @@ class SharedAutonomyArbitrator(Node):
             mu_ori = None
             sigma_ori = None
 
+        # n_active is derived from the INTEGRATED path, BEFORE the goal pin
+        # below: the pin introduces a final sub-millimetre step that would
+        # otherwise register as "still moving" and silently defeat the
+        # settle-tail exclusion (settle_motion_tol_m is 1e-5 m, the pin is
+        # ~2.8e-4 m). Segment lengths are invariant under the rigid transform
+        # _install_object_frame_tables applies, so this single computation is
+        # exactly equivalent for both frames.
+        seg = np.linalg.norm(np.diff(mu_pos, axis=0), axis=1)
+        moving = np.where(seg > self.settle_motion_tol_m)[0]
+        n_active = int(moving[-1]) + 2 if moving.size else len(mu_pos)
+        n_active = max(2, min(len(mu_pos), n_active))
+
+        # The transformation system is a critically damped spring to the goal
+        # plus a forcing term that vanishes with the phase, so lim y(t) = g
+        # EXACTLY. Converging on the goal is the defining property of the
+        # primitive, not an approximation of it. mu_pos[-1] is merely a
+        # semi-implicit Euler ESTIMATE of that limit, truncated at t = tau,
+        # and on the deployed models it sits 0.281 mm (right) / 0.353 mm
+        # (left) short of g.
+        #
+        # That mattered because _select_command_target_index latches the
+        # COMMANDED pose to trajectory[-1] once the reference is inside
+        # terminal_target_lock_radius_m. The integration's truncation error
+        # therefore became the robot's terminal command error, and it scaled
+        # with s_floor, tau and dt -- integration settings silently deciding
+        # where the arm finishes. Writing the known analytic limit into the
+        # final sample removes that coupling: terminal accuracy is exact and
+        # independent of how long or how finely the rollout was integrated.
+        #
+        # sigma_pos[-1] is deliberately NOT pinned: the spread at the goal is a
+        # real measurement of how much the demonstrations disagreed there, and
+        # nothing latches onto it the way the position is latched.
+        mu_pos = np.array(mu_pos, dtype=float, copy=True)
+        mu_pos[-1] = goal_pos
+        if has_orientation:
+            mu_ori = np.array(mu_ori, dtype=float, copy=True)
+            mu_ori[-1] = g_ori
+
         return _ReconstructedTables(
             mu_pos=mu_pos, sigma_pos=sigma_pos, mu_ori=mu_ori, sigma_ori=sigma_ori,
             start_position=start_pos, goal_position=goal_pos,
-            goal_orientation_rotvec=g_ori, tau=tau, has_orientation=has_orientation)
+            goal_orientation_rotvec=g_ori, tau=tau, has_orientation=has_orientation,
+            n_active=n_active)
 
     def _install_base_frame_tables(self, ctx: ArmContext, msg: ProDMPGeneralization,
                                    tables: "_ReconstructedTables") -> bool:
@@ -1512,10 +1819,10 @@ class SharedAutonomyArbitrator(Node):
         ctx.gen_tau = tables.tau
         ctx.n_traj = ctx.mu_t.shape[0]
 
-        seg = np.linalg.norm(np.diff(ctx.mu_t, axis=0), axis=1)  # (N-1,)
-        moving = np.where(seg > self.settle_motion_tol_m)[0]
-        ctx.n_active = int(moving[-1]) + 2 if moving.size else ctx.n_traj
-        ctx.n_active = max(2, min(ctx.n_traj, ctx.n_active))
+        # Computed in _reconstruct_generalized_tables from the integrated path before its
+        # sample was pinned to the goal; recomputing it here from ctx.mu_t would
+        # see the pin's ~0.28 mm step as motion and lose the settle-tail bound.
+        ctx.n_active = max(2, min(ctx.n_traj, tables.n_active))
 
         # Clear any stale object-frame arrays (defensive -- see docstring).
         ctx.mu_t_object = None
@@ -1624,10 +1931,11 @@ class SharedAutonomyArbitrator(Node):
         ctx.gen_tau = tables.tau
         ctx.n_traj = ctx.mu_t_object.shape[0]
 
-        seg = np.linalg.norm(np.diff(ctx.mu_t_object, axis=0), axis=1)
-        moving = np.where(seg > self.settle_motion_tol_m)[0]
-        ctx.n_active = int(moving[-1]) + 2 if moving.size else ctx.n_traj
-        ctx.n_active = max(2, min(ctx.n_traj, ctx.n_active))
+        # Same value as the base-frame install: the object-frame tables are a
+        # rigid transform of mu_pos, which preserves segment lengths exactly, so
+        # recomputing here could only ever reproduce tables.n_active -- or, after
+        # the goal pin, get it wrong. See _ReconstructedTables.n_active.
+        ctx.n_active = max(2, min(ctx.n_traj, tables.n_active))
 
         # Clear any stale base-frame arrays (defensive; see
         # _install_base_frame_tables' docstring for the symmetric case).
@@ -1745,7 +2053,20 @@ class SharedAutonomyArbitrator(Node):
         ctx.human_stamp = self.get_clock().now()
 
     def _active_arm_callback(self, msg: String):
-        self.active_arm = msg.data
+        value = str(msg.data).strip().lower()
+        if value not in ('left', 'right'):
+            self.get_logger().warn(
+                f"Ignoring invalid active arm '{msg.data}'; expected 'left' or "
+                "'right'.")
+            return
+        previous = self.active_arm
+        self.active_arm = value
+        if previous != self.active_arm:
+            self.get_logger().info(
+                '[ARBITRATOR_GATE] event=active_arm_changed previous=%s active=%s '
+                'task_assistance=%s' % (
+                    previous or 'none', self.active_arm,
+                    self.task_assistance_arm))
 
     def _assistance_arm_callback(self, msg: String):
         value = str(msg.data).strip().lower()
@@ -1756,7 +2077,10 @@ class SharedAutonomyArbitrator(Node):
             return
         if value != self.task_assistance_arm:
             self.get_logger().info(
-                f"Task assistance arm changed: '{self.task_assistance_arm}' -> '{value}'.")
+                '[ARBITRATOR_GATE] event=task_assistance_changed previous=%s '
+                'task_assistance=%s active=%s' % (
+                    self.task_assistance_arm, value,
+                    self.active_arm or 'none'))
         self.task_assistance_arm = value
 
     def _grasp_state_callback(self, msg: GraspStateUpdate):
@@ -1772,8 +2096,9 @@ class SharedAutonomyArbitrator(Node):
             GraspStateUpdate.APPROACHING, GraspStateUpdate.ATTACHED)
         if ctx.grasp_active and not was_active:
             self.get_logger().info(
-                f"Grasp active on '{msg.arm}' (phase={msg.grasp_phase}): "
-                f"arbitration PAUSED for this arm, passing through to QP.")
+                '[ARBITRATOR_GATE] event=grasp_ownership_changed arm=%s '
+                'grasp_active=true phase=%d object=%s action=pass_through' % (
+                    msg.arm, msg.grasp_phase, msg.object_id))
         elif not ctx.grasp_active and was_active:
             # Grasp finished/released: reseed x_ref from where the arm ended up
             # so we resume blending from the current position, not from where we
@@ -1788,8 +2113,10 @@ class SharedAutonomyArbitrator(Node):
             # policy-field phase must restart alongside the blending phase.
             ctx.policy_j_prev = None
             self.get_logger().info(
-                f"Grasp released on '{msg.arm}' (phase={msg.grasp_phase}): "
-                f"arbitration RESUMED for this arm, x_ref will reseed from EE.")
+                '[ARBITRATOR_GATE] event=grasp_ownership_changed arm=%s '
+                'grasp_active=false phase=%d object=%s '
+                'action=reseed_reference_from_ee' % (
+                    msg.arm, msg.grasp_phase, msg.object_id))
 
     # ------------------------------------------------------------------
     # Held-object tracking (Option A hybrid-frame, brief Section 5.1/11).
@@ -2036,22 +2363,55 @@ class SharedAutonomyArbitrator(Node):
         return j
 
     def _robot_confidence_scalar(self, sigma: np.ndarray, c_r_min: float,
-                                 c_r_max: float) -> float:
+                                 c_r_max: float, c_r_med: float,
+                                 gain: float, sigma_floor: float) -> float:
         """Scalar robot confidence in [0, 1] from a covariance matrix, for
         scaling the haptic policy field's normal-recovery term (handoff
-        Section 6.6). Reuses the SAME C_R = -log(trace(Sigma)) definition,
-        _scale_C_R mapping, and sigmoid as the blending law's C_Rs, but
-        returns a single scalar sigmoid(C_Rs) in [0, 1] rather than feeding
-        alpha/M_Da/authority state -- this must NOT update
+        Section 6.6). Returns a single scalar sigmoid(C_Rs) in [0, 1] rather
+        than feeding alpha/M_Da/authority state -- this must NOT update
         M_Da_lin/alpha_lin/M_Da_ang/alpha_ang or any other arbitration
         state; it is a PURE function of `sigma` and the calibrated bounds.
+
+        THIS IS THE SAME LAW AS THE BLENDING C_Rs, deliberately unified: the
+        same C_R = -log(trace Sigma) on the same EIGENVALUE-FLOORED
+        covariance (_floored_trace), the same calibrated bounds, the same
+        MEDIAN-CENTRED mapping (_scale_C_R_median) and the same configured
+        gain. The only difference is what the result is used for -- this
+        returns sigmoid(C_Rs) as a bare [0, 1] scalar for the haptic wall,
+        where the blend uses 0.5*sigmoid(C_Rs) as one of alphas two terms.
+        Keep them unified: change the blending laws C_R definition, bounds,
+        centring or gain and this path follows automatically, as it should.
+
+        Two independent reasons forced the unification:
+
+        1. BASIS. _cr_calibration_bounds derives (c_r_min, c_r_max,
+           c_r_med) from FLOORED traces, so a raw trace here would be
+           scored against a scale calibrated on a different distribution.
+
+        2. CENTRING. This path used to call a separate _scale_C_R helper
+           (since REMOVED, as this was its only caller) which centred the
+           sigmoid on the geometric MIDPOINT of [min, max] with a hardcoded
+           +-10 span, ignoring c_r_sigmoid_gain_lin/_ang entirely. C_R is
+           right-skewed along a trajectory, so the midpoint sits at a
+           tighter tube width than most of the path ever reaches and the
+           walls stayed near their confidence_floor for the bulk of the
+           motion. Measured over the full right-arm traversal with the
+           calibrated triple (5.41, 7.70, 11.33): the midpoint version left
+           the walls at the 0.3 floor for 67.6% of the traversal, the
+           median-centred one for 57.0%, mean |change| 0.074 in
+           robot_confidence with a worst case of 0.47. Firmer walls now
+           arrive EARLIER, at a wider tube -- the intended reading of "the
+           demonstrations agree enough here to push back".
+
         Using a single scalar (rather than elementwise scaling per axis, as
         _covariance_to_stiffness_scale does for the impedance renderer)
         avoids rotating the intended tangent-plus-normal field direction --
-        see the handoff's rationale for why elementwise scaling is
+        see the handoffs rationale for why elementwise scaling is
         inappropriate here."""
-        c_r = -np.log(max(float(np.trace(sigma)), 1e-20))
-        c_r_scaled = self._scale_C_R(c_r, c_r_min, c_r_max)
+        c_r = -np.log(max(
+            float(SharedAutonomyArbitrator._floored_trace(sigma, sigma_floor)),
+            1e-20))
+        c_r_scaled = self._scale_C_R_median(c_r, c_r_min, c_r_max, c_r_med, gain)
         return float(1.0 / (1.0 + np.exp(-c_r_scaled)))
 
     @staticmethod
@@ -2174,24 +2534,53 @@ class SharedAutonomyArbitrator(Node):
         self.pub_policy_field[ctx.arm].publish(msg)
 
     @staticmethod
-    def _compute_robot_confidence(sigma_j: np.ndarray) -> float:
-        """C_R = -log(trace(Sigma_j*))."""
-        return -np.log(max(float(np.trace(sigma_j)), 1e-20))
+    def _compute_robot_confidence(sigma_j: np.ndarray,
+                                  sigma_floor: float = 0.0) -> float:
+        """C_R = -log(trace(Sigma_j*)), on the EIGENVALUE-FLOORED covariance.
+
+        Uses the same sigma_floor as the Mahalanobis distance so both
+        confidence terms see the identical regularized covariance; see
+        _floored_trace for why the unfloored version diverged."""
+        return -np.log(max(
+            float(SharedAutonomyArbitrator._floored_trace(sigma_j, sigma_floor)),
+            1e-20))
 
     @staticmethod
-    def _compute_mahalanobis_distance(x, mu_j, sigma_j, sigma_floor=0.0) -> float:
+    def _regularize_covariance(sigma_j: np.ndarray, sigma_floor: float) -> np.ndarray:
+        """Eigenvalue-clamped regularization: Sigma_eff = V @ diag(max(lambda_i,
+        floor^2)) @ V^T, where (lambda_i, V) is Sigma_j's eigendecomposition.
+
+        Deliberately NOT additive (Sigma_j + floor^2*I): an additive floor
+        shifts EVERY eigenvalue, including large well-estimated ones, pulling
+        the whole covariance toward isotropic as the floor dominates -- so a
+        tube that's genuinely tight in one axis and wide in another loses
+        that real anisotropic shape once regularized. Clamping only touches
+        eigenvalues that are BELOW the floor; any axis with more demonstrated
+        variance than the floor passes through completely unchanged, so the
+        demonstrations' real per-axis shape survives regularization. floor_var
+        is a numerical/physical noise floor (guards Sigma^-1 against
+        exploding on an exactly- or near-zero eigenvalue), not a statement
+        about acceptable tracking error -- see sigma_floor_m/_rad's parameter
+        docs."""
+        floor_var = max(sigma_floor ** 2, 1e-12)
+        sigma_sym = 0.5 * (sigma_j + sigma_j.T)  # guard against float roundoff asymmetry
+        eigvals, eigvecs = np.linalg.eigh(sigma_sym)
+        clamped = np.clip(eigvals, floor_var, None)
+        return eigvecs @ np.diag(clamped) @ eigvecs.T
+
+    @classmethod
+    def _compute_mahalanobis_distance(cls, x, mu_j, sigma_j, sigma_floor=0.0) -> float:
         """M_D = sqrt((x - mu_j)^T Sigma_eff^{-1} (x - mu_j)).
 
-        Sigma_eff = Sigma_j + sigma_floor^2 * I clamps the covariance to a
-        minimum tube width so a razor-thin distribution (the start and goal,
-        where all demos agree) does not make Sigma^{-1} explode and blow M_D up
-        on a tiny, physically-unavoidable deviation. sigma_floor is the minimum
-        std the metric will trust (meters for the linear channel, radians for
-        the angular one). Also serves as the numerical inversion guard.
+        Sigma_eff is Sigma_j with each eigenvalue individually floored (see
+        _regularize_covariance) so a razor-thin distribution (the start and
+        goal, where all demos agree) does not make Sigma^{-1} explode and
+        blow M_D up on a tiny, physically-unavoidable deviation -- while
+        preserving any axis that's genuinely above the floor exactly as
+        demonstrated.
         """
         diff = x - mu_j
-        floor_var = max(sigma_floor ** 2, 1e-12)
-        sigma_reg = sigma_j + floor_var * np.eye(3)
+        sigma_reg = cls._regularize_covariance(sigma_j, sigma_floor)
         try:
             sigma_inv = np.linalg.inv(sigma_reg)
         except np.linalg.LinAlgError:
@@ -2199,12 +2588,45 @@ class SharedAutonomyArbitrator(Node):
         return float(np.sqrt(max(float(diff @ sigma_inv @ diff), 0.0)))
 
     @staticmethod
-    def _scale_C_R(C_R: float, C_R_min: float, C_R_max: float) -> float:
-        """Linear map of C_R from [C_R_min, C_R_max] to [-10, 10]."""
-        if C_R_max <= C_R_min:
-            return 0.0
-        normalized = max(0.0, min(1.0, (C_R - C_R_min) / (C_R_max - C_R_min)))
-        return normalized * 20.0 - 10.0
+    def _scale_C_R_median(C_R: float, C_R_min: float, C_R_max: float,
+                          C_R_med: float, gain: float = 10.0) -> float:
+        """Piecewise-linear map of C_R onto [-gain, +gain]: C_R_med -> 0 (the
+        sigmoid's 50% point), C_R_min -> -gain, C_R_max -> +gain.
+
+        This is now the ONLY C_R -> C_Rs mapping in the node: both the
+        blending law and the haptic policy field call it, so the two cannot
+        drift apart again. It replaced a plain linear map that centred the
+        sigmoid on the geometric midpoint of [C_R_min, C_R_max]; this
+        centers it instead on what's TYPICAL
+        for the trajectory (its median C_R). For a right-skewed C_R
+        distribution (median closer to C_R_min than to C_R_max -- the
+        common case, since only a small tight-covariance tail near the
+        start/goal pulls C_R_max up), the geometric-midpoint version places
+        the 50% point at a tighter tube width than most of the trajectory
+        ever reaches, pinning sigmoid(C_Rs) near 0 for the bulk of the
+        motion. Centering on the median instead guarantees the 50% point
+        sits exactly at the trajectory's own typical tube width, so roughly
+        half the trajectory contributes above 0.25*2=0.5 of the sigmoid
+        term and half below, rather than nearly all of it saturating low.
+        The two segments generally have different slopes (gain/(C_R_med -
+        C_R_min) vs gain/(C_R_max - C_R_med)) precisely because of that same
+        skew.
+
+        gain sets the sigmoid's STEEPNESS independent of where its center
+        sits: gain=10 (the default, matching the original paper-derived
+        scale) saturates sigmoid(C_Rs) within roughly the middle ~40% of
+        each segment; a smaller gain (e.g. 3-5) spreads the transition
+        across a wider fraction of the calibrated range for a more GRADED,
+        less binary response -- see c_r_sigmoid_gain_lin/_ang."""
+        if C_R >= C_R_med:
+            if C_R_max <= C_R_med:
+                return gain
+            normalized = min(1.0, (C_R - C_R_med) / (C_R_max - C_R_med))
+            return normalized * gain
+        if C_R_med <= C_R_min:
+            return -gain
+        normalized = min(1.0, (C_R_med - C_R) / (C_R_med - C_R_min))
+        return -normalized * gain
 
     @staticmethod
     def _scale_C_H(C_H: float) -> float:
@@ -2214,7 +2636,12 @@ class SharedAutonomyArbitrator(Node):
 
     @staticmethod
     def _compute_alpha(C_Rs: float, C_Hs: float) -> float:
-        """alpha = 0.5 * sigmoid(C_Rs) + C_Hs."""
+        """alpha = 0.5 * sigmoid(C_Rs) + C_Hs, UNCAPPED.
+
+        The alpha_max cap is NOT applied here -- the single call site does
+        `min(self._compute_alpha(...), self.alpha_max)`. Any new caller must
+        apply the cap too, or the operator loses the (1 - alpha_max)
+        authority the cap exists to guarantee."""
         return 0.5 * (1.0 / (1.0 + np.exp(-C_Rs))) + C_Hs
 
     @staticmethod
@@ -2258,32 +2685,57 @@ class SharedAutonomyArbitrator(Node):
         q_rel = _quat_multiply(_quat_conjugate(ctx.q0_nom), ctx.q_ref)
         return _quat_to_rotvec(q_rel)
 
-    def _run_channel(self, x_r, mu_j, sigma_j, C_R_min, C_R_max, q,
+    def _run_channel(self, x_r, mu_j, sigma_j, C_R_min, C_R_max, C_R_med, gain, q,
                      M_Da_prev, human_active, sigma_floor):
         """Run one arbitration channel: robot/human confidence -> alpha, plus a
         diagnostic decomposition. Returns
         (alpha, M_Da, C_R, C_H, C_Rs, C_Hs, diag), where C_Rs (scaled to
-        [-10, 10]) and C_Hs (scaled to [0, 0.5]) are the values actually fed to
-        the sigmoid/blend -- published for the plotter so the two confidences
-        can be compared on their own consistent scales.
+        [-gain, +gain]) and C_Hs (scaled to [0, 0.5]) are the values actually
+        fed to the sigmoid/blend -- published for the plotter so the two
+        confidences can be compared on their own consistent scales.
 
-        sigma_floor is the minimum covariance std the Mahalanobis distance will
-        trust (see _compute_mahalanobis_distance), so C_H does not collapse in
-        the tight-covariance start/goal regions."""
-        C_R = self._compute_robot_confidence(sigma_j)
-        C_Rs = self._scale_C_R(C_R, C_R_min, C_R_max)
+        C_R_med centers C_Rs's sigmoid on the trajectory's OWN median C_R
+        (see _scale_C_R_median) instead of the [C_R_min, C_R_max] midpoint.
+        When auto_calibrate_cr_bounds is false NOTHING assigns it and it
+        keeps ArmContext's 0.0 dataclass default, which is the midpoint of
+        the default symmetric manual bounds [-10, 10] but lies BELOW the
+        entire real C_R range of any actual model (C_R = -log(trace Sigma)
+        with a trace far under 1 is strongly positive, ~5..12 on the trained
+        right-arm model). Every sample then maps to C_Rs >= 0 and the robot
+        term saturates near its ceiling for the whole trajectory --
+        _warn_cr_bounds detects exactly this and logs the measured range to
+        copy in. Prefer auto_calibrate_cr_bounds. gain sets the sigmoid's
+        steepness (see _scale_C_R_median / c_r_sigmoid_gain_lin/_ang).
+
+        sigma_floor is the minimum trusted covariance EIGENVALUE for the
+        Mahalanobis distance (see _regularize_covariance), so C_H does not
+        collapse in the tight-covariance start/goal regions while any axis
+        genuinely above the floor keeps its real (possibly anisotropic)
+        shape.
+
+        M_D/M_Da are computed EVERY call, regardless of human_active: x_r,
+        mu_j, sigma_j are always valid by the time this runs (x_ref is
+        seeded and tables are ready before _run_channel is ever called), and
+        the geometric distance between the reference and the trajectory mean
+        doesn't stop being real just because the operator paused -- x_ref
+        itself is frozen while idle (v_ref_lin=0), so M_D computed against
+        it is exactly as meaningful as on the last active tick. This keeps
+        M_Da's running average continuous across idle gaps (resuming right
+        where it left off, instead of a fabricated "perfectly on-path"
+        restart) and keeps confidence_debug's C_H/C_Hs honest during idle
+        stretches instead of a misleading 0.0 sentinel. human_active still
+        gates alpha itself -- an idle operator gets zero extra authority
+        handed to the robot regardless of C_H/C_Hs, matching 'if the
+        operator stops, the assistance stops'."""
+        C_R = self._compute_robot_confidence(sigma_j, sigma_floor)
+        C_Rs = self._scale_C_R_median(C_R, C_R_min, C_R_max, C_R_med, gain)
+        M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j, sigma_floor)
+        M_Da = (M_Da_prev * (self.T_f - 1) + M_D) / self.T_f
+        C_H = float(np.exp(-M_Da / q))
+        C_Hs = self._scale_C_H(C_H)
         if human_active:
-            M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j, sigma_floor)
-            M_Da = (M_Da_prev * (self.T_f - 1) + M_D) / self.T_f
-            C_H = float(np.exp(-M_Da / q))
-            C_Hs = self._scale_C_H(C_H)
-            alpha = self._compute_alpha(C_Rs, C_Hs)
-            alpha = min(alpha, self.alpha_max)
+            alpha = min(self._compute_alpha(C_Rs, C_Hs), self.alpha_max)
         else:
-            M_D = 0.0
-            M_Da = 0.0
-            C_H = 0.0
-            C_Hs = 0.0
             alpha = 0.0
         diag = self._build_confidence_diag(x_r, mu_j, sigma_j, M_D, M_Da, C_H)
         return alpha, M_Da, C_R, C_H, C_Rs, C_Hs, diag
@@ -2315,16 +2767,19 @@ class SharedAutonomyArbitrator(Node):
             # this arm has arrived (mirrors the original single-arm node's
             # startup gate, now evaluated per arm).
             if ctx.human_target is None:
+                self._set_gate_decision(ctx, 'no_human_target')
                 continue
 
             # Grasp transaction owns this arm: pass through unconditionally,
             # regardless of task/active-arm gating (highest priority).
             if ctx.grasp_active:
+                self._set_gate_decision(ctx, 'grasp_pass_through')
                 self._publish_pass_through(ctx)
                 continue
 
             # Task lifecycle does not currently permit assistance on this arm.
             if self.task_assistance_arm != arm:
+                self._set_gate_decision(ctx, 'task_pass_through')
                 self._publish_pass_through(ctx)
                 continue
 
@@ -2333,9 +2788,10 @@ class SharedAutonomyArbitrator(Node):
             # active_arm message ever arrives (self.active_arm is None), NO
             # arm may blend -- this enforces the documented invariant
             # task_assistance_arm == active_arm == arm exactly, closing a
-            # startup race where blending could begin before the Haption
+            # startup race where blending could begin before the teleoperation
             # active-arm gate had published anything at all.
             if self.active_arm != arm:
+                self._set_gate_decision(ctx, 'inactive_arm_pass_through')
                 self._publish_pass_through(ctx)
                 continue
 
@@ -2343,6 +2799,7 @@ class SharedAutonomyArbitrator(Node):
             # trajectory yet (base frame) / has not yet received a skill
             # activation's one-shot init (object frame).
             if not ctx.tables_ready:
+                self._set_gate_decision(ctx, 'no_tables_pass_through')
                 if not ctx.warned_no_tables:
                     if ctx.trajectory_frame == 'object':
                         source_hint = (
@@ -2366,10 +2823,59 @@ class SharedAutonomyArbitrator(Node):
 
             # Need at least one EE pose to seed x_ref.
             if ctx.ee_position is None:
+                self._set_gate_decision(ctx, 'no_ee_pass_through')
                 self._publish_pass_through(ctx)
                 continue
 
+            self._set_gate_decision(ctx, 'arbitrating')
+            self._log_gate_snapshot(ctx)
             self._run_arbitration_for_arm(ctx)
+
+    @staticmethod
+    def _debug_vector(value) -> str:
+        if value is None:
+            return 'none'
+        array = np.asarray(value, dtype=float).reshape(-1)
+        return '[' + ','.join(f'{item:.4f}' for item in array) + ']'
+
+    def _set_gate_decision(self, ctx: ArmContext, decision: str) -> None:
+        """Log only routing changes; the 200 Hz timer stays readable."""
+        previous = self._gate_decision.get(ctx.arm)
+        self._gate_decision[ctx.arm] = decision
+        if not self.gating_debug_enabled or previous == decision:
+            return
+        self.get_logger().info(
+            '[ARBITRATOR_GATE] event=decision_changed arm=%s previous=%s '
+            'decision=%s guidance_mode=%s task_assistance=%s active_arm=%s '
+            'grasp_active=%s tables_ready=%s' % (
+                ctx.arm, previous or 'none', decision, self.guidance_mode,
+                self.task_assistance_arm, self.active_arm or 'none',
+                str(ctx.grasp_active).lower(), str(ctx.tables_ready).lower()))
+
+    def _log_gate_snapshot(self, ctx: ArmContext) -> None:
+        if not self.gating_debug_enabled:
+            return
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if now - self._last_gate_debug[ctx.arm] < self.gating_debug_period_s:
+            return
+        self._last_gate_debug[ctx.arm] = now
+        human_position = None
+        human_twist = None
+        if ctx.human_target is not None:
+            pose = ctx.human_target.pose.position
+            twist = ctx.human_target.twist.linear
+            human_position = np.array([pose.x, pose.y, pose.z])
+            human_twist = np.array([twist.x, twist.y, twist.z])
+        self.get_logger().info(
+            '[ARBITRATOR_GATE] event=snapshot arm=%s decision=%s '
+            'guidance_mode=%s task_assistance=%s active_arm=%s '
+            'human_target=%s ee=%s x_ref=%s human_twist=%s alpha_lin=%.4f' % (
+                ctx.arm, self._gate_decision.get(ctx.arm, 'unknown'),
+                self.guidance_mode, self.task_assistance_arm,
+                self.active_arm or 'none', self._debug_vector(human_position),
+                self._debug_vector(ctx.ee_position),
+                self._debug_vector(ctx.x_ref),
+                self._debug_vector(human_twist), ctx.alpha_lin))
 
     def _run_arbitration_for_arm(self, ctx: ArmContext):
         """Dispatch to the frame-specific arbitration implementation (Option
@@ -2391,6 +2897,7 @@ class SharedAutonomyArbitrator(Node):
         arms, tables not ready yet) must not discard arbitration state that
         may become relevant again moments later."""
         if ctx.human_target is not None:
+            self._log_gate_snapshot(ctx)
             self.pub_blended[ctx.arm].publish(ctx.human_target)
 
     def _run_base_frame_arbitration(self, ctx: ArmContext):
@@ -2436,7 +2943,8 @@ class SharedAutonomyArbitrator(Node):
         (alpha_lin, ctx.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,
          diag_lin) = self._run_channel(
             ctx.x_ref, ctx.mu_t[j_star], ctx.sigma_t[j_star],
-            ctx.c_r_lin_min, ctx.c_r_lin_max, self.q_lin,
+            ctx.c_r_lin_min, ctx.c_r_lin_max, ctx.c_r_lin_med,
+            self.c_r_sigmoid_gain_lin, self.q_lin,
             ctx.M_Da_lin, human_active, self.sigma_floor_m)
         ctx.alpha_lin = alpha_lin
         assist_lin = self.spring_gain_lin * (ctx.mu_t[j_target] - ctx.x_ref)
@@ -2447,7 +2955,8 @@ class SharedAutonomyArbitrator(Node):
             (alpha_ang, ctx.M_Da_ang, C_R_ang, C_H_ang, C_Rs_ang, C_Hs_ang,
              diag_ang) = self._run_channel(
                 rv_ref, ctx.mu_t_ori[j_star], ctx.sigma_t_ori[j_star],
-                ctx.c_r_ang_min, ctx.c_r_ang_max, self.q_ang,
+                ctx.c_r_ang_min, ctx.c_r_ang_max, ctx.c_r_ang_med,
+                self.c_r_sigmoid_gain_ang, self.q_ang,
                 ctx.M_Da_ang, human_active, self.sigma_floor_rad)
             ctx.alpha_ang = alpha_ang
             q_target = rotvec_to_quaternion(ctx.mu_t_ori[j_target], ctx.q0_nom)
@@ -2548,7 +3057,8 @@ class SharedAutonomyArbitrator(Node):
         # compute_tunnel_field); always computed now that the walls
         # themselves are confidence-modulated.
         robot_confidence = self._robot_confidence_scalar(
-            ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
+            ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max,
+            ctx.c_r_lin_med, self.c_r_sigmoid_gain_lin, self.sigma_floor_m)
 
         policy_linear_base = compute_tunnel_field(
             tangent=tangent,
@@ -2659,7 +3169,8 @@ class SharedAutonomyArbitrator(Node):
         (alpha_lin, ctx.M_Da_lin, C_R_lin, C_H_lin, C_Rs_lin, C_Hs_lin,
          diag_lin) = self._run_channel(
             x_ref_object, near_object, sigma_lin_object,
-            ctx.c_r_lin_min, ctx.c_r_lin_max, self.q_lin,
+            ctx.c_r_lin_min, ctx.c_r_lin_max, ctx.c_r_lin_med,
+            self.c_r_sigmoid_gain_lin, self.q_lin,
             ctx.M_Da_lin, human_active, self.sigma_floor_m)
         alpha_lin = self._scale_alpha_for_tracking_speed(alpha_lin, ctx, linear=True)
         ctx.alpha_lin = alpha_lin
@@ -2675,7 +3186,8 @@ class SharedAutonomyArbitrator(Node):
             (alpha_ang, ctx.M_Da_ang, C_R_ang, C_H_ang, C_Rs_ang, C_Hs_ang,
              diag_ang) = self._run_channel(
                 rv_ref_object, ctx.mu_t_ori_object[j_star], sigma_ang_object,
-                ctx.c_r_ang_min, ctx.c_r_ang_max, self.q_ang,
+                ctx.c_r_ang_min, ctx.c_r_ang_max, ctx.c_r_ang_med,
+                self.c_r_sigmoid_gain_ang, self.q_ang,
                 ctx.M_Da_ang, human_active, self.sigma_floor_rad)
             alpha_ang = self._scale_alpha_for_tracking_speed(alpha_ang, ctx, linear=False)
             ctx.alpha_ang = alpha_ang
@@ -2796,7 +3308,8 @@ class SharedAutonomyArbitrator(Node):
             operator_position_object, near_position_object, tangent)
 
         robot_confidence = self._robot_confidence_scalar(
-            ctx.sigma_t_object[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max)
+            ctx.sigma_t_object[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max,
+            ctx.c_r_lin_med, self.c_r_sigmoid_gain_lin, self.sigma_floor_m)
 
         policy_relative_object = compute_tunnel_field(
             tangent=tangent,

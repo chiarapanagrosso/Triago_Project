@@ -2,21 +2,55 @@ shared_prodmp_params: &shared_params
   # Current reference values in active use for the right-arm extraction/rollout.
   alpha_z: 30.0
   alpha_s: 4.0   # phase decay rate; s(tau) = exp(-alpha_s) (~0.018 here).
-  # Current right-arm working setting. Re-run scripts/tune_prodmp_params.py if
-  # the demonstrated task / typical duration changes significantly.
-  num_basis: 700
+  # WHY 80 and not the previous 700: weights are now fitted in POSITION space
+  # (ProDMP.fit_weights_position), which solves for all basis functions jointly
+  # and therefore requires them to be distinguishable from one another. They are
+  # not, at 700. The basis centres are spaced exponentially in the phase, so the
+  # columns of the position-response matrix P become numerically collinear very
+  # quickly: measured on the right arm, cond(P) is ~1e9 at 50 basis functions,
+  # ~1e23 at 100, ~1e72 at 200 and ~1e141 at 300 -- past 100 the basis is
+  # degenerate beyond what double precision can represent. The old LWR route
+  # never noticed, because it fitted each basis function INDEPENDENTLY and so
+  # never asked whether they were distinguishable.
+  # Measured sweep (right arm, ridge_reg=1e-2, tube calibration vs the aligned
+  # demos): 50 basis -> 3.4 mm reconstruction, ratios 0.98/1.00/1.08, 95.0%
+  # coverage; 80 -> 2.5 mm, 0.98/0.99/1.06, 94.8%; and 700 is not fittable at
+  # all in position space. 80 is the best of the sweep; 50 is nearly identical
+  # and better conditioned if numerical margin is ever wanted.
+  # NOTE: shared_autonomy_arbitrator/config/arbitrator_params.yaml carries its
+  # own num_basis and MUST be changed in lockstep -- the arbitrator rebuilds the
+  # basis itself and would otherwise apply a 700-wide basis to an 80-wide model.
+  num_basis: 80
 
   basis_width: 1.0
-  # Explicit regularisation during weight fitting, before covariance estimation.
-  # For solver="ridge": global L2 penalty in the full-basis least-squares fit.
-  # For solver="lwr": default relative denominator floor, unless lwr_reg below
-  # is set differently. Sweep this before changing covariance shrinkage because it
-  # changes the per-demo fitted weights that generate Sigma_w.
-  weight_reg: 1.0e-2
-  # Optional LWR-specific relative denominator floor. Larger values damp kernels
-  # with weak support and reduce unstable weights/covariance. Keep equal to
-  # weight_reg for one-parameter sweeps unless you need separate LWR tuning.
-  lwr_reg: 1.0e-1
+  # The ONLY weight-fitting regularisation: the tie-breaker of the position-space
+  # least squares, relative to mean(diag(P^T P)) and so invariant to units (it
+  # serves position in metres and orientation in radians alike) and to tau.
+  #
+  # WHY IT IS NOT OPTIONAL: the basis is over-complete, so infinitely many weight
+  # vectors reproduce a given path equally well and each demonstration receives an
+  # arbitrary member of that set. Covariance across arbitrary representatives is
+  # meaningless -- measured unregularised on the right arm, the tube came out
+  # 100-800x wider than the demonstrations, with 99.7% coverage purely because it
+  # contained everything. Preferring the smallest weight vector makes the
+  # representative unique and comparable across demonstrations.
+  #
+  # WHY 1e-2 (right-arm sweep, 80 basis functions, DBA-centered covariance):
+  #   1e-6 -> 0.28 mm reconstruction, tube ratios 2.36/2.42/4.50, 99.6% coverage
+  #   1e-4 -> 0.59 mm,                            1.16/1.20/1.59, 99.3%
+  #   1e-2 -> 2.53 mm,                            0.98/0.99/1.06, 94.8%   <-- chosen
+  #   1e-1 -> 6.19 mm,                            0.92/0.94/0.93, 88.4%
+  # The calibration score alone keeps improving past 1e-2, but coverage falls
+  # away from the 95% a +/-2 sigma band is defined to deliver, and reconstruction
+  # degrades fast. 1e-2 is where both land on target.
+  #
+  # For comparison, the route this replaced (700 basis, double differentiation,
+  # LWR) gave 4.90 mm reconstruction, tube ratios 1.00/1.12/2.13 and 82.7%
+  # coverage, with the Z tube 2.2x too wide and the X tube 2x too narrow through
+  # the late phase. Both of those defects disappear here.
+  #
+  # Can also be set via the PRODMP_RIDGE_REG environment variable for sweeps.
+  ridge_reg: 1.0e-2
   # Covariance regularisation for Sigma_w, interpreted as a data-scaled shrinkage
   # intensity rho in [0, 1]: Sigma = (1-rho)*S + rho*(trace(S)/K)*I + floor*I.
   # rho=0.1 is the value used by validate_bimanual_prodmp.py during evaluation.
@@ -42,7 +76,7 @@ shared_prodmp_params: &shared_params
   # portable default instead and override with -p data_dir:=/your/path (or
   # this same key in a copy of this file) to point at wherever trained models
   # actually live for your checkout/robot.
-  data_dir: "/home/user/exchange/ros2_ws_sim_force_manager/src/prodmp_processing/data"
+  data_dir: "/home/user/exchange/ros2_ws_sim/src/prodmp_processing/data"
   
   output_filename: "prodmp_extracted_data"
   # Right remains the shared default for the pick generator. The launch starts
@@ -67,7 +101,6 @@ shared_prodmp_params: &shared_params
 prodmp_offline_extractor:
   ros__parameters:
     <<: *shared_params
-    solver: "lwr"   # paper-exact locally weighted regression; matches Eq. 5 formulation.
     num_mc_samples: 100
     # Folder with the recorded demonstrations for the configured arm (demo_right_*.csv).
     # If demo_dir is empty, "<data_dir>/bimanual_demos" is used; rename/point this at
@@ -95,15 +128,20 @@ prodmp_reference_generator:
     <<: *shared_params
     # Arm this generator drives (inherited as "right" from shared_prodmp_params
     # above); loads <data_dir>/<arm>/<output_filename>_<arm>.npz and publishes on
-    # target_topic (see below) -- this is NEVER /qp/target_state/<arm> directly;
-    # that topic is reserved for whichever node feeds the QP controller (either
-    # target_manager in teleop.mode='pure', or shared_autonomy_arbitrator's
+    # /prodmp/generalization/<arm> -- this is NEVER /qp/target_state/<arm>
+    # directly; that topic is reserved for whichever node feeds the QP controller
+    # (either target_manager in teleop.mode='pure', or shared_autonomy_arbitrator's
     # blended output in teleop.mode='shared'). Keep this shared/default
     # instance on "right"; prodmp_reference.launch.py starts the separate
     # shipped position-and-orientation handover model with arm:="left".
-    # Empty string -> derived as /prodmp/target_state/<arm>, which must match
-    # shared_autonomy_arbitrator's prodmp_target_topic parameter.
-    target_topic: ""
+    # NOTE: target_topic was REMOVED together with the /prodmp/target_state/<arm>
+    # publisher. Nothing subscribed to that topic: the arbitrator has no
+    # prodmp_target_topic parameter and no such subscription. The ProDMP reaches
+    # the arbitrator through /prodmp/generalization/<arm> only (latched; carries
+    # start/goal/tau/frame, from which the arbitrator rebuilds the mean path AND
+    # the covariance tube). For the per-tick autonomous contribution, subscribe to
+    # /arbitrator/guidance_target/<arm> -- that is the look-ahead target that
+    # actually blends.
     # Reproduce the trained nominal goal by default. Set use_nominal_goal:false and
     # provide goal_position:[x,y,z] and/or goal_orientation:[qx,qy,qz,qw] (unit
     # quaternion) to generalise to a new target pose.
@@ -121,7 +159,15 @@ prodmp_reference_generator:
     # covariance to pinch, for ANY alpha_s/tau. Set a fixed positive value only if
     # you need a shorter/longer settle for a specific reason.
     settle_time: -1.0
-    s_floor: 1.0e-4
+    # How far the canonical phase must decay before integration stops. The phase
+    # is an exponential and never reaches 0, so this is a "close enough"
+    # threshold, not a target. 2.0e-2 sits just above exp(-alpha_s)=0.0183 at the
+    # configured alpha_s: 4.0, so no settle time is added -- correct, because the
+    # trained right-arm rollout is already 0.46 mm from the goal at 0.6 mm/s when
+    # t reaches tau. The previous 1.0e-4 appended 41.4 s of a stationary robot and
+    # made the arbitrator build 7316 samples of which 56% were beyond the reachable
+    # bound. Keep this in step with prodmp_core.required_settle_time's default.
+    s_floor: 2.0e-2
     # --- Live RViz visualisation (topic /rviz/prodmp_reference_<arm>) ---
     publish_rviz: true        # publish the MarkerArray (planned path, tube, target, trail)
     rviz_rate_hz: 20.0        # MarkerArray publish rate (independent of the control rate)
@@ -187,7 +233,6 @@ prodmp_offline_extractor_left:
   ros__parameters:
     <<: *shared_params
     arm: "left"
-    solver: "lwr"
     num_mc_samples: 100
     # Point this at the recorded left-handover demonstrations (standard
     # data_recorder_node.py schema, -p arm:=left; the held object should be
@@ -209,13 +254,12 @@ prodmp_reference_generator_left:
   ros__parameters:
     <<: *shared_params
     arm: "left"
-    target_topic: ""
     use_nominal_goal: false
     goal_position: [0.0, 0.0, 0.0]
     goal_orientation: [0.0, 0.0, 0.0, 0.0]
     temporal_scaling_with_gamma: false
     settle_time: -1.0
-    s_floor: 1.0e-4
+    s_floor: 2.0e-2   # see the right-arm block above for the rationale
     publish_rviz: true
     rviz_rate_hz: 20.0
     rviz_tube_samples: 30

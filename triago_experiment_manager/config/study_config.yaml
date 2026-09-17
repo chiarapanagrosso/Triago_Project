@@ -2,7 +2,7 @@ study:
   name: triago_shared_autonomy_latin_square_v1
   default_output_root: ~/exchange/user_experiment_data
   default_environment: simulation
-  default_world: handover
+  default_world: tutorial
   default_task: right_arm_handover
   default_recording_profile: full
 

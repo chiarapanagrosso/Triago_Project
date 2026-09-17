@@ -25,12 +25,15 @@ except ImportError:
 # --- INRIA Research Standard: Offline Experiment Analyzer ---
 
 class TriagoExperimentLogger(Node):
-    def __init__(self):
+    def __init__(self, start_immediately=False):
         super().__init__('triago_experiment_logger')
 
         self.declare_parameter('is_simulation', True)
         self.declare_parameter('settling_time', 30.0)  # [s] Extra time for residual dynamics analysis
         self.declare_parameter('recording_inactivity_timeout', 5.0)  # [s] Finalize early when rosbag playback ends
+        self.declare_parameter('recording_duration', 30.0)
+
+        self.start_immediately = start_immediately
 
         self.is_simulation = self.get_parameter(
             'is_simulation'
@@ -95,7 +98,15 @@ class TriagoExperimentLogger(Node):
         self.create_subscription(Float64MultiArray, '/qp_debug/clf_gamma', self.clf_gamma_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/manip_info', self.manip_callback, qos_profile)
 
-        self.get_logger().info(f'Static Plotter Ready. Waiting for Target to record...')
+        if self.start_immediately:
+            recording_duration = self.get_parameter(
+                'recording_duration'
+            ).get_parameter_value().double_value
+            if recording_duration <= 0.0:
+                raise ValueError('recording_duration must be greater than zero')
+            self.start_recording(recording_duration)
+        else:
+            self.get_logger().info('Static Plotter Ready. Waiting for Target to record...')
 
     def reset_buffers(self):
         """Clears all data lists to start a fresh recording."""
@@ -192,6 +203,18 @@ class TriagoExperimentLogger(Node):
                 f'No rosbag data for {inactive_for:.1f}s. Finalizing plots early...'
             )
             self.stop_recording()
+
+    def start_recording(self, duration):
+        """Start a fixed-duration recording without requiring a target message."""
+        self.reset_buffers()
+        self.trajectory_duration = 0.0
+        self.total_duration = duration
+        self.is_recording = True
+        self.start_time = self.get_clock().now().nanoseconds / 1e9
+        self.stop_timer = self.create_timer(self.total_duration, self.stop_recording)
+        self.get_logger().info(
+            f'Starting recording immediately for {self.total_duration:.2f}s...'
+        )
     
     def handle_recording_trigger(self, duration):
         self.mark_record_activity()
@@ -217,11 +240,17 @@ class TriagoExperimentLogger(Node):
 
     def target_right_callback(self, msg: QpTarget):
         self.latest_ref_r = msg
-        self.handle_recording_trigger(msg.duration)
+        if self.start_immediately:
+            self.mark_record_activity()
+        else:
+            self.handle_recording_trigger(msg.duration)
 
     def target_left_callback(self, msg: QpTarget):
         self.latest_ref_l = msg
-        self.handle_recording_trigger(msg.duration)
+        if self.start_immediately:
+            self.mark_record_activity()
+        else:
+            self.handle_recording_trigger(msg.duration)
 
     def stop_recording(self):
         if not self.is_recording:

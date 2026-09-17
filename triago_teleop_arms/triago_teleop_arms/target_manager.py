@@ -4,6 +4,9 @@ import numpy as np
 import rclpy
 from builtin_interfaces.msg import Duration
 from rclpy.node import Node
+from rclpy.qos import (
+    DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
+from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from triago_qp_msgs.msg import QpState, QpTarget, WorkspaceBoundaryEvent
 from visualization_msgs.msg import Marker, MarkerArray
@@ -26,6 +29,20 @@ class TargetManager(Node):
     def __init__(self):
         super().__init__('target_manager')
         self._declare_parameters()
+
+        # Device-independent operator intent.  TRANSIENT_LOCAL retains the
+        # latest selection for late-starting arbitrator/visualization nodes.
+        active_arm_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.pub_active_arm = self.create_publisher(
+            String, self.param('teleop.active_arm_topic'), active_arm_qos)
+        self.active_arm = None
+        self.set_active_arm(
+            self.param('teleop.initial_active_arm'), source='initialization')
 
         self.dt = 1.0 / float(self.param('control.rate_hz'))
         self.traj_duration = float(self.param('control.min_jerk_duration_s'))
@@ -120,6 +137,10 @@ class TargetManager(Node):
         # module claims an arm during its autonomous transaction; all input
         # strategies remain regular teleop producers.
         self.motion_owner = {'left': 'teleop', 'right': 'teleop'}
+        self.motion_debug_enabled = bool(self.param('debug.motion.enabled'))
+        self.motion_debug_period_s = max(
+            0.1, float(self.param('debug.motion.period_s')))
+        self._last_motion_debug = {'left': -float('inf'), 'right': -float('inf')}
         self.p_start_right = self.p_goal_right = np.zeros(3)
         self.p_start_left = self.p_goal_left = np.zeros(3)
         self.q_start_right = self.q_goal_right = np.array([0.0, 0.0, 0.0, 1.0])
@@ -138,6 +159,10 @@ class TargetManager(Node):
             'strategy': 'haption_direct',
             'control.rate_hz': 100.0,
             'control.min_jerk_duration_s': 2.0,
+            # Structured command-ownership diagnostics. Periodic snapshots are
+            # emitted only while an autonomous component owns an arm.
+            'debug.motion.enabled': True,
+            'debug.motion.period_s': 0.5,
             # --- PURE vs SHARED teleoperation mode. ---------------------------
             # 'pure'   : unchanged legacy behaviour -- publish target_state
             #            directly on topics.qp_target_{left,right}.
@@ -146,6 +171,10 @@ class TargetManager(Node):
             #            with the ProDMP autonomous reference, and publishes
             #            the final command on /qp/target_state/<arm>.
             'teleop.mode': 'pure',
+            # Device-independent operator arm-selection contract. Input
+            # strategies update this through set_active_arm().
+            'teleop.active_arm_topic': '/teleop/active_arm',
+            'teleop.initial_active_arm': 'right',
             # In teleop.mode='shared', RE-ANCHOR the teleop target on the
             # reference the robot actually follows (/qp/target_state/<arm>, the
             # blended policy when blending is active) instead of integrating the
@@ -235,6 +264,12 @@ class TargetManager(Node):
             # reference's p_real lag was misread as a Gazebo contact).
             'grasp_module.final_approach_duration_s': 5.0,
             'grasp_module.lift_duration_s': 1.5,
+            'grasp_module.retreat_duration_s': 2.0,
+            # A retreat may outlive its interpolation duration while the QP
+            # catches up. Never treat elapsed trajectory time as clearance.
+            'grasp_module.retreat_timeout_s': 8.0,
+            'grasp_module.retreat_position_tolerance_m': 0.02,
+            'grasp_module.retreat_debug_period_s': 0.25,
             'grasp_module.timeout_scale': 1.0,
             'grasp_module.min_timeout_margin_s': 1.0,
             'grasp_module.pregrasp_timeout_s': 15.0,
@@ -480,24 +515,54 @@ class TargetManager(Node):
         current_owner = self.motion_owner[arm]
         if current_owner not in ('teleop', owner):
             self.get_logger().warn(
-                f"Cannot give {arm} to {owner}; it is controlled by {current_owner}.")
+                '[MOTION] event=claim_rejected arm=%s requested_owner=%s '
+                'current_owner=%s' % (arm, owner, current_owner))
             return False
         self.motion_owner[arm] = owner
+        self.get_logger().info(
+            '[MOTION] event=owner_changed arm=%s previous_owner=%s owner=%s '
+            'mode=%s target=%s actual=%s anchor=%s' % (
+                arm, current_owner, owner, getattr(self, f'mode_{arm}'),
+                self._format_vector(getattr(self, f'p_curr_{arm}')),
+                self._format_vector(getattr(self, f'p_real_{arm}')),
+                self._format_vector(self._anchor_pos[arm])))
         return True
 
     def release_motion(self, arm, owner):
         """Return an arm to teleop and seed its target from the achieved pose."""
         if arm not in ('left', 'right') or self.motion_owner[arm] != owner:
+            current_owner = self.motion_owner.get(arm, '<invalid>')
+            self.get_logger().warn(
+                '[MOTION] event=release_rejected arm=%s requested_owner=%s '
+                'current_owner=%s' % (arm, owner, current_owner))
             return False
         real_position = getattr(self, f'p_real_{arm}')
         real_orientation = getattr(self, f'q_real_{arm}')
+        previous_target = getattr(self, f'p_curr_{arm}').copy()
+        previous_anchor = (None if self._anchor_pos[arm] is None
+                           else self._anchor_pos[arm].copy())
         if real_position is not None and real_orientation is not None:
             setattr(self, f'p_curr_{arm}', real_position.copy())
             setattr(self, f'q_curr_{arm}', real_orientation.copy())
+            # The next TELEOP integration tick uses the blended-command anchor
+            # in shared mode. Move that anchor to the achieved pose too; if it
+            # retained the last pre-release command, _update_arm() would undo
+            # this handback seed immediately and could command a visible snap.
+            if self._reanchor:
+                self._anchor_pos[arm] = real_position.copy()
+                self._anchor_quat[arm] = real_orientation.copy()
         setattr(self, f'v_curr_{arm}', np.zeros(3))
         setattr(self, f'w_curr_{arm}', np.zeros(3))
         setattr(self, f'mode_{arm}', 'TELEOP')
         self.motion_owner[arm] = 'teleop'
+        self.get_logger().info(
+            '[MOTION] event=owner_changed arm=%s previous_owner=%s owner=teleop '
+            'mode=TELEOP previous_target=%s actual=%s previous_anchor=%s '
+            'handoff_anchor=%s' % (
+                arm, owner, self._format_vector(previous_target),
+                self._format_vector(real_position),
+                self._format_vector(previous_anchor),
+                self._format_vector(self._anchor_pos[arm])))
         return True
 
     def set_teleop_velocity(self, arm, vx, vy, vz, wx=0.0, wy=0.0, wz=0.0):
@@ -531,6 +596,60 @@ class TargetManager(Node):
         setattr(self, f'q_goal_{arm}', q_goal / norm)
         setattr(self, f'traj_duration_{arm}', self.traj_duration if duration_s is None else float(duration_s))
         setattr(self, f'traj_start_time_{arm}', self.now_seconds())
+        self.get_logger().info(
+            '[MOTION] event=goal_accepted arm=%s owner=%s mode=%s profile=%s '
+            'start=%s goal=%s duration_s=%.3f actual=%s' % (
+                arm, source, mode, profile,
+                self._format_vector(getattr(self, f'p_start_{arm}')),
+                self._format_vector(getattr(self, f'p_goal_{arm}')),
+                getattr(self, f'traj_duration_{arm}'),
+                self._format_vector(getattr(self, f'p_real_{arm}'))))
+        return True
+
+    @staticmethod
+    def _format_vector(value):
+        """Compact, stable vector formatting for grep-friendly diagnostics."""
+        if value is None:
+            return 'none'
+        array = np.asarray(value, dtype=float).reshape(-1)
+        return '[' + ','.join(f'{item:.4f}' for item in array) + ']'
+
+    def _log_motion_snapshot(self, arm, now):
+        """Log autonomous target/actual progress at a bounded rate."""
+        if not self.motion_debug_enabled or self.motion_owner[arm] == 'teleop':
+            return
+        if now - self._last_motion_debug[arm] < self.motion_debug_period_s:
+            return
+        self._last_motion_debug[arm] = now
+        target = getattr(self, f'p_curr_{arm}')
+        actual = getattr(self, f'p_real_{arm}')
+        error = (float(np.linalg.norm(target - actual))
+                 if target is not None and actual is not None else float('nan'))
+        self.get_logger().info(
+            '[MOTION] event=snapshot arm=%s owner=%s mode=%s target=%s actual=%s '
+            'target_error_m=%.4f goal=%s anchor=%s commanded_twist=%s' % (
+                arm, self.motion_owner[arm], getattr(self, f'mode_{arm}'),
+                self._format_vector(target), self._format_vector(actual), error,
+                self._format_vector(getattr(self, f'p_goal_{arm}')),
+                self._format_vector(self._anchor_pos[arm]),
+                self._format_vector(getattr(self, f'v_curr_{arm}'))))
+
+    def set_active_arm(self, arm, *, source='teleop'):
+        """Publish the device-independent operator arm selection."""
+        value = str(arm).strip().lower()
+        if value not in ('left', 'right'):
+            self.get_logger().warn(
+                f"Ignoring invalid active arm '{arm}' from {source}; expected "
+                "'left' or 'right'.")
+            return False
+
+        previous = self.active_arm
+        self.active_arm = value
+        self.pub_active_arm.publish(String(data=value))
+        if previous != value:
+            self.get_logger().info(
+                f"Operator active arm changed by {source}: "
+                f"'{previous or '<unknown>'}' -> '{value}'.")
         return True
 
     def now_seconds(self):
@@ -695,6 +814,7 @@ class TargetManager(Node):
         self.grasp_module.tick()
         for arm in ('right', 'left'):
             self._update_arm(arm, now)
+            self._log_motion_snapshot(arm, now)
         self.pub_right.publish(self._target_message('right'))
         self.pub_left.publish(self._target_message('left'))
         if self.visualization_enabled:

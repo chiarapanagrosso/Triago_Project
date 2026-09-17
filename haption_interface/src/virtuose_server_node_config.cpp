@@ -13,6 +13,7 @@
 #include <vector>
 #include <unordered_map>
 #include <string>
+#include <stdexcept>
 #include <utility>
 #include "VirtuoseAPI.h"
 
@@ -100,6 +101,10 @@ private:
     int indexing_mode_;
     float force_factor_;
     float speed_factor_;
+    float max_force_n_;
+    float max_torque_nm_;
+    double force_command_timeout_s_;
+    bool enable_torque_;
     
     // Frame parameters (7D: [x, y, z, qx, qy, qz, qw])
     std::vector<float> base_frame_;
@@ -119,6 +124,8 @@ private:
     
     // ===============================> Command Interface Variables
     std::array<float, 6> current_force_{};
+    std::chrono::steady_clock::time_point force_command_stamp_{};
+    bool force_command_received_{false};
     std::mutex force_mutex_;
 
     // ROS 2 Objects
@@ -135,11 +142,15 @@ private:
 
         // Connection Parameters
         ip_address_ = this->declare_parameter<string>(
-            "virtuose.ip_address", "127.0.0.1#53210"
+            "virtuose.ip_address", "127.0.0.1#53211"
         );
         frequency_hz_ = this->declare_parameter<int>(
             "virtuose.frequency_hz", 150
         );
+        if (frequency_hz_ <= 0 || frequency_hz_ > 1000) {
+            throw std::invalid_argument(
+                "virtuose.frequency_hz must be in the Desktop-supported range [1, 1000].");
+        }
         
         // Control Mode
         // command_type_ = this->declare_parameter<int>(
@@ -181,6 +192,30 @@ private:
         speed_factor_ = this->declare_parameter<float>(
             "virtuose.speed_factor", 1.0
         );
+        max_force_n_ = this->declare_parameter<float>(
+            "virtuose.max_force_n", 10.0
+        );
+        max_torque_nm_ = this->declare_parameter<float>(
+            "virtuose.max_torque_nm", 0.8
+        );
+        force_command_timeout_s_ = this->declare_parameter<double>(
+            "virtuose.force_command_timeout_s", 0.025
+        );
+        enable_torque_ = this->declare_parameter<bool>(
+            "virtuose.enable_torque", true
+        );
+        if (!std::isfinite(force_factor_) || force_factor_ <= 0.0f ||
+            force_factor_ > 1.0f || !std::isfinite(speed_factor_) ||
+            speed_factor_ <= 0.0f || !std::isfinite(max_force_n_) ||
+            !std::isfinite(max_torque_nm_) ||
+            !std::isfinite(force_command_timeout_s_) ||
+            max_force_n_ <= 0.0f || max_torque_nm_ <= 0.0f ||
+            force_command_timeout_s_ <= 0.0) {
+            throw std::invalid_argument(
+                "Virtuose scales/limits/timeout must be finite and positive; "
+                "force_factor must not exceed 1.0 so it cannot amplify a "
+                "command after the hardware-limit clamp.");
+        }
         
         // Frame Configuration - Base Frame
         auto base_pos = this->declare_parameter<std::vector<double>>(
@@ -364,6 +399,20 @@ private:
         return result;
     }
 
+    static void LimitCommand(
+        std::array<float, 6> & command, std::size_t offset, float maximum) {
+        const float magnitude = std::sqrt(
+            command[offset] * command[offset] +
+            command[offset + 1] * command[offset + 1] +
+            command[offset + 2] * command[offset + 2]);
+        if (std::isfinite(magnitude) && magnitude > maximum) {
+            const float scale = maximum / magnitude;
+            for (std::size_t axis = offset; axis < offset + 3; ++axis) {
+                command[axis] *= scale;
+            }
+        }
+    }
+
     void ForceCallback(const geometry_msgs::msg::Wrench::SharedPtr msg) {
         std::lock_guard<std::mutex> lock(force_mutex_);
         current_force_[0] = msg->force.x;
@@ -372,6 +421,16 @@ private:
         current_force_[3] = msg->torque.x;
         current_force_[4] = msg->torque.y;
         current_force_[5] = msg->torque.z;
+        const bool finite = std::all_of(
+            current_force_.begin(), current_force_.end(),
+            [](float value) { return std::isfinite(value); });
+        if (!finite) {
+            current_force_ = {};
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "Rejected non-finite Virtuose force command.");
+        }
+        force_command_stamp_ = std::chrono::steady_clock::now();
+        force_command_received_ = true;
 
         if (debug_mode_) {
             // Throttled to prevent flooding the terminal if GUI sends at high frequency
@@ -394,7 +453,20 @@ private:
         std::array<float, 6> command_force;
         {
             std::lock_guard<std::mutex> lock(force_mutex_);
-            command_force = current_force_;
+            const auto steady_now = std::chrono::steady_clock::now();
+            const bool command_fresh = force_command_received_ &&
+                std::chrono::duration<double>(
+                    steady_now - force_command_stamp_).count() <=
+                    force_command_timeout_s_;
+            command_force = command_fresh ? current_force_ : std::array<float, 6>{};
+        }
+        LimitCommand(command_force, 0, max_force_n_);
+        if (enable_torque_) {
+            LimitCommand(command_force, 3, max_torque_nm_);
+        } else {
+            command_force[3] = 0.0f;
+            command_force[4] = 0.0f;
+            command_force[5] = 0.0f;
         }
         // Hardware diagnostics
         if (debug_mode_) {

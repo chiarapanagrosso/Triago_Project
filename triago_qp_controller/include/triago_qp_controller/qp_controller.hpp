@@ -5,7 +5,6 @@
 
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
-#include <sensor_msgs/msg/joint_state.hpp>
 
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/float64.hpp>
@@ -22,6 +21,7 @@
 #include <pinocchio/multibody/data.hpp>
 #include <pinocchio/autodiff/casadi.hpp>
 #include <urdf/model.h>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <Eigen/Dense>
@@ -45,6 +45,7 @@ private:
     void targetLeftCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg);
     void robotDescriptionCallback(std::shared_ptr<std_msgs::msg::String> msg);
     void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
+    void activeArmCallback(const std_msgs::msg::String::SharedPtr msg);
 
 
     // ============================================================================
@@ -53,9 +54,7 @@ private:
     void controlLoop();
     void initCasadiSolver();
 
-    // Steady-rate publisher for /qp_debug/ee_real, decoupled from the
-    // joint_states-driven control loop. Runs in its own callback group on a
-    // MultiThreadedExecutor so it holds a fixed wall-clock rate even during a solve.
+    // Publishes the latest end-effector state for optional haptic/visual feedback.
     void publishEeState();
 
     // ============================================================================
@@ -85,10 +84,12 @@ private:
     rclcpp::Subscription<triago_qp_msgs::msg::QpTarget>::SharedPtr target_sub_left_;
 
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr active_arm_sub_;
     
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_left;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_head;
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr selected_velocity_pub_;
     // All'interno della classe QPControllerNode sotto i membri privati (private:)
     rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_left_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_right_pub_;
@@ -96,8 +97,6 @@ private:
     // Debug/Visualization Publishers
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_vis_pub_;  
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_sing_pub_;
-    rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr ref_state_pub_;
     rclcpp::Publisher<triago_qp_msgs::msg::QpState>::SharedPtr real_state_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lambda_clf_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr clf_gamma_pub_;
@@ -107,15 +106,14 @@ private:
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr lagrange_vision_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr freq_qp_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr vision_cbf_pub_;
-    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr svd_debug_pub_;
 
 
-    rclcpp::TimerBase::SharedPtr timer_;
     std::mutex state_mutex_;
 
     // --- Steady-rate ee_real publisher (haptic-friendly, decoupled from control rate) ---
     rclcpp::TimerBase::SharedPtr ee_pub_timer_;
     rclcpp::CallbackGroup::SharedPtr ee_pub_cbg_;
+    rclcpp::TimerBase::SharedPtr control_timer_;
     std::mutex ee_state_mutex_;
     triago_qp_msgs::msg::QpState latest_ee_state_;
     bool ee_state_valid_{false};
@@ -130,30 +128,21 @@ private:
     bool urdf_received_ = false;
     bool state_received_ = false;
 
-    // Velocity-provider abstraction. The simulation configuration reconstructs
-    // velocity from stamped joint positions; real hardware uses the velocity
-    // state interface. Both providers are retained for diagnostics and the
-    // selected vector is the only one exposed to kinematics/CBF consumers.
-    std::string joint_velocity_source_ = "joint_state";
-    double joint_velocity_filter_cutoff_hz_ = 3.0;
-    double joint_velocity_estimator_max_dt_ = 0.1;
-    double joint_velocity_message_limit_scale_ = 1.5;
-    double joint_velocity_message_uncertainty_ = 0.03;
-    double joint_velocity_estimate_uncertainty_ = 0.10;
+    // Incremented once per genuinely new /joint_states sample cached into
+    // q_current_/v_current_. controlLoop() compares this against the value it
+    // saw last time it solved: if unchanged, the control timer has fired again
+    // before a fresh measurement arrived (expected whenever Gazebo's real-time
+    // factor drops below 1), and re-solving would feed the QP an identical
+    // problem but a warm-start seeded from its own prior output -- exactly the
+    // mechanism that produces the alternating head/arm command observed live.
+    std::atomic<uint64_t> joint_state_seq_{0};
+    uint64_t last_solved_joint_state_seq_ = 0;
+
+    // The final controller uses only raw /joint_states.velocity. It is published
+    // unchanged to the CBF constructor as the shared velocity state.
+    double control_rate_hz_ = 100.0;
+    double joint_velocity_uncertainty_ = 0.03;
     bool vision_velocity_robust_margin_ = true;
-    Eigen::VectorXd v_from_message_;
-    Eigen::VectorXd v_from_position_;
-    Eigen::VectorXd v_position_filter_stage_one_;
-    Eigen::VectorXd q_previous_velocity_estimate_;
-    bool velocity_estimator_initialized_ = false;
-    bool message_velocity_valid_ = false;
-    bool position_velocity_valid_ = false;
-    int64_t previous_joint_state_stamp_ns_ = 0;
-    double velocity_estimator_dt_ = 0.0;
-    double selected_velocity_uncertainty_ = 0.10;
-    // 0=uninitialized, 1=joint_state, 2=position_derivative,
-    // 3=position-derivative fallback for an invalid joint_state velocity.
-    int velocity_source_code_ = 0;
 
     // ============================================================================
     // CONTROL BARRIER FUNCTION (CBF) DATA
@@ -178,6 +167,26 @@ private:
     
     // Camera intrinsics (cached for bearing→pixel conversion in debug topics)
     double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
+
+    // Persisted "up" reference for the active hand-tracking gaze computation
+    // (see lookAtOpticalRotation() in qp_controller.cpp). Kept across control
+    // cycles so the up-vector only changes when truly forced by geometry,
+    // instead of being re-decided from scratch every cycle.
+    Eigen::Vector3d head_gaze_up_ = Eigen::Vector3d(0.0, 0.0, 1.0);
+
+    // The Haption desktop device teleoperates one arm at a time, so the vision
+    // CBF only needs to keep the currently teleoperated hand in the camera's
+    // field of view. Stored capitalized ("Left"/"Right") to match the
+    // arm_name convention used by computeVisionConstraint(). Defaults to
+    // "Right", mirroring the teleop stack's own default
+    // (haption_strategy_base.py / target_manager.py), until the first
+    // /teleop/active_arm message arrives.
+    std::string active_arm_ = "Right";
+
+    // Standoff distance (m) the head CLF holds between the camera and the
+    // active hand while actively tracking it (see hand_tracking_distance_m
+    // parameter).
+    double hand_tracking_distance_m_ = 0.5;
 
     Eigen::MatrixXd A_vis_left_joint, A_vis_right_joint;
     double b_vis_left_active = 0.0, b_vis_right_active = 0.0;
@@ -226,8 +235,6 @@ private:
     std::vector<double> prev_lam_g_;
     std::vector<double> prev_lam_x_;
     
-    double gamma_param_ = 0.0; // Jankovic gamma function parameter
-
     // ============================================================================
     // CLF GAMMA FUNCTION CONFIGURATION
     // ----------------------------------------------------------------------------
@@ -261,18 +268,6 @@ private:
     double cbf_violation_tol_ = 1e-3;
 
     casadi::Function manip_grad_func_;
-
-    // Integral Error States (12 DoF total: Pos/Rot for Left/Right)
-    Eigen::VectorXd e_int_ = Eigen::VectorXd::Zero(12);
-
-    // Anti-Windup Thresholds
-    const double MAX_E_INT_POS = 0.5; // Max positional integral windup (meters)
-    const double MAX_E_INT_ROT = 1.0; // Max rotational integral windup (radians)
-
-    // Integral Gains
-    double k_i_pos_ = 5.0; //5.0  
-    double k_i_rot_ = 2.0; //2.0
-
 
     // ============================================================================
     // PINOCCHIO FRAME INDICES & JACOBIAN CACHING

@@ -17,12 +17,15 @@ It can also run independently:
 ros2 launch haption_force_manager haption_feedback.launch.py strategy:=clutch_shared_autonomy
 ```
 
-Feedback is off by default (`feedback.strategy: none`). All endpoints, rates,
-gains, low-pass filters, and limits are in `config/haption_feedback.yaml`.
+Feedback is off by default (`feedback.strategy: none`). The launches use
+`config/haption_feedback_desktop.yaml`, a conservative commissioning profile
+for the Virtuose Desktop. The previous higher-force settings remain in
+`config/haption_feedback.yaml` as an explicit rollback/reference profile.
 The force router (`haption_force_router`) is the only publisher of
-`virtuose/force_cmd`; it accepts separate joystick and external-feedback
-requests, combines them, optionally adds a released-deadman parking wrench,
-and caps the final wrench. Topics are relative by default, so the package
+`virtuose/force_cmd`; it accepts separate joystick, continuous-feedback, and
+transient-pulse requests. It first combines every sustained source with the
+released-deadman parking wrench under a continuous-force limit, then admits a
+fresh pulse under separate duration/retrigger/peak guards. Topics are relative by default, so the package
 works under ROS namespaces. A feedback wrench is zero until the selected
 active arm and the strategy's required input messages are available.
 
@@ -49,7 +52,7 @@ include/haption_force_manager/
 │   ├── guidance_feedback_component.hpp       # W_guide, "impedance" renderer
 │   └── policy_field_guidance_component.hpp   # W_guide, "vector_field" renderer
 ├── ros_conversions.hpp              # ROS message <-> haptic_types.hpp helpers
-├── haption_strategy_base.hpp        # frame conversion, limits, pulse overlay, publication
+├── haption_strategy_base.hpp        # frame conversion, continuous + separate pulse publication
 └── strategies/
     ├── clutch_shared_autonomy_strategy.hpp  # W_sync + optional W_guide, either renderer
     └── workspace_boundaries_strategy.hpp    # workspace/CBF wrench forwarding (future use)
@@ -92,10 +95,12 @@ executed QP reference, never knows whether B is enabled,
 a config-time choice (`feedback.clutch_shared_autonomy.guidance.renderer`),
 never a per-tick branch tied to B.
 
-`HapticStrategyBase` remains the sole owner of: robot→Haption frame rotation,
-global force/torque limiting, the workspace-boundary pulse overlay, and
-publication to `virtuose/external_force_cmd`. Components never touch frames
-or apply global limits -- they only compute robot-frame force/torque intent.
+`HapticStrategyBase` remains the sole owner of robot→Haption frame rotation,
+component-independent force/torque limiting, and boundary-pulse synthesis.
+It publishes steady feedback to `virtuose/external_force_cmd` and the pulse
+separately to `virtuose/pulse_force_cmd`; the router is the sole owner of the
+continuous-vs-peak composition. Components never touch frames or apply global
+limits -- they only compute robot-frame force/torque intent.
 
 ## The C/CF/CB/CFB shared-autonomy experiment
 
@@ -135,8 +140,9 @@ truth for this mapping, and that package's README):
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field \
-  world_name:=handover
+  teleop_device:=haption haption_mode:=clutch \
+  condition:=CFB guidance_renderer:=vector_field \
+  world_name:=tutorial
 ```
 
 | Condition | Arbitrator behavior (upstream) | `feedback.strategy` | `feedback.clutch_shared_autonomy.guidance_enabled` |
@@ -182,7 +188,8 @@ any other argument:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field
+  teleop_device:=haption haption_mode:=clutch \
+  condition:=CFB guidance_renderer:=vector_field
 ```
 
 | `renderer` | Component | Input topic | What it renders | Nested config namespace |
@@ -217,23 +224,109 @@ composed wrench. It also never reconstructs any trajectory geometry itself
 -- it only renders the field `shared_autonomy_arbitrator` already computed
 and published.
 
-### Torque enabled by default
+### Desktop commissioning and torque safety
 
-**Both renderers ship with `enable_torque: true` by default**
-(`feedback.clutch_shared_autonomy.sync.enable_torque`,
-`feedback.clutch_shared_autonomy.guidance.impedance.enable_torque`, and
-`...guidance.vector_field.enable_torque`, see `config/haption_feedback.yaml`).
-Torque feedback is active in all channels (sync and guidance) out of the box.
+The default Desktop profile is translation-only and uses a `2.8 N` continuous
+force cap, `30 N/m` sync stiffness with `3 Ns/m` damping, and a `1.2 N`
+per-renderer guidance cap. Impedance guidance uses `20 N/m`, `2 Ns/m`, and a
+`0.04 m` position-error cap; vector-field guidance uses a `0.20` master trim.
+Both guidance renderers use `lpf_alpha: 0.12`, approximately a 5 Hz cutoff at
+the 250 Hz update rate.
 
-If you need to disable torque for stability debugging, override the parameter
-explicitly at launch:
+Boundary feedback is an informative `40 ms` half-sine pulse. The event normal
+is outward in `base_footprint`; the force manager negates it and applies the
+configured robot→Haption rotation, so the pulse's single positive lobe pushes
+the operator inward toward the valid workspace. Invalid zero normals or frame
+mismatches suppress the pulse. Its requested magnitude is
+`min(2 N + 10 Ns/m * outward_speed, 4 N)`.
+
+With the Desktop rotation `diag(-1, -1, +1)`, axis-aligned examples are:
+
+| Outward boundary normal (robot) | Pulse direction (Haption) |
+|---|---|
+| `+X` | `+X` |
+| `-X` | `-X` |
+| `+Y` | `+Y` |
+| `-Y` | `-Y` |
+| `+Z` | `-Z` |
+| `-Z` | `+Z` |
+
+In every case this is the Haption-frame representation of the inward robot
+direction, not the outward direction. Workspace events are produced only when
+the workspace limiter is active, for example:
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-  strategy:=haption_clutch condition:=CF guidance_renderer:=impedance \
-  --ros-args \
-  -p feedback.clutch_shared_autonomy.sync.enable_torque:=false \
-  -p feedback.clutch_shared_autonomy.guidance.impedance.enable_torque:=false
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
+  strategy:=haption_clutch feedback:=clutch_shared_autonomy workspace:=true
+```
+
+These values are derived from the Virtuose Desktop envelope (3 N continuous,
+10 N peak, 1000 N/m maximum translation stiffness, and 350 g apparent
+inertia). All persistent sources -- sync/guidance, joystick centering, and the
+released-deadman hold -- are summed and norm-limited to 2.8 N. A separate,
+fresh pulse may raise the result to an initial 6 N operating peak for at most
+40 ms, no more than once per second. An independent 10 N norm limit is the
+absolute router backstop, not the initial operating target. Immediately before
+`virtSetForce`, the Desktop bridge independently rejects non-finite commands,
+reapplies the 10 N cap, hard-zeros torque, and zeros a command not refreshed
+within 25 ms. Thus a router crash during a pulse cannot sustain the last peak.
+The sync stiffness is only 3% of the device stiffness ceiling and gives about
+`0.3 N`, `1.5 N`, and `2.7 N` at
+`10 mm`, `50 mm`, and `90 mm` tracking error respectively, before damping and
+norm limiting. Guidance is capped below half the continuous-force rating so
+it remains a cue while synchronization remains the dominant channel.
+
+This is a physics-based baseline, not a substitute for commissioning the
+specific device, operator, network, and robot. Keep
+`virtuose.force_factor: 1.0`; increasing that scale invalidates the force
+budget, and the Desktop bridge now rejects values above 1.0 to prevent
+post-clamp amplification. Commission in this order:
+
+1. Run condition C with the robot clear of obstacles and pulse feedback
+   temporarily disabled. Confirm each axis sign at low speed and verify
+   `/virtuose/force_cmd` never exceeds 2.8 N.
+2. If C is stable but too weak, raise sync stiffness in 5 N/m increments up
+   to 40 N/m. If it rings or buzzes, return to the last stable value first.
+   For slow spring-like overshoot with a clean velocity signal, try 0.5 Ns/m
+   more damping; for high-frequency buzz correlated with velocity noise, try
+   0.5 Ns/m less.
+3. Run CF with one renderer at a time. Adjust only its master strength
+   (`impedance.linear_stiffness_n_per_m` or
+   `vector_field.linear_field_gain`) and keep its 1.2 N cap unchanged during
+   initial trials.
+4. Test CB and CFB only after C and both CF renderer variants are stable.
+   Stop immediately on self-excited oscillation, unexpected axis direction,
+   or repeated saturation.
+5. Enable the pulse at a known workspace face. Verify
+   `/virtuose/pulse_force_cmd` points opposite the event's transformed outward
+   normal, lasts no more than 40 ms, and the final norm remains at or below
+   6 N. Commission 8 N and finally 10 N only after Haption confirms the
+   permitted peak duration/duty cycle for the specific device revision.
+
+Torque is disabled explicitly in the sync, impedance, vector-field, and
+workspace-boundary components. In addition, `router.enable_torque: false`
+hard-zeros the final command's torque fields, including torque received from
+another source such as joystick centering. Do not use a zero torque cap as a
+kill switch: the router's norm limiter treats a non-positive cap as unlimited.
+
+In joystick mode, `virtuose/joystick_force_cmd` is a master-frame centering
+spring-damper, `F_joystick = -K_j (p - p_neutral) - D_j v`. The Desktop robot
+profile source-limits it to 2.8 N, and the router still includes it in the
+combined 2.8 N continuous budget. In direct/clutch mode with the deadman
+released, the router records the current device position `p_hold` and applies
+`F_hold = -K_h (p - p_hold) - D_h v`. `F_hold` is independently limited before
+composition; it is disabled in joystick mode because the joystick spring owns
+centering there. Stale external, joystick, pose, or velocity inputs are removed
+from these computations by the Desktop profile's 100 ms watchdogs.
+
+The original `haption_feedback.yaml` retains torque and commands above the
+Desktop continuous ratings for compatibility. Select it only when you
+intentionally want that legacy/high-force profile:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
+  feedback_config:=$(ros2 pkg prefix haption_force_manager)/share/\
+haption_force_manager/config/haption_feedback.yaml
 ```
 
 ## Debug topics
@@ -244,13 +337,40 @@ base_footprint`) so tuning and sign errors are directly observable:
 
 - `/haption_force_manager/debug/sync_wrench` — `W_sync` alone.
 - `/haption_force_manager/debug/guidance_wrench` — `W_guide` alone (zero when
-  disabled or degraded to sync-only). Both renderers ship with
-  `enable_torque: true` by default (see "Torque enabled by default" above),
-  so this topic's `torque` field is non-zero whenever the corresponding
-  angular input is nonzero -- set `enable_torque: false` for the active
-  renderer if you need to isolate the linear channel while debugging.
+  disabled or degraded to sync-only). The Desktop profile disables torque,
+  so this topic's torque field should remain zero with that profile. The
+  legacy/high-force profile enables torque and may produce non-zero values.
 - `/haption_force_manager/debug/composed_wrench` — the exact sum returned to
   `HapticStrategyBase`, before the robot→Haption rotation and global limits.
+- `/virtuose/external_force_cmd` — transformed and globally limited external
+  continuous feedback before routing.
+- `/virtuose/pulse_force_cmd` — the separate inward boundary pulse before the
+  router's transient watchdog and peak limit.
+- `/virtuose/force_cmd` — the final wrench sent to `virtSetForce()`.
+
+The installed tuning dashboard presents eight focused panels: final Virtuose
+command force/torque, synchronization force/torque, guidance force/torque, and
+Virtuose linear/angular velocity. Every panel shows X/Y/Z and the vector norm.
+The synchronization and guidance panels are robot-frame, pre-transform
+components; the final command panels show the Haption-frame wrench sent to the
+device. The impedance-mode bridge deliberately does not call `virtGetForce()`:
+the Haption API only permits that function in VIRTMECH mode, so no
+measured-wrench topic is available in this setup.
+
+```bash
+ros2 run haption_force_manager haption_force_diagnostics.py
+```
+
+Change the rolling window with a ROS parameter, for example:
+
+```bash
+ros2 run haption_force_manager haption_force_diagnostics.py --ros-args \
+  -p window_seconds:=30.0
+```
+
+For initial commissioning, test `C` first and tune `W_sync`, then test the
+impedance and vector-field `CF` variants separately. Move to `CB` and `CFB`
+only after both force renderers are stable.
 
 ## Feedback strategies
 

@@ -72,17 +72,28 @@ class ValidationConfig:
     num_basis: int = 500
     overlap: float = 1.0
     dt: float = 0.1
-    solver: str = "lwr"
     cov_shrinkage: float = 0.1
     cov_floor: float = 1e-8
+    # The position-space least-squares tie-breaker -- the ONLY weight-fitting
+    # regularisation. Read from the YAML like every other parameter: this field
+    # must exist here, or the validator silently uses ProDMPExtractor's built-in
+    # default and ignores what is configured, letting you validate one setting
+    # and deploy another. Replaces lwr_reg, removed with the inverse-dynamics
+    # fitting route.
+    ridge_reg: float = 1e-2
     covariance_center: str = "dba"
     settle: float = -1.0
-    s_floor: float = 1e-4
+    s_floor: float = 2e-2   # canonical value; see prodmp_core.required_settle_time
     n_jobs: int = 1
     dtw_window: int = 0
     trim_dwell: bool = True
     dwell_speed_threshold: float = 0.005
     dwell_min_hold: float = 0.15
+    # Which arms to validate. "both" iterates ("left", "right").
+    arms: Tuple[str, ...] = ARMS
+    # When set, load this .npz instead of retraining from demonstrations.
+    model_path: str | None = None
+    core_plots_only: bool = False
     data_dir: str = os.path.join(_PKG_ROOT, "data")
     demo_dir: str | None = None
     out_dir: str | None = None
@@ -126,7 +137,9 @@ class ArmModel:
     g_ori_nom: np.ndarray = field(default=None)
     mu_t_ori: np.ndarray = field(default=None)
     sigma_t_ori: np.ndarray = field(default=None)
+    y0_ori_nom: np.ndarray = field(default=None)
     aligned_trajectories_ori: np.ndarray = field(default=None)
+    s_phase_aligned_ori: np.ndarray = field(default=None)
     raw_weights_ori: np.ndarray = field(default=None)
 
 
@@ -158,9 +171,9 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         num_basis=_as_int(params, "num_basis", ValidationConfig.num_basis),
         overlap=_as_float(params, "basis_width", ValidationConfig.overlap),
         dt=_as_float(params, "dt", ValidationConfig.dt),
-        solver=str(params.get("solver", ValidationConfig.solver)),
         cov_shrinkage=_as_float(params, "cov_shrinkage", ValidationConfig.cov_shrinkage),
         cov_floor=_as_float(params, "cov_floor", ValidationConfig.cov_floor),
+        ridge_reg=_as_float(params, "ridge_reg", ValidationConfig.ridge_reg),
         covariance_center=str(params.get("covariance_center", ValidationConfig.covariance_center)),
         settle=_as_float(params, "settle_time", ValidationConfig.settle),
         s_floor=_as_float(params, "s_floor", ValidationConfig.s_floor),
@@ -178,9 +191,9 @@ def config_from_yaml_and_args(args: argparse.Namespace) -> ValidationConfig:
         "num_basis": args.num_basis,
         "overlap": args.basis_width,
         "dt": args.dt,
-        "solver": args.solver,
         "cov_shrinkage": args.cov_shrinkage,
         "cov_floor": args.cov_floor,
+        "ridge_reg": args.ridge_reg,
         "covariance_center": args.covariance_center,
         "settle": args.settle,
         "s_floor": args.s_floor,
@@ -331,16 +344,16 @@ def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], c
         trim_report = [{"onset_index": 0} for _ in demos]
 
     extractor = ProDMPExtractor(alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt,
-                                solver=cfg.solver, cov_shrinkage=cfg.cov_shrinkage,
+                                ridge_reg=cfg.ridge_reg,
+                                cov_shrinkage=cfg.cov_shrinkage,
                                 cov_floor=cfg.cov_floor, covariance_center="both")
     cleaned = extractor.preprocess_dataset(dataset)
     barycenter, tau_demo = extractor.run_dba(cleaned, taus_trimmed, max_iter=20, epsilon=1e-5,
                                              dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs)
     mu_w, s_phase, _, _, tau_padded = extractor.extract_mean_weight_dba(
         barycenter, tau_demo, cfg.num_basis, cfg.overlap)
-    _, raw_weights = extractor.extract_covariance_raw_data(
+    _, raw_weights, diag = extractor.extract_covariance_raw_data(
         cleaned, taus_trimmed, barycenter, mu_w, cfg.num_basis, cfg.overlap)
-    diag = extractor.last_covariance_diagnostics
     sigma_sample = diag["sigma_w_sample_centered"]
     sigma_dba = diag["sigma_w_dba_centered"]
     active_center = "sample" if cfg.covariance_center == "both" else cfg.covariance_center
@@ -397,8 +410,9 @@ def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], c
 
         # Run the same DMP pipeline on orientation rotation vectors
         ori_extractor = ProDMPExtractor(
+            ridge_reg=cfg.ridge_reg,
             alpha_z=cfg.alpha_z, alpha_s=cfg.alpha_s, dt=cfg.dt,
-            solver=cfg.solver, cov_shrinkage=cfg.cov_shrinkage,
+            cov_shrinkage=cfg.cov_shrinkage,
             cov_floor=cfg.cov_floor, covariance_center="both")
         ori_cleaned = ori_extractor.preprocess_dataset(ori_dataset)
         ori_barycenter, _ = ori_extractor.run_dba(
@@ -406,17 +420,30 @@ def train_arm(arm: str, demos: List[Dict[str, np.ndarray]], taus: List[float], c
             dtw_window=(cfg.dtw_window or None), n_jobs=cfg.n_jobs)
         ori_mu_w, _, _, _, _ = ori_extractor.extract_mean_weight_dba(
             ori_barycenter, tau_demo, cfg.num_basis, cfg.overlap)
-        ori_sigma_w, ori_raw_weights = ori_extractor.extract_covariance_raw_data(
+        ori_sigma_w, ori_raw_weights, ori_diag = ori_extractor.extract_covariance_raw_data(
             ori_cleaned, taus_trimmed, ori_barycenter, ori_mu_w, cfg.num_basis, cfg.overlap)
-        ori_diag = ori_extractor.last_covariance_diagnostics
 
         model.mu_w_ori = ori_mu_w
-        model.sigma_w_ori = ori_sigma_w
+        # Honour cfg.covariance_center for orientation exactly as evaluate_model does
+        # for position. ori_extractor is constructed with "both", which resolves to the
+        # SAMPLE-centred variant inside the extractor -- so this path used to draw a
+        # different tube from the one extractor_node deploys (it passes the configured
+        # centre to both channels), and the orientation calibration would have been
+        # measured against the wrong covariance.
+        active_center = "sample" if cfg.covariance_center == "both" else cfg.covariance_center
+        model.sigma_w_ori = np.asarray(
+            ori_diag.get(f"sigma_w_{active_center}_centered", ori_sigma_w), dtype=float)
         model.barycenter_ori = ori_barycenter
+        # extract_mean_weight_dba anchors the fit at barycenter[0]; the rollout must
+        # use the same start or the two disagree. It is NOT zero: every demo is
+        # re-expressed relative to the SHARED mean q0_nom, so a demo's rotation
+        # vector at t=0 is its own offset from that mean (2.66 deg on average here).
+        model.y0_ori_nom = ori_barycenter[0].copy()
         model.q0_nom = q0_nom
         model.g_ori_nom = ori_barycenter[-1].copy()
         model.raw_weights_ori = ori_raw_weights
         model.aligned_trajectories_ori = ori_diag.get("aligned_trajectories")
+        model.s_phase_aligned_ori = ori_diag.get("s_phase_aligned")
 
     return model
 
@@ -461,7 +488,9 @@ def evaluate_model(model: ArmModel, cfg: ValidationConfig) -> ArmModel:
         settle = cfg.settle if cfg.settle >= 0.0 else required_settle_time(cfg.alpha_s, model.tau_avg, cfg.s_floor)
         n_steps = int((model.tau_avg + settle) / cfg.dt) + 1
         core = _core(cfg)
-        y0_ori = np.zeros(3)
+        y0_ori = (model.y0_ori_nom if model.y0_ori_nom is not None
+                  else (model.barycenter_ori[0] if model.barycenter_ori is not None
+                        else np.zeros(3)))
         g_ori = model.g_ori_nom
         _, mu_t_ori, sigma_t_ori = core.trajectory_distribution(
             model.mu_w_ori, model.sigma_w_ori, y0_ori, g_ori, model.tau_avg, n_steps=n_steps)
@@ -543,6 +572,160 @@ def save_model(model: ArmModel, out_dir: str) -> str:
     return path
 
 
+def load_arm_model(path: str, arm: str) -> ArmModel:
+    """Build an ArmModel from a .npz written by extractor_node, WITHOUT retraining.
+
+    This is the "is the file I am about to deploy correct?" path, as opposed to
+    the training path ("are my settings good?"). Nothing else in the repository
+    checks a deployed model, which is how two stale .npz files stayed in service
+    with a sigma_w matching neither covariance variant they claimed to be.
+    """
+    data = np.load(path, allow_pickle=True)
+    required = ["barycenter", "tau_avg", "y0_nom", "g_nom", "mu_w", "sigma_w"]
+    missing = [k for k in required if k not in data.files]
+    if missing:
+        raise KeyError(f"{path} is missing required keys: {missing}")
+
+    sigma_w = np.asarray(data["sigma_w"], dtype=float)
+    sample = np.asarray(data["sigma_w_sample_centered"], dtype=float) \
+        if "sigma_w_sample_centered" in data.files else sigma_w
+    dba = np.asarray(data["sigma_w_dba_centered"], dtype=float) \
+        if "sigma_w_dba_centered" in data.files else sigma_w
+
+    barycenter = np.asarray(data["barycenter"], dtype=float)
+
+    # Two self-consistency checks on the SAVED DIAGNOSTICS (not on sigma_w
+    # itself, which is written directly and has always been correct).
+    #
+    # extract_covariance_raw_data used to stash its results on the extractor
+    # instance, and extractor_node calls it twice on the same instance -- once
+    # for position, once for orientation. The orientation pass overwrote the
+    # position results, so models were saved with the ORIENTATION covariance and
+    # orientation rotation-vector trajectories under the position field names.
+    # Propagating that ~200x-larger-trace covariance through the position
+    # dynamics produced a tube roughly 14x too wide and made every calibration
+    # and coverage number in this report meaningless.
+    centre = str(data["covariance_center"]) if "covariance_center" in data.files else "?"
+    stale = False
+    if ("sigma_w_sample_centered" in data.files
+            and not np.allclose(sigma_w, sample) and not np.allclose(sigma_w, dba)):
+        stale = True
+        print(f"      WARNING: {os.path.basename(path)}: sigma_w matches neither the sample- nor "
+              f"the DBA-centered variant it declares ('{centre}'). The saved diagnostics do not "
+              f"describe the active covariance.")
+
+    # The decisive check: the aligned demonstrations must live in the same space
+    # as the position barycenter. If they are closer to the ORIENTATION
+    # barycenter, the diagnostics are the orientation channel's.
+    aligned = np.asarray(data["aligned_trajectories"], dtype=float) \
+        if "aligned_trajectories" in data.files else None
+    if aligned is not None and aligned.ndim == 3:
+        def _rms(a, b):
+            n = min(len(a), len(b))
+            return float(np.sqrt(np.mean((a[:n] - b[:n]) ** 2)))
+        mean_aligned = aligned.mean(axis=0)
+        d_pos = _rms(mean_aligned, barycenter)
+        d_ori = (_rms(mean_aligned, np.asarray(data["barycenter_ori"], dtype=float))
+                 if "barycenter_ori" in data.files else np.inf)
+        if d_ori < d_pos:
+            stale = True
+            print(f"      WARNING: {os.path.basename(path)}: 'aligned_trajectories' match the "
+                  f"ORIENTATION barycenter ({d_ori:.4f}) far better than the POSITION one "
+                  f"({d_pos:.4f}). The position diagnostics were overwritten by the orientation "
+                  f"pass, so the tube calibration and coverage figures below are NOT valid.")
+    if stale:
+        print(f"      WARNING: {os.path.basename(path)} predates the diagnostics fix. Re-extract. "
+              f"The reconstruction/detour/terminal-speed numbers below are still valid "
+              f"(they use mu_w and the barycenter, which are correct); the covariance "
+              f"calibration and coverage numbers are not.")
+
+    taus = np.asarray(data["taus"], dtype=float) if "taus" in data.files else None
+    tau_avg = float(data["tau_avg"])
+    tau_demo = float(np.mean(taus)) if taus is not None and taus.size else tau_avg
+    raw_traj = [np.asarray(y, dtype=float) for y in data["raw_y"]] if "raw_y" in data.files else []
+    mu_w = np.asarray(data["mu_w"], dtype=float)
+
+    model = ArmModel(
+        arm=arm,
+        mu_w=mu_w,
+        sigma_w=sigma_w,
+        sigma_w_sample_centered=sample,
+        sigma_w_dba_centered=dba,
+        demo_weight_mean=np.asarray(data["demo_weight_mean"], dtype=float)
+        if "demo_weight_mean" in data.files else mu_w,
+        barycenter=barycenter,
+        tau_avg=tau_avg,
+        tau_demo=tau_demo,
+        y0_nom=np.asarray(data["y0_nom"], dtype=float),
+        g_nom=np.asarray(data["g_nom"], dtype=float),
+        raw_weights=np.asarray(data["raw_weights"], dtype=float)
+        if "raw_weights" in data.files else mu_w[None, ...],
+        s_phase=np.asarray(data["s_phase_nominal"], dtype=float)
+        if "s_phase_nominal" in data.files else np.zeros(len(barycenter)),
+        raw_trajectories=raw_traj,
+    )
+    if "aligned_trajectories" in data.files:
+        model.aligned_trajectories = np.asarray(data["aligned_trajectories"], dtype=float)
+    if "s_phase_aligned" in data.files:
+        model.s_phase_aligned = np.asarray(data["s_phase_aligned"], dtype=float)
+    if "barycenter_ori" in data.files:
+        # Same start the fit used; see train_arm. Derived rather than stored so
+        # existing .npz files get the corrected anchor too.
+        model.y0_ori_nom = np.asarray(data["barycenter_ori"], dtype=float)[0].copy()
+    for attr, key in (("sample_mean_mu_w_relative_bias", "sample_mean_mu_w_relative_bias"),
+                      ("sample_centered_mean_trace", "sample_centered_mean_trace"),
+                      ("dba_centered_mean_trace", "dba_centered_mean_trace")):
+        if key in data.files:
+            setattr(model, attr, float(data[key]))
+    for attr, key in (("mu_w_ori", "mu_w_ori"), ("sigma_w_ori", "sigma_w_ori"),
+                      ("barycenter_ori", "barycenter_ori"), ("q0_nom", "q0_nom"),
+                      ("g_ori_nom", "g_ori_nom"), ("raw_weights_ori", "raw_weights_ori"),
+                      ("aligned_trajectories_ori", "aligned_trajectories_ori"),
+                      ("s_phase_aligned_ori", "s_phase_aligned_ori")):
+        if key in data.files:
+            setattr(model, attr, np.asarray(data[key], dtype=float))
+    return model
+
+
+def reproduction_metrics(model: ArmModel) -> Dict[str, float]:
+    """The three checks that catch a broken fit, in physical units.
+
+    reconstruction error  -- does the learned mean reproduce the demonstrated
+                             average path? (a throttled forcing term shows up
+                             here as tens of millimetres)
+    detour retained       -- does the learned motion keep the demonstrated
+                             CURVATURE, or has it collapsed toward the straight
+                             goal-attractor line?
+    terminal speed        -- does the motion actually come to rest?
+    """
+    if model.mu_t is None:
+        return {}
+    idx = int(np.searchsorted(model.time, model.tau_demo, side="right"))
+    idx = max(2, min(idx, len(model.mu_t)))
+    mean_path = model.mu_t[:idx]
+
+    # Resample the barycenter onto the mean's time grid: the two live on
+    # different sample grids (the barycenter inherits the demo recorder's rate).
+    t_mean = np.linspace(0.0, 1.0, idx)
+    t_bary = np.linspace(0.0, 1.0, len(model.barycenter))
+    bary_on_mean = np.column_stack([np.interp(t_mean, t_bary, model.barycenter[:, d])
+                                    for d in range(3)])
+    err = np.linalg.norm(mean_path - bary_on_mean, axis=1) * 1000.0
+
+    def length(p):
+        return float(np.sum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
+
+    chord = float(np.linalg.norm(model.barycenter[-1] - model.barycenter[0]))
+    demo_detour = length(model.barycenter) - chord
+    mean_detour = length(mean_path) - chord
+    detour = 100.0 * mean_detour / demo_detour if abs(demo_detour) > 1e-9 else float("nan")
+
+    terminal = float(np.linalg.norm(model.mu_dot_t[-1]) * 1000.0) \
+        if model.mu_dot_t is not None else float("nan")
+    return {"recon_mean_mm": float(err.mean()), "recon_max_mm": float(err.max()),
+            "detour_retained_pct": detour, "terminal_speed_mmps": terminal}
+
+
 def summarise(model: ArmModel) -> None:
     def max_pos_std(sigma_t):
         return float(np.max(np.sqrt(np.maximum(np.trace(sigma_t, axis1=1, axis2=2), 0.0))))
@@ -556,6 +739,12 @@ def summarise(model: ArmModel) -> None:
     print(f"    max pos 1-sigma sample/DBA   : {max_pos_std(model.sigma_t_sample)*1000:.2f} / {max_pos_std(model.sigma_t_dba)*1000:.2f} mm")
     print(f"    max vel 1-sigma sample/DBA   : {max_vel_std(model.sigma_dot_t_sample)*1000:.2f} / {max_vel_std(model.sigma_dot_t_dba)*1000:.2f} mm/s")
     print(f"    final error                  : {np.linalg.norm(model.mu_t[-1]-model.g_nom)*1000:.2f} mm")
+    rep = reproduction_metrics(model)
+    if rep:
+        print(f"    reconstruction vs DBA        : {rep['recon_mean_mm']:.1f} mm mean / "
+              f"{rep['recon_max_mm']:.1f} mm max")
+        print(f"    demonstrated detour retained : {rep['detour_retained_pct']:.0f} %")
+        print(f"    terminal speed               : {rep['terminal_speed_mmps']:.2f} mm/s")
     # Orientation summary
     if model.mu_t_ori is not None and model.g_ori_nom is not None:
         ori_goal_error_rad = float(np.linalg.norm(model.mu_t_ori[-1] - model.g_ori_nom))
@@ -594,15 +783,32 @@ def _set_phase_axis(ax) -> None:
     ax.set_xlabel("aligned canonical phase s")
 
 
-def _aligned_view(model: ArmModel):
-    if model.aligned_trajectories is None or model.s_phase_aligned is None:
+def _aligned_view(model: ArmModel, space: str = "position"):
+    """DTW-aligned demos, DBA reference and model mean on one common grid.
+
+    space="position"    -> metres,  axes X/Y/Z
+    space="orientation" -> radians, axes RX/RY/RZ (rotation vector relative to q0_nom)
+
+    Both channels are propagated with the same tau_avg, dt and n_steps, and both
+    aligned sets are resampled onto the same phase grid, so the index-by-index
+    comparison below is valid for either.
+    """
+    if space == "orientation":
+        demos, bary, mu = (model.aligned_trajectories_ori, model.barycenter_ori, model.mu_t_ori)
+        s_all = model.s_phase_aligned_ori if model.s_phase_aligned_ori is not None \
+            else model.s_phase_aligned
+    else:
+        demos, bary, mu = (model.aligned_trajectories, model.barycenter, model.mu_t)
+        s_all = model.s_phase_aligned
+    if demos is None or s_all is None or bary is None or mu is None:
         return None
-    n = min(len(model.s_phase_aligned), len(model.barycenter), len(model.time), model.aligned_trajectories.shape[1])
-    return model.s_phase_aligned[:n], model.aligned_trajectories[:, :n, :], model.barycenter[:n], model.mu_t[:n]
+    n = min(len(s_all), len(bary), len(mu), demos.shape[1])
+    return s_all[:n], demos[:, :n, :], bary[:n], mu[:n]
 
 
-def _calibration_metrics(model: ArmModel, sigma_t: np.ndarray, eps: float = 1e-9) -> dict | None:
-    view = _aligned_view(model)
+def _calibration_metrics(model: ArmModel, sigma_t: np.ndarray, eps: float = 1e-9,
+                         space: str = "position") -> dict | None:
+    view = _aligned_view(model, space)
     if view is None:
         return None
     s, demos, bary, mu = view
@@ -631,96 +837,140 @@ def _calibration_metrics(model: ArmModel, sigma_t: np.ndarray, eps: float = 1e-9
 
 
 def _write_coverage_summary(model: ArmModel, out_dir: str) -> List[str]:
-    labels = ["X", "Y", "Z"]
     lines = [
         f"Coverage and covariance calibration summary - {model.arm}",
         "",
         "Coverage is the fraction of DTW-aligned demo points inside the ProDMP mean ±2σ tube.",
         "std ratio = ProDMP propagated std / empirical demo std around DBA.",
         "Values near 1.0 mean the propagated weight distribution matches observed demo spread.",
+        "Position axes are X/Y/Z (metres); orientation axes are RX/RY/RZ, the rotation",
+        "vector relative to q0_nom (radians). The ratio is dimensionless in both cases.",
         "",
     ]
-    for mode_name, sigma_t in (("sample", model.sigma_t_sample), ("dba", model.sigma_t_dba)):
-        metrics = _calibration_metrics(model, sigma_t)
-        if metrics is None:
-            continue
-        lines.append(f"[{mode_name} covariance]")
-        for d, label in enumerate(labels):
-            ratio = metrics["ratio"][:, d]
-            finite = ratio[np.isfinite(ratio)]
-            lines.append(
-                f"  {label}: coverage={100.0 * metrics['coverage_dim'][d]:6.2f}% | "
-                f"median std ratio={np.median(finite):7.3f} | "
-                f"p90 std ratio={np.percentile(finite, 90):7.3f} | "
-                f"log-ratio RMSE={metrics['log_ratio_rmse'][d]:7.3f}"
-            )
-        lines.append(f"  all XYZ inside simultaneously: {100.0 * metrics['coverage_all_axes']:6.2f}%")
-        lines.append("")
+    for space, labels, all_label, modes in _calibration_channels(model):
+        for mode_name, sigma_t in modes:
+            metrics = _calibration_metrics(model, sigma_t, space=space)
+            if metrics is None:
+                continue
+            lines.append(f"[{space} covariance"
+                         + (f" - {mode_name}-centered]" if space == "position" else "]"))
+            for d, label in enumerate(labels):
+                ratio = metrics["ratio"][:, d]
+                finite = ratio[np.isfinite(ratio)]
+                lines.append(
+                    f"  {label}: coverage={100.0 * metrics['coverage_dim'][d]:6.2f}% | "
+                    f"median std ratio={np.median(finite):7.3f} | "
+                    f"p90 std ratio={np.percentile(finite, 90):7.3f} | "
+                    f"log-ratio RMSE={metrics['log_ratio_rmse'][d]:7.3f}"
+                )
+            lines.append(f"  all {all_label} inside simultaneously: "
+                         f"{100.0 * metrics['coverage_all_axes']:6.2f}%")
+            lines.append("")
+
+    rep = reproduction_metrics(model)
+    if rep:
+        lines.extend([
+            "[reproduction of the demonstrated mean path]",
+            "  Does the learned motion actually reproduce what was demonstrated, and keep its shape?",
+            f"  reconstruction vs DBA barycenter : {rep['recon_mean_mm']:.1f} mm mean, "
+            f"{rep['recon_max_mm']:.1f} mm max",
+            f"  demonstrated detour retained     : {rep['detour_retained_pct']:.0f} %"
+            "   (100% = the learned path curves exactly as demonstrated;",
+            "                                       a low value means it has collapsed toward the",
+            "                                       straight goal-attractor line)",
+            f"  terminal speed                   : {rep['terminal_speed_mmps']:.2f} mm/s"
+            "   (should be ~0: the motion must come to rest)",
+            "",
+        ])
     path = os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_coverage_summary.txt")
     with open(path, "w") as f:
         f.write("\n".join(lines))
     return [path]
 
 
-def _plot_std_ratio_calibration(plt, model: ArmModel, out_dir: str) -> List[str]:
-    labels = ["X", "Y", "Z"]
-    modes = (("sample", model.sigma_t_sample), ("dba", model.sigma_t_dba))
-    saved = []
-    for mode_name, sigma_t in modes:
-        metrics = _calibration_metrics(model, sigma_t)
-        if metrics is None:
-            continue
-        s = metrics["s"]
-        fig, axs = plt.subplots(3, 2, figsize=(15, 10), sharex=True)
-        fig.suptitle(f"Covariance calibration against aligned demos - {model.arm} - {mode_name}")
-        for d, label in enumerate(labels):
-            axs[d, 0].plot(s, metrics["demo_std"][:, d] * 1000.0, color="black", lw=2, label="empirical demo std around DBA")
-            axs[d, 0].plot(s, metrics["prodmp_std"][:, d] * 1000.0, color="red", lw=2, label="propagated ProDMP std")
-            axs[d, 0].set_ylabel(f"{label} std [mm]")
-            axs[d, 0].grid(True, alpha=0.3)
-            _set_phase_axis(axs[d, 0])
-            if d == 0:
-                axs[d, 0].legend(fontsize=8)
+def _calibration_channels(model: ArmModel):
+    """(space, axis labels, joint-coverage label, ((mode name, sigma_t), ...)) per channel.
 
-            ratio = np.clip(metrics["ratio"][:, d], 0.0, 10.0)
-            axs[d, 1].plot(s, ratio, color="purple", lw=2)
-            axs[d, 1].axhline(1.0, color="black", ls="--", lw=1, label="ideal ratio = 1" if d == 0 else "")
-            axs[d, 1].axhspan(0.5, 2.0, color="gray", alpha=0.15, label="0.5-2 acceptable band" if d == 0 else "")
-            axs[d, 1].set_ylabel(f"{label} std ratio")
-            axs[d, 1].grid(True, alpha=0.3)
-            _set_phase_axis(axs[d, 1])
-            if d == 0:
-                axs[d, 1].legend(fontsize=8)
-        fig.tight_layout(rect=(0, 0, 1, 0.94))
-        saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_std_ratio_calibration_{mode_name}")))
+    Position carries two covariance variants because the sample-vs-DBA choice is
+    still worth seeing side by side. Orientation carries only the active one --
+    sigma_w_ori is a single selected variant, not a pair.
+    """
+    channels = [("position", ["X", "Y", "Z"], "XYZ",
+                 (("sample", model.sigma_t_sample), ("dba", model.sigma_t_dba)))]
+    if model.sigma_t_ori is not None:
+        channels.append(("orientation", ["RX", "RY", "RZ"], "RXYZ",
+                         (("ori", model.sigma_t_ori),)))
+    return channels
+
+
+def _plot_std_ratio_calibration(plt, model: ArmModel, out_dir: str) -> List[str]:
+    # Position is plotted in millimetres, orientation in degrees, so each channel
+    # carries its own scale factor and unit label.
+    units = {"position": (1000.0, "mm"), "orientation": (180.0 / np.pi, "deg")}
+    saved = []
+    for space, labels, _all_label, modes in _calibration_channels(model):
+        scale, unit = units[space]
+        for mode_name, sigma_t in modes:
+            metrics = _calibration_metrics(model, sigma_t, space=space)
+            if metrics is None:
+                continue
+            s = metrics["s"]
+            fig, axs = plt.subplots(3, 2, figsize=(15, 10), sharex=True)
+            fig.suptitle(f"Covariance calibration against aligned demos - {model.arm} - "
+                         f"{space} - {mode_name}")
+            for d, label in enumerate(labels):
+                axs[d, 0].plot(s, metrics["demo_std"][:, d] * scale, color="black", lw=2, label="empirical demo std around DBA")
+                axs[d, 0].plot(s, metrics["prodmp_std"][:, d] * scale, color="red", lw=2, label="propagated ProDMP std")
+                axs[d, 0].set_ylabel(f"{label} std [{unit}]")
+                axs[d, 0].grid(True, alpha=0.3)
+                _set_phase_axis(axs[d, 0])
+                if d == 0:
+                    axs[d, 0].legend(fontsize=8)
+
+                ratio = np.clip(metrics["ratio"][:, d], 0.0, 10.0)
+                axs[d, 1].plot(s, ratio, color="purple", lw=2)
+                axs[d, 1].axhline(1.0, color="black", ls="--", lw=1, label="ideal ratio = 1" if d == 0 else "")
+                axs[d, 1].axhspan(0.5, 2.0, color="gray", alpha=0.15, label="0.5-2 acceptable band" if d == 0 else "")
+                axs[d, 1].set_ylabel(f"{label} std ratio")
+                axs[d, 1].grid(True, alpha=0.3)
+                _set_phase_axis(axs[d, 1])
+                if d == 0:
+                    axs[d, 1].legend(fontsize=8)
+            fig.tight_layout(rect=(0, 0, 1, 0.94))
+            saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_std_ratio_calibration_{mode_name}")))
     return saved
 
 
 def _plot_coverage_summary(plt, model: ArmModel, out_dir: str) -> List[str]:
-    labels = ["X", "Y", "Z", "XYZ"]
-    rows = []
-    for mode_name, sigma_t in (("sample", model.sigma_t_sample), ("dba", model.sigma_t_dba)):
-        metrics = _calibration_metrics(model, sigma_t)
-        if metrics is None:
-            continue
-        vals = list(100.0 * metrics["coverage_dim"]) + [100.0 * metrics["coverage_all_axes"]]
-        rows.append((mode_name, vals))
-    if not rows:
+    panels = []
+    for space, labels, all_label, modes in _calibration_channels(model):
+        rows = []
+        for mode_name, sigma_t in modes:
+            metrics = _calibration_metrics(model, sigma_t, space=space)
+            if metrics is None:
+                continue
+            vals = list(100.0 * metrics["coverage_dim"]) + [100.0 * metrics["coverage_all_axes"]]
+            rows.append((mode_name, vals))
+        if rows:
+            panels.append((space, labels + [all_label], rows))
+    if not panels:
         return []
-    x = np.arange(len(labels))
-    width = 0.35
-    fig, ax = plt.subplots(figsize=(9, 5))
-    for i, (mode_name, vals) in enumerate(rows):
-        ax.bar(x + (i - 0.5) * width, vals, width=width, label=mode_name)
-    ax.axhline(95.0, color="black", ls="--", lw=1, label="95% reference")
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels)
-    ax.set_ylim(0.0, 105.0)
-    ax.set_ylabel("demo points inside ±2σ tube [%]")
-    ax.set_title(f"ProDMP uncertainty coverage - {model.arm}")
-    ax.grid(True, axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
-    fig.tight_layout()
+    fig, axs = plt.subplots(1, len(panels), figsize=(6.0 * len(panels), 5), squeeze=False)
+    for ax, (space, labels, rows) in zip(axs[0], panels):
+        x = np.arange(len(labels))
+        width = 0.35 if len(rows) > 1 else 0.5
+        for i, (mode_name, vals) in enumerate(rows):
+            ax.bar(x + (i - 0.5 * (len(rows) - 1)) * width, vals, width=width, label=mode_name)
+        ax.axhline(95.0, color="black", ls="--", lw=1, label="95% reference")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels)
+        ax.set_ylim(0.0, 105.0)
+        ax.set_ylabel("demo points inside ±2σ tube [%]")
+        ax.set_title(space)
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.legend(fontsize=8)
+    fig.suptitle(f"ProDMP uncertainty coverage - {model.arm}")
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
     return _save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{model.arm}_coverage_summary"))
 
 
@@ -968,15 +1218,21 @@ def _plot_orientation_phase(plt, model: ArmModel, out_dir: str, cfg: ValidationC
     if model.mu_t_ori is None or model.sigma_t_ori is None:
         return []
     labels = ["rx", "ry", "rz"]
-    # Use s_phase_aligned for aligned-phase view
-    n = min(len(model.s_phase_aligned) if model.s_phase_aligned is not None else len(model.mu_t_ori),
-            len(model.barycenter_ori) if model.barycenter_ori is not None else len(model.mu_t_ori),
-            len(model.mu_t_ori))
-    if model.s_phase_aligned is not None:
-        s = model.s_phase_aligned[:n]
-    else:
-        # Fallback: generate phase from time
-        s = np.exp(-(cfg.alpha_s / model.tau_avg) * model.time[:n])
+    # The model lives on model.time (spacing cfg.dt); the aligned demos and the DBA
+    # live on their own grid of len(barycenter_ori) samples across tau_demo, which is
+    # NOT the same spacing (0.0957 s vs 0.1 s here). Pairing them by index accumulated
+    # a growing time skew and made the learned mean look far worse than it is: 1.78 deg
+    # mean error as drawn, against 0.74 deg when compared at matching times. Resample
+    # the demonstrations onto the model's grid, as the position tube plot already does
+    # by giving each curve its own time axis.
+    n = int(np.searchsorted(model.time, model.tau_demo, side="right"))
+    n = max(2, min(n, len(model.mu_t_ori)))
+    t_model = model.time[:n]
+    s = np.exp(-(cfg.alpha_s / model.tau_avg) * t_model)
+
+    def _on_model_grid(traj):
+        t_src = np.linspace(0.0, model.tau_demo, len(traj))
+        return np.column_stack([np.interp(t_model, t_src, traj[:, d]) for d in range(3)])
 
     fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
     fig.suptitle(f"Orientation DMP tube in aligned phase - {model.arm}")
@@ -985,13 +1241,12 @@ def _plot_orientation_phase(plt, model: ArmModel, out_dir: str, cfg: ValidationC
         # Plot aligned demo trajectories
         if model.aligned_trajectories_ori is not None:
             for j, y in enumerate(model.aligned_trajectories_ori):
-                n_demo = min(n, y.shape[0])
-                ax.plot(s[:n_demo], np.degrees(y[:n_demo, d]), color="gray", alpha=0.30, lw=0.8,
+                ax.plot(s, np.degrees(_on_model_grid(y)[:, d]), color="gray", alpha=0.30, lw=0.8,
                         label="DTW-aligned demos" if j == 0 and d == 0 else "")
         # Plot DBA barycenter
         if model.barycenter_ori is not None:
-            ax.plot(s, np.degrees(model.barycenter_ori[:n, d]), color="green", lw=1.5, ls="--",
-                    label="DBA" if d == 0 else "")
+            ax.plot(s, np.degrees(_on_model_grid(model.barycenter_ori)[:, d]),
+                    color="green", lw=1.5, ls="--", label="DBA" if d == 0 else "")
         # Plot rollout mean
         ax.plot(s, np.degrees(model.mu_t_ori[:n, d]), color="red", lw=2,
                 label="mean" if d == 0 else "")
@@ -1019,16 +1274,22 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
     os.makedirs(out_dir, exist_ok=True)
     saved = []
     labels = ["X", "Y", "Z"]
+    core_only = bool(getattr(cfg, "core_plots_only", False))
     for arm, model in sorted(models.items()):
-        saved.extend(_plot_covariance_mode_comparison(plt, model, out_dir))
-        saved.extend(_plot_covariance_heatmap_comparison(plt, model, out_dir))
-        saved.extend(_plot_active_position_phase(plt, model, out_dir, cfg))
+        # Secondary figures: the sample-vs-DBA covariance comparison (useful only
+        # while still choosing covariance_center), the Gaussianity checks (weak
+        # evidence from ~7 demos), and the phase-axis duplicate of the time tube.
+        if not core_only:
+            saved.extend(_plot_covariance_mode_comparison(plt, model, out_dir))
+            saved.extend(_plot_covariance_heatmap_comparison(plt, model, out_dir))
+            saved.extend(_plot_active_position_phase(plt, model, out_dir, cfg))
+            saved.extend(_plot_gaussian_phase_diagnostics(plt, model, out_dir))
+            saved.extend(_plot_weight_gaussian_pca_diagnostics(plt, model, out_dir))
+        # Core figures, always emitted.
         saved.extend(_plot_orientation_phase(plt, model, out_dir, cfg))
         saved.extend(_plot_std_ratio_calibration(plt, model, out_dir))
         saved.extend(_plot_coverage_summary(plt, model, out_dir))
         saved.extend(_write_coverage_summary(model, out_dir))
-        saved.extend(_plot_gaussian_phase_diagnostics(plt, model, out_dir))
-        saved.extend(_plot_weight_gaussian_pca_diagnostics(plt, model, out_dir))
 
         # Active covariance position tube in time, kept as controller/debug plot.
         fig, axs = plt.subplots(3, 1, figsize=(11, 9), sharex=True)
@@ -1109,18 +1370,23 @@ def plot_models(models: Dict[str, ArmModel], out_dir: str, cfg: ValidationConfig
         ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
         ax.legend(fontsize=8)
         saved.extend(_save_report_figure(fig, os.path.join(out_dir, f"prodmp_bimanual_{arm}_spatial3d_aligned")))
-        saved.extend(_save_3d_html(model, out_dir))
+        if not core_only:
+            saved.extend(_save_3d_html(model, out_dir))
 
-    fig = plt.figure(figsize=(10, 8))
-    ax = fig.add_subplot(111, projection="3d")
-    ax.set_title("Bimanual ProDMP mean trajectories")
-    for arm, model in sorted(models.items()):
-        ax.plot(model.mu_t[:, 0], model.mu_t[:, 1], model.mu_t[:, 2], lw=2.5, label=f"{arm} mean")
-        ax.scatter(*model.g_nom, s=80, marker="*")
-    ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
-    ax.legend()
-    saved.extend(_save_report_figure(fig, os.path.join(out_dir, "prodmp_bimanual_combined_3d")))
-    saved.extend(_save_combined_3d_html(models, out_dir))
+    # Both arms overlaid. Only meaningful for a multi-arm run: with --arm left
+    # or --arm right this would duplicate that arm's own spatial3d figure.
+    if len(models) > 1:
+        fig = plt.figure(figsize=(10, 8))
+        ax = fig.add_subplot(111, projection="3d")
+        ax.set_title("Bimanual ProDMP mean trajectories")
+        for arm, model in sorted(models.items()):
+            ax.plot(model.mu_t[:, 0], model.mu_t[:, 1], model.mu_t[:, 2], lw=2.5, label=f"{arm} mean")
+            ax.scatter(*model.g_nom, s=80, marker="*")
+        ax.set_xlabel("X [m]"); ax.set_ylabel("Y [m]"); ax.set_zlabel("Z [m]")
+        ax.legend()
+        saved.extend(_save_report_figure(fig, os.path.join(out_dir, "prodmp_bimanual_combined_3d")))
+        if not core_only:
+            saved.extend(_save_combined_3d_html(models, out_dir))
 
     if show:
         plt.show()
@@ -1149,9 +1415,19 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--num-basis", type=int, default=None)
     parser.add_argument("--basis-width", type=float, default=None)
     parser.add_argument("--dt", type=float, default=None)
-    parser.add_argument("--solver", default=None, choices=["lwr", "ridge"])
     parser.add_argument("--cov-shrinkage", type=float, default=None)
     parser.add_argument("--cov-floor", type=float, default=None)
+    parser.add_argument("--ridge-reg", type=float, default=None,
+                        help="Position-space least-squares tie-breaker (the only weight-fitting "
+                             "regularisation). Defaults to the value in the YAML config.")
+    parser.add_argument("--arm", default="both", choices=["left", "right", "both"],
+                        help="Which arm(s) to validate. Single-arm runs need demos for that arm only.")
+    parser.add_argument("--model", default=None,
+                        help="Validate an EXISTING model .npz (e.g. data/<arm>/prodmp_extracted_data_<arm>.npz) "
+                             "instead of retraining from demonstrations. Requires a single --arm.")
+    parser.add_argument("--core-plots-only", action="store_true",
+                        help="Emit only the six plots needed for routine validation, skipping the "
+                             "secondary covariance-mode/Gaussianity/phase-duplicate figures.")
     parser.add_argument("--covariance-center", default=None, choices=["sample", "dba", "both"],
                         help="Active covariance mode for saved sigma_w; plots always compare sample vs DBA.")
     parser.add_argument("--settle", type=float, default=None)
@@ -1174,6 +1450,12 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = config_from_yaml_and_args(args)
+    cfg.arms = ARMS if args.arm == "both" else (args.arm,)
+    cfg.model_path = args.model
+    cfg.core_plots_only = bool(args.core_plots_only)
+    if cfg.model_path and len(cfg.arms) != 1:
+        print("ERROR: --model validates one saved file, so it needs --arm left or --arm right.")
+        return 1
     data_dir = os.path.abspath(cfg.data_dir)
     demo_dir = os.path.abspath(cfg.demo_dir) if cfg.demo_dir else os.path.join(data_dir, "bimanual_demos")
     out_dir = os.path.abspath(cfg.out_dir) if cfg.out_dir else os.path.join(data_dir, "validation_output")
@@ -1188,11 +1470,45 @@ def main(argv: List[str] | None = None) -> int:
     print(f"synthetic fallback       : {'disabled' if args.no_synthetic else 'enabled'}")
     print(f"alpha_z/alpha_s          : {cfg.alpha_z} / {cfg.alpha_s}")
     print(f"num_basis/basis_width    : {cfg.num_basis} / {cfg.overlap}")
-    print(f"dt / solver              : {cfg.dt} / {cfg.solver}")
+    print(f"dt                       : {cfg.dt}")
     print(f"cov_shrinkage/cov_floor  : {cfg.cov_shrinkage} / {cfg.cov_floor}")
+    print(f"ridge_reg                : {cfg.ridge_reg:g}")
+    print(f"arms                     : {', '.join(cfg.arms)}")
+    print(f"source                   : {'saved model ' + cfg.model_path if cfg.model_path else 'retrain from demonstrations'}")
     print(f"active covariance_center : {cfg.covariance_center} (plots compare sample vs DBA)")
     print(f"trim_dwell               : {cfg.trim_dwell} "
           f"(speed_threshold={cfg.dwell_speed_threshold} m/s, min_hold={cfg.dwell_min_hold} s)")
+
+    if cfg.model_path:
+        arm = cfg.arms[0]
+        print(f"\n[1/3] Loading saved model for '{arm}' (no retraining)...")
+        model_file = os.path.abspath(os.path.expanduser(cfg.model_path))
+        if not os.path.exists(model_file):
+            print(f"ERROR: model file not found: {model_file}")
+            return 1
+        models = {arm: load_arm_model(model_file, arm)}
+        print(f"      {model_file}")
+        print("\n[2/3] Evaluating Cartesian mean and BOTH covariance modes...")
+        models[arm] = evaluate_model(models[arm], cfg)
+        failures = validate_model(models[arm], cfg)
+        print("\n" + "-" * 78)
+        print("VALIDATION SUMMARY")
+        print("-" * 78)
+        summarise(models[arm])
+        if args.plot or args.show:
+            print("\n[3/3] Rendering diagnostic figures:")
+            for path in plot_models(models, out_dir, cfg, show=args.show):
+                print(f"      {path}")
+        print("\n" + "=" * 78)
+        if failures:
+            print("RESULT: FAILED")
+            for failure in failures:
+                print(f"  - {failure}")
+            print("=" * 78)
+            return 1
+        print("RESULT: PASSED - saved model produces valid mu_t and Sigma_t.")
+        print("=" * 78)
+        return 0
 
     existing = sorted(glob.glob(os.path.join(demo_dir, "*.csv")))
     if args.regenerate and args.no_synthetic:
@@ -1210,6 +1526,11 @@ def main(argv: List[str] | None = None) -> int:
 
     print("\n[1/3] Loading demonstration trajectories...")
     demos, taus = load_demo_csvs(demo_dir)
+    # The arm-isolated loader counts the MINIMUM across arms, so a single-arm
+    # folder used to report 0 and abort even after listing its demos. Tell it
+    # which arms this run actually needs.
+    if hasattr(demos, "arms"):
+        demos.arms = cfg.arms
     print(f"      Loaded {len(demos)} demonstrations from {demo_dir}")
     if len(demos) < 3:
         print(f"ERROR: validation requires at least 3 demonstrations, found {len(demos)}.")
@@ -1217,24 +1538,24 @@ def main(argv: List[str] | None = None) -> int:
 
     print("\n[2/3] Training ProDMP independently per arm...")
     models: Dict[str, ArmModel] = {}
-    for arm in ARMS:
+    for arm in cfg.arms:
         print(f"      --- {arm} ---")
         models[arm] = train_arm(arm, demos, taus, cfg)
 
     print("\n[3/3] Evaluating Cartesian mean and BOTH covariance modes...")
     failures: List[str] = []
-    for arm in ARMS:
+    for arm in cfg.arms:
         models[arm] = evaluate_model(models[arm], cfg)
         failures.extend(validate_model(models[arm], cfg))
 
     print("\n" + "-" * 78)
     print("VALIDATION SUMMARY")
     print("-" * 78)
-    for arm in ARMS:
+    for arm in cfg.arms:
         summarise(models[arm])
 
     print("\nSaving validated models:")
-    for arm in ARMS:
+    for arm in cfg.arms:
         print(f"      {save_model(models[arm], out_dir)}")
 
     if args.plot or args.show:

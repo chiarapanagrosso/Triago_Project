@@ -27,8 +27,8 @@ import os
 from typing import List, Tuple
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator, UnivariateSpline
-from scipy.signal import butter, filtfilt, savgol_filter
+from scipy.interpolate import PchipInterpolator
+from scipy.signal import savgol_filter
 
 try:
     from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, compute_rotation_matrix
@@ -351,9 +351,9 @@ def trim_leading_dwell(dataset: List[Tuple[np.ndarray, np.ndarray]],
 
 class ProDMPExtractor:
     def __init__(self, alpha_z: float = 30.0, alpha_s: float = 1.5, dt: float = 0.01,
-                 solver: str = 'ridge', cov_shrinkage: float = 0.05,
+                 cov_shrinkage: float = 0.05,
                  cov_floor: float = 1e-8, covariance_center: str = "dba",
-                 weight_reg: float = None, lwr_reg: float = None):
+                 ridge_reg: float = None):
         """
         Args:
             covariance_center:
@@ -361,32 +361,32 @@ class ProDMPExtractor:
                 "dba"    -> return Sigma_w around DBA nominal weights mu_w.
                 "both"   -> compute both and return the sample-centered covariance
                             as sigma_w, while saving both variants in diagnostics.
-            weight_reg:
-                Explicit weight-fitting regularisation. For solver='ridge' this is
-                the global L2 penalty passed to ProDMP.fit_weights(reg=...). For
-                solver='lwr' it is used as the relative denominator floor unless
-                lwr_reg is explicitly provided. It can also be set through the
-                environment variable PRODMP_WEIGHT_REG for sweep scripts.
-            lwr_reg:
-                Optional LWR-specific relative denominator floor. Can also be set
-                through PRODMP_LWR_REG. If omitted, it defaults to weight_reg.
+            ridge_reg:
+                The ONLY weight-fitting regularisation: the tie-breaker of the
+                position-space least squares (see
+                ProDMP.fit_weights_position_deviation), relative to
+                mean(diag(P^T P)) and therefore invariant to units and to tau.
+                It is not optional -- the basis is over-complete, so without it
+                each demonstration receives an arbitrary member of an infinite
+                solution set and the weight covariance is meaningless. Can also
+                be set through the environment variable PRODMP_RIDGE_REG.
+
+        NOTE: 'lwr_reg' was REMOVED along with the whole inverse-dynamics route
+        (differentiate twice, scale by tau^2, fit the forcing by locally weighted
+        regression). Weights are now fitted directly against recorded position;
+        there is no forcing to regularise and PRODMP_LWR_REG is no longer read.
         """
         if covariance_center not in ("sample", "dba", "both"):
             raise ValueError("covariance_center must be one of: 'sample', 'dba', 'both'")
-        if solver not in ("lwr", "ridge"):
-            raise ValueError("solver must be one of: 'lwr', 'ridge'")
         self.alpha_z = alpha_z
         self.beta_z = alpha_z / 4.0
         self.alpha_s = alpha_s
         self.dt = dt
-        self.solver = solver
         self.cov_shrinkage = float(cov_shrinkage)
         self.cov_floor = float(cov_floor)
         self.covariance_center = covariance_center
-        self.weight_reg = _float_from_env("PRODMP_WEIGHT_REG", 1e-2 if weight_reg is None else weight_reg)
-        self.lwr_reg = _float_from_env("PRODMP_LWR_REG", self.weight_reg if lwr_reg is None else lwr_reg)
-        self.last_covariance_diagnostics = {}
-        self.method = 'none'
+        self.ridge_reg = _float_from_env("PRODMP_RIDGE_REG",
+                                         1e-2 if ridge_reg is None else ridge_reg)
 
     @staticmethod
     def compute_rotation_matrix(n_d: np.ndarray, n: np.ndarray) -> np.ndarray:
@@ -455,29 +455,26 @@ class ProDMPExtractor:
                 break
         return barycenter, tau_avg
 
-    def _compute_derivatives(self, t: np.ndarray, y: np.ndarray,
-                             smoothing: float = 1e-4) -> Tuple[np.ndarray, np.ndarray]:
-        ydot = np.zeros_like(y)
-        yddot = np.zeros_like(y)
-        fs = 1.0 / np.mean(np.diff(t))
-        cutoff = min(5.0, fs / 3.0)
-        b, a = butter(N=2, Wn=cutoff, fs=fs, btype='low', analog=False)
-        padlen = 3 * max(len(a), len(b))
-        can_filter = len(t) > padlen
-        for dim in range(y.shape[1]):
-            spline = UnivariateSpline(t, y[:, dim], s=smoothing)
-            raw_vel = spline.derivative(n=1)(t)
-            filtered_vel = filtfilt(b, a, raw_vel) if can_filter else raw_vel
-            ydot[:, dim] = filtered_vel
-            vel_spline = UnivariateSpline(t, filtered_vel, s=smoothing)
-            raw_acc = vel_spline.derivative(n=1)(t)
-            yddot[:, dim] = filtfilt(b, a, raw_acc) if can_filter else raw_acc
-        return ydot, yddot
+    def _resample_to_dt_grid(self, y_padded: np.ndarray, tau_padded: float) -> np.ndarray:
+        """Put a padded trajectory on the exact time grid position_basis/rollout use.
 
-    def _compute_inverse_dynamics(self, y: np.ndarray, ydot: np.ndarray, yddot: np.ndarray,
-                                  tau: float, s_phase: np.ndarray, method: str = 'none') -> np.ndarray:
-        g = y[-1, :]
-        return (tau ** 2) * yddot - (self.alpha_z * self.beta_z) * (g - y) + (self.alpha_z * tau) * ydot
+        The pipeline carries trajectories at len(y)/tau samples per second, which is
+        NOT self.dt: DBA fixes the sample count while tau is the mean demonstration
+        duration, and on the right arm those disagree by ~4% (302 samples over
+        28.771 s is 0.0960 s, against a configured dt of 0.1). position_basis and
+        rollout both step at exactly self.dt, so fitting against raw sample indices
+        places the demonstration ~1.3 s later than the model believes. Measured: that
+        alone turns a 2.8 mm reconstruction into 11.5 mm.
+
+        The inverse-dynamics route this replaced was immune, because it fitted in the
+        phase domain using the true sample times. Position-space fitting is not, so
+        the resampling is mandatory rather than cosmetic.
+        """
+        n_steps = int(tau_padded / self.dt) + 1
+        t_src = np.linspace(0.0, tau_padded, len(y_padded))
+        t_dst = np.arange(n_steps) * self.dt
+        return np.column_stack([np.interp(t_dst, t_src, y_padded[:, k])
+                                for k in range(y_padded.shape[1])])
 
     @staticmethod
     def _pad_trajectory(y: np.ndarray, tau: float, dt: float) -> Tuple[np.ndarray, float, int]:
@@ -514,11 +511,17 @@ class ProDMPExtractor:
                                    num_basis=num_basis, basis_width=overlap_factor,
                                    dt=self.dt))
         s_phase = core.phase(t_nom, tau_padded)
-        ydot_avg, yddot_avg = self._compute_derivatives(t_nom, barycenter_padded, smoothing=1e-4)
-        f_avg = self._compute_inverse_dynamics(barycenter_padded, ydot_avg, yddot_avg,
-                                               tau_padded, s_phase, self.method)
-        mu_w = core.fit_weights(f_avg, s_phase, solver=self.solver,
-                                reg=self.weight_reg, lwr_floor=self.lwr_reg)
+        # barycenter[0]/[-1] are exactly what extractor_node saves as y0_nom/g_nom
+        # (padding tiles the final point), so the fit and the runtime rollout use
+        # the same endpoints.
+        bary_on_grid = self._resample_to_dt_grid(barycenter_padded, tau_padded)
+        mu_w = core.fit_weights_position(bary_on_grid, tau_padded,
+                                         barycenter[0, :], barycenter[-1, :],
+                                         n_steps=len(bary_on_grid), ridge=self.ridge_reg)
+        # Reported for the diagnostic plots only, and recovered FORWARD from the
+        # fitted weights rather than backward from a double-differentiated
+        # recording: this is the forcing the model will actually apply.
+        f_avg = core.forcing(s_phase, mu_w)
         return mu_w, s_phase, f_avg, t_nom, tau_padded
 
     def _shrink_covariance(self, sigma_hat: np.ndarray, num_basis: int) -> np.ndarray:
@@ -533,7 +536,26 @@ class ProDMPExtractor:
                                     taus: List[float], barycenter: np.ndarray,
                                     mu_w: np.ndarray, num_basis: int,
                                     overlap_factor: float) -> Tuple[np.ndarray, np.ndarray]:
-        """Estimate Sigma_w from DTW-aligned, padded demonstration weights."""
+        """Estimate Sigma_w from DTW-aligned, padded demonstration weights.
+
+        Returns:
+            ``(sigma_w, all_demo_weights, diagnostics)``. The diagnostics dict is
+            RETURNED rather than stored on the instance. It used to be assigned to
+            ``self.last_covariance_diagnostics`` and read back later by
+            save_dataset() -- but extractor_node calls this method TWICE on the
+            SAME extractor (once for position, once for orientation), so the
+            orientation pass silently overwrote the position results. Every model
+            saved that way carried the ORIENTATION covariance and orientation
+            rotation-vector trajectories under the position field names
+            (sigma_w_sample_centered / sigma_w_dba_centered /
+            aligned_trajectories / s_phase_aligned), which made the whole
+            validation report meaningless: the position tube was drawn by
+            propagating an orientation covariance ~200x larger in trace.
+            The active ``sigma_w`` was never affected -- it is passed to
+            save_dataset directly -- so runtime blending was always correct.
+            Returning the dict removes the shared mutable state that allowed the
+            collision, rather than relying on call ordering.
+        """
         M = len(cleaned_dataset)
         D = mu_w.shape[0]
         all_demo_weights = np.zeros((M, D, num_basis))
@@ -559,10 +581,6 @@ class ProDMPExtractor:
             all_aligned.append(y_aligned.copy())
             y_padded, _, _ = self._pad_trajectory(y_aligned, tau_avg, self.dt)
 
-            ydot, yddot = self._compute_derivatives(t_common, y_padded, smoothing=1e-4)
-            f_demo = self._compute_inverse_dynamics(y_padded, ydot, yddot,
-                                                    tau_padded, s_common, self.method)
-
             y0_i = y_padded[0, :]
             g_i = y_padded[-1, :]
             dir_i = g_i - y0_i
@@ -570,10 +588,22 @@ class ProDMPExtractor:
             n_i = dir_i / norm_i
             gamma_i = norm_i / norm_nom
             R_i = compute_rotation_matrix(n_nom, n_i)
-            f_canonical = ((1.0 / gamma_i) * (R_i.T @ f_demo.T)).T
 
-            all_demo_weights[i] = core.fit_weights(f_canonical, s_common, solver=self.solver,
-                                                   reg=self.weight_reg, lwr_floor=self.lwr_reg)
+            # Position-space counterpart of the forcing canonicalisation this used
+            # to do. rollout applies f_real = gamma R f_d, and position is linear in
+            # the forcing, so the deviation from the zero-weight rollout obeys the
+            # same map: dev_real = gamma R dev_d. Undoing it puts every demo in the
+            # nominal frame, exactly as before, but without any derivative.
+            y_on_grid = self._resample_to_dt_grid(y_padded, tau_padded)
+            _, y_base_i, _ = core.rollout(np.zeros((D, num_basis)), tau_padded,
+                                          y0_i, g_i, y0_d=y0_i, g_d=g_i,
+                                          n_steps=len(y_on_grid))
+            n_fit = min(len(y_base_i), len(y_on_grid))
+            dev_i = y_on_grid[:n_fit] - y_base_i[:n_fit]
+            dev_canonical = ((1.0 / gamma_i) * (R_i.T @ dev_i.T)).T
+
+            all_demo_weights[i] = core.fit_weights_position_deviation(
+                dev_canonical, tau_padded, n_steps=n_fit, ridge=self.ridge_reg)
 
         w_bar = np.mean(all_demo_weights, axis=0)
         sigma_sample = np.zeros((D, num_basis, num_basis))
@@ -592,11 +622,9 @@ class ProDMPExtractor:
         selected = "sample" if self.covariance_center == "both" else self.covariance_center
         sigma_w = sigma_sample if selected == "sample" else sigma_dba
 
-        self.last_covariance_diagnostics = {
+        diagnostics = {
             "covariance_center": selected,
-            "solver": self.solver,
-            "weight_reg": self.weight_reg,
-            "lwr_reg": self.lwr_reg,
+            "ridge_reg": self.ridge_reg,
             "demo_weight_mean": w_bar,
             "sigma_w_sample_centered": sigma_sample,
             "sigma_w_dba_centered": sigma_dba,
@@ -610,18 +638,20 @@ class ProDMPExtractor:
         rho = float(np.clip(self.cov_shrinkage, 0.0, 1.0))
         print(f"[COV] Estimated covariance from {M} DTW-aligned demo weight vectors; "
               f"center={selected}, shrinkage rho={rho:.3f}")
-        print(f"[FIT] solver={self.solver}, weight_reg={self.weight_reg:.3e}, lwr_reg={self.lwr_reg:.3e}")
+        print(f"[FIT] position-space least squares, ridge_reg={self.ridge_reg:.3e}")
         print(f"[COV] ||w_bar - mu_w_DBA|| / ||mu_w_DBA|| = {bias:.3e}; "
               f"mean trace(sample-centered)={sample_trace:.3e}, "
               f"mean trace(DBA-centered)={dba_trace:.3e}")
-        return sigma_w, all_demo_weights
+        return sigma_w, all_demo_weights, diagnostics
 
     def save_dataset(self, filename: str, barycenter: np.ndarray, s_phase: np.ndarray,
                      tau_avg: float, nominal_pts: Tuple[np.ndarray, np.ndarray],
                      mu_w: np.ndarray, sigma_w: np.ndarray,
                      raw_weights: np.ndarray = None, taus: List[float] = None,
                      raw_dataset: list = None,
-                     orientation_data: dict = None):
+                     orientation_data: dict = None,
+                     covariance_diagnostics: dict = None,
+                     orientation_diagnostics: dict = None):
         """Save extracted ProDMP model to a compressed .npz file.
 
         Args:
@@ -631,7 +661,16 @@ class ProDMPExtractor:
                 - 'q0_nom': (4,) reference quaternion (x,y,z,w)
                 - 'g_ori_nom': (3,) goal rotation vector relative to q0_nom
                 - 'barycenter_ori': (N, 3) orientation barycenter in rotvec space
+            covariance_diagnostics: the dict returned by
+                extract_covariance_raw_data for the POSITION channel. Passed
+                explicitly (not read off the instance) so an orientation pass on
+                the same extractor cannot overwrite it -- see that method's
+                docstring for the bug this prevents.
+            orientation_diagnostics: the same dict for the ORIENTATION channel.
+                Stored under '*_ori' names so both channels survive.
         """
+        covariance_diagnostics = covariance_diagnostics or {}
+        orientation_diagnostics = orientation_diagnostics or {}
         filepath = f"{filename}.npz"
         y0_nom, g_nom = nominal_pts
 
@@ -643,21 +682,24 @@ class ProDMPExtractor:
             'g_nom': g_nom,
             'mu_w': mu_w,
             'sigma_w': sigma_w,
-            'solver': self.solver,
-            'weight_reg': self.weight_reg,
-            'lwr_reg': self.lwr_reg,
-            'covariance_center': self.last_covariance_diagnostics.get("covariance_center", self.covariance_center),
+            'ridge_reg': self.ridge_reg,
+            'covariance_center': covariance_diagnostics.get("covariance_center", self.covariance_center),
         }
         if raw_weights is not None:
             save_dict['raw_weights'] = raw_weights
-        for key in ("demo_weight_mean", "sigma_w_sample_centered", "sigma_w_dba_centered",
-                    "aligned_trajectories", "s_phase_aligned"):
-            if key in self.last_covariance_diagnostics:
-                save_dict[key] = self.last_covariance_diagnostics[key]
-        if "sample_mean_mu_w_relative_bias" in self.last_covariance_diagnostics:
-            save_dict["sample_mean_mu_w_relative_bias"] = self.last_covariance_diagnostics["sample_mean_mu_w_relative_bias"]
-            save_dict["sample_centered_mean_trace"] = self.last_covariance_diagnostics["sample_centered_mean_trace"]
-            save_dict["dba_centered_mean_trace"] = self.last_covariance_diagnostics["dba_centered_mean_trace"]
+        _diag_keys = ("demo_weight_mean", "sigma_w_sample_centered", "sigma_w_dba_centered",
+                      "aligned_trajectories", "s_phase_aligned",
+                      "sample_mean_mu_w_relative_bias", "sample_centered_mean_trace",
+                      "dba_centered_mean_trace")
+        for key in _diag_keys:
+            if key in covariance_diagnostics:
+                save_dict[key] = covariance_diagnostics[key]
+        # Orientation diagnostics keep their own '*_ori' names so BOTH channels
+        # are preserved. Previously the orientation pass overwrote the position
+        # entries above and its own results were never stored under any name.
+        for key in _diag_keys:
+            if key in orientation_diagnostics:
+                save_dict[f"{key}_ori"] = orientation_diagnostics[key]
         if taus is not None:
             save_dict['taus'] = np.array(taus)
         if raw_dataset is not None:
@@ -987,7 +1029,9 @@ if __name__ == "__main__":
     cleaned_dataset = extractor.preprocess_dataset(dataset)
     barycenter, tau_avg = extractor.run_dba(cleaned_dataset, taus, max_iter=20, epsilon=1e-5)
     mu_w, s_phase_nom, _, _, tau_padded = extractor.extract_mean_weight_dba(barycenter, tau_avg, 50, 1.0)
-    sigma_w, raw_weights = extractor.extract_covariance_raw_data(cleaned_dataset, taus, barycenter, mu_w, 50, 1.0)
+    sigma_w, raw_weights, cov_diag = extractor.extract_covariance_raw_data(
+        cleaned_dataset, taus, barycenter, mu_w, 50, 1.0)
     extractor.save_dataset("prodmp_cbf_model", barycenter, s_phase_nom, tau_padded,
                            (barycenter[0, :], barycenter[-1, :]),
-                           mu_w, sigma_w, raw_weights, taus, cleaned_dataset)
+                           mu_w, sigma_w, raw_weights, taus, cleaned_dataset,
+                           covariance_diagnostics=cov_diag)

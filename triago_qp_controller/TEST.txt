@@ -1,5 +1,5 @@
 TEST 1:
-FREE SPACE (CBF OFF, POSTURE OFF) (10S)
+FREE SPACE (CBF OFF, POSTURE OFF) (10S)I wan
     - START: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.8] -p right:=[0.5,-0.5,0.8]
     - END: ros2 run triago_qp_controller test_interactive --ros-args -p left:=[0.5,0.5,0.3] -p right:=[0.5,-0.5,0.3]
 

@@ -43,7 +43,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 
 from geometry_msgs.msg import Point, Pose
 from std_msgs.msg import ColorRGBA
-from triago_qp_msgs.msg import QpState, QpTarget
+from triago_qp_msgs.msg import QpState
 from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -103,16 +103,29 @@ class ProDMPReferenceGenerator(Node):
         # can drive the other arm by simply changing the 'arm' parameter.
         ee_field = f"ee_pose_{self.arm}"
         self._ee_field = ee_field
-        # Publishes on the INTERMEDIATE ProDMP topic, NOT directly on
-        # /qp/target_state/<arm>. In the shared-autonomy architecture,
-        # /qp/target_state/<arm> is reserved for whichever node feeds the QP
-        # controller directly: target_manager in teleop.mode='pure', or
-        # shared_autonomy_arbitrator's blended output in teleop.mode='shared'.
-        # This node's raw autonomous reference is only an INPUT to the
-        # arbitrator (see shared_autonomy_arbitrator's prodmp_target_topic
-        # parameter, which must match target_topic below).
-        target_topic = self.target_topic_param or f"/prodmp/target_state/{self.arm}"
-        self.target_pub = self.create_publisher(QpTarget, target_topic, 10)
+        # This node has NO QpTarget publisher. It used to publish its
+        # clock-integrated rollout on /prodmp/target_state/<arm>, described as
+        # an input to the arbitrator -- but the arbitrator never subscribed to
+        # it (it has no prodmp_target_topic parameter and no such
+        # subscription), so that topic fed nothing but RViz and the bag
+        # recorder while claiming to be part of the control path.
+        #
+        # The ProDMP now reaches the arbitrator through exactly ONE channel:
+        # /prodmp/generalization/<arm> (see self.generalization_pub below).
+        # That message carries the generalization SPECIFICATION -- start, goal,
+        # tau, orientation goal, frame, anchor -- from which the arbitrator
+        # rebuilds the full trajectory distribution (mean path AND per-step
+        # covariance) using the same .npz weights. A single QpTarget pose could
+        # never replace it: the arbitrator needs the whole path to project j*
+        # onto, and the covariance at every step for C_R/C_H.
+        #
+        # For the per-tick autonomous contribution, use
+        # /arbitrator/guidance_target/<arm>: it is the same QpTarget type, it
+        # is the look-ahead target that ACTUALLY blends, it is driven by the
+        # geometric j* rather than this node's independent clock, and it is
+        # already recorded. This node's own clock advances independently of
+        # j*, so its integrated pose drifts out of sync with the blend as soon
+        # as the operator pauses or moves at a different speed than the model.
         self.marker_pub = self.create_publisher(Marker, f"/rviz/prodmp_target_marker_{self.arm}", 1)
 
         # Rich RViz visualisation (planned path, +/-2 sigma tube, start/goal, live
@@ -185,7 +198,8 @@ class ProDMPReferenceGenerator(Node):
         self.timer = self.create_timer(self.dt_val, self.timer_callback)
         self.get_logger().info(
             f"ProDMP reference generator ready for arm '{self.arm}' "
-            f"(tau={self.tau:.2f}s, num_basis={self.num_basis}, publishing on {target_topic}). "
+            f"(tau={self.tau:.2f}s, num_basis={self.num_basis}, publishing the "
+            f"generalization on /prodmp/generalization/{self.arm}). "
             f"Waiting for EE state on /qp_debug/ee_real ...")
 
     # ------------------------------------------------------------ parameters ---
@@ -220,11 +234,13 @@ class ProDMPReferenceGenerator(Node):
         # (it was always overridden back to 'left' at declare_parameter time,
         # unless a launch-file/CLI override was passed explicitly).
         self.declare_parameter('arm', default_params.get('arm', 'left'))
-        # Where the raw ProDMP autonomous reference is published. Empty string
-        # (default) derives "/prodmp/target_state/<arm>" below, matching
-        # shared_autonomy_arbitrator's prodmp_target_topic default. This is
-        # NEVER /qp/target_state/<arm> - see the comment at self.target_pub.
-        self.declare_parameter('target_topic', default_params.get('target_topic', ''))
+        # NOTE: the 'target_topic' parameter was REMOVED along with the
+        # /prodmp/target_state/<arm> publisher it configured. Nothing in the
+        # workspace subscribed to that topic; the ProDMP now reaches the
+        # arbitrator only through /prodmp/generalization/<arm>. An override for
+        # 'target_topic' left in an old YAML or launch file is simply ignored
+        # (ROS 2 tolerates undeclared parameter overrides passed this way), so
+        # a stale config cannot silently resurrect a dead publisher.
         # Target goal for generalisation. When use_nominal_goal is false, these
         # override the trained nominal goal with a user/perception-provided one.
         # goal_position: [x, y, z] in meters (base_footprint frame).
@@ -243,7 +259,7 @@ class ProDMPReferenceGenerator(Node):
         # which guarantees the goal-side covariance/forcing has actually vanished
         # regardless of alpha_s/tau, instead of relying on a fixed guess.
         self.declare_parameter('settle_time', float(default_params.get('settle_time', -1.0)))
-        self.declare_parameter('s_floor', float(default_params.get('s_floor', 1e-4)))
+        self.declare_parameter('s_floor', float(default_params.get('s_floor', 2e-2)))
         # RViz visualisation controls.
         self.declare_parameter('publish_rviz', True)
         self.declare_parameter('rviz_rate_hz', 20.0)      # marker-array publish rate
@@ -280,7 +296,6 @@ class ProDMPReferenceGenerator(Node):
         self.num_basis = gp('num_basis').get_parameter_value().integer_value
         self.overlap = gp('basis_width').get_parameter_value().double_value
         self.arm = gp('arm').get_parameter_value().string_value
-        self.target_topic_param = gp('target_topic').get_parameter_value().string_value
         self.goal_position_param = np.array(
             gp('goal_position').get_parameter_value().double_array_value, dtype=float)
         self.goal_orientation_param = np.array(
@@ -559,7 +574,6 @@ class ProDMPReferenceGenerator(Node):
         if self.t < self.tau + self.settle_time:
             self.t += self.dt_val
 
-        self.publish_target()
         self.publish_marker()
         if self.publish_rviz:
             self._travelled.append(Point(x=float(self.current_pos[0]),
@@ -570,36 +584,14 @@ class ProDMPReferenceGenerator(Node):
             if self._marker_tick % period == 0:
                 self.publish_reference_markers()
 
-    def publish_target(self):
-        msg = QpTarget()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = "base_footprint"
-        msg.pose.position.x = float(self.current_pos[0])
-        msg.pose.position.y = float(self.current_pos[1])
-        msg.pose.position.z = float(self.current_pos[2])
-        # Orientation: use DMP-generated quaternion if available, else hold initial.
-        if self.has_orientation:
-            q_out = rotvec_to_quaternion(self.current_ori_rv, self.q0_nom)
-            msg.pose.orientation.x = float(q_out[0])
-            msg.pose.orientation.y = float(q_out[1])
-            msg.pose.orientation.z = float(q_out[2])
-            msg.pose.orientation.w = float(q_out[3])
-        else:
-            msg.pose.orientation.x = float(self.start_quat[0])
-            msg.pose.orientation.y = float(self.start_quat[1])
-            msg.pose.orientation.z = float(self.start_quat[2])
-            msg.pose.orientation.w = float(self.start_quat[3])
-        msg.twist.linear.x = float(self.current_vel[0])
-        msg.twist.linear.y = float(self.current_vel[1])
-        msg.twist.linear.z = float(self.current_vel[2])
-        # Angular velocity: the DMP-integrated spatial angular velocity if an
-        # orientation model is loaded (see current_angular_vel in
-        # timer_callback), else 0 (orientation held constant, no rotation).
-        msg.twist.angular.x = float(self.current_angular_vel[0])
-        msg.twist.angular.y = float(self.current_angular_vel[1])
-        msg.twist.angular.z = float(self.current_angular_vel[2])
-        msg.duration = self.tau
-        self.target_pub.publish(msg)
+    # NOTE: publish_target() was REMOVED. It packed self.current_pos/
+    # current_vel/current_ori_rv into a QpTarget on /prodmp/target_state/<arm>
+    # every tick. Nothing in the workspace subscribed to that topic. The
+    # integrated state it published is still computed (timer_callback) and is
+    # still shown in RViz via publish_marker/publish_reference_markers, but it
+    # is no longer broadcast as if it were a control input. The per-tick
+    # autonomous contribution that actually blends is published by the
+    # arbitrator on /arbitrator/guidance_target/<arm>.
 
     def publish_marker(self):
         marker = Marker()

@@ -83,8 +83,6 @@ CORE_TOPICS = [
     '/handover/left_skill_ready',
 
     # Learned references and per-arm generalization contracts.
-    '/prodmp/target_state/left',
-    '/prodmp/target_state/right',
     '/prodmp/generalization/left',
     '/prodmp/generalization/right',
     '/prodmp/learned_terminal_orientation/left',
@@ -116,7 +114,9 @@ CORE_TOPICS = [
     '/arbitrator/C_Hs_lin',
     '/arbitrator/C_Hs_ang',
 
-    # Haption input, trial gates, rendered feedback and final device command.
+    # Generic operator selection, Haption input, trial gates, rendered
+    # feedback and final device command.
+    '/teleop/active_arm',
     '/virtuose/pose',
     '/virtuose/velocity',
     '/virtuose/buttons',

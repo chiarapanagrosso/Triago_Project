@@ -20,9 +20,7 @@
   <depend>tinyxml2</depend>
   <depend>std_msgs</depend>
   <depend>visualization_msgs</depend>
-  <depend>octomap</depend>
-  <depend>octomap_msgs</depend>
-  
+
   <build_depend>eigen</build_depend>
   <build_depend>fcl</build_depend>
   <test_depend>ament_lint_auto</test_depend>

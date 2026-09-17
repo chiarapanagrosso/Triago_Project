@@ -92,9 +92,9 @@ PUBLISHED CONTRACT
     This makes task ownership of shared-autonomy assistance OBSERVABLE and
     removes any hidden coupling between the arbitrator and this
     coordinator's internal state -- the arbitrator only ever reads this
-    topic (plus the Haption active-arm runtime gate) to decide which arm,
+    topic (plus the device-independent active-arm runtime gate) to decide which arm,
     if any, may receive blending on a given tick. This coordinator NEVER
-    infers the assistance arm from virtuose/active_arm: the operator may
+    infers the assistance arm from /teleop/active_arm: the operator may
     switch to the left arm before the left handover skill is ready, in
     which case the left target must remain pure pass-through until this
     coordinator explicitly publishes "left" here -- which, under the
@@ -541,7 +541,7 @@ class HandoverTaskCoordinator(Node):
         # row: transfer assistance eligibility to the receiver, NOW that the
         # arbitrator has confirmed its object-relative context is ready. The
         # arbitrator will only actually blend once the operator ALSO
-        # switches virtuose/active_arm to this arm (the runtime gate) --
+        # switches /teleop/active_arm to this arm (the runtime gate) --
         # this publish alone does not move the arm.
         self._publish_assistance_arm(self.receiver_arm)
         self.get_logger().info(

@@ -104,8 +104,9 @@ install(FILES lib/libVirtuoseAPI.so
   DESTINATION lib
 )
 
-# Install configuration files
-install(DIRECTORY config/ launch/
+# Preserve the standard ROS 2 package layout.  Keeping the directory names is
+# required by FindPackageShare(...)/config and by `ros2 launch` discovery.
+install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME}
 )
 

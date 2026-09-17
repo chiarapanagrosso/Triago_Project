@@ -1,0 +1,146 @@
+/**:
+  ros__parameters:
+    # Balanced translation-only profile for the Virtuose Desktop.
+    #
+    # Hardware envelope used for this tuning:
+    #   3 N continuous / 10 N peak translation force
+    #   0.2 Nm continuous / 0.8 Nm peak rotation torque
+    #   1000 N/m maximum renderable translation stiffness
+    #
+    # The 2.8 N continuous norm cap contains every sustained source. Only a
+    # separately identified, watchdog-limited pulse may reach the initial
+    # 6 N operating peak; 10 N remains an independent hardware backstop.
+    # Keep force_factor=1.0 in haption_interface/config/virtuose_config.yaml;
+    # increasing it invalidates the force budget below.
+    # Keep the original haption_feedback.yaml only as a legacy/high-force
+    # reference, not as a Desktop-safe fallback.
+    feedback.strategy: none
+    feedback.publish_rate_hz: 250.0
+    feedback.force_topic: virtuose/external_force_cmd
+    feedback.active_arm_topic: virtuose/active_arm
+    feedback.enabled_topic: virtuose/feedback_enabled
+    feedback.require_enable_signal: true
+    feedback.max_force_n: 2.8
+    feedback.max_torque_nm: 0.15
+    feedback.log_wrench: false
+    feedback.robot_to_haption_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
+
+    feedback.topics.qp_state: qp_debug/ee_real
+    feedback.topics.target_left: qp/target_state/left
+    feedback.topics.target_right: qp/target_state/right
+    feedback.topics.workspace_wrench_left: qp/cbf_haptic_wrench/left
+    feedback.topics.workspace_wrench_right: qp/cbf_haptic_wrench/right
+    feedback.topics.policy_field_left: /arbitrator/policy_field/left
+    feedback.topics.policy_field_right: /arbitrator/policy_field/right
+
+    # Reduced CBF/workspace forwarding gains. Torque remains explicitly off.
+    feedback.workspace_boundaries.force_gain: 2.0
+    feedback.workspace_boundaries.torque_gain: 0.0
+    feedback.workspace_boundaries.lpf_alpha: 0.10
+
+    # Informative boundary pulse. WorkspaceBoundaryEvent.normal points
+    # OUTWARD in base_footprint; boundary_normal_inward negates that vector
+    # and applies robot_to_haption_rotation, so the single positive lobe
+    # pushes the operator back toward the valid workspace.
+    feedback.pulse.enabled: true
+    feedback.pulse.force_topic: virtuose/pulse_force_cmd
+    feedback.pulse.event_topic: teleop/workspace_boundary_event
+    feedback.pulse.waveform: half_sine
+    feedback.pulse.direction_mode: boundary_normal_inward
+    feedback.pulse.boundary_frame: base_footprint
+    feedback.pulse.amplitude_n: 2.0
+    feedback.pulse.intensity_gain_ns_per_m: 10.0
+    # frequency/decay are retained for switching to damped_sine; half_sine
+    # uses only duration and has no negative/reversing lobe.
+    feedback.pulse.frequency_hz: 45.0
+    feedback.pulse.duration_s: 0.040
+    feedback.pulse.decay_tau_s: 0.015
+    feedback.pulse.direction_haption: [1.0, 0.0, 0.0]
+    feedback.pulse.min_retrigger_interval_s: 1.0
+    feedback.pulse.max_force_n: 4.0
+    feedback.pulse.require_active_arm_match: true
+
+    feedback.clutch_shared_autonomy.guidance_enabled: false
+    feedback.clutch_shared_autonomy.input_timeout_s: 0.25
+    feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
+
+    # W_sync: primary feedback channel. At 30 N/m, 10/50/90 mm tracking
+    # errors produce 0.3/1.5/2.7 N before damping and the global norm cap.
+    # This is 3% of the Desktop's 1000 N/m stiffness ceiling. For scale, the
+    # simple 350 g / 30 N/m mass-spring critical-damping value is about
+    # 6.5 Ns/m. The lower 3 Ns/m remote-feedback value avoids overreacting to
+    # delayed/noisy robot velocity; it is not a claim of closed-loop critical
+    # damping once the robot, network, device, and operator are included.
+    feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m: 30.0
+    feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 3.0
+    feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 0.15
+    feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.01
+    feedback.clutch_shared_autonomy.sync.enable_torque: true
+
+    feedback.clutch_shared_autonomy.guidance.renderer: impedance
+
+    # W_guide impedance renderer. Guidance is deliberately softer and more
+    # tightly capped than W_sync so it suggests motion without masking robot
+    # synchronization. Its spring contribution reaches at most 0.8 N
+    # (20 N/m * 0.04 m); the 1.2 N cap also bounds the velocity term.
+    feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 20.0
+    feedback.clutch_shared_autonomy.guidance.impedance.linear_damping_ns_per_m: 2.0
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.08
+    feedback.clutch_shared_autonomy.guidance.impedance.angular_damping_nms_per_rad: 0.01
+    feedback.clutch_shared_autonomy.guidance.impedance.max_position_error_m: 0.04
+    feedback.clutch_shared_autonomy.guidance.impedance.max_orientation_error_rad: 0.10
+    feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 1.2
+    feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm: 0.05
+    # alpha=0.12 at 250 Hz is approximately a 5 Hz one-pole cutoff
+    # (about 31 ms time constant): enough smoothing without excessive lag.
+    feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha: 0.12
+    feedback.clutch_shared_autonomy.guidance.impedance.enable_torque: true
+    feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling: false
+    feedback.clutch_shared_autonomy.guidance.impedance.use_authority_scaling: false
+
+    # W_guide policy-field renderer. Upstream provides force-shaped values;
+    # the 0.20 master trim turns the default 40 Ns/m tunnel damping into an
+    # effective 8 Ns/m at the device, before the 1.2 N norm cap. This keeps
+    # the tunnel clear but subordinate to W_sync.
+    feedback.clutch_shared_autonomy.guidance.vector_field.linear_field_gain: 0.20
+    feedback.clutch_shared_autonomy.guidance.vector_field.angular_field_gain: 0.1
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 1.2
+    feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 0.10
+    feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.12
+    feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: true
+
+    # Final command safety boundary. max_torque_nm remains a positive backstop
+    # because zero means "unlimited" to the norm limiter; enable_torque is the
+    # authoritative kill switch and guarantees a zero commanded torque.
+    router.rate_hz: 250.0
+    router.external_force_topic: virtuose/external_force_cmd
+    router.joystick_force_topic: virtuose/joystick_force_cmd
+    router.pulse_force_topic: virtuose/pulse_force_cmd
+    router.final_force_topic: virtuose/force_cmd
+    router.deadman_topic: virtuose/deadman
+    router.joystick_mode_topic: virtuose/joystick_mode_active
+    router.pose_topic: virtuose/pose
+    router.velocity_topic: virtuose/velocity
+    router.enable_torque: false
+    # Two-budget limiter:
+    #   1. external + joystick + hold are norm-limited to 2.8 N continuously;
+    #   2. only a fresh/admitted pulse may raise the result to 6 N;
+    #   3. 10 N is an independent absolute device backstop, not the initial
+    #      operating target. Raise peak_max_force_n only after hardware trials
+    #      and confirmation of the permitted peak duty cycle from Haption.
+    router.continuous_max_force_n: 2.8
+    router.peak_max_force_n: 6.0
+    router.max_force_n: 10.0
+    router.max_torque_nm: 0.20
+    router.inputs.external_timeout_s: 0.10
+    router.inputs.joystick_timeout_s: 0.10
+    router.inputs.pose_timeout_s: 0.10
+    router.inputs.velocity_timeout_s: 0.10
+    router.pulse.input_timeout_s: 0.08
+    router.pulse.max_force_n: 4.0
+    router.pulse.max_duration_s: 0.040
+    router.pulse.min_retrigger_interval_s: 1.0
+    router.deadman_hold.enabled: true
+    router.deadman_hold.linear_stiffness_n_per_m: 20.0
+    router.deadman_hold.linear_damping_ns_per_m: 3.0
+    router.deadman_hold.max_force_n: 2.8

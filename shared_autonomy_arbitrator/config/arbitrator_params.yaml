@@ -27,7 +27,7 @@ shared_autonomy_arbitrator:
     # "right", "left", "none". See arbitrator_node.py's module docstring for
     # the full task_assistance_arm / active_arm gating rule.
     assistance_arm_topic: "/handover/assistance_arm"
-    active_arm_topic: "virtuose/active_arm"
+    active_arm_topic: "/teleop/active_arm"
 
     # --- Option A hybrid-frame: per-arm trajectory-frame mode, unified
     # ProDMP generalization interface (triago-unified-prodmp-generalization-
@@ -100,9 +100,24 @@ shared_autonomy_arbitrator:
 
     alpha_z: 30.0
     alpha_s: 4.0
-    num_basis: 700
+    # MUST equal prodmp_processing/config/prodmp_params.yaml's num_basis: the
+    # arbitrator rebuilds the basis itself from this value and applies it to the
+    # extracted mu_w/sigma_w. Lowered 700 -> 80 with the move to position-space
+    # weight fitting, which needs a basis whose functions are distinguishable.
+    num_basis: 80
     basis_width: 1.0
-    dt: 0.1
+    # dt is the ROLLOUT SAMPLING PERIOD the arbitrator uses when it rebuilds
+    # mu_t/sigma_t from the weights (see _generalization_callback:
+    # n_steps = (tau + settle)/dt + 1). It does NOT need to match the value
+    # used at extraction: the basis centres depend only on num_basis/alpha_s,
+    # and mu_w/sigma_w are dt-independent, so the model can be resampled at
+    # any density without re-extracting. alpha_z/alpha_s/num_basis/
+    # basis_width DO still have to match extraction.
+    # Lowered 0.1 -> 0.01 to test whether the staircase seen in C_R/C_Rs (and
+    # hence in the robot term of alpha) is purely a sampling artifact: at 0.1
+    # the 200 Hz loop held each tube sample for ~24 ticks. NOTE every
+    # parameter below expressed in TRAJECTORY SAMPLES was scaled x10 with it.
+    dt: 0.01
 
     # --- Shared topics ---
     # (see arbitrator_node.py module docstring "TOPIC WIRING" for the full
@@ -114,6 +129,8 @@ shared_autonomy_arbitrator:
     rate_hz: 200.0
     # Human input older than this is treated as idle (no assistance).
     human_input_timeout_s: 0.2
+    debug.gating.enabled: true
+    debug.gating.period_s: 0.5
     # Minimum device speed [m/s or rad/s] for the operator to count as "active".
     # Below it the operator is idle: alpha=0 and user_twist=0, so v_blend=0 and
     # x_ref freezes -- if the operator stops, the assistance stops. This also
@@ -143,10 +160,43 @@ shared_autonomy_arbitrator:
     # q: Mahalanobis-distance scale in C_H = exp(-M_Da / q). Larger q -> the
     # human keeps confidence over a wider range of deviation from the learned
     # trajectory before authority shifts to the robot.
-    q_lin: 15.0
-    q_ang: 15.0
+    # Because M_D is unitless (error normalised by the local tube width), q is
+    # in units of STANDARD DEVIATIONS: it is the number of sigma of deviation
+    # at which C_H has decayed by a factor of e (C_Hs reaches 0.316).
+    # Set to 3.0 (was 15.0) from measured data: recorded runs produce M_Da in
+    # the range 0.03-2.5, so q=15 confined C_Hs to the bottom ~15% of its
+    # [0, 0.5] range (max 0.076 observed). At q=3 the same measured range maps
+    # to C_Hs ~0.11 in typical tracking, ~0.24 at p90 and ~0.40 in the tight
+    # goal-region tube, using the band as designed while keeping total alpha
+    # under alpha_max. One q serves both channels because M_D is unitless and
+    # the linear and angular M_Da distributions were measured to be
+    # near-identical (engaged medians 0.76 vs 0.88).
+    q_lin: 3.0
+    q_ang: 3.0
     # T_f: running-average window length (in arbitration ticks) for M_Da.
-    T_f: 20
+    # M_Da is now updated EVERY tick regardless of whether the operator is
+    # currently active (see arbitrator_node.py's _run_channel) -- x_ref is
+    # frozen while idle, so the running average resumes right where it left
+    # off after a pause instead of being reset to a fabricated "perfectly
+    # on-path" state. human_active still gates alpha itself, not M_Da.
+    # Raised 20 -> 200. T_f is a count of arbitration TICKS, and the loop
+    # runs at rate_hz = 200, so 20 ticks was a 0.1 s memory. The method
+    # this implements (Rahal et al., Sec. V-B.3) uses a 1 s window and
+    # shows explicitly that a short window makes the adaptation change
+    # fast and 'the system does not remember the user performance over
+    # the entire trajectory'. 200 ticks = 1.0 s at 200 Hz matches it.
+    T_f: 200
+    # Steepness of the C_Rs sigmoid: C_Rs is scaled onto [-gain, +gain]
+    # before sigmoid(C_Rs) (see _scale_C_R_median). DEFAULT 10.0 matches the
+    # original paper-derived steepness -- sigmoid(C_Rs) saturates within
+    # roughly the middle ~40% of each segment around C_R_med, so most of the
+    # trajectory still reads as close to fully "on" or "off" even after
+    # median-centering. Lower it (e.g. 3.0-5.0) for a more GRADED response
+    # spread across a wider fraction of the calibrated range instead of a
+    # near-binary transition. C_R_med (below) decides WHERE the 50% point
+    # sits; this decides how sharply it transitions on either side of it.
+    c_r_sigmoid_gain_lin: 10.0
+    c_r_sigmoid_gain_ang: 10.0
     # C_R_*_min/max: bounds used to scale C_R = -log(trace(Sigma)) into
     # [-10, 10] before the sigmoid. IGNORED when auto_calibrate_cr_bounds is
     # true (the default), which sets them online, PER ARM CONTEXT, from that
@@ -168,19 +218,34 @@ shared_autonomy_arbitrator:
     auto_calibrate_cr_bounds: true
     # Percentile used to clip the C_R auto-calibration bounds instead of the
     # strict min/max (see arbitrator_node.py's _cr_calibration_bounds).
-    # DEFAULT 5.0 (5th/95th percentile): C_R is NOT monotonic along the
-    # trajectory -- it peaks right after the start (all demos agree there),
-    # dips through the middle of the motion, then climbs again toward the
-    # goal but does not fully recover to the post-start peak. Under strict
-    # min/max (percentile=0.0) that single post-start sample sets the
-    # ceiling for the WHOLE trajectory, so even the goal region -- a
-    # genuinely high-confidence point -- never gets close to full robot
-    # authority (C_Rs stuck around +4 instead of +10 on the trained
-    # right-arm model). With percentile=5.0, that transient spike simply
-    # clamps to C_Rs=+10 instead of stretching the scale, and the bulk of
-    # the trajectory (the middle 90%) spans the full [-10, 10] range. Set to
-    # 0.0 to restore strict min/max. Must be in [0, 49].
-    cr_calibration_percentile: 5.0
+    # NOW 0.0 (strict min/max). History: C_R is NOT monotonic along the
+    # trajectory -- it peaks right after the start (all demos agree there,
+    # so trace(Sigma) collapses toward 0 and -log diverges), dips through
+    # the middle of the motion, then climbs again toward the goal but does
+    # not fully recover to the post-start peak. That post-start divergence
+    # used to set the ceiling for the WHOLE trajectory, so even the goal
+    # region -- a genuinely high-confidence point -- never got close to
+    # full robot authority (C_Rs stuck around +4 instead of +10 on the
+    # trained right-arm model). percentile=5.0 was the workaround: it threw
+    # away the top and bottom 5% of samples BY RANK.
+    #
+    # That is no longer needed. C_R is now computed on the
+    # EIGENVALUE-FLOORED covariance (sigma_floor_m / sigma_floor_rad below),
+    # the same regularisation M_D already used, so the degenerate head is
+    # removed BY CAUSE -- a tube narrower than the physical noise floor is
+    # simply reported as the noise floor. On the trained right-arm model
+    # that head is 101 of 2432 samples (4.15%) and flooring caps C_R at
+    # 11.33 where the raw value reached 46.05; percentile 5.0 happened to
+    # land at 11.25, within 0.08 of the same place, which is why the two
+    # agreed. Rank clipping only worked here by coincidence of magnitude
+    # and would leak singular values through on a model whose degenerate
+    # head is longer than 5%.
+    #
+    # Dropping the clipping also removes a real artefact: it was clamping
+    # the bottom 5% too, manufacturing a hard floor on C_Rs where the tube
+    # is genuinely widest and the operator should have the most freedom.
+    # Set back to 5.0 only if the flooring is reverted. Must be in [0, 49].
+    cr_calibration_percentile: 0.0
     # Weight of the orientation term (rad^2) added to position (m^2) in the
     # nearest-point search. DEFAULT 0.0 = POSITION-ONLY, which is the geometric
     # meaning of "nearest point on the path". A non-zero weight is dangerous:
@@ -191,14 +256,30 @@ shared_autonomy_arbitrator:
     # Only set a tiny value (~1e-3) if the position path self-intersects.
     orientation_weight: 0.0
     # Covariance floor for the human-confidence Mahalanobis distance: the
-    # minimum tube std the metric will trust. Sigma_eff = Sigma + floor^2 * I,
-    # so a razor-thin covariance at the start/goal (where all demos agree)
-    # cannot make Sigma^-1 explode and blow the Mahalanobis distance up on a
-    # tiny, physically-unavoidable deviation -- which would collapse C_H and
-    # spuriously saturate alpha. Set near the smallest tracking error a human
-    # can reasonably hold: ~1 cm for position, ~10 deg for orientation.
-    sigma_floor_m: 0.01
-    sigma_floor_rad: 0.175
+    # minimum trusted EIGENVALUE (per-axis variance, along the demos' own
+    # principal directions), not an isotropic add-to-everything floor.
+    # arbitrator_node.py's _regularize_covariance eigen-decomposes Sigma_j
+    # and clamps only the eigenvalues BELOW floor^2, leaving any axis with
+    # more demonstrated variance than the floor untouched -- so a tube
+    # that's genuinely tight in one axis and wide in another keeps that real
+    # anisotropic shape after regularization, instead of being pulled toward
+    # isotropic the way an additive Sigma + floor^2*I would.
+    #
+    # This is a PURE NUMERICAL/PHYSICAL NOISE FLOOR now (guards Sigma^-1
+    # against exploding on an exactly- or near-zero eigenvalue, e.g. the t=0
+    # artifact where position_basis() integrates from a zero initial
+    # condition), NOT "the smallest tracking error a human can reasonably
+    # hold" -- that was the old (~1cm/~10deg) rationale, and it backfired: a
+    # floor that size neglects any real tracking error up to its own
+    # magnitude, in every direction, everywhere the true tube happens to be
+    # tighter than the floor. Keep it well below any deviation you actually
+    # want the confidence law to register. Values below are a first-pass
+    # tremor/measurement-noise-floor guess (an order of magnitude under the
+    # old ones) -- validate against real noise-floor measurements the same
+    # way human_velocity_deadband's value was empirically re-tuned, rather
+    # than treating these as final.
+    sigma_floor_m: 0.002
+    sigma_floor_rad: 0.0349
 
     # --- Assistive spring ---
     # assistive_twist = spring_gain * (x_target - x_ref), a spring that pulls the
@@ -214,14 +295,14 @@ shared_autonomy_arbitrator:
     # nearest-point (cross-track-only) spring. Larger = stronger/farther-ahead
     # forward pull (more autonomy on progress). At dt=0.1 s, 5 steps ~ 0.5 s
     # ahead along the demonstrated motion.
-    lookahead_steps: 3 #or 5
+    lookahead_steps: 30 #was 3 at dt=0.1; scaled x10 to keep ~0.3 s look-ahead
     # Half-width (trajectory samples) of the WINDOWED nearest-point search
     # around the previous index. Restricting the search keeps j* from
     # teleporting to a far part of the path (notably the start), which would
     # otherwise let the look-ahead spring drag x_ref backward to the start.
     # The first search after a (re)seed is global. Keep comfortably above the
     # per-tick progress; 20 is generous at 200 Hz.
-    nearest_search_window: 20
+    nearest_search_window: 200 #was 20 at dt=0.1; scaled x10 to cover the same arc
     # Per-sample motion below this [m] marks the trajectory as SETTLED. The
     # nearest-point search only considers the ACTIVE portion (up to the last
     # sample moving more than this); the converged settle tail (hundreds of
@@ -229,7 +310,11 @@ shared_autonomy_arbitrator:
     # degenerate near the goal (many ~equidistant points) and let j* run away
     # to an extreme -- the reported jump. Bidirectional tracking
     # (phase_forward_only=false) is safe once the tail is excluded.
-    settle_motion_tol_m: 0.0001
+    # Scaled x10 with dt (was 1e-4 at dt=0.1): this threshold is on PER-SAMPLE
+    # displacement, so a 10x finer rollout has 10x shorter segments. Verified:
+    # dt=0.1/1e-4 -> n_active=246 (33.6% of rollout); dt=0.01/1e-5 -> 2432
+    # (33.2%). Leaving it at 1e-4 would have cut the active range to 22.2%.
+    settle_motion_tol_m: 0.00001
     # If true, clamp j* monotone non-decreasing (never rewinds). false allows
     # the assist target to follow the operator backward along the path
     # (bidirectional). This is now safe because the settle tail is excluded
@@ -298,7 +383,7 @@ shared_autonomy_arbitrator:
     policy_field:
       # Half-width (trajectory samples) of the window used to estimate the
       # local tangent (the tunnel's "free" direction) at j*. >= 1.
-      tangent_half_window: 2
+      tangent_half_window: 20 #was 2 at dt=0.1; scaled x10 (trajectory samples)
       # Resist LATERAL operator velocity (the tunnel walls) [N per m/s,
       # before the renderer's linear_field_gain trim]. Primary "tunnelized"
       # knob -- raise for firmer walls. NOT scaled by robot confidence, so

@@ -37,6 +37,16 @@ class JoypadStrategy(InputStrategy):
         if len(msg.axes) <= max(*self.axes, self.left_rotation_axis, self.right_rotation_axis) or len(msg.buttons) <= max(self.left_enable_button, self.right_enable_button, self.open_button, self.close_button):
             return
 
+        left_enabled = msg.buttons[self.left_enable_button] == 1
+        right_enabled = msg.buttons[self.right_enable_button] == 1
+        # A single held shoulder button expresses operator intent. If both are
+        # held, preserve the previous selection while retaining the existing
+        # independent dual-arm command behaviour below.
+        if left_enabled and not right_enabled:
+            self.manager.set_active_arm('left', source='joypad')
+        elif right_enabled and not left_enabled:
+            self.manager.set_active_arm('right', source='joypad')
+
         # Axis Mapping 
         val_x, val_y, val_z = (self.apply_curve(msg.axes[index]) for index in self.axes)
 
@@ -46,7 +56,7 @@ class JoypadStrategy(InputStrategy):
         # ==========================================
         # INDEPENDENT LOGIC FOR LEFT ARM
         # ==========================================
-        if msg.buttons[self.left_enable_button] == 1:
+        if left_enabled:
             if msg.axes[self.left_rotation_axis] < 0.0:
                 self.manager.set_teleop_velocity('left', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:
@@ -65,7 +75,7 @@ class JoypadStrategy(InputStrategy):
         # ==========================================
         # INDEPENDENT LOGIC FOR RIGHT ARM
         # ==========================================
-        if msg.buttons[self.right_enable_button] == 1:
+        if right_enabled:
             if msg.axes[self.right_rotation_axis] < 0.0:
                 self.manager.set_teleop_velocity('right', 0.0, 0.0, 0.0, val_x, val_y, val_z)
             else:

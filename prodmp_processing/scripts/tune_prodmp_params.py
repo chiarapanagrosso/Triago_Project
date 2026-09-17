@@ -21,7 +21,7 @@ the formulation itself and are NOT search targets:
     prodmp_core.required_settle_time(), not by tuning.
 
 What IS a real design choice, and what this script searches over, is how well
-the finite RBF basis + ridge regression reconstructs the TRUE nonlinear forcing
+the finite RBF basis + locally weighted regression reconstructs the TRUE nonlinear forcing
 term of the demonstrated motion - i.e. how closely the rolled-out mean
 trajectory mu_t tracks the DBA-averaged geometric path, and how smooth
 (non-ringing, well-conditioned) that reconstruction is. The tunable parameters
@@ -145,7 +145,7 @@ def prepare_arm(demos: list, taus: List[float], arm: str, dt: float) -> Prepared
     dataset = [(d["time"], d[arm]) for d in demos]
     # alpha_z/alpha_s are irrelevant to preprocess_dataset/run_dba (pure geometry),
     # so any fixed values work here; the reference extractor is a throwaway.
-    ref = ProDMPExtractor(alpha_z=25.0, alpha_s=2.5, dt=dt, solver="lwr")
+    ref = ProDMPExtractor(alpha_z=25.0, alpha_s=2.5, dt=dt)
     cleaned = ref.preprocess_dataset(dataset)
     barycenter, tau_avg = ref.run_dba(cleaned, taus, max_iter=20, epsilon=1e-5)
     return PreparedArm(cleaned=cleaned, taus=taus, barycenter=barycenter, tau_avg=float(tau_avg))
@@ -161,7 +161,7 @@ def score_stage_a(cand: Candidate, prepared: PreparedArm, dt: float,
     Uses a SHORT rollout (no settle window) - no goal-reaching term here, that is
     added in stage B for the surviving top-K candidates only.
     """
-    ext = ProDMPExtractor(alpha_z=cand.alpha_z, alpha_s=cand.alpha_s, dt=dt, solver="lwr")
+    ext = ProDMPExtractor(alpha_z=cand.alpha_z, alpha_s=cand.alpha_s, dt=dt)
     mu_w, s_phase, _, _, tau_padded = ext.extract_mean_weight_dba(
         prepared.barycenter, prepared.tau_avg, cand.num_basis, cand.overlap
     )
@@ -187,7 +187,7 @@ def score_stage_a(cand: Candidate, prepared: PreparedArm, dt: float,
 
 
 def score_stage_b(cand: Candidate, prepared: PreparedArm, mu_w: np.ndarray, dt: float,
-                  s_floor: float = 1e-4) -> Dict[str, float]:
+                  s_floor: float = 2e-2) -> Dict[str, float]:
     """Refine with the full settle-aware rollout: adds the goal-reaching error."""
     core = ProDMP(CoreConfig(alpha_z=cand.alpha_z, alpha_s=cand.alpha_s,
                              num_basis=cand.num_basis, basis_width=cand.overlap, dt=dt))

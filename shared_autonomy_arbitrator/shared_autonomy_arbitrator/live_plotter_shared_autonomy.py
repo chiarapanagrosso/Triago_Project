@@ -28,7 +28,8 @@ Layout (GridSpec 4 rows):
          same three markers (target / actual EE / mean-at-j*).
   Row 3 (2 subplots): SCALED confidence time series, grouped by type so each
          panel shares one scale: left = robot C_Rs (position + orientation,
-         [-10, 10]); right = human C_Hs (position + orientation, [0, 0.5]).
+         [-gain, +gain], gain = c_r_sigmoid_gain_lin/_ang, default 10); right =
+         human C_Hs (position + orientation, [0, 0.5]).
          These are the values actually fed to the authority blend. Sampled at
          the plot rate (not the 200 Hz publish rate) to stay responsive.
   Row 4 (2 subplots): Authority allocation bars (alpha_lin, alpha_ang).
@@ -152,7 +153,8 @@ class SharedAutonomyDataCollector(Node):
         self.latest_ee_rv = np.zeros(3)        # actual EE orientation, rotvec rel q0_nom
         self.latest_target_rv = np.zeros(3)    # commanded target orientation, rotvec rel q0_nom
 
-        # Latest SCALED confidences fed to alpha: C_Rs in [-10, 10], C_Hs in
+        # Latest SCALED confidences fed to alpha: C_Rs in [-gain, +gain]
+        # (gain = c_r_sigmoid_gain_lin/_ang, default 10), C_Hs in
         # [0, 0.5]. Plotted grouped by confidence TYPE (robot vs human), each on
         # its own consistent scale, rather than mixing the very different raw
         # C_R / C_H scales in one axis.
@@ -226,7 +228,10 @@ class SharedAutonomyDataCollector(Node):
         """Compute the GENERALIZED mu(s)/sigma(s) for position (gamma/R spatial
         scaling) and orientation (re-targeted goal), matching arbitrator_node.
         """
-        settle = required_settle_time(ALPHA_S, tau, 1e-4)
+        # Must match the arbitrator's rollout length exactly, or the j* index
+        # this plots against refers to a different sample. Uses the canonical
+        # default in prodmp_core rather than a local literal.
+        settle = required_settle_time(ALPHA_S, tau)
         n_steps = int((tau + settle) / DT) + 1
 
         _, mu_t, sigma_t = self.core.generalized_trajectory_distribution(

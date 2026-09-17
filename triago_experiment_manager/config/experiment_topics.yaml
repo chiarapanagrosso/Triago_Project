@@ -63,9 +63,14 @@ topic_groups:
   prodmp:
     - /prodmp/generalization/right
     - /prodmp/generalization/left
-    - /prodmp/target_state/right
-    - /prodmp/target_state/left
+    # /prodmp/target_state/<arm> was REMOVED (no subscriber; the generator's own
+    # clock desynchronised from the arbitrator's geometric j*, so it was not even
+    # a clean autonomous baseline). The plan is fully recoverable offline from the
+    # latched /prodmp/generalization/<arm> above plus the .npz weights, and the
+    # per-tick autonomous contribution is /arbitrator/guidance_target/<arm>,
+    # already recorded in the shared_autonomy group.
   haption_device:
+    - /teleop/active_arm
     - /virtuose/pose
     - /virtuose/velocity
     - /virtuose/buttons

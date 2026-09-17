@@ -3,10 +3,10 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
-    IncludeLaunchDescription, 
-    ExecuteProcess, 
-    LogInfo, 
-    RegisterEventHandler, 
+    IncludeLaunchDescription,
+    ExecuteProcess,
+    LogInfo,
+    RegisterEventHandler,
     SetEnvironmentVariable,
     TimerAction,
     DeclareLaunchArgument,
@@ -64,8 +64,37 @@ def _default_world_name():
 # the operational contract is still: pick exactly one source per run.
 GROUNDTRUTH_OBSTACLES_CONFIG = 'groundtruth_obstacles.yaml'
 
+# Per-world target pose (x, y, yaw) for the Gazebo-only base_stabilizer node,
+# overriding base_sim.yaml's shared default of (0.0, 0.0, 0.0). Gazebo always
+# spawns TRIAGo at world (0,0,0) and runs tuck_arm there before anything else;
+# factory.world's furniture sits 1.0 m further out precisely so that tuck has
+# open space around it (see that file's WORLD-ORIGIN OFFSET comment). Once
+# tuck finishes, base_stabilizer drives the base from its spawn pose to this
+# target. The two concerns are independent: the 1.0 m furniture offset only
+# exists to keep tuck collision-free, while THIS target_x is the actual
+# operating distance and can be tuned freely without touching the world file.
+# 1.20 puts the base's front collision edge (x=0.36, robot-relative) 0.14 m
+# from work_table's front edge (world x=1.70, so robot-relative
+# 1.70-1.20=0.50) - the same base-to-table clearance already used by
+# tutorial.world's picking_table, i.e. as close as this project already
+# trusts elsewhere. Worlds not listed here keep the shared (0.0, 0.0, 0.0)
+# default unchanged.
+BASE_TARGET_POSE_BY_WORLD = {
+    'factory': (1.20, 0.0, 0.0),
+}
+
 
 def generate_launch_description():
+    """Build the simulation launch.
+
+    Production-only: the QP controller and CBF constructor each run their
+    single production executable ('qp_controller_node' and 'test1_cbf'). The
+    CBF's only velocity source is the vector the QP selects from raw
+    /joint_states and republishes -- there is no velocity-source selector,
+    no direct-velocity ros2_control path, and no open-loop/timer-driven test
+    scaffolding here. Diagnostic-only variants of this launch live under
+    test/diagnostic/launch/.
+    """
     pkg_share = get_package_share_directory('triago_qp_controller')
     custom_models_path = os.path.join(pkg_share, 'models')
     custom_worlds_path = os.path.join(pkg_share, 'worlds')
@@ -83,7 +112,7 @@ def generate_launch_description():
     groundtruth_config_path = os.path.join(perception_share, 'config', GROUNDTRUTH_OBSTACLES_CONFIG)
 
     set_gazebo_model_path = SetEnvironmentVariable(
-        name='GAZEBO_MODEL_PATH', 
+        name='GAZEBO_MODEL_PATH',
         value=custom_models_path
     )
 
@@ -92,26 +121,19 @@ def generate_launch_description():
         default_value='false',
     )
 
-    qp_controller_executable_arg = DeclareLaunchArgument(
-        'qp_controller_executable',
-        default_value='qp_controller_diagnostic_node',
-        description='QP executable to launch. The diagnostic controller is the '
-                    'default and provides full-rate /qp_diagnostic/* instrumentation.',
-    )
-
     multi_view_rviz_arg = DeclareLaunchArgument(
         'multi_view_rviz',
         default_value='true',
         description='Launch table-side and object-front RViz windows in addition '
                     'to the rear teleoperation view.',
     )
-    
+
     use_vision = LaunchConfiguration('use_vision')
 
     world_name_arg = DeclareLaunchArgument(
         'world_name',
         default_value=_default_world_name(),
-        description='World to load: tutorial, handover. Defaults to the '
+        description='World to load: tutorial. Defaults to the '
                     'world_name field in qp_controller_sim.yaml, shared with '
                     'teleop_arms_sim.launch.py so both launches agree on the '
                     'same world without repeating the argument.'
@@ -181,9 +203,9 @@ def generate_launch_description():
     )
 
     rviz_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'), 
-        'rviz',                                  
-        'rviz2.conf.rviz'                             
+        FindPackageShare('triago_qp_controller'),
+        'rviz',
+        'rviz2.conf.rviz'
     ])
     rviz_table_side_config_path = PathJoinSubstitution([
         FindPackageShare('triago_qp_controller'),
@@ -236,14 +258,27 @@ def generate_launch_description():
         }]
     )
 
-    base_stabilizer = Node(
-        package='triago_qp_controller',
-        executable='base_stabilizer_node.py',
-        name='base_stabilizer',
-        output='screen',
-        parameters=[os.path.join(pkg_share, 'config', 'base_sim.yaml')],
-        condition=IfCondition(start_base_stabilizer),
-    )
+    # Created via OpaqueFunction (like _create_groundtruth_node below) so the
+    # target pose is derived from the runtime-resolved world_name, not the
+    # parse-time default. This ensures world_name:=... overrides on the CLI
+    # pick the right target pose, not just the right world file.
+    def _create_base_stabilizer_node(context, *args, **kwargs):
+        runtime_world_name = context.perform_substitution(LaunchConfiguration('world_name'))
+        target_x, target_y, target_yaw = BASE_TARGET_POSE_BY_WORLD.get(
+            runtime_world_name, (0.0, 0.0, 0.0))
+        return [Node(
+            package='triago_qp_controller',
+            executable='base_stabilizer_node.py',
+            name='base_stabilizer',
+            output='screen',
+            parameters=[
+                os.path.join(pkg_share, 'config', 'base_sim.yaml'),
+                {'target_x': target_x, 'target_y': target_y, 'target_yaw': target_yaw},
+            ],
+            condition=IfCondition(start_base_stabilizer),
+        )]
+
+    base_stabilizer_action = OpaqueFunction(function=_create_base_stabilizer_node)
 
     handover_object_randomizer = Node(
         package='triago_qp_controller',
@@ -282,22 +317,22 @@ def generate_launch_description():
     # 4. Define custom controller nodes
     cbf_node = Node(
         package='triago_cbf_constructor',
-        executable='test1_cbf', 
+        executable='test1_cbf',
         name='cbf_constructor_node',
         output='screen',
         parameters=[{
             'use_sim_time': True,
             # --- CBF safety knobs (raised for safety; tune & re-validate on the obstacle test) ---
-            'cbf_alpha': 0.5,              # class-K gain (lower = more conservative approach)
-            'cbf_safety_margin': 0.03,     # hard standoff from contact [m]
-            'cbf_detection_horizon': 0.20, # start braking this far out [m] (was 0.10)
-            'cbf_k_brake': 0.5,            # predictive braking lookahead [s]
+            'cbf_alpha': 0.5,               # class-K gain (lower = more conservative approach)
+            'cbf_safety_margin': 0.03,      # hard standoff from contact [m]
+            'cbf_detection_horizon': 0.20,  # start braking this far out [m] (was 0.10)
+            'cbf_k_brake': 0.5,             # predictive braking lookahead [s]
         }]
     )
 
     qp_node = Node(
         package='triago_qp_controller',
-        executable=LaunchConfiguration('qp_controller_executable'),
+        executable='qp_controller_node',
         name='qp_controller_node',
         output='screen',
         # Target positions omitted to remain null by default
@@ -305,7 +340,7 @@ def generate_launch_description():
             qp_controller_config_path,
             {
                 'use_sim_time': True,
-                'use_vision': use_vision
+                'use_vision': use_vision,
             }
         ]
     )
@@ -315,7 +350,7 @@ def generate_launch_description():
         actions=[
             LogInfo(msg="Starting QP controller node..."),
             qp_node
-        ]
+        ],
     )
 
     # Gazebo ground-truth obstacle publisher: a TOGGLEABLE simulation stand-in
@@ -327,7 +362,7 @@ def generate_launch_description():
     # The node is created via OpaqueFunction so that world_sdf_path is derived
     # from the runtime-resolved LaunchConfiguration('world_name'), not the
     # parse-time YAML default. This ensures CLI overrides like
-    # world_name:=handover are respected by the groundtruth obstacle publisher.
+    # world_name:=tutorial are respected by the groundtruth obstacle publisher.
     def _create_groundtruth_node(context, *args, **kwargs):
         runtime_world_name = context.perform_substitution(LaunchConfiguration('world_name'))
         runtime_world_sdf_path = os.path.join(custom_worlds_path, runtime_world_name + '.world')
@@ -343,14 +378,13 @@ def generate_launch_description():
     groundtruth_obstacles_action = OpaqueFunction(function=_create_groundtruth_node)
 
     # 5. Event Handlers for sequential logic
-    
-    # Trigger sequence for simulation controllers:
-    # Listens to the exit of switch_head_arm to ensure the switching phase is complete.
+
+    # Trigger only after the last trajectory-controller switch has completed.
     start_simulation_controllers = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=switch_head_arm,
             on_exit=[
-                LogInfo(msg="Controllers switched successfully. Launching CBF and QP nodes..."),
+                LogInfo(msg='Controllers switched successfully. Launching CBF and QP nodes...'),
                 static_tf_camera_optical,
                 cbf_node,
                 start_qp_action,
@@ -361,11 +395,20 @@ def generate_launch_description():
     )
 
     # This listens for any process exiting. If the exited process contains 'tuck_arm', it triggers the switch.
+    #
+    # base_stabilizer_action is gated here too, not launched at the top level:
+    # it commands the omni-base toward its target pose (0,0,0 by default, or
+    # factory.world's (1.0,0,0) relocation - see BASE_TARGET_POSE_BY_WORLD
+    # above) as soon as it receives odometry, with no notion of tuck_arm's
+    # progress. Starting it before tuck_arm exits let the base drive while
+    # the arms were still mid-tuck, defeating the whole point of
+    # factory.world's WORLD-ORIGIN OFFSET fix (tuck is only guaranteed
+    # collision-free while the base is stationary at its spawn pose).
     handle_tuck_arm_exit = RegisterEventHandler(
         event_handler=OnProcessExit(
             on_exit=lambda event, context: (
                 [
-                    LogInfo(msg="tuck_arm finished! Safely switching controllers..."),
+                    LogInfo(msg='tuck_arm finished! Safely switching controllers...'),
                     switch_right_arm,
                     switch_left_arm,
                     switch_head_arm,
@@ -373,6 +416,7 @@ def generate_launch_description():
                     rviz_table_side,
                     rviz_object_front,
                     image_visualizer_node,
+                    base_stabilizer_action,
                 ]
                 if 'tuck_arm.py' in event.action.cmd[0] or 'tuck_arm' in event.action.name
                 else []
@@ -383,7 +427,6 @@ def generate_launch_description():
     return LaunchDescription([
         set_gazebo_model_path,
         use_vision_arg,
-        qp_controller_executable_arg,
         multi_view_rviz_arg,
         world_name_arg,
         gazebo_sim,
@@ -404,7 +447,6 @@ def generate_launch_description():
                         '(simulation stand-in for real perception on '
                         '/perception/bounding_boxes). Set to false once real '
                         'perception (or another source) covers these obstacles.'),
-        base_stabilizer,
         handover_object_randomizer,
-        start_simulation_controllers
+        start_simulation_controllers,
     ])

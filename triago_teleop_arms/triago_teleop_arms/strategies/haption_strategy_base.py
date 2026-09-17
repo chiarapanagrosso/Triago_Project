@@ -60,6 +60,9 @@ class HaptionStrategyBase(InputStrategy):
         self.sub_deadman = manager.create_subscription(Bool, deadman_topic, self._deadman_callback, 10)
         self.deadman_watchdog = manager.create_timer(0.05, self._deadman_watchdog_callback)
         self.pub_active_arm = manager.create_publisher(String, active_arm_topic, 10)
+        # Keep the Virtuose-specific topic above for force-manager and legacy
+        # consumers, while exposing the same selection on the generic contract.
+        self.manager.set_active_arm(self.active_arm, source='haption')
         self.pub_feedback_enabled = manager.create_publisher(Bool, feedback_enabled_topic, 10)
         self.pub_joystick_mode = manager.create_publisher(Bool, joystick_mode_topic, 10)
         self.feedback_enabled = True
@@ -127,7 +130,7 @@ class HaptionStrategyBase(InputStrategy):
         if not self.buttons:
             self.buttons = list(msg.data)
             self.previous_buttons = list(msg.data)
-            self.pub_active_arm.publish(String(data=self.active_arm))
+            self._publish_active_arm()
             return
         self.previous_buttons, self.buttons = self.buttons, list(msg.data)
         for index, value in enumerate(self.buttons):
@@ -137,7 +140,7 @@ class HaptionStrategyBase(InputStrategy):
                 if index in self.click_timers:
                     self.manager.destroy_timer(self.click_timers.pop(index))
                     self.on_button_double_click(index)
-                    self.pub_active_arm.publish(String(data=self.active_arm))
+                    self._publish_active_arm()
                 else:
                     self.click_timers[index] = self.manager.create_timer(
                         self.double_click_timeout, lambda button=index: self._single_click_timeout(button))
@@ -152,8 +155,13 @@ class HaptionStrategyBase(InputStrategy):
     def toggle_arm(self):
         self.manager.set_teleop_velocity(self.active_arm, 0.0, 0.0, 0.0)
         self.active_arm = 'left' if self.active_arm == 'right' else 'right'
-        self.pub_active_arm.publish(String(data=self.active_arm))
+        self._publish_active_arm()
         self.manager.get_logger().info(f'Haption now controls the {self.active_arm} arm.')
+
+    def _publish_active_arm(self):
+        """Publish both the legacy Haption and generic arm contracts."""
+        self.pub_active_arm.publish(String(data=self.active_arm))
+        self.manager.set_active_arm(self.active_arm, source='haption')
 
     def on_button_pressed(self, index):
         del index

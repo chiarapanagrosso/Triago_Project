@@ -5,6 +5,7 @@
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/spatial/explog.hpp>
+#include <algorithm>
 #include <stdexcept>
 #include <atomic>
 #include <chrono>
@@ -69,6 +70,44 @@ Eigen::Vector3d saturateError(
     }
     return result;
 }
+
+// Builds a camera-optical pose whose +Z axis observes target_position from
+// camera_position, matching triago_perception's
+// head_motion_geometry.look_at_optical_pose() convention
+// (+Z = gaze direction, +X = Z x up, +Y = Z x X).
+//
+// `up` is passed in/out and persists across calls (the caller owns the
+// storage). Rather than re-deciding the closest world axis from scratch every
+// cycle -- which flips discontinuously (by ~90 deg) whenever the gaze
+// direction hovers near the switch threshold -- this only replaces `up` when
+// the CURRENT choice becomes genuinely degenerate (nearly parallel to the new
+// gaze). Because switching away from a vector and switching back to it are
+// then governed by different geometric conditions, a small wobble around one
+// threshold can no longer make it flip back and forth every cycle.
+Eigen::Matrix3d lookAtOpticalRotation(
+    const Eigen::Vector3d& camera_position,
+    const Eigen::Vector3d& target_position,
+    Eigen::Vector3d& up)
+{
+    Eigen::Vector3d optical_z = target_position - camera_position;
+    const double distance = optical_z.norm();
+    if (distance < 1.0e-9) {
+        return Eigen::Matrix3d::Identity();
+    }
+    optical_z /= distance;
+    if (std::abs(optical_z.dot(up)) > 0.98) {
+        up = (std::abs(up.dot(Eigen::Vector3d(0.0, 0.0, 1.0))) > 0.9)
+            ? Eigen::Vector3d(0.0, 1.0, 0.0)
+            : Eigen::Vector3d(0.0, 0.0, 1.0);
+    }
+    const Eigen::Vector3d optical_x = optical_z.cross(up).normalized();
+    const Eigen::Vector3d optical_y = optical_z.cross(optical_x).normalized();
+    Eigen::Matrix3d rotation;
+    rotation.col(0) = optical_x;
+    rotation.col(1) = optical_y;
+    rotation.col(2) = optical_z;
+    return rotation;
+}
 }  // namespace
 
 QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
@@ -106,6 +145,17 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     this->declare_parameter<bool>("use_vision", false);
     this->declare_parameter<double>("vision_alpha", 0.5);
     this->declare_parameter<double>("vision_max_rate", 0.3);
+
+    // Active hand-tracking: while teleoperating, the head keeps the active
+    // arm's end-effector centered in the image at this standoff distance.
+    // Matches the explorer's own close_inspect_min/max_standoff_m range
+    // (0.45-0.60 m) in triago_perception/config/tabletop_perception.yaml.
+    this->declare_parameter<double>("hand_tracking_distance_m", 0.5);
+
+    // Production state contract: raw measured joint velocity only.
+    this->declare_parameter<double>("control_rate_hz", 100.0);
+    this->declare_parameter<double>("joint_velocity_uncertainty", 0.03);
+    this->declare_parameter<bool>("vision_velocity_robust_margin", true);
 
     // Camera-viewpoint CLFs used by world_explorer while it owns the head task.
     this->declare_parameter<std::string>("head_tracking_world_frame", "base_footprint");
@@ -180,8 +230,24 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     const std::vector<std::string> left_names = this->get_parameter("left_names").as_string_array();
     const std::vector<std::string> right_names = this->get_parameter("right_names").as_string_array();
     use_vision_ = this->get_parameter("use_vision").as_bool();
+    hand_tracking_distance_m_ = this->get_parameter("hand_tracking_distance_m").as_double();
     alpha_vis_ = this->get_parameter("vision_alpha").as_double();
     vision_max_rate_ = this->get_parameter("vision_max_rate").as_double();
+    control_rate_hz_ = this->get_parameter("control_rate_hz").as_double();
+    joint_velocity_uncertainty_ =
+        this->get_parameter("joint_velocity_uncertainty").as_double();
+    vision_velocity_robust_margin_ =
+        this->get_parameter("vision_velocity_robust_margin").as_bool();
+
+    if (control_rate_hz_ <= 0.0 || joint_velocity_uncertainty_ < 0.0) {
+        throw std::runtime_error(
+            "control_rate_hz must be positive and joint_velocity_uncertainty must be non-negative.");
+    }
+    RCLCPP_INFO(this->get_logger(),
+        "Raw-state QP control: %.2f Hz timer, raw /joint_states.velocity "
+        "(uncertainty=%.3f rad/s, robust_vision_margin=%s)",
+        control_rate_hz_, joint_velocity_uncertainty_,
+        vision_velocity_robust_margin_ ? "enabled" : "disabled");
 
     g_head_tracking_world_frame = this->get_parameter("head_tracking_world_frame").as_string();
     g_head_clf_gamma_pos = this->get_parameter("head_tracking_clf_gamma_pos").as_double();
@@ -249,6 +315,14 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         "/robot_description",
         rclcpp::QoS(rclcpp::KeepLast(1)).transient_local(),
         std::bind(&QPControllerNode::robotDescriptionCallback, this, std::placeholders::_1));
+
+    // Device-independent operator arm selection (always "left" or "right").
+    // Same topic and QoS as target_manager.py's pub_active_arm, so the QP
+    // picks up the last-known selection even if it starts after teleop.
+    active_arm_sub_ = this->create_subscription<std_msgs::msg::String>(
+        "/teleop/active_arm",
+        rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
+        std::bind(&QPControllerNode::activeArmCallback, this, std::placeholders::_1));
    
     auto start_time = std::chrono::steady_clock::now();
     rclcpp::Rate rate(10); // Check 100Hz
@@ -297,7 +371,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     ee_right_id_ = model_.getFrameId(right_ee_frame_name);
 
     data_ = pinocchio::Data(model_);
-    q_current_ = pinocchio::neutral(model_); 
+    q_current_ = pinocchio::neutral(model_);
     v_current_ = Eigen::VectorXd::Zero(model_.nv);
 
     urdf::Model urdf_model;
@@ -320,7 +394,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
                 RCLCPP_INFO(this->get_logger(), "  -> %s: Override Max Limit %.3f (Soft) vs %.3f (Hard)", joint_name.c_str(), safe_max, hard_max);
             } 
         }
-        double safety_margin = 0.05; 
+        double safety_margin = 0.01;
         safe_min += safety_margin;
         safe_max -= safety_margin;
         return {safe_min, safe_max};
@@ -442,6 +516,8 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     cmd_pub_left = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_left_joint_space_controller_vel/joint_velocity_cmd", 10);
     cmd_pub_right = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_right_joint_space_controller_vel/joint_velocity_cmd", 10);
     cmd_pub_head = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_head_joint_space_controller_vel/joint_velocity_cmd", 10); 
+    selected_velocity_pub_ = this->create_publisher<sensor_msgs::msg::JointState>(
+        "/triago/qp/selected_joint_velocity", 10);
     haptic_wrench_left_pub_ = this->create_publisher<geometry_msgs::msg::Wrench>("/qp/cbf_haptic_wrench/left", 10);
     haptic_wrench_right_pub_ = this->create_publisher<geometry_msgs::msg::Wrench>("/qp/cbf_haptic_wrench/right", 10);
 
@@ -465,14 +541,13 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
         vision_cbf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp/cbf_vision_constraint", 10);
     }
 
-    // Run the QP at a fixed 100 Hz, independently of the /joint_states publication
-    // rate. jointStateCallback() only refreshes the cached state consumed here.
- timer_ = rclcpp::create_timer(
-    this->get_node_base_interface(),
-    this->get_node_timers_interface(),
-    this->get_clock(),
-    rclcpp::Duration::from_seconds(0.01),
-    std::bind(&QPControllerNode::controlLoop, this));
+    // Run the same raw-state timer formulation validated by the diagnostic test.
+    // JointState callbacks only refresh the measured cache.  The timer may solve
+    // twice from one 50 Hz measurement; no prediction or state integration occurs.
+    control_timer_ = rclcpp::create_timer(
+        this->get_node_base_interface(), this->get_node_timers_interface(),
+        this->get_clock(), rclcpp::Duration::from_seconds(1.0 / control_rate_hz_),
+        [this]() { this->controlLoop(); });
 
     // Steady-rate ee_real publisher. The control loop CACHES the latest EE
     // state; this timer delivers it to consumers (especially the real-time Haption
@@ -509,12 +584,8 @@ void QPControllerNode::initCasadiSolver() {
     MX d_cbf_sym = MX::sym("d_cbf", MAX_CBF_CONSTRAINTS);
     MX J_clf_sym = MX::sym("J_clf", 12, n_dof_); 
     MX e_clf_sym = MX::sym("e_clf", 12);         
-    MX v_des_sym = MX::sym("v_des", 12);      
-    // // --- NEW: Integral Action Symbols ---
-    // MX e_int_sym = MX::sym("e_int", 12);
-    // MX K_i_pos_sym = MX::sym("K_i_pos", 1);
-    // MX K_i_rot_sym = MX::sym("K_i_rot", 1);
-    
+    MX v_des_sym = MX::sym("v_des", 12);
+
     // Split Lambdas
     MX lambda_pos_left = MX::sym("lambda_pos_left", 1);
     MX lambda_rot_left = MX::sym("lambda_rot_left", 1);
@@ -548,8 +619,9 @@ void QPControllerNode::initCasadiSolver() {
     
     // Decoupled Slack Penalties - Lower weight for rotation allows the solver to 
     // sacrifice orientation near singularities to maintain position tracking.
-    double weight_slack_pos = 10000; //10000.0;
-    double weight_slack_rot = 5000; //5000.0;  // 5x softer penalty on orientation
+    // Production values validated by the 100 Hz raw-state timer experiment.
+    double weight_slack_pos = 1000.0;
+    double weight_slack_rot = 500.0;
     double weight_vis_slack = 100.0;
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), mtimes(W_vel, u))  
@@ -585,10 +657,6 @@ void QPControllerNode::initCasadiSolver() {
     MX J_pos_left = J_clf_sym(casadi::Slice(0, 3), casadi::Slice(0, n_dof_));
     MX J_rot_left = J_clf_sym(casadi::Slice(3, 6), casadi::Slice(0, n_dof_));
 
-    // // Left Arm Slices
-    // MX e_int_pos_left = e_int_sym(casadi::Slice(0, 3));
-    // MX e_int_rot_left = e_int_sym(casadi::Slice(3, 6));
-
     // Right Arm Slices
     MX e_pos_right = e_clf_sym(casadi::Slice(6, 9));
     MX e_rot_right = e_clf_sym(casadi::Slice(9, 12));
@@ -596,10 +664,6 @@ void QPControllerNode::initCasadiSolver() {
     MX v_des_rot_right = v_des_sym(casadi::Slice(9, 12));
     MX J_pos_right = J_clf_sym(casadi::Slice(6, 9), casadi::Slice(0, n_dof_));
     MX J_rot_right = J_clf_sym(casadi::Slice(9, 12), casadi::Slice(0, n_dof_));
-
-    // // Right Arm Slices
-    // MX e_int_pos_right = e_int_sym(casadi::Slice(6, 9));
-    // MX e_int_rot_right = e_int_sym(casadi::Slice(9, 12));
 
     // ------------------------------------------------------------------
     // CLF rate term: gamma(V)
@@ -862,7 +926,18 @@ void QPControllerNode::controlLoop() {
     }
 
     if (!solver_initialized_ ||!state_received_ || !cbf_received_  || !urdf_received_ ) return;
-    
+
+    // If no new /joint_states sample has arrived since the last solve, this
+    // timer tick fired again before Gazebo's clock actually advanced (normal
+    // whenever the simulation's real-time factor drops below 1). Re-solving
+    // now would hand the QP an identical problem but warm-start it from its
+    // own previous output, which is what produces the alternating head/arm
+    // command tick despite nothing about the robot having changed. Skip and
+    // let the last published command stand.
+    const uint64_t seq_now = joint_state_seq_.load(std::memory_order_relaxed);
+    if (seq_now == last_solved_joint_state_seq_) return;
+    last_solved_joint_state_seq_ = seq_now;
+
     Eigen::VectorXd q_local;
     Eigen::VectorXd v_local;
 
@@ -1054,6 +1129,46 @@ void QPControllerNode::controlLoop() {
         e_head_clf.tail<3>() = saturateError(
             raw_orientation_error, g_head_orientation_error_saturation);
         head_tracking_activation = 1.0;
+    } else if (!explorer_owns_head) {
+        // No one else owns the head: actively track the currently
+        // teleoperated hand, keeping it centered in the image at a fixed
+        // standoff distance. Soft (CLF) objective - the FOV vision-CBF
+        // below still runs concurrently as the hard safety backstop.
+        const pinocchio::FrameIndex active_ee_id =
+            (active_arm_ == "Left") ? ee_left_id_ : ee_right_id_;
+
+        Eigen::MatrixXd J_head_full = Eigen::MatrixXd::Zero(6, model_.nv);
+        pinocchio::getFrameJacobian(
+            model_, data_, ee_opt_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_head_full);
+        for (size_t i = 0; i < head_arm_indices_v_.size(); ++i) {
+            J_head_clf.col(i) = J_head_full.col(head_arm_indices_v_[i]);
+        }
+
+        const Eigen::Vector3d current_position = data_.oMf[ee_opt_id_].translation();
+        const Eigen::Matrix3d current_rotation = data_.oMf[ee_opt_id_].rotation();
+        const Eigen::Vector3d hand_position = data_.oMf[active_ee_id].translation();
+
+        Eigen::Vector3d gaze_direction = hand_position - current_position;
+        const double gaze_distance = gaze_direction.norm();
+        Eigen::Vector3d target_position = hand_position;
+        if (gaze_distance > 1.0e-9) {
+            gaze_direction /= gaze_distance;
+            target_position = hand_position - hand_tracking_distance_m_ * gaze_direction;
+        }
+        const Eigen::Matrix3d target_rotation =
+            lookAtOpticalRotation(current_position, hand_position, head_gaze_up_);
+
+        const Eigen::Vector3d raw_position_error = current_position - target_position;
+        const Eigen::Vector3d raw_orientation_error =
+            pinocchio::log3(current_rotation * target_rotation.transpose());
+
+        head_position_error_norm = raw_position_error.norm();
+        head_orientation_error_norm = raw_orientation_error.norm();
+        e_head_clf.head<3>() = saturateError(
+            raw_position_error, g_head_position_error_saturation);
+        e_head_clf.tail<3>() = saturateError(
+            raw_orientation_error, g_head_orientation_error_saturation);
+        head_tracking_activation = 1.0;
     }
 
     // ==============================================================================
@@ -1084,8 +1199,21 @@ void QPControllerNode::controlLoop() {
         for(size_t i = 0; i < left_arm_indices_v_.size(); ++i) v_left_red(left_col_offset_ + i) = v_local(left_arm_indices_v_[i]);
         for(size_t i = 0; i < right_arm_indices_v_.size(); ++i) v_right_red(right_col_offset_ + i) = v_local(right_arm_indices_v_[i]);
 
-        computeVisionConstraint("Left", ee_left_id_, J_left_red_, v_left_red, A_vis_left_joint, b_vis_left_active);
-        computeVisionConstraint("Right", ee_right_id_, J_right_red_, v_right_red, A_vis_right_joint, b_vis_right_active);
+        // The Haption desktop device teleoperates one arm at a time, so only the
+        // currently active arm needs to stay in the camera's field of view; the
+        // idle arm's vision-CBF row is left vacuous (zero A and b), same as the
+        // "vision fully inactive" branch below.
+        if (active_arm_ == "Left") {
+            computeVisionConstraint("Left", ee_left_id_, J_left_red_, v_left_red, A_vis_left_joint, b_vis_left_active);
+            A_vis_right_joint.setZero();
+            b_vis_right_active = 0.0;
+            h_val_right_ = 0.0;
+        } else {
+            computeVisionConstraint("Right", ee_right_id_, J_right_red_, v_right_red, A_vis_right_joint, b_vis_right_active);
+            A_vis_left_joint.setZero();
+            b_vis_left_active = 0.0;
+            h_val_left_ = 0.0;
+        }
     } else {
         if (use_vision_ && !head_tracking_active && !camera_info_received_) {
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
@@ -1662,33 +1790,84 @@ void QPControllerNode::publishEeState() {
 }
 
 void QPControllerNode::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
-    // Cache the latest state. The dedicated 100 Hz timer drives controlLoop().
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    Eigen::VectorXd q_next;
+    Eigen::VectorXd v_next = Eigen::VectorXd::Zero(model_.nv);
+    std::vector<bool> position_seen(model_.nv, false);
+    std::vector<bool> velocity_seen(model_.nv, false);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        q_next = q_current_;
+    }
 
-    for (size_t i = 0; i < msg->name.size(); i++) {
+    for (size_t i = 0; i < msg->name.size(); ++i) {
         const std::string& name = msg->name[i];
-        double position = msg->position[i];
-        double velocity = msg->velocity[i];
+        if (!model_.existJointName(name)) continue;
 
-        if (model_.existJointName(name)) {
-            pinocchio::JointIndex joint_id = model_.getJointId(name);
-            int q_idx = model_.joints[joint_id].idx_q();
-            int v_idx = model_.joints[joint_id].idx_v();
-            int nq = model_.joints[joint_id].nq();
-            if(nq == 1) {
-                q_current_[q_idx] = position;
-                v_current_[v_idx] = velocity;
+        const pinocchio::JointIndex joint_id = model_.getJointId(name);
+        const int q_idx = model_.joints[joint_id].idx_q();
+        const int v_idx = model_.joints[joint_id].idx_v();
+        const int nq = model_.joints[joint_id].nq();
+        if (i < msg->position.size() && std::isfinite(msg->position[i])) {
+            if (nq == 1) {
+                q_next[q_idx] = msg->position[i];
+                position_seen[v_idx] = true;
             } else if (nq == 2) {
-                q_current_[q_idx] = cos(position);
-                q_current_[q_idx + 1] = sin(position);
+                q_next[q_idx] = std::cos(msg->position[i]);
+                q_next[q_idx + 1] = std::sin(msg->position[i]);
+                position_seen[v_idx] = true;
             }
+        }
+        if (i < msg->velocity.size() && std::isfinite(msg->velocity[i])) {
+            v_next[v_idx] = msg->velocity[i];
+            velocity_seen[v_idx] = true;
         }
     }
 
-    if(!state_received_){
-       RCLCPP_INFO(this->get_logger(), "First /joint_states msg received.");
-       state_received_ = true;
+    std::vector<int> controlled_velocity_indices;
+    controlled_velocity_indices.reserve(n_dof_);
+    controlled_velocity_indices.insert(controlled_velocity_indices.end(),
+        head_arm_indices_v_.begin(), head_arm_indices_v_.end());
+    controlled_velocity_indices.insert(controlled_velocity_indices.end(),
+        left_arm_indices_v_.begin(), left_arm_indices_v_.end());
+    controlled_velocity_indices.insert(controlled_velocity_indices.end(),
+        right_arm_indices_v_.begin(), right_arm_indices_v_.end());
+
+    const bool positions_valid = std::all_of(
+        controlled_velocity_indices.begin(), controlled_velocity_indices.end(),
+        [&](int index) { return position_seen[index]; });
+    const bool velocities_valid = std::all_of(
+        controlled_velocity_indices.begin(), controlled_velocity_indices.end(),
+        [&](int index) { return velocity_seen[index]; });
+    if (!positions_valid || !velocities_valid) {
+        RCLCPP_ERROR_THROTTLE(
+            this->get_logger(), *this->get_clock(), 1000,
+            "Rejected incomplete/non-finite raw /joint_states sample; QP state cache unchanged.");
+        return;
     }
+
+    sensor_msgs::msg::JointState selected_velocity;
+    selected_velocity.header = msg->header;
+    if (selected_velocity.header.stamp.sec == 0 &&
+        selected_velocity.header.stamp.nanosec == 0) {
+        selected_velocity.header.stamp = this->now();
+    }
+    selected_velocity.name = joint_names_;
+    selected_velocity.velocity.reserve(controlled_velocity_indices.size());
+    for (const int index : controlled_velocity_indices) {
+        selected_velocity.velocity.push_back(v_next[index]);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        q_current_ = q_next;
+        v_current_ = v_next;
+        if (!state_received_) {
+            RCLCPP_INFO(this->get_logger(), "First complete raw /joint_states sample received.");
+            state_received_ = true;
+        }
+    }
+    joint_state_seq_.fetch_add(1, std::memory_order_relaxed);
+    selected_velocity_pub_->publish(selected_velocity);
 }
 
 Eigen::Vector3d QPControllerNode::vee(const Eigen::Matrix3d& S) {
@@ -1832,8 +2011,14 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
         A_vis_out(0, i) = (dh_dtheta * L_theta * J_head_optical_local_red_.col(i))(0,0);
     }
 
-    // Arm disturbance: dh/dt from the arm motion (feed-forward compensation)
-    double disturbance = (dh_dtheta * L_theta * Gamma * R_block_base_to_opt_ * J_arm_red * v_arm_red)(0,0);
+    // Arm disturbance: dh/dt from the arm motion (feed-forward compensation).
+    // Bound adverse velocity-source error by sum_i |c_i|*epsilon.
+    const Eigen::RowVectorXd disturbance_gradient =
+        dh_dtheta * L_theta * Gamma * R_block_base_to_opt_ * J_arm_red;
+    const double disturbance = (disturbance_gradient * v_arm_red)(0, 0);
+    const double velocity_margin = vision_velocity_robust_margin_
+        ? joint_velocity_uncertainty_ * disturbance_gradient.cwiseAbs().sum()
+        : 0.0;
     
     const double safety_margin_vision = 0.2;
     // -------------------------------------------------------------------------
@@ -1844,12 +2029,18 @@ void QPControllerNode::computeVisionConstraint(const std::string& arm_name, pino
     // -------------------------------------------------------------------------
     double rate_raw = -alpha_vis_ * (h_val - safety_margin_vision);  // positive when h < margin
     double rate_saturated = std::min(rate_raw, vision_max_rate_);     // hard cap
-    b_vis_out = rate_saturated - disturbance;
+    // Since d_true >= d_est - margin, this right-hand side guarantees
+    // A_head*u + d_true >= rate for every bounded velocity error.
+    b_vis_out = rate_saturated - disturbance + velocity_margin;
     
     if (arm_name == "Left") {
         h_val_left_ = h_val;
+        vision_arm_disturbance_left_ = disturbance;
+        vision_velocity_margin_left_ = velocity_margin;
     } else if (arm_name == "Right") {
         h_val_right_ = h_val;
+        vision_arm_disturbance_right_ = disturbance;
+        vision_velocity_margin_right_ = velocity_margin;
     }
 }
 
@@ -1945,6 +2136,19 @@ void QPControllerNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::Sh
             X_c_, Y_c_, a_semiax_, b_semiax_);
     }
     return;
+}
+
+void QPControllerNode::activeArmCallback(const std_msgs::msg::String::SharedPtr msg) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (msg->data == "left") {
+        active_arm_ = "Left";
+    } else if (msg->data == "right") {
+        active_arm_ = "Right";
+    } else {
+        RCLCPP_WARN(this->get_logger(),
+            "Ignoring invalid /teleop/active_arm value '%s'; expected 'left' or 'right'.",
+            msg->data.c_str());
+    }
 }
 
 void QPControllerNode::targetRightCallback(const triago_qp_msgs::msg::QpTarget::SharedPtr msg) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Randomize the handover-world graspable object poses at Gazebo startup."""
+"""Randomize the tutorial-world graspable object poses at Gazebo startup."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class HandoverObjectRandomizer(Node):
     def __init__(self) -> None:
         super().__init__('handover_object_randomizer')
 
-        self.declare_parameter('world_name', 'handover')
+        self.declare_parameter('world_name', 'tutorial')
         self.declare_parameter('object_names', DEFAULT_OBJECT_NAMES)
         self.declare_parameter('object_z', DEFAULT_OBJECT_Z)
         self.declare_parameter('object_radius', DEFAULT_OBJECT_RADIUS)
@@ -95,9 +95,9 @@ class HandoverObjectRandomizer(Node):
         normalized_world_name = os.path.splitext(
             os.path.basename(self.world_name.rstrip('/'))
         )[0]
-        if normalized_world_name != 'handover':
+        if normalized_world_name != 'tutorial':
             self.get_logger().info(
-                f'world_name resolves to "{normalized_world_name}", not "handover"; '
+                f'world_name resolves to "{normalized_world_name}", not "tutorial"; '
                 'skipping object randomization.')
             return True
 

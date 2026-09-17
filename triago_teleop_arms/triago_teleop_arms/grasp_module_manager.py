@@ -586,8 +586,19 @@ class GraspModuleManager:
         # Abort-retreat state: when a grasp fails mid-approach, the arm retreats
         # along the reverse approach axis before restoring CBF collision pairs.
         self.retreat_start_time: dict[str, float] = {'left': 0.0, 'right': 0.0}
-        self.retreat_duration = 2.0  # seconds to retreat (at pregrasp_distance/retreat_duration speed)
+        self.retreat_duration = float(
+            manager.param('grasp_module.retreat_duration_s'))
+        self.retreat_timeout = max(
+            self.retreat_duration,
+            float(manager.param('grasp_module.retreat_timeout_s')))
+        self.retreat_position_tolerance = float(
+            manager.param('grasp_module.retreat_position_tolerance_m'))
+        self.retreat_debug_period = max(
+            0.1, float(manager.param('grasp_module.retreat_debug_period_s')))
         self.retreat_target: dict[str, np.ndarray | None] = {'left': None, 'right': None}
+        self.retreat_origin: dict[str, np.ndarray | None] = {'left': None, 'right': None}
+        self._last_retreat_debug = {'left': -float('inf'), 'right': -float('inf')}
+        self._retreat_timeout_reported = {'left': False, 'right': False}
 
         self.ee_links = {
             'left': str(manager.param('grasp_module.left.ee_link')),
@@ -2481,6 +2492,9 @@ class GraspModuleManager:
 
         if current_pos is None or current_quat is None:
             # No pose feedback: skip the motion, just restore CBF and idle.
+            self.manager.get_logger().error(
+                '[HANDOVER] event=departure_skipped arm=%s object=%s '
+                'reason=missing_pose_feedback' % (giver, candidate.object_id))
             self._publish_grasp_state(giver, candidate.object_id, GraspStateUpdate.RELEASED)
             self.context[giver] = None
             self.state[giver] = self.IDLE
@@ -2494,31 +2508,68 @@ class GraspModuleManager:
         approach_dir_world = rotation[:, 0]
         self.retreat_target[giver] = current_pos - approach_dir_world * self.release_retreat_distance
         self.retreat_start_time[giver] = self.manager.now_seconds()
+        self.retreat_origin[giver] = current_pos.copy()
+        self._last_retreat_debug[giver] = -float('inf')
+        self._retreat_timeout_reported[giver] = False
         # Keep the giver's own candidate context so RELEASED is published for
         # the correct object_id when the retreat completes.
         self.context[giver] = candidate
         self.state[giver] = self.HANDOVER_DEPART
-        self.manager.set_goal_pose(
+        command_accepted = self.manager.set_goal_pose(
             giver, *self.retreat_target[giver], *current_quat,
             duration_s=self.retreat_duration, source='grasp_module')
         self.manager.get_logger().info(
-            f'{giver} retreating after handover of {candidate.object_id}.')
+            '[HANDOVER] event=departure_started arm=%s object=%s owner=%s '
+            'origin=%s target=%s approach_axis=%s distance_m=%.4f '
+            'duration_s=%.3f timeout_s=%.3f command_accepted=%s' % (
+                giver, candidate.object_id, self.manager.motion_owner[giver],
+                self._format_vector(current_pos),
+                self._format_vector(self.retreat_target[giver]),
+                self._format_vector(approach_dir_world),
+                self.release_retreat_distance, self.retreat_duration,
+                self.retreat_timeout, command_accepted))
 
     def _tick_handover_departure(self, giver: str) -> None:
         """Advance the giver's post-handover retreat; restore CBF when clear."""
         elapsed = self.manager.now_seconds() - self.retreat_start_time[giver]
         candidate = self.context[giver]
+        actual_pos = getattr(self.manager, f'p_real_{giver}')
+        dist = self._retreat_distance(giver, actual_pos)
+        retreat_done = dist <= self.retreat_position_tolerance
 
-        retreat_done = elapsed >= self.retreat_duration
-        if not retreat_done and self.retreat_target[giver] is not None:
-            actual_pos = getattr(self.manager, f'p_real_{giver}')
-            if actual_pos is not None:
-                dist = float(np.linalg.norm(actual_pos - self.retreat_target[giver]))
-                retreat_done = dist < 0.02
+        self._log_retreat_progress(
+            giver, 'handover_departure', elapsed, actual_pos, dist)
+
+        # The old implementation used `elapsed >= retreat_duration` as a
+        # success condition. retreat_duration is only the reference profile's
+        # interpolation time; it says nothing about measured clearance. On QP
+        # lag that released ownership and restored gripper collision pairs
+        # while the giver was visibly mid-retreat. Clearance is now proven only
+        # from measured position. A timeout is diagnostic and fail-safe: keep
+        # commanding the retreat and keep the relaxed CBF pairs in place.
+        if not retreat_done and elapsed >= self.retreat_timeout:
+            if not self._retreat_timeout_reported[giver]:
+                self._retreat_timeout_reported[giver] = True
+                self.manager.get_logger().error(
+                    '[HANDOVER] event=departure_timeout arm=%s object=%s '
+                    'elapsed_s=%.3f target_error_m=%.4f target=%s actual=%s '
+                    'action=keep_retreat_owner_and_collision_relaxation' % (
+                        giver,
+                        candidate.object_id if candidate is not None else '<none>',
+                        elapsed, dist,
+                        self._format_vector(self.retreat_target[giver]),
+                        self._format_vector(actual_pos)))
+            return
 
         if retreat_done:
             self.manager.get_logger().info(
-                f'{giver} handover departure complete. Restoring CBF collision pairs.')
+                '[HANDOVER] event=departure_complete arm=%s object=%s '
+                'completion=position_reached elapsed_s=%.3f target_error_m=%.4f '
+                'actual=%s target=%s action=restore_collision_pairs_and_release_owner' % (
+                    giver,
+                    candidate.object_id if candidate is not None else '<none>',
+                    elapsed, dist, self._format_vector(actual_pos),
+                    self._format_vector(self.retreat_target[giver])))
             # RELEASED restores the giver's object pairs AND (on the CBF side)
             # the gripper<->gripper pair relaxed for the transfer.
             if candidate is not None:
@@ -2526,6 +2577,7 @@ class GraspModuleManager:
             self.context[giver] = None
             self.state[giver] = self.IDLE
             self.retreat_target[giver] = None
+            self.retreat_origin[giver] = None
             self.manager.release_motion(giver, 'grasp_module')
 
     def _initiate_release_retreat(self, arm: str, candidate: GraspCandidate) -> None:
@@ -2560,6 +2612,9 @@ class GraspModuleManager:
         approach_dir_world = rotation[:, 0]
         self.retreat_target[arm] = current_pos - approach_dir_world * self.release_retreat_distance
         self.retreat_start_time[arm] = self.manager.now_seconds()
+        self.retreat_origin[arm] = current_pos.copy()
+        self._last_retreat_debug[arm] = -float('inf')
+        self._retreat_timeout_reported[arm] = False
         self.context[arm] = candidate
         self.state[arm] = self.RELEASE_RETREAT
         self.manager.set_goal_pose(
@@ -2605,6 +2660,11 @@ class GraspModuleManager:
                 self.retreat_target[arm] = None
 
         self.retreat_start_time[arm] = self.manager.now_seconds()
+        current_pos = getattr(self.manager, f'p_real_{arm}')
+        self.retreat_origin[arm] = (
+            None if current_pos is None else current_pos.copy())
+        self._last_retreat_debug[arm] = -float('inf')
+        self._retreat_timeout_reported[arm] = False
         self.state[arm] = self.ABORT_RETREAT
 
         # Command the retreat motion (move to pregrasp position)
@@ -2617,25 +2677,75 @@ class GraspModuleManager:
         """Advance the abort-retreat phase. Once complete, restore CBF and go to IDLE."""
         elapsed = self.manager.now_seconds() - self.retreat_start_time[arm]
         candidate = self.context[arm]
+        actual_pos = getattr(self.manager, f'p_real_{arm}')
+        dist = self._retreat_distance(arm, actual_pos)
+        retreat_done = dist <= self.retreat_position_tolerance
+        self._log_retreat_progress(
+            arm, self.state[arm].lower(), elapsed, actual_pos, dist)
 
-        # Check if retreat is complete (time elapsed or position reached)
-        retreat_done = elapsed >= self.retreat_duration
-        if not retreat_done and self.retreat_target[arm] is not None:
-            actual_pos = getattr(self.manager, f'p_real_{arm}')
-            if actual_pos is not None:
-                dist = float(np.linalg.norm(actual_pos - self.retreat_target[arm]))
-                retreat_done = dist < 0.02  # close enough
+        if not retreat_done and elapsed >= self.retreat_timeout:
+            if not self._retreat_timeout_reported[arm]:
+                self._retreat_timeout_reported[arm] = True
+                self.manager.get_logger().error(
+                    '[GRASP] event=retreat_timeout arm=%s state=%s object=%s '
+                    'elapsed_s=%.3f target_error_m=%.4f target=%s actual=%s '
+                    'action=keep_retreat_owner_and_collision_relaxation' % (
+                        arm, self.state[arm],
+                        candidate.object_id if candidate is not None else '<none>',
+                        elapsed, dist,
+                        self._format_vector(self.retreat_target[arm]),
+                        self._format_vector(actual_pos)))
+            return
 
         if retreat_done:
             self.manager.get_logger().info(
-                f'{arm} retreat complete (arm clear of object). Restoring CBF collision pairs.')
+                '[GRASP] event=retreat_complete arm=%s state=%s object=%s '
+                'completion=position_reached elapsed_s=%.3f target_error_m=%.4f '
+                'actual=%s target=%s' % (
+                    arm, self.state[arm],
+                    candidate.object_id if candidate is not None else '<none>',
+                    elapsed, dist, self._format_vector(actual_pos),
+                    self._format_vector(self.retreat_target[arm])))
             # Now safe to restore CBF pairs (arm is clear of the object)
             if candidate is not None:
                 self._publish_grasp_state(arm, candidate.object_id, GraspStateUpdate.RELEASED)
             self.context[arm] = None
             self.state[arm] = self.IDLE
             self.retreat_target[arm] = None
+            self.retreat_origin[arm] = None
             self.manager.release_motion(arm, 'grasp_module')
+
+    @staticmethod
+    def _format_vector(value) -> str:
+        if value is None:
+            return 'none'
+        array = np.asarray(value, dtype=float).reshape(-1)
+        return '[' + ','.join(f'{item:.4f}' for item in array) + ']'
+
+    def _retreat_distance(self, arm: str, actual_pos) -> float:
+        target = self.retreat_target[arm]
+        if target is None or actual_pos is None:
+            return float('inf')
+        return float(np.linalg.norm(np.asarray(actual_pos) - target))
+
+    def _log_retreat_progress(self, arm: str, kind: str, elapsed: float,
+                              actual_pos, distance: float) -> None:
+        now = self.manager.now_seconds()
+        if now - self._last_retreat_debug[arm] < self.retreat_debug_period:
+            return
+        self._last_retreat_debug[arm] = now
+        origin = self.retreat_origin[arm]
+        traveled = (float(np.linalg.norm(np.asarray(actual_pos) - origin))
+                    if actual_pos is not None and origin is not None
+                    else float('nan'))
+        self.manager.get_logger().info(
+            '[RETREAT] event=progress kind=%s arm=%s state=%s owner=%s '
+            'elapsed_s=%.3f traveled_m=%.4f target_error_m=%.4f '
+            'actual=%s target=%s command=%s' % (
+                kind, arm, self.state[arm], self.manager.motion_owner[arm],
+                elapsed, traveled, distance, self._format_vector(actual_pos),
+                self._format_vector(self.retreat_target[arm]),
+                self._format_vector(getattr(self.manager, f'p_curr_{arm}'))))
 
     def _abort_motion(self, arm: str) -> None:
         self.context[arm] = None

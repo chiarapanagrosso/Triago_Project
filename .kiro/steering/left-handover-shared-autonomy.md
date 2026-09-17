@@ -87,7 +87,7 @@ arm is holding the object, before moving it again.
 
 ```
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    strategy:=haption_clutch mode:=shared world_name:=handover \
+    strategy:=haption_clutch mode:=shared world_name:=tutorial \
     arbitrator_arm:=right left_handover:=true
 ```
 

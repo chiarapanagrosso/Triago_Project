@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'live_plotter = triago_dashboard.live_plotter:main',
             'static_plotter = triago_dashboard.static_plotter:main',
+            'static_plotter_no_target = triago_dashboard.static_plotter_no_target:main',
             'wls_metrics_plotter = triago_dashboard.wls_metrics_plotter:main',
             'vision_static_plotter = triago_dashboard.vision_static_plotter:main',
         ],

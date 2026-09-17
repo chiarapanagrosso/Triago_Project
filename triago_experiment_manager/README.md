@@ -32,6 +32,19 @@ The default study contains:
 
 `C` and `CB` have no haptic renderer because explicit guidance F is disabled.
 
+For simulation trials, the GUI now emits the simulation launch's public
+device interface, for example:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  teleop_device:=haption haption_mode:=clutch \
+  condition:=CFB guidance_renderer:=vector_field world_name:=tutorial
+```
+
+The condition derives the complete simulated handover stack. Real-robot
+commands retain the robot launch's existing `strategy` and `left_handover`
+arguments.
+
 ## Williams Latin-square counterbalancing
 
 The formal configuration uses `balanced_latin_square` in

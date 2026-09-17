@@ -149,6 +149,7 @@
     router.joystick_mode_topic: virtuose/joystick_mode_active
     router.pose_topic: virtuose/pose
     router.velocity_topic: virtuose/velocity
+    router.enable_torque: true
     router.max_force_n: 20.0
     router.max_torque_nm: 2.0
     router.deadman_hold.enabled: true

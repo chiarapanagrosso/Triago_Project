@@ -14,11 +14,11 @@ the teleoperation command.
 1. RECORD     data_recorder_node        -> demo_<arm>_*.csv  (per-take demonstrations)
 2. EXTRACT    extractor_node            -> <data_dir>/<arm>/<output_filename>_<arm>.npz
                                              (mu_w, sigma_w, y0_nom, g_nom, tau_avg, ...)
-3. VALIDATE   validate_prodmp_extraction.py, prodmp_visualizer, scripts/*
+3. VALIDATE   scripts/validate_bimanual_prodmp.py
 4. GENERALIZE prodmp_reference_generator (+_with_arbitrator_phase)
                  -> rolls out the model online, anchored to the live EE pose
                     and a (possibly grasp-derived) goal
-                 -> publishes /prodmp/target_state/<arm>       (raw autonomous reference)
+                 -> publishes /prodmp/generalization/<arm>     (latched generalization spec)
                  -> publishes /prodmp/generalization/<arm>     (latched; consumed by
                                                                  shared_autonomy_arbitrator)
                  -> publishes /rviz/prodmp_reference_<arm>     (MarkerArray, live view)
@@ -35,8 +35,7 @@ launched.
 | `data_recorder_node` | `data_recorder_node.py` | Records one arm's end-effector demonstrations to timestamped CSVs. Starts on the first `QpTarget` for the selected arm; stops automatically when the grasp module accepts a GRASP READY action (`GraspStateUpdate.APPROACHING`), or manually via the `~/start_recording` / `~/stop_recording` services. |
 | `extractor_node` | `extractor_node.py` | Offline: loads `demo_<arm>_*.csv`, DTW-aligns and barycenter-averages them, fits a ProDMP weight distribution (`mu_w`, `sigma_w`, and the orientation equivalents), and writes the `.npz` model. Falls back to a synthetic dataset if fewer than 3 demo files are found — this is deliberate for the (currently un-recorded) left arm; do not extract for an arm you have not actually recorded. |
 | `prodmp_reference_generator` | `prodmp_reference_generator_with_arbitrator_phase.py` (registered under this name; see "Which class actually runs" below) | Online: integrates the learned ProDMP in real time, anchored to the live end-effector pose, and publishes the position/velocity reference, the goal-generalization broadcast, and the RViz view. |
-| `prodmp_visualizer` | `prodmp_visualizer.py` | Combines Phase-1 validation, 3D geometry, covariance heatmaps, and a temporal/spatial generalization simulator into one diagnostic tool. |
-| `validate_prodmp_extraction` | `validate_prodmp_extraction.py` | Offline, deterministic validation plots: nominal rollout vs. DBA barycenter, aligned demonstrations vs. learned mean, the ±σ covariance tube, and empirical coverage of the demonstrations inside that tube. Run this after every extraction, before trusting the model. |
+| `validate_bimanual_prodmp.py` | `scripts/validate_bimanual_prodmp.py` | The single validation entry point. Retrains from demonstrations (`--demo-dir`) to judge settings, or checks an already-saved model (`--model`) to judge the file you are about to deploy. `--arm left\|right\|both`; `--core-plots-only` for the routine six figures. Reports reconstruction error vs the DBA barycenter, retained demonstrated detour, terminal speed, tube calibration and coverage. |
 
 ### Which class actually runs `prodmp_reference_generator`
 
@@ -253,9 +252,11 @@ YAML anchor). This writes
 ### 3. Validate
 
 ```bash
-python3 prodmp_processing/prodmp_processing/validate_prodmp_extraction.py \
-    <data_dir>/right/prodmp_extracted_data_right.npz
-ros2 run prodmp_processing prodmp_visualizer
+cd prodmp_processing/scripts
+# check the model you are about to deploy
+python3 validate_bimanual_prodmp.py --arm right \
+    --model <data_dir>/right/prodmp_extracted_data_right.npz \
+    --out-dir /tmp/prodmp_validation --plot --core-plots-only
 ```
 
 ### 4. Launch the online reference generator

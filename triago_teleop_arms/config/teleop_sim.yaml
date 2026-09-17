@@ -14,11 +14,15 @@
 
     control.rate_hz: 100.0
     control.min_jerk_duration_s: 2.0
+    debug.motion.enabled: true
+    debug.motion.period_s: 0.5
 
     # --- PURE vs SHARED teleoperation mode ------------------------------------
     # See robot.yaml for the full explanation. Default 'pure' keeps the
     # existing simulation behaviour unchanged.
     teleop.mode: pure
+    teleop.active_arm_topic: /teleop/active_arm
+    teleop.initial_active_arm: right
 
     topics.qp_state: qp_debug/ee_real
     topics.qp_target_left: qp/target_state/left
@@ -165,6 +169,10 @@
     grasp_module.final_approach_duration_s: 5.0
     grasp_module.align_duration_s: 2.5
     grasp_module.lift_duration_s: 1.5
+    grasp_module.retreat_duration_s: 2.0
+    grasp_module.retreat_timeout_s: 8.0
+    grasp_module.retreat_position_tolerance_m: 0.02
+    grasp_module.retreat_debug_period_s: 0.25
 
     # --- Phase timeouts ---
     grasp_module.timeout_scale: 1.0

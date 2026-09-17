@@ -35,6 +35,62 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 _SKIP_MODEL_NAMES = {"ground_plane", "sun"}
 
+# RViz has no access to Gazebo's renderer, so named Gazebo material scripts
+# (<script><name>Gazebo/Red</name></script>) can't be resolved at draw time.
+# These are the diffuse RGB values from
+# /usr/share/gazebo-11/media/materials/scripts/gazebo.material for the
+# presets actually used in this project's world files. "Wood" is a textured
+# material with no representative flat color in the script (its diffuse is
+# plain white), so it is approximated here as a wood-like brown instead.
+_MARKER_ALPHA = 0.75
+_DEFAULT_MARKER_COLOR = (0.6, 0.3, 0.0, 0.35)
+_GAZEBO_MATERIAL_COLORS: dict[str, tuple[float, float, float]] = {
+    "red": (1.0, 0.0, 0.0),
+    "green": (0.0, 1.0, 0.0),
+    "blue": (0.0, 0.0, 1.0),
+    "orange": (1.0, 0.5088, 0.0468),
+    "yellow": (1.0, 1.0, 0.0),
+    "purple": (1.0, 0.0, 1.0),
+    "turquoise": (0.0, 1.0, 1.0),
+    "white": (1.0, 1.0, 1.0),
+    "black": (0.0, 0.0, 0.0),
+    "grey": (0.7, 0.7, 0.7),
+    "darkgrey": (0.175, 0.175, 0.175),
+    "gold": (0.8, 0.648690, 0.120759),
+    "zincyellow": (0.9725, 0.9529, 0.2078),
+    "flatblack": (0.1, 0.1, 0.1),
+    "wood": (0.45, 0.3, 0.15),
+}
+
+
+def _visual_material_color(link: ET.Element) -> Optional[tuple[float, float, float, float]]:
+    """Resolve a link's visual material to an RGBA tuple, if possible."""
+
+    visual = link.find("visual")
+    material = visual.find("material") if visual is not None else None
+    if material is None:
+        return None
+
+    diffuse = material.find("diffuse")
+    ambient = material.find("ambient")
+    source = diffuse if diffuse is not None else ambient
+    if source is not None and source.text:
+        values = [float(v) for v in source.text.strip().split()]
+        if len(values) == 4:
+            return (values[0], values[1], values[2], values[3])
+        if len(values) == 3:
+            return (values[0], values[1], values[2], 1.0)
+
+    script = material.find("script")
+    name = script.find("name") if script is not None else None
+    if name is not None and name.text:
+        preset = name.text.strip().split("/")[-1].lower()
+        rgb = _GAZEBO_MATERIAL_COLORS.get(preset)
+        if rgb is not None:
+            return (rgb[0], rgb[1], rgb[2], 1.0)
+
+    return None
+
 
 def _geometry_dimensions(
     geometry: ET.Element,
@@ -100,6 +156,7 @@ def parse_world_sdf(sdf_path: str) -> list[dict[str, Any]]:
                 "link_name": link.get("name", ""),
                 "shape_type": shape_type,
                 "dimensions": dimensions,
+                "color": _visual_material_color(link),
             }
         )
     return objects
@@ -135,6 +192,14 @@ class GazeboGroundTruthObstacles(Node):
             self.get_parameter('model_to_base_rpy').value)
 
         self.objects = self._load_objects()
+        self.colors_by_model: dict[str, tuple[float, float, float, float]] = {
+            str(model['model_name']): (
+                (model['color'][0], model['color'][1], model['color'][2], _MARKER_ALPHA)
+                if model.get('color') is not None
+                else _DEFAULT_MARKER_COLOR
+            )
+            for model in self.objects
+        }
         self.model_states: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self.scene_version = 1
 
@@ -320,8 +385,8 @@ class GazeboGroundTruthObstacles(Node):
 
         return scene
 
-    @staticmethod
     def _scene_to_markers(
+        self,
         scene: PerceivedScene,
         namespace: str | None = None,
     ) -> MarkerArray:
@@ -333,10 +398,11 @@ class GazeboGroundTruthObstacles(Node):
             marker.id = index
             marker.action = Marker.ADD
             marker.pose = obj.pose
-            marker.color.r = 0.6
-            marker.color.g = 0.3
-            marker.color.b = 0.0
-            marker.color.a = 0.35
+            color = self.colors_by_model.get(obj.object_id, _DEFAULT_MARKER_COLOR)
+            marker.color.r = color[0]
+            marker.color.g = color[1]
+            marker.color.b = color[2]
+            marker.color.a = color[3]
 
             if obj.shape_type == PerceivedObject.SHAPE_CYLINDER:
                 if len(obj.dimensions) < 2:

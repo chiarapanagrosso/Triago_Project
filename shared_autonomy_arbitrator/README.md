@@ -31,7 +31,7 @@ arm per tick**, selected by two independent signals agreeing:
   the task-lifecycle source of truth (e.g. the right arm during pick
   approach; the left arm only after the right arm's LIFT has completed and
   the held-object tracker reports a valid pose).
-- **`active_arm`** (`virtuose/active_arm`, Haption input strategy) -- which
+- **`active_arm`** (`/teleop/active_arm`, teleoperation input strategy) -- which
   arm the OPERATOR is currently controlling.
 
 Every arm/tick that does NOT have both signals equal to that arm degrades to
@@ -190,7 +190,7 @@ shared_autonomy_arbitrator  <-- this package (ONE process, two ArmContexts)
         |  typed triago_shared_autonomy_msgs/ProDMPGeneralization on
         |  /prodmp/generalization/<arm>
         |  reads /handover/assistance_arm (task selector) and
-        |  virtuose/active_arm (operator gate)
+        |  /teleop/active_arm (operator gate)
         |  publishes the blended (or pass-through) reference on
         |  /qp/target_state/right AND /qp/target_state/left, every tick
         v
@@ -265,16 +265,33 @@ gating above, the node maintains that context's reference `x_ref`
 4. **`alpha`** — the authority weight, from the paper's adaptive
    authority-allocation law, evaluated at the nearest point `j*`:
    ```
-   C_R  = -log(trace(Sigma[j*]))          # robot confidence (tight tube -> high)
+   C_R  = -log(trace(Sigma*[j*]))         # robot confidence (tight tube -> high)
    C_H  = exp(-M_Da / q)                  # human confidence (on-path -> high)
-   C_Rs = scale(C_R) in [-10, 10]
+   C_Rs = scale_median(C_R) in [-gain, +gain]
    C_Hs = 0.5 * (1 - C_H)                 # in [0, 0.5]
    alpha = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)
    ```
-   `M_Da` is a running average of the Mahalanobis distance of `x_ref` from
-   `N(mu_t[j*], Sigma_t[j*])`, floored (`sigma_floor_m`/`sigma_floor_rad`) so
-   a razor-thin covariance at the trajectory boundaries cannot make the
-   distance explode on a physically unavoidable tracking error.
+   `Sigma*` is `Sigma` with its eigenvalues clamped at
+   `sigma_floor_m`/`sigma_floor_rad`. **Both** confidence terms read the
+   floored covariance — `C_H` through `_regularize_covariance`, `C_R`
+   through `_floored_trace` — so the two describe the same tube at the same
+   point. Flooring is load-bearing on each side: without it a razor-thin
+   covariance at the trajectory boundaries makes the Mahalanobis distance
+   explode on a physically unavoidable tracking error, and `-log(trace)`
+   diverges outright at the start, where every demonstration coincides and
+   `trace(Sigma)` is exactly `0`.
+
+   `scale_median` is median-centred (`_scale_C_R_median`), not centred on
+   the midpoint of `[C_R_min, C_R_max]`: `C_R` is right-skewed along a
+   trajectory, so a midpoint centre puts the sigmoid's 50% point at a
+   tighter tube width than most of the path ever reaches. It is the **only**
+   `C_R -> C_Rs` mapping in the node — the haptic policy field calls the
+   same one (see "Haptic guidance publishers"), so the two cannot drift
+   apart. `gain` is
+   `c_r_sigmoid_gain_lin`/`_ang` (default `10`, matching the paper's
+   `[-10, 10]`).
+
+   `M_Da` is a running average of `M_D` over `T_f` ticks.
 5. **Blend and integrate**:
    ```
    v_blend = (1 - alpha) * user_twist + alpha * assistive_twist
@@ -393,7 +410,16 @@ Resulting feel:
   `confidence_floor` of full strength, so the walls stay feelable
   (`robot_confidence` is a SCALAR sigmoid of the calibrated `C_R`,
   `_robot_confidence_scalar` -- a single scalar, never per-axis, so it never
-  rotates the field direction).
+  rotates the field direction). This is **the same law as the blending
+  `C_Rs`**: same `-log(trace Sigma*)` on the same eigenvalue-floored
+  covariance, same calibrated bounds, same median centring, same
+  `c_r_sigmoid_gain_lin`. It differs only in use — the wall takes
+  `sigmoid(C_Rs)` as a bare `[0, 1]` scalar, the blend takes
+  `0.5 * sigmoid(C_Rs)` as one of `alpha`'s two terms — so the walls stiffen
+  exactly where the robot takes authority. It was previously centred on the
+  midpoint of `[C_R_min, C_R_max]` with a hardcoded `±10`, ignoring the
+  configured gain; over the full right-arm traversal that left the walls at
+  the `confidence_floor` for 67.6% of the motion, now 57.0%.
 - **Moving laterally INWARD** (returning toward the path): **free** -- never
   resisted (the lateral damper is gated to outward motion only, and there is
   no spring to fight the return).
@@ -531,7 +557,7 @@ ownership and gating" above).
 | `ee_state_topic` (`/qp_debug/ee_real`) | `triago_qp_msgs/QpState` | in | ONE subscription, shared by both contexts; updates BOTH arms' EE pose every callback from the corresponding message fields. |
 | `/teleop/target_state/right`, `/teleop/target_state/left` | `triago_qp_msgs/QpTarget` | in | One subscription per arm; only the twist is consumed, as `user_twist`. |
 | `assistance_arm_topic` (`/handover/assistance_arm`) | `std_msgs/String`, latched | in | Task-lifecycle assistance selector (`right`/`left`/`none`) -- see "Single process, two arm contexts" above. |
-| `active_arm_topic` (`virtuose/active_arm`) | `std_msgs/String` | in | Haption runtime gate; pass-through when an arm is not the active arm. |
+| `active_arm_topic` (`/teleop/active_arm`) | `std_msgs/String` | in | Device-independent runtime gate; pass-through when an arm is not the active arm. |
 | `/grasp_module/grasp_state` | `triago_cbf_msgs/GraspStateUpdate` | in | Routed by `msg.arm` to the matching context; pauses arbitration for that arm during `APPROACHING`/`ATTACHED`. |
 | `/prodmp/generalization/right`, `/prodmp/generalization/left` | `triago_shared_autonomy_msgs/ProDMPGeneralization` | in | ONE subscription per arm, unconditionally (same message type/topic pattern for every arm). `trajectory_frame` (`TRAJECTORY_FRAME_BASE`/`_OBJECT`) selects `_install_base_frame_tables` (right, by default -- rebuilt on every message) or `_install_object_frame_tables` (left, by default -- built/cached EXACTLY ONCE per skill activation, using the message's `anchor_id`/`candidate_id`/`anchor_pose`). Rejected if it doesn't match that arm's `expected_trajectory_frame_by_arm`. |
 | `held_object_pose/twist/valid/id/owner_topic` (`/handover/held_object_*`) | `PoseStamped`/`TwistStamped`/`Bool`/`String`/`String` | in | Subscribed once; updates EVERY object-frame context's live anchor cache every tick (O(1); never rebuilds a trajectory table). |
@@ -561,11 +587,12 @@ directly:
 
 Normally started together with `target_manager` (shared mode) and
 `prodmp_reference_generator` via `triago_teleop_arms`'s
-`teleop_arms_sim.launch.py` / `teleop_arms_robot.launch.py` with `mode:=shared`:
+simulation launch with `blending:=true`, or via the robot launch's existing
+`mode:=shared` interface:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    strategy:=joypad mode:=shared guidance_mode:=blending_only
+    teleop_device:=joypad blending:=true
 ```
 
 To start it standalone (e.g. against an already-running teleop + reference
@@ -597,30 +624,32 @@ ROS parameter -- see the launch file's inline comment).
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `data_dir`, `output_filename` | — | Locate `<data_dir>/<arm>/<output_filename>_<arm>.npz` for EACH configured arm, the model written by `prodmp_processing`'s extractor. `alpha_z`/`alpha_s`/`num_basis`/`basis_width`/`dt` must match the values used to train it, and are shared across both arm contexts. |
+| `data_dir`, `output_filename` | — | Locate `<data_dir>/<arm>/<output_filename>_<arm>.npz` for EACH configured arm, the model written by `prodmp_processing`'s extractor. `alpha_z`/`alpha_s`/`num_basis`/`basis_width` must match the values used to train it, and are shared across both arm contexts. `dt` must **not** — see its own row below. |
 | `arms` | `["right", "left"]` | Which arm `ArmContext`s this single process loads/owns at startup. |
 | `initial_assistance_arm` | `"right"` | See launch-arguments table above. |
 | `assistance_arm_topic` | `"/handover/assistance_arm"` | See launch-arguments table above. |
 | `rate_hz` | `200.0` | Arbitration loop rate. |
+| `dt` | `0.01` | ProDMP **rollout sampling period** — NOT an extraction parameter. Basis centres depend only on `num_basis`/`alpha_s`, and `mu_w`/`sigma_w` are `dt`-independent, so a model can be resampled at any density without re-extracting. `dt` sets how finely the tube tables are discretised (`n_steps = int((tau+settle)/dt)+1`) and hence how many `rate_hz` ticks hold each tube sample. Lowered `0.1 → 0.01` to remove a visible staircase in `C_R`/`C_Rs`: at `0.1` each tube sample was held for ~24 ticks (~130 ms), giving `C_Rs` steps of 0.07–0.13; at `0.01` dwell is 2.0 ticks (12 ms) and the step is 0.016. **Every parameter expressed in trajectory samples scales inversely with `dt`** — see the warning below the table. |
 | `human_velocity_deadband` | `0.001` | Below this speed [m/s or rad/s] the operator counts as idle. Only needs to filter genuine device noise while the handle IS held -- "not touching" publishes an exact hardcoded zero twist (see `haption_strategy_*.py`), not noise. |
 | `human_input_timeout_s` | `0.2` | Stale teleop input is treated as idle. |
 | `spring_gain_lin`, `spring_gain_ang` | `3.0` | Assistive spring gain [1/s]. |
-| `lookahead_steps` | `3` | How far ahead of the nearest point the spring targets, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
-| `nearest_search_window` | `20` | Half-width of the windowed nearest-point search, in samples. |
-| `settle_motion_tol_m` | `0.0001` | Per-sample motion below this marks the trajectory as converged; the settle tail beyond it is excluded from the search. |
+| `lookahead_steps` | `30` | How far ahead of the nearest point the spring targets, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
+| `nearest_search_window` | `200` | Half-width of the windowed nearest-point search, in samples. |
+| `settle_motion_tol_m` | `0.00001` | Per-sample motion below this marks the trajectory as converged; the settle tail beyond it is excluded from the search. |
 | `phase_forward_only` | `false` | Clamp `j*` monotone non-decreasing. |
 | `terminal_target_lock_enabled` | `true` | Hold the command at the exact final ProDMP position/orientation during local terminal grasp corrections while leaving geometric phase bidirectional elsewhere. |
 | `terminal_target_lock_radius_m`, `terminal_target_unlock_radius_m` | `0.05`, `0.10` | Hysteretic distances for entering/leaving the terminal command lock. |
 | `orientation_weight` | `0.0` | Weight of the orientation term in the nearest-point search. Keep at `0.0` (see above). |
-| `q_lin`, `q_ang` | `15.0` | Mahalanobis-distance scale in `C_H = exp(-M_Da/q)`. |
-| `T_f` | `20` | Running-average window (ticks) for `M_Da`. |
-| `sigma_floor_m`, `sigma_floor_rad` | `0.01`, `0.175` | Minimum trusted covariance tube width, applied before the Mahalanobis distance. |
+| `q_lin`, `q_ang` | `3.0` | Mahalanobis-distance scale in `C_H = exp(-M_Da/q)`. Since `M_D` is unitless (error normalised by the local tube width), `q` is in units of **standard deviations** — the number of sigma of deviation at which `C_Hs` reaches 0.316. Lowered from `15.0` after measurement: recorded `M_Da` spans roughly 0.03–2.5, which `q=15` compressed into the bottom ~15% of the `[0, 0.5]` band (`C_Hs` never exceeded 0.076). One value serves both channels because the linear and angular `M_Da` distributions were measured to be near-identical. |
+| `T_f` | `200` | Running-average window (**ticks**, not seconds) for `M_Da`. At `rate_hz = 200` this is a 1.0 s memory; it was `20`, i.e. 0.1 s, which is far shorter than the method intends and made `M_Da` track `M_D` almost instantaneously. `M_Da` now updates every tick regardless of `human_active` (idle just freezes `x_ref`, so the average resumes where it left off rather than resetting); `alpha` alone is still gated on `human_active`. |
+| `c_r_sigmoid_gain_lin`, `c_r_sigmoid_gain_ang` | `10.0` | Steepness of the `C_Rs` sigmoid (`C_Rs` is scaled onto `[-gain, +gain]` before `sigmoid(C_Rs)`, centered on `C_R_med`). Lower for a more graded, less binary robot-confidence response across the trajectory. |
+| `sigma_floor_m`, `sigma_floor_rad` | `0.002`, `0.0349` | Minimum trusted covariance **eigenvalue** (per-axis, along the demonstrations' own principal directions — not an isotropic add-everywhere floor), applied via eigenvalue clamping to **both** confidence terms — before the Mahalanobis distance (`_regularize_covariance`, feeding `C_H`) and before the trace (`_floored_trace`, feeding `C_R`) — so axes above the floor keep their real anisotropic shape. Both terms must read the same covariance, and `C_R = -log(trace Sigma)` diverges outright at the trajectory start where all demonstrations coincide and `trace(Sigma)` is exactly 0. Pure numerical/noise floor now, not "smallest acceptable tracking error" — keep well below any deviation you want the confidence law to register. |
 | `auto_calibrate_cr_bounds` | `true` | Rebuild `C_R_{lin,ang}_{min,max}` from the actual per-trajectory range of `C_R` on every generalization; disable to use the manual `C_R_*_min/max` values instead. Calibration (and the matching `[C_R range:<arm>]` diagnostic) resolves its covariance arrays through `_confidence_covariances(ctx)`, which selects `sigma_t`/`sigma_t_ori` for a `"base"` context or `sigma_t_object`/`sigma_t_ori_object` for an `"object"` context -- required so the FIRST left object-frame activation calibrates successfully instead of reading the (intentionally cleared to `None`) base-frame arrays. |
-| `cr_calibration_percentile` | `5.0` | Percentile used to clip the auto-calibration bounds instead of the strict min/max (`0.0` = strict min/max). Prevents a single extreme (but transient) sample from setting the ceiling/floor for the whole trajectory. Must be in `[0, 49]`. |
+| `cr_calibration_percentile` | `0.0` | Percentile used to clip the auto-calibration bounds instead of the strict min/max (`0.0` = strict min/max). Was `5.0`, to stop the divergent `C_R` head near the trajectory start from setting the ceiling for the whole path. That is now handled at its source by `sigma_floor_*` (see above), which removes the degenerate samples **by cause** rather than by rank — on the trained right-arm model the head is 4.15% of samples and flooring caps `C_R` at 11.33 where the raw value reached 46.05, within 0.08 of where the 5th percentile landed. Keeping both is the configuration to avoid: rank clipping also clamped the bottom 5%, manufacturing a hard floor on `C_Rs` exactly where the tube is widest. Measured over a full traversal, dropping it took `C_Rs` pinned at the `-10` rail from 17.6% of the run to 1.5%. Must be in `[0, 49]`. |
 | `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
 | `guidance_mode` | `blending_only` | See table above. |
 | `guidance_stiffness_sigma_ref_m`, `_rad` | `0.02`, `0.2618` | Reference std [m/rad] at which the guidance stiffness scale crosses 0.5 -- see "Haptic guidance publishers" above. Consumed by `impedance` only. |
-| `policy_field.tangent_half_window` | `2` | Half-width (trajectory samples) of the window used to estimate the local tangent (the tunnel's "free" direction) at `j*`. Must be `>= 1`. |
+| `policy_field.tangent_half_window` | `20` | Half-width (trajectory samples) of the window used to estimate the local tangent (the tunnel's "free" direction) at `j*`. Must be `>= 1`. |
 | `policy_field.lateral_damping_gain` | `40.0` | Resist LATERAL operator velocity (the tunnel walls) [N per m/s, before the renderer's `linear_field_gain` trim]. Primary "tunnelized" knob -- raise for firmer walls. NOT confidence-scaled. |
 | `policy_field.backward_damping_gain` | `40.0` | Resist BACKWARD operator velocity (motion against the twist at `j*`) [N per m/s]. Forward motion is always free regardless. |
 | `policy_field.confidence_floor` | `0.3` | The tunnel is pure damping (no centering spring). Wall strength = `confidence_floor + (1 - confidence_floor) * robot_confidence`, so low-confidence regions make the walls softer but never below this fraction of full strength (still feelable). Set `1.0` to disable confidence scaling entirely. Range `[0, 1]`. |
@@ -635,6 +664,36 @@ ROS parameter -- see the launch file's inline comment).
 | `max_trackable_object_linear/angular_speed_*` | `1.0` m/s, `3.0` rad/s | Above this speed, `alpha` is smoothly scaled toward 0. |
 | `object_feedforward_enabled` | `true` | Enable the bounded anchor-motion feedforward term. |
 | `max_object_feedforward_linear/angular_*` | `0.5` m/s, `1.5` rad/s | Clip bounds on the anchor-motion feedforward. |
+
+### `dt` and the sample-indexed parameters
+
+Four parameters are counts of (or per-) **trajectory samples**, and the number
+of samples describing the same physical motion is set by `dt`. All four
+therefore have to move *inversely* with `dt`, or they silently change meaning:
+
+| Parameter | Physical quantity | At the shipped `dt = 0.01` |
+| --- | --- | --- |
+| `lookahead_steps` | `steps * dt` = look-ahead horizon [s] | 0.3 s |
+| `nearest_search_window` | `window * dt` = search half-width [s] | 2.0 s |
+| `policy_field.tangent_half_window` | `window * dt` = tangent window [s] | 0.2 s |
+| `settle_motion_tol_m` | `tol / dt` = settle speed threshold [m/s] | 0.001 m/s |
+
+Nothing in ROS parameter typing enforces this, and getting it wrong **fails
+silently**. The case that motivated the check: `dt` was lowered `0.1 → 0.01`
+while `settle_motion_tol_m` was left at `1e-4`. Per-sample motion shrinks
+tenfold with `dt`, so the unchanged threshold marked the trajectory
+"converged" ten times too early and `n_active` collapsed from 2432 samples
+(33.2% of the rollout) to 1626 (22.2%) — a third of the reference amputated,
+with no error raised anywhere. Restoring `1e-5` restored `n_active`.
+
+`_validate_dt_coupled_params()` now logs all four physical equivalents at
+startup and warns (never blocks) when one falls outside a plausible band:
+
+```
+[dt coupling] dt=0.01: lookahead_steps->0.3 s look-ahead horizon, ...
+```
+
+If you change `dt`, scale all four and check that line.
 
 ## Live plotters
 
@@ -654,7 +713,8 @@ ros2 run shared_autonomy_arbitrator live_plotter_confidence_debug
 distribution and shows, side by side: the mean position/orientation
 trajectory with its ±2σ envelope and the live `x_ref`/EE/phase markers on
 it; the scaled robot confidence `C_Rs` (position + orientation) on its
-`[-10, 10]` scale; the scaled human confidence `C_Hs` on its `[0, 0.5]`
+`[-gain, +gain]` scale (`gain` = `c_r_sigmoid_gain_lin`/`_ang`, default `10`);
+the scaled human confidence `C_Hs` on its `[0, 0.5]`
 scale; and the `alpha_lin`/`alpha_ang` authority bars.
 
 ## Design notes / boundaries
@@ -671,9 +731,9 @@ scale; and the `alpha_lin`/`alpha_ang` authority bars.
   two learned skills demonstrably need different tuning.
 - The task coordinator (`triago_teleop_arms/handover_task_coordinator.py`)
   owns WHICH arm may be assisted (`task_assistance_arm`); this package never
-  infers that from grasp messages or from `virtuose/active_arm` alone -- it
+  infers that from grasp messages or from `/teleop/active_arm` alone -- it
   only reads the explicit `/handover/assistance_arm` selector plus the
-  Haption runtime gate.
+  teleoperation runtime gate.
 - An OBJECT-FRAME arm's held-object pose/twist callbacks are O(1) cache
   writes ONLY. The single place a `trajectory_frame == "object"` context's
   `mu_t_object`/`sigma_t_object`/... are (re)built is

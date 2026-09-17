@@ -57,14 +57,18 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(visualization_msgs)
-find_package(octomap_msgs REQUIRED)
-find_package(octomap REQUIRED)
 find_package(OpenMP REQUIRED)
 
 # --- System Dependencies ---
 find_package(Eigen3 REQUIRED)
 find_package(pinocchio REQUIRED)
 find_package(fcl REQUIRED)
+
+option(
+  BUILD_CBF_DIAGNOSTIC_TOOLS
+  "Build the opt-in solveHyperplane CBF diagnostic executable"
+  OFF
+)
 
 # Use pkg-config to find tinyxml2
 find_package(PkgConfig REQUIRED)
@@ -91,8 +95,6 @@ ament_target_dependencies(triago_cbf_constructor
   tf2_ros
   tf2_geometry_msgs
   visualization_msgs
-  octomap_msgs
-  octomap
 )
 
 # 2. Use target_link_libraries for System/Non-ROS packages
@@ -115,6 +117,21 @@ ament_target_dependencies(test1_cbf
 target_link_libraries(test1_cbf
   triago_cbf_constructor
 )
+
+if(BUILD_CBF_DIAGNOSTIC_TOOLS)
+  add_executable(test1_cbf_diagnostic
+    test/diagnostic/src/test1_cbf_diagnostic.cpp
+  )
+  ament_target_dependencies(test1_cbf_diagnostic
+    rclcpp
+  )
+  target_link_libraries(test1_cbf_diagnostic
+    triago_cbf_constructor
+  )
+  install(TARGETS test1_cbf_diagnostic
+    DESTINATION lib/${PROJECT_NAME}
+  )
+endif()
 
 
 

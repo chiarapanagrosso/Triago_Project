@@ -41,12 +41,15 @@ class OfflineExtractorNode(Node):
         self.declare_parameter('output_filename', default_params.get('output_filename', 'prodmp_extracted_data'))
         self.declare_parameter('alpha_z', default_params.get('alpha_z', 30.0))
         self.declare_parameter('alpha_s', default_params.get('alpha_s', 1.5))
-        self.declare_parameter('solver', default_params.get('solver', 'lwr'))
         self.declare_parameter('dt', default_params.get('dt', 0.1))
         self.declare_parameter('num_basis', default_params.get('num_basis', 200))
         self.declare_parameter('basis_width', default_params.get('basis_width', 1.0))
-        self.declare_parameter('weight_reg', float(default_params.get('weight_reg', 1e-2)))
-        self.declare_parameter('lwr_reg', float(default_params.get('lwr_reg', default_params.get('weight_reg', 1e-2))))
+        # The ONLY weight-fitting regularisation: the tie-breaker of the
+        # position-space least squares, relative to mean(diag(P^T P)). It is not
+        # optional -- the basis is over-complete, so without it each demo gets an
+        # arbitrary member of an infinite solution set and sigma_w is meaningless.
+        # Replaces 'lwr_reg', which went with the inverse-dynamics fitting route.
+        self.declare_parameter('ridge_reg', float(default_params.get('ridge_reg', 1e-2)))
         self.declare_parameter('cov_shrinkage', float(default_params.get('cov_shrinkage', 0.1)))
         self.declare_parameter('cov_floor', float(default_params.get('cov_floor', 1e-8)))
         # sample = shape variability around empirical aligned-demo weight mean.
@@ -89,12 +92,10 @@ class OfflineExtractorNode(Node):
         self.output_filename = self.get_parameter('output_filename').get_parameter_value().string_value
         self.alpha_val = self.get_parameter('alpha_z').get_parameter_value().double_value
         self.alpha_s_val = self.get_parameter('alpha_s').get_parameter_value().double_value
-        self.solver = self.get_parameter('solver').get_parameter_value().string_value
         self.dt_val = self.get_parameter('dt').get_parameter_value().double_value
         self.NUM_BASIS = self.get_parameter('num_basis').get_parameter_value().integer_value
         self.overlap = self.get_parameter('basis_width').get_parameter_value().double_value
-        self.weight_reg = self.get_parameter('weight_reg').get_parameter_value().double_value
-        self.lwr_reg = self.get_parameter('lwr_reg').get_parameter_value().double_value
+        self.ridge_reg = self.get_parameter('ridge_reg').get_parameter_value().double_value
         self.cov_shrinkage = self.get_parameter('cov_shrinkage').get_parameter_value().double_value
         self.cov_floor = self.get_parameter('cov_floor').get_parameter_value().double_value
         self.covariance_center = self.get_parameter('covariance_center').get_parameter_value().string_value
@@ -119,17 +120,14 @@ class OfflineExtractorNode(Node):
             alpha_z=self.alpha_val,
             alpha_s=self.alpha_s_val,
             dt=self.dt_val,
-            solver=self.solver,
-            weight_reg=self.weight_reg,
-            lwr_reg=self.lwr_reg,
+            ridge_reg=self.ridge_reg,
             cov_shrinkage=self.cov_shrinkage,
             cov_floor=self.cov_floor,
             covariance_center=self.covariance_center,
         )
         self.get_logger().info(
             f"ProDMP Extractor initialized with alpha_z={self.alpha_val}, "
-            f"alpha_s={self.alpha_s_val}, solver={self.solver}, "
-            f"weight_reg={self.weight_reg:.3e}, lwr_reg={self.lwr_reg:.3e}, "
+            f"alpha_s={self.alpha_s_val}, ridge_reg={self.ridge_reg:.3e}, "
             f"covariance_center={self.covariance_center}")
 
     def execute_extraction_pipeline(self):
@@ -196,11 +194,12 @@ class OfflineExtractorNode(Node):
                 barycenter, tau_avg, self.NUM_BASIS, self.overlap)
     
             print("5. PATH 2: Extracting covariance from DTW-aligned demo weights...")
-            sigma_w, raw_weights = self.extractor.extract_covariance_raw_data(
+            sigma_w, raw_weights, cov_diag = self.extractor.extract_covariance_raw_data(
                 cleaned_dataset, taus, barycenter, mu_w, self.NUM_BASIS, self.overlap)
 
             # ----- Orientation DMP extraction (parallel 3-DOF system) -----
             orientation_data = None
+            ori_cov_diag = None
             if has_orientation:
                 self.get_logger().info(
                     'Orientation data available: extracting orientation DMP '
@@ -261,7 +260,13 @@ class OfflineExtractorNode(Node):
                 # Step 6: Extract orientation covariance from aligned demo weights.
                 self.get_logger().info(
                     'Extracting orientation covariance from aligned demos...')
-                sigma_w_ori, raw_weights_ori = \
+                # NOTE: this is the SECOND call on the same extractor. Its
+                # diagnostics are captured in their own variable and saved under
+                # '*_ori' names; they used to overwrite the position diagnostics
+                # on the shared instance, which corrupted every saved model's
+                # sigma_w_sample_centered / sigma_w_dba_centered /
+                # aligned_trajectories with orientation data.
+                sigma_w_ori, raw_weights_ori, ori_cov_diag = \
                     self.extractor.extract_covariance_raw_data(
                         cleaned_ori, taus, barycenter_ori, mu_w_ori,
                         self.NUM_BASIS, self.overlap)
@@ -294,9 +299,11 @@ class OfflineExtractorNode(Node):
 
             self.get_logger().info('Saving data to .npz format...')
             nominal_pts = (barycenter[0, :], barycenter[-1, :])
-            self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_padded, 
+            self.extractor.save_dataset(save_path, barycenter, s_phase_nom, tau_padded,
                            nominal_pts, mu_w, sigma_w, raw_weights, taus, cleaned_dataset,
-                           orientation_data=orientation_data)
+                           orientation_data=orientation_data,
+                           covariance_diagnostics=cov_diag,
+                           orientation_diagnostics=ori_cov_diag)
             
             self.get_logger().info(f"SUCCESS: Extraction complete. Saved to {save_path}.npz")
 

@@ -67,10 +67,12 @@ and the arbitrator pause any blending while a grasp is in progress (see
 | `triago_qp_controller` | The whole-body QP controller (C++): tracks the pose+twist reference from either teleop or the arbitrator, subject to CBF constraints. Also hosts `send_target`/`simulation`/`robot` launch files and the latency-measurement responder. See `triago_qp_controller/README.txt`. |
 | `triago_cbf_constructor` | Builds the control-barrier-function constraints (collision pairs, joint limits) consumed by the QP controller. |
 | `triago_perception` | Vision pipeline and the bearing-angle head-servoing CBF that keeps a tracked target in the camera field of view. |
+| `triago_perception_msgs` | Shared message/service definitions for the perception pipeline (`PerceivedObject`, `PerceivedScene`, `SupportSurface`). |
 | `haption_interface` | Low-level bridge to the Haption Virtuose 6D device (`virtuose_server_node`), publishing device pose/velocity and forwarding force commands. |
-| `haption_force_manager` | Haptic-feedback policy on top of `haption_interface`: combines joystick centering, optional feedback strategies (`pose_error`, `qp_residual`, `workspace_boundaries`, `trajectory_guidance`, `blended_guidance`), and released-deadman hold into one wrench. See `haption_force_manager/README.md`. |
+| `haption_force_manager` | Haptic-feedback policy on top of `haption_interface`: a component-oriented `clutch_shared_autonomy` strategy (`W_sync` clutch-sync spring-damper + optional `W_guide` ProDMP guidance component) for the C/CF/CB/CFB shared-autonomy experiment, plus a `workspace_boundaries` strategy for CBF wrench forwarding, joystick centering, and released-deadman hold — combined into one wrench. See `haption_force_manager/README.md`. |
 | `triago_qp_msgs` | Shared ROS 2 message definitions for the QP interface (`QpTarget`, `QpState`, `WorkspaceBoundaryEvent`, ...). |
-| `triago_cbf_msgs` | Shared message definitions for CBF/grasp-state coordination (`GraspStateUpdate`, ...). |
+| `triago_cbf_msgs` | Shared message definitions for CBF/grasp-state coordination (`CBFParams`, `CBFVision`, `GraspStateUpdate`, `HandoverSkillActivation`, `HandoverSkillReady`, ...). |
+| `triago_shared_autonomy_msgs` | Shared-autonomy interfaces: the unified `ProDMPGeneralization` message published on `/prodmp/generalization/<arm>` by both base- and object-relative install paths. |
 | `triago_dashboard` | Offline/replay plotting tools for recorded bags (QP metrics, vision metrics, teleop workspace limiting). |
 | `latency_tools` | Cross-machine latency measurement between the real robot and the Docker teleoperation container. See `latency_tools/README.md`. |
 | `haption_interface`/`IFRA_LinkAttacher` | Gazebo link-attacher service used by the grasp module to rigidly attach/detach objects during simulated grasping. |
@@ -83,7 +85,8 @@ and the arbitrator pause any blending while a grasp is in progress (see
 ```bash
 # Simulation
 ros2 launch triago_qp_controller simulation.launch.py
-ros2 launch triago_teleop_arms teleop_arms_sim.launch.py strategy:=haption_direct
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+    teleop_device:=haption haption_mode:=direct
 
 # Real hardware
 ros2 launch triago_qp_controller robot.launch.py
@@ -93,18 +96,16 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=haption_dir
 ### Shared autonomy (teleoperation + ProDMP-blended assistance)
 
 ```bash
-ros2 launch triago_qp_controller simulation.launch.py world_name:=handover
+ros2 launch triago_qp_controller simulation.launch.py world_name:=tutorial
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    strategy:=joypad mode:=shared guidance_mode:=blending_only world_name:=handover
+    teleop_device:=joypad blending:=true world_name:=tutorial
 ```
 
-The second command starts `target_manager` (in `teleop.mode='shared'`),
-`prodmp_processing`'s `prodmp_reference_generator`, and
-`shared_autonomy_arbitrator` together. A trained ProDMP model must already
-exist for the driven arm (`prodmp_processing/data/<arm>/...npz`) — see that
-package's README for how to record and extract one. `guidance_mode` selects
-whether the QP receives the blended reference, pure teleop, or both (with
-haptic feedback, once that layer is wired up):
+The second command starts `target_manager` in shared mode, both handover
+reference generators, the single dual-arm arbitrator, and the handover
+coordination nodes. A trained ProDMP model must exist for both handover arms.
+Blending is device-independent; `rviz`, `keyboard`, `joypad`, and `haption`
+all use the same assistance path.
 
 | `guidance_mode` | QP receives |
 | --- | --- |
@@ -120,8 +121,11 @@ ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output
 # 2. extract the model
 ros2 run prodmp_processing extractor_node --ros-args -p arm:=right -p demo_dir:=/path/to/demos
 # 3. validate before using it for shared autonomy
-python3 prodmp_processing/prodmp_processing/validate_prodmp_extraction.py \
-    <data_dir>/right/prodmp_extracted_data_right.npz
+cd prodmp_processing/scripts
+# check the model you are about to deploy
+python3 validate_bimanual_prodmp.py --arm right \
+    --model <data_dir>/right/prodmp_extracted_data_right.npz \
+    --out-dir /tmp/prodmp_validation --plot --core-plots-only
 ```
 
 See `prodmp_processing`'s README for the full pipeline, the two covariance
@@ -132,11 +136,10 @@ See `prodmp_processing`'s README for the full pipeline, the two covariance
 All timer-driven nodes in the shared-autonomy pipeline —
 `triago_qp_controller`, `target_manager`, `prodmp_reference_generator`, and
 `shared_autonomy_arbitrator` — must share the same `use_sim_time` setting.
-In simulation this must be `true` for all four; a mismatch desynchronizes
+In simulation this is fixed to `true` for all four; a mismatch desynchronizes
 the reference stream from the QP loop whenever Gazebo's real-time factor is
-not exactly 1. `teleop_arms_sim.launch.py` forwards a single `use_sim_time`
-argument down to every node it starts, so normally you only need to set it
-once at that top level.
+not exactly 1. `teleop_arms_sim.launch.py` forwards `true` to every node it
+starts.
 
 ## Documentation
 

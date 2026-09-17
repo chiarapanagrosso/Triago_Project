@@ -36,13 +36,24 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py
 
 Each entry point selects its TargetManager configuration automatically
 (`teleop_arms_robot.launch.py` → `teleop_robot.yaml`, `teleop_arms_sim.launch.py` →
-`teleop_sim.yaml`) and exposes the same launch arguments (`strategy`, `config`,
-`feedback`, `start_haption_server`, ...), including an optional `config:=...`
-override. The gripper `close_mode` is derived from `strategy` so it always
-matches the device (keyboard/joypad → hold, Haption/RViz → latched).
+`teleop_sim.yaml`). The robot launch retains its low-level launch arguments.
+The simulation launch instead exposes the operator-facing `teleop_device`,
+`haption_mode`, `blending`, `feedback_mode`, `condition`,
+`guidance_renderer`, and `world_name` interface described below.
 
-The launch also loads `haption_interface/config/virtuose_config.yaml`. Override
-it with `virtuose_config:=/path/to/your.yaml` when needed.
+Both launches load `haption_interface/config/virtuose_config.yaml` when using
+Haption.
+
+Simulation inputs are selected by device. `haption_mode` defaults to
+`clutch` and is ignored for other devices:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=rviz
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=keyboard
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=joypad
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  teleop_device:=haption haption_mode:=clutch
+```
 
 The launch argument always selects the strategy; if it is omitted, the default
 is `haption_clutch`. Select another Haption behaviour explicitly with:
@@ -68,6 +79,14 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=keyboard
 
 The keyboard strategy needs a terminal. Launch it in a terminal which accepts
 keyboard input; its existing bindings are unchanged.
+
+Operator arm selection uses the device-independent, retained
+`/teleop/active_arm` topic (`left` or `right`, initially `right`). With a
+joypad, holding only LB selects the left arm and holding only RB selects the
+right arm; holding both preserves the last selection while retaining the
+existing dual-arm command behavior. Haption arm switching updates the same
+generic topic and continues publishing `virtuose/active_arm` for the force
+manager and legacy device-specific tools.
 
 The experiment manager owns both structured user-study recording and the
 standalone bag launcher covering RGB-D perception, QP/CBF, Haption,
@@ -150,17 +169,12 @@ The shipped files are deliberately small and editable:
 | `config/grasp_strategies.yaml` | Per-shape grasp generator selection (`cylinder_lateral`, `top_down_only`, `discrete_box`, ...), applied to every dynamic object of that shape discovered in the SDF world, plus default visualization colors. |
 | `config/joypad.yaml` | Parameters for the external `joy_node`. |
 
-Each launcher already selects the right TargetManager profile, so you normally
-don't pass `config:=...` at all: `teleop_arms_robot.launch.py` loads `teleop_robot.yaml`
-and `teleop_arms_sim.launch.py` loads `teleop_sim.yaml`. `joypad.yaml`
-is separate only because it configures the `joy_node`, not TargetManager.
-You can still override the profile explicitly if needed, for example:
-
-```bash
-ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-  strategy:=haption_clutch \
-  config:=$PWD/src/triago_teleop_arms/config/teleop_sim.yaml
-```
+Each launcher selects the right TargetManager profile:
+`teleop_arms_robot.launch.py` loads `teleop_robot.yaml` and
+`teleop_arms_sim.launch.py` loads `teleop_sim.yaml`. `joypad.yaml` is separate
+because it configures `joy_node`, not TargetManager. The simulation profiles
+are intentionally fixed by the launch; edit the YAML when commissioning a
+different simulation configuration.
 
 The parent teleop launches own the shared `pregrasp_distance_m` and
 `top_down_pregrasp_distance_m` arguments. They pass those values to the grasp
@@ -229,12 +243,12 @@ If homing is too weak, tune `haption.joystick.linear_stiffness_n_per_m` and
 
 ## Shared autonomy mode
 
-Both entry points accept `mode:=shared` to route the teleoperation command
-through `shared_autonomy_arbitrator` instead of driving the QP directly:
+In simulation, `blending:=true` routes any teleoperation device through the
+shared-autonomy handover pipeline instead of driving the QP directly:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    strategy:=joypad mode:=shared guidance_mode:=blending_only world_name:=handover
+    teleop_device:=joypad blending:=true world_name:=tutorial
 ```
 
 | Mode | `target_manager` publishes on | QP receives |
@@ -242,21 +256,15 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
 | `pure` (default) | `/qp/target_state/<arm>` directly | the operator's raw target (unchanged legacy behaviour) |
 | `shared` | `/teleop/target_state/<arm>` | the confidence-blended reference computed by `shared_autonomy_arbitrator` |
 
-`mode:=shared` automatically starts `prodmp_processing`'s
-`prodmp_reference_generator` and `shared_autonomy_arbitrator` for
-`arbitrator_arm` (default `right`, the only arm with a trained ProDMP model
-today). `guidance_mode` (default `haptic_only`; `shared_autonomy_arbitrator`
-itself defaults to `blending_only` when launched standalone — pass it
-explicitly here) selects whether the blend reaches the QP, is only felt on
-the Haption handle, or both — see that package's README for the full
-authority-blending law and `prodmp_processing`'s README for how the
-reference is trained and generalized to the live start/goal.
+`blending:=true` starts the right pick generator, left handover generator,
+single dual-arm arbitrator, held-object tracker, and handover task coordinator.
+The low-level `teleop.mode`, `guidance_mode`, arm selection, and handover
+switches are derived internally.
 
-`use_sim_time` (default `true` in `teleop_arms_sim.launch.py`) is forwarded
-to every node this launch file starts, including the reference generator and
-the arbitrator, so the whole shared-autonomy pipeline stays on one clock.
+Simulation time is fixed to `true` and forwarded to every node this launch
+starts, including both reference generators and the arbitrator.
 
-Grasping is unaffected by `mode:=shared`: the grasp module always runs in
+Grasping is unaffected by shared execution: the grasp module always runs in
 full autonomy, and the arbitrator pauses blending (passes the teleop target
 straight through) whenever a grasp is `APPROACHING` or `ATTACHED` on its arm.
 
@@ -269,8 +277,9 @@ having to hand-coordinate `mode`, `guidance_mode`, `feedback`, and
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-  strategy:=haption_clutch condition:=CFB guidance_renderer:=vector_field \
-  world_name:=handover
+  teleop_device:=haption haption_mode:=clutch \
+  condition:=CFB guidance_renderer:=vector_field \
+  world_name:=tutorial
 ```
 
 | Condition | `mode` | `guidance_mode` | `feedback` | `guidance_enabled` |
@@ -290,17 +299,23 @@ conditions. This mapping is defined once, in
 `triago_teleop_arms/condition_mapping.py`, and imported by both launch
 files, so it cannot drift out of sync between them.
 
-`condition:=` is purely additive: leaving it at its default empty string
-falls back to the pre-existing manual workflow (`mode`/`guidance_mode`/
-`feedback` set individually), so this does not change any existing
-behaviour. `guidance_renderer:=impedance|vector_field` is orthogonal to
-`condition` and selects how the explicit guidance force (F) is physically
-rendered when it's on -- see `haption_force_manager`'s README.
+In simulation, a condition requires `teleop_device:=haption` and
+`haption_mode:=clutch`, starts the complete handover stack for every
+experimental cell, and overrides `blending` and `feedback_mode`.
+`guidance_renderer:=impedance|vector_field` remains orthogonal to the
+condition and selects how explicit guidance force F is rendered.
 
 ## Optional force feedback
 
 Feedback is disabled by default. For a Haption direct or clutch session, select
-one feedback type with the `feedback` launch argument:
+one feedback type. Simulation uses the semantic `feedback_mode` interface:
+
+```bash
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+  teleop_device:=haption feedback_mode:=shared_guidance
+```
+
+The robot launch retains its existing low-level `feedback` argument:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
@@ -310,8 +325,11 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
 Available types are `clutch_shared_autonomy` (canonical, composable W_sync +
 optional W_guide for the C/CF/CB/CFB experiment) and `workspace_boundaries`
 (kept for future use, forwards CBF wrenches from the QP stack). They are
-implemented by `haption_force_manager`; its single configuration file is
-`haption_force_manager/config/haption_feedback.yaml`.
+implemented by `haption_force_manager`. Robot, simulation, and standalone
+feedback launches default to the conservative Virtuose Desktop profile,
+`haption_force_manager/config/haption_feedback_desktop.yaml`. The previous
+higher-force profile remains available as `haption_feedback.yaml` through the
+robot launch's `feedback_config:=...` override.
 `feedback:=none` sends no force feedback.
 In `haption_clutch` mode, holding the clutch button disables external feedback
 until the button is released, so repositioning the device feels unresisted.

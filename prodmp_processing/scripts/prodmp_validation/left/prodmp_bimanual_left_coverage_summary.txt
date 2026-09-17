@@ -1,0 +1,25 @@
+Coverage and covariance calibration summary - left
+
+Coverage is the fraction of DTW-aligned demo points inside the ProDMP mean ±2σ tube.
+std ratio = ProDMP propagated std / empirical demo std around DBA.
+Values near 1.0 mean the propagated weight distribution matches observed demo spread.
+
+[sample covariance]
+  X: coverage= 69.10% | median std ratio=  0.792 | p90 std ratio=  7.408 | log-ratio RMSE=  1.669
+  Y: coverage= 75.33% | median std ratio=  1.162 | p90 std ratio=  4.912 | log-ratio RMSE=  1.244
+  Z: coverage= 84.05% | median std ratio=  1.024 | p90 std ratio=  3.279 | log-ratio RMSE=  1.374
+  all XYZ inside simultaneously:  63.88%
+
+[dba covariance]
+  X: coverage= 71.02% | median std ratio=  0.829 | p90 std ratio=  8.388 | log-ratio RMSE=  1.628
+  Y: coverage= 76.78% | median std ratio=  1.283 | p90 std ratio=  6.160 | log-ratio RMSE=  1.293
+  Z: coverage= 85.37% | median std ratio=  1.111 | p90 std ratio=  3.844 | log-ratio RMSE=  1.371
+  all XYZ inside simultaneously:  64.57%
+
+[reproduction of the demonstrated mean path]
+  Does the learned motion actually reproduce what was demonstrated, and keep its shape?
+  reconstruction vs DBA barycenter : 5.3 mm mean, 15.7 mm max
+  demonstrated detour retained     : 83 %   (100% = the learned path curves exactly as demonstrated;
+                                       a low value means it has collapsed toward the
+                                       straight goal-attractor line)
+  terminal speed                   : 0.00 mm/s   (should be ~0: the motion must come to rest)

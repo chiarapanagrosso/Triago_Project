@@ -110,14 +110,16 @@ def _create_haption_manager_node(context, *args, **kwargs):
     if not (is_haption and feedback != 'none'):
         return []
 
-    pulse_enabled = context.perform_substitution(LaunchConfiguration('pulse')) == 'true'
     parameters = [
         LaunchConfiguration('feedback_config'),
         {'feedback.strategy': feedback},
-        {'feedback.pulse.enabled': pulse_enabled},
         {'use_sim_time': ParameterValue(
             LaunchConfiguration('use_sim_time'), value_type=bool)},
     ]
+    pulse_enabled = context.perform_substitution(LaunchConfiguration('pulse'))
+    if pulse_enabled:
+        parameters.append({
+            'feedback.pulse.enabled': pulse_enabled == 'true'})
     clutch_guidance_enabled = context.perform_substitution(
         LaunchConfiguration('clutch_guidance_enabled'))
     if clutch_guidance_enabled:
@@ -216,15 +218,15 @@ def generate_launch_description():
             'feedback_config',
             default_value=os.path.join(
                 get_package_share_directory('haption_force_manager'),
-                'config', 'haption_feedback.yaml'),
+                'config', 'haption_feedback_desktop.yaml'),
             description='Haption force-manager ROS parameter YAML FILE PATH (not the strategy '
-                        'name -- use the feedback arg to pick the strategy).'),
-        # Enable the one-shot workspace-boundary vibration pulse from the CLI
-        # (overrides feedback.pulse.enabled in feedback_config). Default 'false'
-        # keeps the YAML value (also false), so behaviour is unchanged.
-        DeclareLaunchArgument('pulse', default_value='false',
-                              description='If true, enable the workspace-boundary haptic pulse '
-                                          '(feedback.pulse.enabled) on haption_manager_node.'),
+                        'name -- use the feedback arg to pick the strategy). Defaults to the '
+                        'conservative Virtuose Desktop profile.'),
+        # Optional override; the Desktop feedback YAML enables its guarded
+        # inward-normal pulse by default. Empty leaves that YAML choice intact.
+        DeclareLaunchArgument('pulse', default_value='',
+                              description="Override workspace-boundary pulse: 'true'/'false'. "
+                                          'Empty leaves feedback.pulse.enabled from the YAML.'),
         # Enable teleop reference clamping (workspace.enabled) from the CLI. The
         # target_manager loads workspace.* from the config YAML; this overrides
         # only the master switch. Default 'false' preserves current behaviour.

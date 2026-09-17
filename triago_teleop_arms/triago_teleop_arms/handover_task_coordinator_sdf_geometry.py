@@ -4,7 +4,7 @@
 The base coordinator owns the handover lifecycle and candidate scoring.  This
 extension adds two runtime gates:
 
-* the receiver skill is activated only after the Haption active arm is the
+* the receiver skill is activated only after the operator's active arm is the
   receiver arm and the held-object pose is fresh;
 * candidate geometry is read directly from the canonical ``PerceivedScene``
   contract.  ``PerceivedObject.dimensions`` are detector-produced FULL extents
@@ -46,7 +46,7 @@ class SceneGeometryHandoverTaskCoordinator(HandoverTaskCoordinator):
         self._snapshot_received = False
         super().__init__()
 
-        self.declare_parameter('active_arm_topic', 'virtuose/active_arm')
+        self.declare_parameter('active_arm_topic', '/teleop/active_arm')
         self.declare_parameter('held_object_pose_timeout_s', 0.25)
         self.declare_parameter('scene_topic', '/perception/tracked_scene')
         self.declare_parameter('snapshot_topic', '/perception/world_snapshot')
@@ -69,8 +69,15 @@ class SceneGeometryHandoverTaskCoordinator(HandoverTaskCoordinator):
         self.scene_accept_occluded = bool(
             self.get_parameter('scene_accept_occluded').value)
 
+        active_arm_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         self.sub_active_arm = self.create_subscription(
-            String, self.active_arm_topic, self._active_arm_callback, 10)
+            String, self.active_arm_topic, self._active_arm_callback,
+            active_arm_qos)
 
         # BEST_EFFORT accepts both the continuous RGB-D best-effort stream and
         # the reliable Gazebo-ground-truth implementation of the same contract.

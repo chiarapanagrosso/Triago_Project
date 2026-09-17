@@ -4,8 +4,10 @@
       # ========================================
       # Connection Parameters
       # ========================================
-      ip_address: "127.0.0.1#53210"
-      frequency_hz: 150  # Control loop frequency (Hz)
+      ip_address: "127.0.0.1#53211"
+      # Match the force manager/router. The Desktop supports up to 1000 Hz;
+      # 250 Hz gives a 40 ms half-sine pulse ten command samples.
+      frequency_hz: 250  # Control loop frequency (Hz)
       
       # ========================================
       # Device Control Mode
@@ -29,8 +31,17 @@
       # ========================================
       # Force and Speed Scaling
       # ========================================
-      force_factor: 1.0  # Scales all force outputs (0.1 - 2.0 recommended)
+      # Safety contract: the bridge rejects values above 1.0, because SDK-side
+      # amplification would occur after the software's 10 N norm clamp.
+      force_factor: 1.0
       speed_factor: 1.0  # Scales all velocity outputs (0.1 - 2.0 recommended)
+      # Last-line Desktop safeguards, applied immediately before virtSetForce.
+      # The watchdog prevents a crashed/stalled router from holding its last
+      # transient command indefinitely.
+      max_force_n: 10.0
+      max_torque_nm: 0.20
+      enable_torque: false
+      force_command_timeout_s: 0.025
 
       
       # ========================================

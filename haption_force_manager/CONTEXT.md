@@ -69,11 +69,14 @@ Component-oriented, not strategy-oriented:
   `/qp/target_state/<arm>` — human-only in C/CF, blended in CB/CFB. The force
   manager does not know or care which.
 - `HapticStrategyBase` keeps owning: robot→Haption frame rotation, global
-  force/torque limiting, the boundary-pulse overlay, and publication to
-  `virtuose/external_force_cmd`. Components never do frame conversion.
+  continuous-feedback limiting, boundary-pulse synthesis, and separate
+  publication to `virtuose/external_force_cmd` and
+  `virtuose/pulse_force_cmd`. Components never do frame conversion.
 - `force_router_node.cpp` keeps being the *sole* publisher of
-  `virtuose/force_cmd` (external + joystick + optional deadman hold, final
-  limits). The router never learns about C/CF/CB/CFB.
+  `virtuose/force_cmd`. It limits external + joystick + optional deadman hold
+  to the continuous budget before admitting the separately identified pulse
+  under duration/retrigger/peak guards. The router never learns about
+  C/CF/CB/CFB.
 
 ## Non-negotiable invariants (do not violate these while working here)
 
@@ -128,30 +131,21 @@ Component-oriented, not strategy-oriented:
 - Changing clutch-button semantics in the same patch as this structural
   refactor.
 
-## Sandbox / verification constraints for this session
+## Sandbox / verification environment
 
-**There is no ROS 2 / colcon / Eigen3 toolchain available in this sandbox**
-(no `colcon`, no `ros2`, no `eigen3-devel`, no network access to install
-either — `dnf` cannot reach package mirrors here). This means:
+ROS 2 Humble, colcon, Eigen3, and ament are installed, but the shell does not
+source `/opt/ros/humble/setup.bash` automatically. Builds must source it
+explicitly and use `/tmp` build/install/log bases because the workspace parent
+is read-only. Both verification layers are used:
 
-- New header-only components **cannot be compiled against real ROS 2/Eigen
-  headers in this session**. They are written to compile *once ported to a
-  ROS 2 workspace*, following the exact style/signatures specified in the
-  handoff document (Eigen types, `rclcpp` in strategy headers only, never in
-  `model/` or `components/` headers).
-- Verification in this session instead follows the **existing repo
-  convention** established by `test/test_pulse_force_pbt.cpp` and
-  `test/test_pulse_feedback_integration.cpp`: a *plain C++17, no-Eigen,
-  no-ROS* mirror of the new math, compiled directly with `g++`/`clang++` (both
-  available in this sandbox) and run as a property-based/regression test with
-  a fixed RNG seed. Each new component gets a `test/test_<component>_pbt.cpp`
-  mirroring its math this way.
-- These mirror tests are a **substitute for, not a replacement of**, real
-  `colcon build` + `ament_cmake_gtest` verification. Anyone continuing this
-  work on a machine with ROS 2 installed MUST additionally run a real
-  `colcon build --packages-select triago_qp_msgs haption_force_manager` and
-  the real gtest suite before merging. This is called out again in the
-  Definition of Done section of README.md.
+- Plain C++17, no-ROS mirror/property tests (`test/test_*_pbt.cpp`) compile
+  directly with `g++` and exercise large randomized sweeps.
+- A real ROS/Eigen build compiles the production headers and nodes, followed
+  by the registered `ament_cmake_gtest` suite.
+
+`pytest` is not installed as a standalone command in this environment, so
+Python launch files are checked with `py_compile`; ROS launch smoke testing
+still belongs on the hardware workstation.
 
 ## File map (kept in sync with actual repo state — update as you go)
 
@@ -483,8 +477,10 @@ reconstruct any trajectory geometry; it must remain Eigen-only, ROS-free.
   branch on which renderer to call) -- only the CONTENTS of the
   `guidance_ready` computation and the `vector_field` input-building branch
   changed.
-- `HapticStrategyBase`'s frame conversion/global limiting/pulse overlay is
-  unchanged. `force_router_node.cpp` is unchanged.
+- At that historical handoff, `HapticStrategyBase`'s frame conversion/global
+  limiting/pulse overlay and `force_router_node.cpp` were unchanged. This was
+  subsequently superseded by the Desktop force-tuning redesign below, which
+  separates pulse routing and adds two-budget limiting.
 - All the trajectory-flow field CONSTRUCTION (the math itself: tangent
   estimation, normal-displacement projection, capture weighting, confidence
   scaling) lives entirely in `shared_autonomy_arbitrator`'s new
@@ -614,16 +610,81 @@ was deleted (tested the now-removed strategy). `ros_conversions.hpp` was
 cleaned to remove `from_ros_wrench()` and `from_qp_pose()` (only used by
 deleted strategies).
 
+## Virtuose Desktop force tuning
+
+`config/haption_feedback_desktop.yaml` is the default hardware profile used
+by the force-manager and robot teleoperation launches. Its translation-only
+tuning is based on the Desktop's documented 3 N continuous / 10 N peak force,
+0.2 Nm continuous / 0.8 Nm peak torque, 1000 N/m stiffness ceiling, and 350 g
+apparent inertia. It deliberately treats the continuous rating as the command
+budget; the peak rating is not an operating target.
+
+Current settings:
+
+- Every persistent source is contained by a 2.8 N combined continuous norm
+  cap. The separately identified pulse has a 4 N source cap, an initial 6 N
+  resulting-force operating peak, and a 10 N absolute hardware backstop.
+- Torque is hard-disabled in every component and at the router; the inactive
+  torque-cap backstops are no greater than the 0.2 Nm continuous rating.
+- W_sync is 30 N/m + 3 Ns/m. This yields 0.3/1.5/2.7 N spring force at
+  10/50/90 mm tracking error before damping and norm limiting, and uses only
+  3% of the documented stiffness ceiling.
+- Impedance W_guide is 20 N/m + 2 Ns/m, with a 40 mm position-error bound and
+  a 1.2 N component cap.
+- Vector-field W_guide uses a 0.20 master trim and a 1.2 N component cap. With
+  the upstream default 40 Ns/m tunnel damping, the effective pre-cap damping
+  is 8 Ns/m.
+- Both guidance renderers use LPF alpha 0.12. At their 250 Hz computation
+  rate this is approximately a 5 Hz cutoff / 31 ms time constant.
+- The released-deadman hold uses 20 N/m + 3 Ns/m and is independently capped
+  at 2.8 N before continuous-source composition.
+- The Desktop boundary cue is a non-reversing 40 ms half-sine. Its direction
+  is `robot_to_haption_rotation * (-event.outward_normal)`, so it pushes inward
+  toward the valid workspace. The event frame must be `base_footprint` and the
+  normal must be finite/non-zero or the pulse is suppressed. Magnitude is
+  `min(2 N + 10 Ns/m * outward_speed, 4 N)`.
+- Router watchdogs reject stale persistent inputs after 100 ms and pulse input
+  after 80 ms. A pulse is admitted for at most 40 ms and no more than once per
+  second. The 6 N operating peak can be raised independently toward the 10 N
+  hardware backstop only after physical commissioning and confirmation of the
+  device-specific permitted peak duty cycle.
+- `haption_interface` is configured at 250 Hz to match the manager/router, so
+  the 40 ms half-sine has ten requested command samples.
+- The config-based Virtuose bridge is the last safety layer: it rejects
+  non-finite commands, reapplies the 10 N / translation-only hardware limit,
+  and sends zero if `virtuose/force_cmd` is stale for more than 25 ms. This
+  closes the prior failure mode where a router crash could repeat its last
+  peak command indefinitely. It also rejects `force_factor > 1.0`, preventing
+  SDK-side amplification after the 10 N software clamp.
+
+These are analytical baseline values, not proof of closed-loop stability on
+a particular physical device: the robot/QP/network delays and operator grip
+are part of the loop. The README therefore documents staged commissioning
+(C first, then each CF renderer, then CB/CFB), small gain increments, command
+norm monitoring, and stop conditions. `virtuose.force_factor` must remain
+1.0 or the force budget is invalidated. The legacy
+`config/haption_feedback.yaml` remains higher-force/torque-enabled and must
+not be described as Desktop-safe.
+
+Verification for this tuning: the Desktop YAML parsed successfully with
+PyYAML; explicit envelope assertions for both force/torque boundaries,
+torque-disable state, stiffness ceiling, and subordinate guidance caps all
+passed. Eight standalone C++17 component/composition mirror tests compiled
+warning-free and passed, including rewritten pulse-direction and two-budget
+router property tests; the configured worst-case one-second Cartesian-force
+RMS proxy was 2.936 N. Python syntax checks also passed. A real colcon build
+was then run after sourcing ROS Humble: `triago_qp_msgs`,
+`haption_force_manager`, and `haption_interface` all built successfully in
+isolated `/tmp` directories, compiling the production strategy, router, and
+device bridge. The registered gtest suite reported 31 tests, zero failures. A
+physical-device trial is still required.
+
 ## Known gaps / follow-up work (deliberately out of scope here)
 
-- **The full `ClutchSharedAutonomyStrategy` header has never been compiled**
-  in this session (see "Objective C status" above) -- only its two
-  constituent guidance-renderer components were compiled and tested
-  directly. A real `colcon build --packages-select triago_qp_msgs
-  haption_force_manager` is the first thing to run on a ROS 2 workstation.
-- No real ROS 2 build/test has been run against this code in this session
-  (see "Sandbox / verification constraints" above). Do this before merging
-  to a robot-facing branch.
+- No live Haption Desktop was connected in this session. Verify the inward
+  direction at every workspace face with the 6 N operating cap before raising
+  it, and obtain the permitted 10 N peak duration/duty cycle from Haption for
+  the exact device revision.
 - `arbitrator_node.py`'s new publisher code was verified with
   `python3 -m py_compile` and `ruff check --select F,E9` (no undefined
   names, no unused imports, no syntax errors) plus a standalone plain-Python
@@ -633,10 +694,9 @@ deleted strategies).
   with `ros2 topic echo` on a real workstation before relying on it
   operationally.
 - The new `condition:=`/`guidance_renderer:=` launch wiring in
-  `triago_teleop_arms` was verified only with `python3 -m py_compile` and
-  `ast.parse` (syntax-level) in this sandbox -- there is no ROS 2 install to
-  actually run `ros2 launch ... --show-args` or a real launch. Do this on a
-  ROS 2 workstation before relying on it operationally.
+  `triago_teleop_arms` has syntax-level verification via
+  `python3 -m py_compile` and `ast.parse`; it has not been exercised as a full
+  live launch graph with the robot and Haption device connected.
 - The `test/test_*_pbt.cpp` mirror files are still not wired into
   `ament_cmake_gtest`/CMake (matching the pre-existing convention for the two
   original pulse tests) -- they remain supplementary regression checks per
