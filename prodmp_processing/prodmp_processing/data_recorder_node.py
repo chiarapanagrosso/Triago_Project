@@ -86,7 +86,7 @@ class DataRecorderNode(Node):
         self.buttons_topic = self.declare_parameter(
             'buttons_topic', 'virtuose/buttons').get_parameter_value().string_value
         self.gripper_button = self.declare_parameter(
-            'gripper_button', 1).get_parameter_value().integer_value
+            'gripper_button', 0).get_parameter_value().integer_value
 
         self.auto_stop_duration = self.declare_parameter(
             'auto_stop_duration', 0.0).get_parameter_value().double_value

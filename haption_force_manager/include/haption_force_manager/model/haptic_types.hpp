@@ -4,7 +4,7 @@
 // haptic_types.hpp
 //
 // ROS-independent data model shared by the force components
-// (SyncFeedbackComponent, GuidanceFeedbackComponent). Decoupling the force
+// (SyncFeedbackComponent, GuidanceImpedanceFeedback). Decoupling the force
 // mathematics from ROS messages lets the components be unit-tested without
 // constructing any rclcpp/geometry_msgs objects, and lets the same math be
 // reused unchanged across strategies (see CONTEXT.md for the rationale).
@@ -47,7 +47,7 @@ struct Wrench6d {
     }
 };
 
-// GuidanceInput: everything GuidanceFeedbackComponent::compute() needs for
+// GuidanceInput: everything GuidanceImpedanceFeedback::compute() needs for
 // one tick. Deliberately does NOT contain the executed QP reference -- the
 // guidance component must not know whether B (upstream reference blending)
 // is enabled (see CONTEXT.md, invariant 4).
@@ -62,7 +62,7 @@ struct GuidanceInput {
     // ACTIVE arm's /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang
     // (namespaced per arm so two simultaneous arbitrator instances -- left
     // and right -- cannot clobber each other's value; see
-    // ClutchSharedAutonomyStrategy::ArmData).
+    // SyncForceFeedback::ArmData).
     Eigen::Vector3d stiffness_scale_linear{Eigen::Vector3d::Ones()};
     Eigen::Vector3d stiffness_scale_angular{Eigen::Vector3d::Ones()};
     // Optional authority scaling in [0,1], from the current active arm's

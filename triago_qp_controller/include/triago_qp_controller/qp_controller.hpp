@@ -168,10 +168,29 @@ private:
     // Camera intrinsics (cached for bearing→pixel conversion in debug topics)
     double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
 
-    // Persisted "up" reference for the active hand-tracking gaze computation
-    // (see lookAtOpticalRotation() in qp_controller.cpp). Kept across control
-    // cycles so the up-vector only changes when truly forced by geometry,
-    // instead of being re-decided from scratch every cycle.
+    // Canonical world-vertical reference for the active hand-tracking gaze
+    // computation. Seeded from the 'hand_tracking_world_up' parameter
+    // (default [0,0,1]) at construction, then re-read live every control
+    // cycle in the self-tracking branch so it can be recalibrated with
+    // `ros2 param set` against the running sim -- no relaunch needed if the
+    // URDF root frame's vertical axis differs from the naive Z guess.
+    // head_gaze_up_ recovers back to whatever this currently holds
+    // opportunistically -- see the comment there.
+    Eigen::Vector3d hand_tracking_world_up_ = Eigen::Vector3d(0.0, 0.0, 1.0);
+
+    // "up" reference actually passed to lookAtOpticalRotation() in
+    // qp_controller.cpp. This PERSISTS across control cycles on purpose:
+    // lookAtOpticalRotation()'s hysteresis (only swapping to a fallback axis
+    // once gaze gets within ~11 deg of the CURRENT up) is what prevents a
+    // ~90 deg discontinuous image jump every tick the gaze direction hovers
+    // near that threshold. Reseeding it from hand_tracking_world_up_ every
+    // cycle was tried and reintroduced exactly that jiggle.
+    //
+    // The self-tracking branch instead recovers this back to
+    // hand_tracking_world_up_ with a second, looser threshold, purely to
+    // undo a stale fallback (e.g. from looking straight down during tuck at
+    // startup) once gaze is comfortably away from vertical again, without
+    // fighting lookAtOpticalRotation's own switch-away threshold.
     Eigen::Vector3d head_gaze_up_ = Eigen::Vector3d(0.0, 0.0, 1.0);
 
     // The Haption desktop device teleoperates one arm at a time, so the vision

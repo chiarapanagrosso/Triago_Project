@@ -5,8 +5,7 @@
 //
 // SANDBOX NOTE: there is no Eigen3 available in this sandbox (see
 // CONTEXT.md). This test MIRRORS the exact recursion using a plain
-// std::array<double,3> vector, following the same convention as
-// test/test_pulse_force_pbt.cpp.
+// std::array<double,3> vector.
 //
 // *** IMPORTANT: if the recursion, the alpha clamp, or reset() semantics in
 //     first_order_filter.hpp change, update the mirror below to match. ***

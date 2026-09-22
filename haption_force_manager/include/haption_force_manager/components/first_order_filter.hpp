@@ -4,8 +4,8 @@
 // first_order_filter.hpp
 //
 // Reusable first-order (exponential) low-pass filter over an Eigen::Vector3d.
-// Used by GuidanceFeedbackComponent to smooth the raw guidance force before
-// it is summed with W_sync (see guidance_feedback_component.hpp).
+// Used by GuidanceImpedanceFeedback to smooth the raw guidance force before
+// it is summed with W_sync (see guidance_impedance_feedback.hpp).
 //
 // INVARIANT: Eigen only, no ROS headers (see CONTEXT.md / haptic_types.hpp).
 

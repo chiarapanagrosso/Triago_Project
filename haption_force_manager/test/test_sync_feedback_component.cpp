@@ -43,7 +43,6 @@ TEST(SyncFeedbackComponent, ZeroErrorProducesZeroWrench) {
 TEST(SyncFeedbackComponent, PositionSignConventionIsActualMinusReference) {
     SyncFeedbackConfig config;
     config.linear_stiffness = 10.0;
-    config.enable_torque = false;
     SyncFeedbackComponent component(config);
 
     CartesianState reference;  // position = (0,0,0)
@@ -61,7 +60,6 @@ TEST(SyncFeedbackComponent, VelocityDampingContributionIsCorrectWhenEnabled) {
     SyncFeedbackConfig config;
     config.linear_stiffness = 0.0;  // isolate the damping term
     config.linear_damping = 4.0;
-    config.enable_torque = false;
     SyncFeedbackComponent component(config);
 
     CartesianState reference;
@@ -79,7 +77,6 @@ TEST(SyncFeedbackComponent, VelocityDampingContributionIsCorrectWhenEnabled) {
 TEST(SyncFeedbackComponent, QAndNegatedQProduceEquivalentOrientationError) {
     SyncFeedbackConfig config;
     config.angular_stiffness = 2.0;
-    config.enable_torque = true;
     SyncFeedbackComponent component(config);
 
     CartesianState reference;
@@ -100,24 +97,6 @@ TEST(SyncFeedbackComponent, QAndNegatedQProduceEquivalentOrientationError) {
     EXPECT_NEAR(result_pos.torque.x(), result_neg.torque.x(), 1e-9);
     EXPECT_NEAR(result_pos.torque.y(), result_neg.torque.y(), 1e-9);
     EXPECT_NEAR(result_pos.torque.z(), result_neg.torque.z(), 1e-9);
-}
-
-TEST(SyncFeedbackComponent, TorqueIsExactlyZeroWhenDisabled) {
-    SyncFeedbackConfig config;
-    config.enable_torque = false;
-    config.angular_stiffness = 999.0;  // even with a huge gain...
-    config.angular_damping = 999.0;
-    SyncFeedbackComponent component(config);
-
-    CartesianState reference;
-    CartesianState actual;
-    actual.orientation = Eigen::Quaterniond(0.0, 1.0, 0.0, 0.0);  // 180deg about X
-    actual.angular_velocity = Eigen::Vector3d(5.0, 5.0, 5.0);
-
-    const Wrench6d result = component.compute(reference, actual);
-    EXPECT_EQ(result.torque.x(), 0.0);
-    EXPECT_EQ(result.torque.y(), 0.0);
-    EXPECT_EQ(result.torque.z(), 0.0);
 }
 
 }  // namespace

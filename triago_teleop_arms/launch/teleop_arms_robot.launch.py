@@ -116,10 +116,6 @@ def _create_haption_manager_node(context, *args, **kwargs):
         {'use_sim_time': ParameterValue(
             LaunchConfiguration('use_sim_time'), value_type=bool)},
     ]
-    pulse_enabled = context.perform_substitution(LaunchConfiguration('pulse'))
-    if pulse_enabled:
-        parameters.append({
-            'feedback.pulse.enabled': pulse_enabled == 'true'})
     clutch_guidance_enabled = context.perform_substitution(
         LaunchConfiguration('clutch_guidance_enabled'))
     if clutch_guidance_enabled:
@@ -135,9 +131,6 @@ def _create_haption_manager_node(context, *args, **kwargs):
         package='haption_force_manager', executable='haption_manager_node',
         name='haption_force_manager', output='screen', emulate_tty=True,
         # This OpaqueFunction runs the node for any feedback != 'none'.
-        # NOTE: the event topic must match on both sides -- workspace.event.topic
-        # (teleop config) and feedback.pulse.event_topic (feedback config) both
-        # default to 'teleop/workspace_boundary_event', so no remap is needed.
         parameters=parameters,
     )]
 
@@ -149,10 +142,6 @@ def generate_launch_description():
     joy_default = os.path.join(share, 'config', 'joypad.yaml')
     strategy = LaunchConfiguration('strategy')
     feedback_config = LaunchConfiguration('feedback_config')
-    # Optional CLI switch to turn the workspace clamp on without editing YAML.
-    # Defaults to 'false' so behaviour is unchanged. (The boundary-pulse
-    # override is read directly inside _create_haption_manager_node.)
-    workspace = LaunchConfiguration('workspace')
     is_haption = PythonExpression([
         "'", strategy, "' in ['haption_direct', 'haption_clutch', 'haption_joystick']"
     ])
@@ -176,7 +165,7 @@ def generate_launch_description():
         # Section 4.2). Resolved by _resolve_condition_launch_config below,
         # which OVERRIDES mode/guidance_mode/feedback/clutch_guidance_enabled
         # when non-empty. Leave at '' for the pre-existing manual workflow
-        # (set mode/guidance_mode/feedback/pulse individually) -- fully
+        # (set mode/guidance_mode/feedback individually) -- fully
         # backward compatible.
         DeclareLaunchArgument('condition', default_value='',
                               description="Clutch shared-autonomy experimental condition: "
@@ -192,8 +181,8 @@ def generate_launch_description():
                                           "use mode/guidance_mode/feedback directly instead."),
         DeclareLaunchArgument('feedback', default_value='none',
                               description='Haption feedback STRATEGY selector (this starts the '
-                                          'haption_force_manager node): none, '
-                                          'clutch_shared_autonomy, or workspace_boundaries. '
+                                          'haption_force_manager node): none or '
+                                          'clutch_shared_autonomy (the only strategy). '
                                           'Prefer condition:= over setting this directly for the '
                                           'canonical C/CF/CB/CFB experiment. Do NOT confuse with '
                                           'feedback_config (the YAML file path).'),
@@ -222,17 +211,6 @@ def generate_launch_description():
             description='Haption force-manager ROS parameter YAML FILE PATH (not the strategy '
                         'name -- use the feedback arg to pick the strategy). Defaults to the '
                         'conservative Virtuose Desktop profile.'),
-        # Optional override; the Desktop feedback YAML enables its guarded
-        # inward-normal pulse by default. Empty leaves that YAML choice intact.
-        DeclareLaunchArgument('pulse', default_value='',
-                              description="Override workspace-boundary pulse: 'true'/'false'. "
-                                          'Empty leaves feedback.pulse.enabled from the YAML.'),
-        # Enable teleop reference clamping (workspace.enabled) from the CLI. The
-        # target_manager loads workspace.* from the config YAML; this overrides
-        # only the master switch. Default 'false' preserves current behaviour.
-        DeclareLaunchArgument('workspace', default_value='false',
-                              description='If true, enable teleop workspace reference clamping '
-                                          '(workspace.enabled) on target_manager.'),
         # PURE vs SHARED teleoperation. 'pure' (default) is the unchanged
         # legacy behaviour. 'shared' additionally requires the ProDMP
         # reference generator and the shared_autonomy_arbitrator to be
@@ -278,17 +256,11 @@ def generate_launch_description():
             package='triago_teleop_arms', executable='real_target_manager',
             name='target_manager',
             output='screen', emulate_tty=True,
-            # workspace.enabled overrides the config YAML so operators can turn on
-            # reference clamping from the CLI without editing YAML (default false).
             parameters=[LaunchConfiguration('config'),
                         {'strategy': strategy,
-                         'workspace.enabled': ParameterValue(
-                             PythonExpression(["'", workspace, "' == 'true'"]), value_type=bool),
                          'teleop.mode': LaunchConfiguration('mode'),
                          'use_sim_time': ParameterValue(
-                             LaunchConfiguration('use_sim_time'), value_type=bool),
-                         'grasp_module.pregrasp_distance_m': 0.15,
-                         'grasp_module.top_down_pregrasp_distance_m': 0.15}],
+                             LaunchConfiguration('use_sim_time'), value_type=bool)}],
         ),
         Node(
             package='triago_teleop_arms', executable='held_object_tracker',
@@ -306,8 +278,11 @@ def generate_launch_description():
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
                 'pick_selection_mode': 'single_box',
                 'pick_object_id': '',
-                'pregrasp_distance_m': '0.15',
-                'top_down_pregrasp_distance_m': '0.15',
+                # Kept in sync with grasp_module.pregrasp_distance_m /
+                # top_down_pregrasp_distance_m in teleop_robot.yaml -- this is
+                # the same physical standoff, generated by a different node.
+                'pregrasp_distance_m': '0.10',
+                'top_down_pregrasp_distance_m': '0.07',
                 # The second generator is the left held-object-relative skill.
                 # It remains inert until the coordinator publishes an explicit
                 # HandoverSkillActivation after the right-arm lift completes.
@@ -350,8 +325,10 @@ def generate_launch_description():
                 # RGB-D exploration freezes this transient-local snapshot
                 # before teleoperation normally starts.
                 'snapshot_topic': '/perception/world_snapshot',
-                'pregrasp_distance_m': 0.15,
-                'top_down_pregrasp_distance_m': 0.15,
+                # Kept in sync with grasp_module.pregrasp_distance_m /
+                # top_down_pregrasp_distance_m in teleop_robot.yaml.
+                'pregrasp_distance_m': 0.10,
+                'top_down_pregrasp_distance_m': 0.07,
             }],
             condition=IfCondition(PythonExpression([
                 "'", LaunchConfiguration('left_handover'), "' == 'true' and '",

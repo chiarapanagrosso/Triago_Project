@@ -8,15 +8,15 @@ from rclpy.qos import (
     DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
 from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-from triago_qp_msgs.msg import QpState, QpTarget, WorkspaceBoundaryEvent
+from triago_qp_msgs.msg import QpState, QpTarget
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .grasp_module_manager import GraspModuleManager
+from .haptic_cues import HapticCueBridge
 from .strategies import HaptionStrategyFactory
 from .strategies.joypad_strategy import JoypadStrategy
 from .strategies.keyboard_strategy import KeyboardStrategy
 from .strategies.rviz_strategy import RVizStrategy
-from .workspace_limiter import WorkspaceLimiter, WorkspaceRegion
 
 
 class TargetManager(Node):
@@ -51,8 +51,8 @@ class TargetManager(Node):
         self.safety_policy = self.param('safety.target_policy')
         self.max_spring_dist = float(self.param('safety.max_position_error_m'))
         self.max_spring_angle = float(self.param('safety.max_orientation_error_rad'))
-
-        self._setup_workspace_limiters()
+        self.track_max_lead_m = float(self.param('grasp_module.track_max_lead_m'))
+        self.track_max_lead_rad = float(self.param('grasp_module.track_max_lead_rad'))
 
         # --- PURE TELEOPERATION vs SHARED TELEOPERATION ---------------------
         # PURE  (default, unchanged behaviour): control_loop() writes directly
@@ -137,6 +137,9 @@ class TargetManager(Node):
         # module claims an arm during its autonomous transaction; all input
         # strategies remain regular teleop producers.
         self.motion_owner = {'left': 'teleop', 'right': 'teleop'}
+        # Time (s) at which each arm last went back to teleop, so input strategies
+        # can soft-start the operator's velocity command (see release_motion).
+        self.teleop_resume_time = {'left': None, 'right': None}
         self.motion_debug_enabled = bool(self.param('debug.motion.enabled'))
         self.motion_debug_period_s = max(
             0.1, float(self.param('debug.motion.period_s')))
@@ -146,11 +149,15 @@ class TargetManager(Node):
         self.q_start_right = self.q_goal_right = np.array([0.0, 0.0, 0.0, 1.0])
         self.q_start_left = self.q_goal_left = np.array([0.0, 0.0, 0.0, 1.0])
         self.traj_start_time_right = self.traj_start_time_left = 0.0
+        # (kp_lin, v_max_lin, kp_ang, w_max_ang) for mode_{arm} == 'TRACK',
+        # set by set_goal_pose(profile='track'); unused defaults until then.
+        self.track_gains_right = self.track_gains_left = (1.0, 0.1, 1.0, 0.6)
         self.stress_right = self.stress_left = 0.0
         # Strategies may suppress QP output while a device is initializing.
         self.target_publishing_enabled = True
         self.traj_duration_right = self.traj_duration_left = self.traj_duration
         self.grasp_module = GraspModuleManager(self)
+        self.haptic_cues = HapticCueBridge(self)
         self.timer = self.create_timer(self.dt, self.control_loop)
 
     def _declare_parameters(self):
@@ -163,6 +170,11 @@ class TargetManager(Node):
             # emitted only while an autonomous component owns an arm.
             'debug.motion.enabled': True,
             'debug.motion.period_s': 0.5,
+            # Haption cues (see haptic_cues.py): ownership flag + grasp-ready
+            # pulses for the force router of haption_force_manager.
+            'haption.cues.enabled': True,
+            'haption.autonomous_topic': 'virtuose/autonomous_motion',
+            'haption.cue_topic': 'virtuose/haptic_cue',
             # --- PURE vs SHARED teleoperation mode. ---------------------------
             # 'pure'   : unchanged legacy behaviour -- publish target_state
             #            directly on topics.qp_target_{left,right}.
@@ -227,14 +239,48 @@ class TargetManager(Node):
             'grasp_module.left.ee_link': 'gripper_left_base_link',
             'grasp_module.right.ee_link': 'gripper_right_base_link',
             # PRE-GRASP standoff distance. Now that GRASP READY is measured
-            # against the pre-grasp pose (mirroring the reference), this is the
-            # pose the operator commits from -- it must be a CLEAR hover point,
-            # i.e. far enough back that the ~0.14 m gripper collision capsule does
-            # not overlap the object (otherwise the still-active CBF fights the
-            # operator trying to reach it). The reference's 0.05 m standoff works
-            # only because its gripper is small; Triago's larger capsule needs a
-            # deeper standoff.
+            # against the pre-grasp pose, this is the pose the operator commits
+            # from -- it must be a CLEAR hover point, i.e. far enough back that
+            # the ~0.14 m gripper collision capsule does not overlap the object
+            # (otherwise the still-active CBF fights the operator trying to
+            # reach it).
             'grasp_module.pregrasp_distance_m': 0.18,
+            # CBF-compatible PREGRASP standoff: the effective pregrasp/top-down
+            # offset used at runtime is max(the configured *_pregrasp_distance_m
+            # above, object_radius + gripper_capsule_reach_m + cbf_safety_margin_m
+            # + pregrasp_clearance_slack_m), computed PER OBJECT from its actual
+            # radius/half-height (see GraspModuleManager._min_pregrasp_standoff).
+            # This guarantees the hover point clears the CBF's gripper<->object
+            # barrier without a single flat number having to be conservative
+            # enough for the largest object (and therefore too far for smaller
+            # ones).
+            #
+            # gripper_capsule_reach_m: forward reach of the gripper's collision
+            # capsule from the EE frame, along the approach axis.
+            # Empirically calibrated: at 0.14, /grasp_module/error/<arm>
+            # showed pos_error STALLED at 0.057m (ori_error kept decreasing --
+            # the textbook signature of a real CBF barrier holding a hard
+            # line, not a slow approach) while trying to reach the pregrasp
+            # pose. Required reach = 0.14 + 0.057 = 0.197 -- matches the raw
+            # capsule geometry in cbf_optimizer.cpp's CASE B (T_offset.z 0.11
+            # + capsule_half_length 0.035 + radius 0.065 = 0.21) almost
+            # exactly, confirming that derivation was right all along.
+            'grasp_module.gripper_capsule_reach_m': 0.20,
+            # Must match triago_cbf_constructor/include/triago_cbf_constructor/
+            # cbf_optimizer.hpp's safety_margin_ (0.03m). Duplicated here because
+            # the CBF constant isn't runtime-queryable from Python; keep in sync.
+            'grasp_module.cbf_safety_margin_m': 0.03,
+            # Extra lift of the TOP-DOWN pregrasp / GRASP-READY pose along the
+            # table normal (up), on top of the standoff distance. Lateral
+            # grasps are NOT lifted: their pregrasp stays at the height of
+            # the grasp point so GRASP_ALIGN does not first drive the arm down.
+            'grasp_module.pregrasp_height_offset_m': 0.05,
+            # GRASP READY semaphore: blinking green sphere above the object.
+            'visualization.grasp_ready_blink_hz': 2.0,
+            'visualization.grasp_ready_sphere_diameter_m': 0.05,
+            # Extra slack so the hover point sits clearly outside the barrier
+            # instead of exactly on its boundary (tracking/estimation jitter).
+            'grasp_module.pregrasp_clearance_slack_m': 0.02,
             # Distance the gripper backs straight out along its approach axis on
             # release/abort BEFORE the CBF gripper<->object collision pair is
             # restored. Must exceed the gripper collision-capsule forward extent
@@ -257,27 +303,54 @@ class TargetManager(Node):
             # Gazebo model origin, but keep the conversion configurable.
             'grasp_module.model_to_base_translation': [0.0, 0.0, 0.0],
             'grasp_module.model_to_base_rpy': [0.0, 0.0, 0.0],
-            'grasp_module.position_tolerance_m': 0.015,
+            # FINAL_APPROACH/LIFT position tolerance. Too tight a value makes
+            # FINAL_APPROACH unable to succeed whenever a CBF pair besides the
+            # (already-relaxed) gripper<->target-object one is active near the
+            # grasp point (e.g. the table): the error plateaus just outside
+            # the tolerance and every attempt times out. 0.015 hit exactly that
+            # (observed live: a persistent ~0.022m error until timeout), so
+            # 0.025 is the tightest value that stays above that plateau. Was
+            # 0.035; go lower only together with a contact-based trigger.
+            'grasp_module.position_tolerance_m': 0.025,
             'grasp_module.orientation_tolerance_rad': 0.10,
-            'grasp_module.approach_duration_s': 2.0,
+            'grasp_module.align_speed_mps': 0.15,
             # Slow enough that the QP tracks the insertion reference (a too-fast
             # reference's p_real lag was misread as a Gazebo contact).
-            'grasp_module.final_approach_duration_s': 5.0,
-            'grasp_module.lift_duration_s': 1.5,
-            'grasp_module.retreat_duration_s': 2.0,
-            # A retreat may outlive its interpolation duration while the QP
-            # catches up. Never treat elapsed trajectory time as clearance.
-            'grasp_module.retreat_timeout_s': 8.0,
+            'grasp_module.final_approach_speed_mps': 0.06,
+            # Velocity law for every autonomous phase (ALIGN, FINAL_APPROACH,
+            # LIFT, retreats): v = v_max*tanh(kp*dist/v_max)
+            # recomputed every tick from the REAL measured pose -- not a preplanned time-
+            # parameterized carrot. This can't be outrun by CBF-throttled
+            # tracking lag the way a fixed-duration trajectory can, and it
+            # decelerates smoothly on its own as the error shrinks.
+            'grasp_module.track_kp_lin': 1.5,
+            'grasp_module.track_kp_ang': 1.5,
+            'grasp_module.track_w_max_radps': 0.6,
+            # Max distance/angle the TRACK target may lead the REAL pose. The
+            # QP acts on (target - real), so some lead is required for the arm
+            # to move at all; the cap keeps a CBF-blocked arm from being
+            # outrun by a runaway target.
+            'grasp_module.track_max_lead_m': 0.05,
+            'grasp_module.track_max_lead_rad': 0.15,
+            'grasp_module.lift_speed_mps': 0.08,
+            # Speed cap of the release/abort/handover retreat (TRACK mode).
+            'grasp_module.retreat_speed_mps': 0.10,
+            # HARD CAP on every retreat (release/abort/handover departure): if
+            # the arm is not within retreat_position_tolerance_m of the retreat
+            # target after this long (QP/CBF lag), the arm is handed back to
+            # teleop anyway and the CBF pairs are restored.
+            'grasp_module.retreat_timeout_s': 5.0,
             'grasp_module.retreat_position_tolerance_m': 0.02,
             'grasp_module.retreat_debug_period_s': 0.25,
+            # Period (s) of the PROGRESS / READY log lines of the grasp machinery.
+            'grasp_module.log_period_s': 0.5,
             'grasp_module.timeout_scale': 1.0,
             'grasp_module.min_timeout_margin_s': 1.0,
-            'grasp_module.pregrasp_timeout_s': 15.0,
-            'grasp_module.final_approach_timeout_s': 30.0,
-            'grasp_module.close_timeout_s': 5.0,
+            'grasp_module.final_approach_timeout_s': 10.0,
+            'grasp_module.close_timeout_s': 3.0,
             # On lift timeout with the object attached, the grasp is treated as
             # successful (enter HOLD), so this deadline is just a short fallback.
-            'grasp_module.lift_timeout_s': 5.0,
+            'grasp_module.lift_timeout_s': 3.0,
             'grasp_module.reference_frame': 'base_footprint',
             'grasp_module.visualization_topic': '/grasp_module/markers',
             'grasp_module.grasp_state_topic': '/grasp_module/grasp_state',
@@ -288,8 +361,7 @@ class TargetManager(Node):
             # Hysteresis thresholds for GRASP READY:
             # ENTER = must cross these to become feasible (tighter)
             # STAY = once feasible, remains so until these are exceeded (looser)
-            # Values mirror the reference state machine (POS_ERR_ENTER/STAY,
-            # ANG_ERR_ENTER/STAY). Measured against the PRE-GRASP (standoff) pose.
+            # Measured against the PRE-GRASP (standoff) pose.
             'grasp_module.grasp_position_threshold_m': 0.04,
             'grasp_module.grasp_orientation_threshold_rad': 0.15,
             'grasp_module.grasp_position_threshold_stay_m': 0.06,
@@ -303,25 +375,16 @@ class TargetManager(Node):
             'grasp_module.centering_threshold_stay_m': 0.025,
             'grasp_module.manifold_update_every_n_ticks': 10,
             'grasp_module.manifold_height_margin_m': 0.02,
-            # Handover: max EE-to-grasp-point distance (m) at which pressing the
-            # gripper button ARMS a handover of an object held by the other arm,
-            # even before the tight GRASP READY threshold is met. This breaks the
-            # deadlock where the CBF blocks the receiver from ever reaching GRASP
-            # READY (its gripper cannot approach the held object / other gripper
-            # until the handover collision pairs are relaxed on APPROACHING).
-            'grasp_module.handover_trigger_radius_m': 0.30,
             # GRASP_ALIGN centering (before the straight-line insertion). The
             # gripper is first driven onto the object's approach axis at a small
             # standoff so the insertion is a pure straight push and the fingers
             # straddle the object instead of sweeping into its side.
-            # Align tolerances mirror the reference (ALIGN_CENTERING_TOL,
-            # ALIGN_ANG_TOL, ALIGN_TIMEOUT_S -- relaxed ~10% so an achievable
-            # alignment does not time out and abort).
+            # Align tolerances are relaxed so an achievable alignment does not
+            # time out and abort.
             'grasp_module.align_centering_tol_m': 0.025,
             'grasp_module.align_orientation_tol_rad': 0.143,
             'grasp_module.align_standoff_m': 0.03,
-            'grasp_module.align_duration_s': 2.5,
-            'grasp_module.align_timeout_s': 12.0,
+            'grasp_module.align_timeout_s': 5.0,
             'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',
@@ -337,129 +400,9 @@ class TargetManager(Node):
                 -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                 -0.003, -0.04, 0.0, 0.06, 0.01, 0.02,
             ],
-            # --- Teleop workspace limiting (Requirement 2). ------------------
-            # Master switch; false preserves the current unbounded behaviour.
-            'workspace.enabled': False,
-            # Frame the workspace is expressed in. MUST equal the QpTarget
-            # publication frame (visualization.frame_id); validated at startup.
-            'workspace.frame': 'base_footprint',
-            # Shoulder (arm_*_1_link) centres -- ESTIMATED from the TIAGo
-            # dual-arm mounting; calibrate via a TF lookup of arm_left_1_link /
-            # arm_right_1_link relative to base_footprint before hardware use.
-            'workspace.left.shoulder_xyz': [0.05, 0.20, 1.10],
-            'workspace.right.shoulder_xyz': [0.05, -0.20, 1.10],
-            # Reachable spherical shell per arm (m). reach_max kept below the
-            # ~0.87 m full extension to avoid the near-singular shell; reach_min
-            # keeps the end-effector off the torso.
-            'workspace.left.reach_min_m': 0.20,
-            'workspace.left.reach_max_m': 0.80,
-            'workspace.right.reach_min_m': 0.20,
-            'workspace.right.reach_max_m': 0.80,
-            # Generous trimming box per arm (front/side half-space, floor and
-            # overhead margins), expressed in workspace.frame.
-            'workspace.left.box_min': [-0.10, -0.10, 0.40],
-            'workspace.left.box_max': [0.85, 0.85, 1.70],
-            'workspace.right.box_min': [-0.10, -0.85, 0.40],
-            'workspace.right.box_max': [0.85, 0.10, 1.70],
-            # Rising-edge boundary-hit event emission.
-            'workspace.event.enabled': True,
-            'workspace.event.topic': 'teleop/workspace_boundary_event',
-            # Debounce (s) between events per arm.
-            'workspace.event.min_interval_s': 0.30,
-            # Minimum outward speed (m/s) for a clamp to count as a hit.
-            'workspace.event.enter_speed_threshold_mps': 0.005,
-            # The candidate must leave the boundary by this margin (m) to re-arm.
-            'workspace.event.hysteresis_m': 0.01,
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
-
-    def _setup_workspace_limiters(self):
-        """Build one :class:`WorkspaceLimiter` per arm from the workspace params.
-
-        When ``workspace.enabled`` is false this preserves the current behaviour
-        exactly: no limiters are constructed and clamping/event emission stay off.
-        When enabled, it validates that ``workspace.frame`` matches the QpTarget
-        publication frame (``visualization.frame_id``) and constructs a
-        :class:`WorkspaceRegion` (which validates the reach/box geometry) plus a
-        :class:`WorkspaceLimiter` for each arm. The limiters share the node clock
-        via :meth:`now_seconds` so the event debounce uses ROS time.
-        """
-        self.workspace_enabled = bool(self.param('workspace.enabled'))
-        self.workspace_event_enabled = bool(self.param('workspace.event.enabled'))
-        self.workspace_frame = self.param('workspace.frame')
-        self.workspace_limiters = {}
-        # Latest ClampResult per arm, stashed by the TELEOP integration so the
-        # boundary-event publisher (Task 5.2) can consume the rising-edge hit.
-        self._last_clamp = {}
-        # Boundary-hit event publisher (Requirement 4.1/4.2). Created only when
-        # both workspace limiting and event emission are enabled; left as None
-        # otherwise so that no publisher exists and no events can be sent
-        # (Requirement 4.5).
-        self.pub_boundary_event = None
-        if not self.workspace_enabled:
-            return
-
-        # Requirement 2.4: the workspace frame must equal the QpTarget frame.
-        if self.workspace_frame != self.base_frame:
-            raise ValueError(
-                "workspace.frame must equal the QpTarget publication frame "
-                f"(visualization.frame_id); got workspace.frame="
-                f"'{self.workspace_frame}' but visualization.frame_id="
-                f"'{self.base_frame}'.")
-
-        event_params = {
-            'enter_speed_threshold_mps': float(
-                self.param('workspace.event.enter_speed_threshold_mps')),
-            'min_interval_s': float(self.param('workspace.event.min_interval_s')),
-            'hysteresis_m': float(self.param('workspace.event.hysteresis_m')),
-        }
-
-        for arm in ('left', 'right'):
-            # WorkspaceRegion's constructor validates reach/box (Requirement 2.5);
-            # a misconfiguration raises ValueError and the node refuses to start.
-            region = WorkspaceRegion(
-                center=self.param(f'workspace.{arm}.shoulder_xyz'),
-                reach_min_m=float(self.param(f'workspace.{arm}.reach_min_m')),
-                reach_max_m=float(self.param(f'workspace.{arm}.reach_max_m')),
-                box_min=self.param(f'workspace.{arm}.box_min'),
-                box_max=self.param(f'workspace.{arm}.box_max'),
-            )
-            self.workspace_limiters[arm] = WorkspaceLimiter(
-                arm, region, event_params, clock=self.now_seconds)
-
-        # Requirement 4.1/4.2/4.5: only create the event publisher when event
-        # emission is enabled. When disabled, clamping still happens (the
-        # limiters above are built) but no publisher exists, so no
-        # WorkspaceBoundaryEvent can ever be published.
-        if self.workspace_event_enabled:
-            self.pub_boundary_event = self.create_publisher(
-                WorkspaceBoundaryEvent, self.param('workspace.event.topic'), 10)
-
-        self.get_logger().info(
-            f"Workspace limiting enabled in frame '{self.workspace_frame}' "
-            f"for arms: {sorted(self.workspace_limiters)}.")
-
-    def _publish_boundary_event(self, arm, result):
-        """Publish a :class:`WorkspaceBoundaryEvent` for a rising-edge contact.
-
-        Called from the TELEOP integration when ``result.boundary_hit`` is true.
-        The event carries which arm was clamped, the outward boundary normal, the
-        operator's outward speed (hit intensity) and the penetration distance,
-        stamped in ``workspace.frame`` (Requirement 4.2). Guarded by the caller so
-        it is never invoked when ``workspace.event.enabled`` is false and the
-        publisher was not created (Requirement 4.5).
-        """
-        msg = WorkspaceBoundaryEvent()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = self.workspace_frame
-        msg.arm = arm
-        normal = result.normal
-        msg.normal.x, msg.normal.y, msg.normal.z = (
-            float(normal[0]), float(normal[1]), float(normal[2]))
-        msg.outward_speed = float(result.outward_speed)
-        msg.penetration = float(result.penetration)
-        self.pub_boundary_event.publish(msg)
 
     def param(self, name):
         """Return a declared parameter value; strategies use this accessor."""
@@ -474,15 +417,6 @@ class TargetManager(Node):
             return
         self.p_curr_right, self.q_curr_right = self.p_real_right.copy(), self.q_real_right.copy()
         self.p_curr_left, self.q_curr_left = self.p_real_left.copy(), self.q_real_left.copy()
-        if self.workspace_enabled:
-            # Requirement 1.4: clamp the initial reference seed once so the
-            # reference starts inside the region even when the real EE pose lies
-            # outside it. Only the position is clamped; orientation is untouched.
-            for arm in ('left', 'right'):
-                limiter = self.workspace_limiters.get(arm)
-                if limiter is not None:
-                    setattr(self, f'p_curr_{arm}',
-                            limiter.seed(getattr(self, f'p_curr_{arm}')))
         self.v_curr_right = self.w_curr_right = np.zeros(3)
         self.v_curr_left = self.w_curr_left = np.zeros(3)
         self.is_initialized = True
@@ -555,6 +489,7 @@ class TargetManager(Node):
         setattr(self, f'w_curr_{arm}', np.zeros(3))
         setattr(self, f'mode_{arm}', 'TELEOP')
         self.motion_owner[arm] = 'teleop'
+        self.teleop_resume_time[arm] = self.now_seconds()
         self.get_logger().info(
             '[MOTION] event=owner_changed arm=%s previous_owner=%s owner=teleop '
             'mode=TELEOP previous_target=%s actual=%s previous_anchor=%s '
@@ -577,7 +512,8 @@ class TargetManager(Node):
         return True
 
     def set_goal_pose(self, arm, x, y, z, qx=None, qy=None, qz=None, qw=None,
-                      duration_s=None, source='teleop', profile='min_jerk'):
+                      duration_s=None, source='teleop', profile='min_jerk',
+                      kp_lin=None, v_max_lin=None, kp_ang=None, w_max_ang=None):
         if arm not in ('left', 'right') or not self.is_initialized:
             return False
         if self.motion_owner[arm] != source:
@@ -588,7 +524,12 @@ class TargetManager(Node):
         if norm < 1e-6:
             self.get_logger().warn('Ignoring goal with a zero quaternion.')
             return False
-        mode = 'LINEAR' if profile == 'linear' else 'MIN_JERK'
+        if profile == 'track':
+            mode = 'TRACK'
+        elif profile == 'linear':
+            mode = 'LINEAR'
+        else:
+            mode = 'MIN_JERK'
         setattr(self, f'mode_{arm}', mode)
         setattr(self, f'p_start_{arm}', getattr(self, f'p_curr_{arm}').copy())
         setattr(self, f'p_goal_{arm}', np.array([x, y, z], dtype=float))
@@ -596,6 +537,15 @@ class TargetManager(Node):
         setattr(self, f'q_goal_{arm}', q_goal / norm)
         setattr(self, f'traj_duration_{arm}', self.traj_duration if duration_s is None else float(duration_s))
         setattr(self, f'traj_start_time_{arm}', self.now_seconds())
+        if mode == 'TRACK':
+            # Caller (grasp module) supplies phase-specific gains/speed caps;
+            # fall back to the current per-arm gains if it doesn't.
+            prev = getattr(self, f'track_gains_{arm}')
+            setattr(self, f'track_gains_{arm}', (
+                float(kp_lin) if kp_lin is not None else prev[0],
+                float(v_max_lin) if v_max_lin is not None else prev[1],
+                float(kp_ang) if kp_ang is not None else prev[2],
+                float(w_max_ang) if w_max_ang is not None else prev[3]))
         self.get_logger().info(
             '[MOTION] event=goal_accepted arm=%s owner=%s mode=%s profile=%s '
             'start=%s goal=%s duration_s=%.3f actual=%s' % (
@@ -665,9 +615,15 @@ class TargetManager(Node):
 
     @staticmethod
     def quaternion_multiply(q1, q0):
+        # Hamilton product q1 (x) q0, xyzw layout. The z-component was
+        # missing its +z1*w0 term (verified against the standard Hamilton
+        # product formula) -- this silently corrupted the z-axis component of
+        # integrate_angular_velocity's TELEOP integration and would have done
+        # the same to compute_track_velocity's orientation-error rotation
+        # vector had it gone in uncorrected.
         x1, y1, z1, w1 = q1
         x0, y0, z0, w0 = q0
-        return np.array([w1*x0 + x1*w0 + y1*z0 - z1*y0, w1*y0 - x1*z0 + y1*w0 + z1*x0, w1*z0 + x1*y0 - y1*x0, w1*w0 - x1*x0 - y1*y0 - z1*z0])
+        return np.array([w1*x0 + x1*w0 + y1*z0 - z1*y0, w1*y0 - x1*z0 + y1*w0 + z1*x0, w1*z0 + x1*y0 - y1*x0 + z1*w0, w1*w0 - x1*x0 - y1*y0 - z1*z0])
 
     def integrate_angular_velocity(self, q, w):
         q_next = q + 0.5 * self.quaternion_multiply(np.array([*w, 0.0]), q) * self.dt
@@ -700,6 +656,52 @@ class TargetManager(Node):
         return p0 + (pf - p0) * ratio, velocity
 
     @staticmethod
+    def _quat_conjugate(q):
+        return np.array([-q[0], -q[1], -q[2], q[3]])
+
+    @classmethod
+    def _quat_to_rotvec(cls, q):
+        """Axis-angle rotation vector (angle in radians) for a unit quaternion."""
+        x, y, z, w = q
+        if w < 0.0:  # shortest-path: force the equivalent w >= 0 representation
+            x, y, z, w = -x, -y, -z, -w
+        axis = np.array([x, y, z])
+        n = np.linalg.norm(axis)
+        if n < 1e-9:
+            return np.zeros(3)
+        angle = 2.0 * np.arctan2(n, w)
+        return axis / n * angle
+
+    @classmethod
+    def compute_track_velocity(cls, p_real, p_goal, q_real, q_goal,
+                                kp_lin, v_max_lin, kp_ang, w_max_ang):
+        """Error-driven linear/angular velocity toward a FIXED goal pose.
+
+        v = v_max * tanh(kp * dist / v_max) along the error direction:
+        near-linear for small errors
+        (smooth deceleration into the goal) and smoothly saturating to v_max
+        for large ones (no hard-clipping discontinuity). Driven off the REAL
+        measured pose every tick, so it can't run ahead of what the controller
+        is actually achieving the way a time-parameterized carrot can.
+        """
+        error_lin = p_goal - p_real
+        dist = float(np.linalg.norm(error_lin))
+        if dist > 1e-5 and v_max_lin > 0.0:
+            v = (error_lin / dist) * v_max_lin * np.tanh(kp_lin * dist / v_max_lin)
+        else:
+            v = np.zeros(3)
+
+        rotvec = cls._quat_to_rotvec(
+            cls.quaternion_multiply(q_goal, cls._quat_conjugate(q_real)))
+        ang_dist = float(np.linalg.norm(rotvec))
+        if ang_dist > 1e-5 and w_max_ang > 0.0:
+            w = (rotvec / ang_dist) * w_max_ang * np.tanh(kp_ang * ang_dist / w_max_ang)
+        else:
+            w = np.zeros(3)
+
+        return v, w
+
+    @staticmethod
     def slerp(q0, q1, ratio):
         q0, q1 = q0 / np.linalg.norm(q0), q1 / np.linalg.norm(q1)
         dot = np.dot(q0, q1)
@@ -729,37 +731,56 @@ class TargetManager(Node):
                 else:
                     p_base = getattr(self, f'p_curr_{arm}')
                     q_base = getattr(self, f'q_curr_{arm}')
-                limiter = (self.workspace_limiters.get(arm)
-                           if self.workspace_enabled else None)
-                if limiter is not None:
-                    # Workspace clamp (position only, Requirements 1.1-1.3):
-                    # integrate the candidate FROM p_base, project it back into
-                    # the arm's reachable region, and publish the tangent
-                    # (outward-normal-removed) velocity so the reference stops
-                    # cleanly at the boundary (Requirement 3.3). The ClampResult
-                    # is stashed so Task 5.2 can publish a WorkspaceBoundaryEvent.
-                    v_curr = getattr(self, f'v_curr_{arm}')
-                    p_next = p_base + v_curr * self.dt
-                    result = limiter.project(p_next, v_curr)
-                    setattr(self, f'p_curr_{arm}', result.position)
-                    setattr(self, f'v_curr_{arm}', result.velocity)
-                    self._last_clamp[arm] = result
-                    # Requirement 4.1/4.5: on the rising edge of a contact,
-                    # publish a WorkspaceBoundaryEvent -- but only when event
-                    # emission is enabled (the publisher is None otherwise, so
-                    # clamping still happens with no events published).
-                    if result.boundary_hit and self.pub_boundary_event is not None:
-                        self._publish_boundary_event(arm, result)
-                else:
-                    # Unbounded integration (workspace disabled), from p_base.
-                    setattr(self, f'p_curr_{arm}',
-                            p_base + getattr(self, f'v_curr_{arm}') * self.dt)
+                setattr(self, f'p_curr_{arm}',
+                        p_base + getattr(self, f'v_curr_{arm}') * self.dt)
                 setattr(self, f'q_curr_{arm}',
                         self.integrate_angular_velocity(q_base, getattr(self, f'w_curr_{arm}')))
             if arm == 'right':
                 self.stress_right = stress
             else:
                 self.stress_left = stress
+        elif getattr(self, f'mode_{arm}') == 'TRACK':
+            p_real = getattr(self, f'p_real_{arm}')
+            q_real = getattr(self, f'q_real_{arm}')
+            if p_real is None or q_real is None:
+                # No pose feedback yet: hold still rather than dead-reckon.
+                setattr(self, f'v_curr_{arm}', np.zeros(3))
+                setattr(self, f'w_curr_{arm}', np.zeros(3))
+                return
+            kp_lin, v_max_lin, kp_ang, w_max_ang = getattr(self, f'track_gains_{arm}')
+            v, w = self.compute_track_velocity(
+                p_real, getattr(self, f'p_goal_{arm}'),
+                q_real, getattr(self, f'q_goal_{arm}'),
+                kp_lin, v_max_lin, kp_ang, w_max_ang)
+            setattr(self, f'v_curr_{arm}', v)
+            setattr(self, f'w_curr_{arm}', w)
+            # Integrate the published target on ITS OWN previous value (like
+            # TELEOP) so it leads the real pose -- the QP needs a position
+            # error to act on; a target re-anchored on p_real each tick leads
+            # by only v*dt and the arm never starts moving. The velocity is
+            # still driven by the REAL error, and the lead is capped so a
+            # CBF-throttled arm can't be outrun by a runaway target.
+            p_goal = getattr(self, f'p_goal_{arm}')
+            p_new = getattr(self, f'p_curr_{arm}') + v * self.dt
+            lead = p_new - p_real
+            lead_norm = float(np.linalg.norm(lead))
+            if lead_norm > self.track_max_lead_m:
+                p_new = p_real + lead / lead_norm * self.track_max_lead_m
+            if np.dot(p_goal - p_new, p_goal - p_real) < 0.0:
+                p_new = p_goal.copy()  # never lead past the goal
+            setattr(self, f'p_curr_{arm}', p_new)
+
+            q_new = self.integrate_angular_velocity(getattr(self, f'q_curr_{arm}'), w)
+            rotvec = self._quat_to_rotvec(
+                self.quaternion_multiply(q_new, self._quat_conjugate(q_real)))
+            lead_ang = float(np.linalg.norm(rotvec))
+            if lead_ang > self.track_max_lead_rad:
+                rotvec = rotvec / lead_ang * self.track_max_lead_rad
+                half = 0.5 * self.track_max_lead_rad
+                q_lead = np.array([*(rotvec / self.track_max_lead_rad * np.sin(half)), np.cos(half)])
+                q_new = self.quaternion_multiply(q_lead, q_real)
+                q_new = q_new / np.linalg.norm(q_new)
+            setattr(self, f'q_curr_{arm}', q_new)
         else:
             t = now - getattr(self, f'traj_start_time_{arm}')
             duration = getattr(self, f'traj_duration_{arm}')
@@ -807,19 +828,36 @@ class TargetManager(Node):
             result.markers.append(marker)
         return result
 
+    @staticmethod
+    def _clear_marker_array():
+        """A MarkerArray that tells RViz to remove everything previously
+        published on that topic (DELETEALL), used to hide the teleop
+        reference marker for the arm that is not currently being
+        teleoperated instead of leaving a stale/misleading marker shown."""
+        clear = MarkerArray()
+        marker = Marker()
+        marker.action = Marker.DELETEALL
+        clear.markers.append(marker)
+        return clear
+
     def control_loop(self):
         if not self.is_initialized or not self.target_publishing_enabled:
             return
         now = self.now_seconds()
         self.grasp_module.tick()
+        self.haptic_cues.tick(now)
         for arm in ('right', 'left'):
             self._update_arm(arm, now)
             self._log_motion_snapshot(arm, now)
         self.pub_right.publish(self._target_message('right'))
         self.pub_left.publish(self._target_message('left'))
         if self.visualization_enabled:
-            self.pub_marker_right.publish(self.create_gripper_marker_array(self.p_curr_right, self.q_curr_right, 'right_gripper_target', self.stress_right))
-            self.pub_marker_left.publish(self.create_gripper_marker_array(self.p_curr_left, self.q_curr_left, 'left_gripper_target', self.stress_left))
+            if self.active_arm == 'right':
+                self.pub_marker_right.publish(self.create_gripper_marker_array(self.p_curr_right, self.q_curr_right, 'right_gripper_target', self.stress_right))
+                self.pub_marker_left.publish(self._clear_marker_array())
+            else:
+                self.pub_marker_left.publish(self.create_gripper_marker_array(self.p_curr_left, self.q_curr_left, 'left_gripper_target', self.stress_left))
+                self.pub_marker_right.publish(self._clear_marker_array())
 
     def request_gripper(self, side, action, source='unknown'):
         """Submit a generic open/close intent from any input peripheral."""

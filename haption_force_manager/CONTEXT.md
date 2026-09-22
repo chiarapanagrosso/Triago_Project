@@ -57,12 +57,12 @@ Component-oriented, not strategy-oriented:
   spring-damper: `actual robot EE` vs. `executed QP reference`
   (`/qp/target_state/<arm>`). This is what the operator feels in *every*
   condition (C, CF, CB, CFB).
-- **`W_guide`** (`GuidanceFeedbackComponent`) -- the single canonical explicit
+- **`W_guide`** (`GuidanceImpedanceFeedback`) -- the single canonical explicit
   ProDMP guidance spring-damper: `operator's raw teleop target`
   (`/teleop/target_state/<arm>`) vs. `ProDMP guidance target`
   (`/arbitrator/guidance_target/<arm>`), with per-axis covariance-derived
   stiffness scaling.
-- **`ClutchSharedAutonomyStrategy`** — the new composite strategy:
+- **`SyncForceFeedback`** — the new composite strategy:
   `W_external = W_sync + (guidance_enabled ? W_guide : 0)`. **No
   `blending_enabled` branch anywhere in this equation.** B is *automatically*
   reflected because `W_sync` reads whatever is currently published on
@@ -154,18 +154,18 @@ still belongs on the hardware workstation.
 | `include/haption_force_manager/model/haptic_types.hpp` | done | `CartesianState`, `Wrench6d`, `GuidanceInput` — Eigen only, no ROS. Mirror-tested in `test/test_haptic_types_mirror.cpp` |
 | `include/haption_force_manager/components/first_order_filter.hpp` | done | `FirstOrderVectorFilter`. Mirror-tested in `test/test_first_order_filter_pbt.cpp` |
 | `include/haption_force_manager/components/sync_feedback_component.hpp` | done | canonical `W_sync`. Mirror-tested in `test/test_sync_feedback_component_pbt.cpp`, incl. numerical-equivalence check vs. legacy `PoseErrorStrategy` formula |
-| `include/haption_force_manager/components/guidance_feedback_component.hpp` | done | canonical `W_guide`. Mirror-tested in `test/test_guidance_feedback_component_pbt.cpp` |
+| `include/haption_force_manager/components/guidance_impedance_feedback.hpp` | done | canonical `W_guide`. Mirror-tested in `test/test_guidance_impedance_feedback_pbt.cpp` |
 | `include/haption_force_manager/ros_conversions.hpp` | done | `to_ros_wrench`/`from_qp_target`/`from_qp_pose_twist` -- thin, ROS-message-including helpers used by the strategy wrappers (not compiled here; verified by side-by-side review) |
-| `include/haption_force_manager/strategies/clutch_shared_autonomy_strategy.hpp` | done | composite strategy: `W_sync + (guidance_enabled && fresh ? W_guide : 0)`, no `blending_enabled` branch, freshness-based fail-safe (Point 15), debug wrenches (Point 23). Third handoff: added `left/right_policy_field_sub_` (`/arbitrator/policy_field/<arm>`) + `ArmData::policy_field_linear/angular/stamp`; `guidance_ready` is now RENDERER-SPECIFIC (`vector_field` checks only `policy_field_stamp`, no longer reads `guidance_target`). Invariant-tested in `test/test_clutch_shared_autonomy_pbt.cpp`, including the CORE INVARIANT `W_guide^CF == W_guide^CFB` (unaffected by the third handoff -- re-verified after the change) |
-| `include/haption_force_manager/strategies/workspace_boundaries_strategy.hpp` | kept (future use, not yet wired into ClutchSharedAutonomyStrategy) | forwards/scales per-arm workspace/CBF wrenches from the QP stack |
+| `include/haption_force_manager/strategies/sync_force_feedback.hpp` | done | composite strategy: `W_sync + (guidance_enabled && fresh ? W_guide : 0)`, no `blending_enabled` branch, freshness-based fail-safe (Point 15), debug wrenches (Point 23). Third handoff: added `left/right_policy_field_sub_` (`/arbitrator/policy_field/<arm>`) + `ArmData::policy_field_linear/angular/stamp`; `guidance_ready` is now RENDERER-SPECIFIC (`vector_field` checks only `policy_field_stamp`, no longer reads `guidance_target`). Invariant-tested in `test/test_sync_force_feedback_pbt.cpp`, including the CORE INVARIANT `W_guide^CF == W_guide^CFB` (unaffected by the third handoff -- re-verified after the change) |
+| `include/haption_force_manager/strategies/workspace_boundaries_strategy.hpp` | kept (future use, not yet wired into SyncForceFeedback) | forwards/scales per-arm workspace/CBF wrenches from the QP stack |
 | `include/haption_force_manager/haption_strategy_base.hpp` | unchanged | publication/safety boundary — do not move logic out of here |
 | `src/feedback_node.cpp` | done | registered `clutch_shared_autonomy`, updated error message |
 | `src/force_router_node.cpp` | unchanged | sole owner of `virtuose/force_cmd` |
 | `config/haption_feedback.yaml` | done | added `feedback.clutch_shared_autonomy.*` namespace with handoff Point 20 defaults; all legacy params untouched. Third handoff: added `feedback.topics.policy_field_left/right`; lowered `guidance.vector_field.*` gains to conservative starting points; removed `guidance.vector_field.use_covariance_scaling/use_authority_scaling` (fields no longer exist on the config struct) |
 | `launch/haption_feedback.launch.py` | done | strategy argument description now lists `clutch_shared_autonomy` (and `blended_guidance`, which was missing from the description even before this refactor) |
-| `include/haption_force_manager/components/policy_field_guidance_component.hpp` | done | canonical `W_guide` "vector_field" renderer. Originally added for Objective C (second handoff); REWRITTEN for the third handoff ("TRIAGo Trajectory-Flow Policy-Field Guidance") to render a dedicated trajectory-flow policy field via direction-preserving norm bounding, instead of re-rendering the arbitrator's blending spring. gtest-tested in `test/test_policy_field_guidance_component.cpp` (rewritten); mirror-tested in `test/test_policy_field_guidance_component_pbt.cpp` (rewritten) |
-| `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_feedback_component_pbt.cpp`, `test_clutch_shared_autonomy_pbt.cpp`, `test_policy_field_guidance_component_pbt.cpp` added across both handoffs, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
-| `test/test_first_order_filter.cpp`, `test_sync_feedback_component.cpp`, `test_guidance_feedback_component.cpp`, `test_guidance_renderer_invariants.cpp`, `test_policy_field_guidance_component.cpp` | done (5 files, Objective A + C) | real `ament_cmake_gtest` tests against the actual production headers (not mirrors); wired into `CMakeLists.txt`/`package.xml`. Compiled+run in this sandbox against a local, non-committed Eigen3+gtest shim (see "Additional sandbox constraint" below) -- ALL PASS. |
+| `include/haption_force_manager/components/guidance_vec_field_feedback.hpp` | done | canonical `W_guide` "vector_field" renderer. Originally added for Objective C (second handoff); REWRITTEN for the third handoff ("TRIAGo Trajectory-Flow Policy-Field Guidance") to render a dedicated trajectory-flow policy field via direction-preserving norm bounding, instead of re-rendering the arbitrator's blending spring. gtest-tested in `test/test_guidance_vec_field_feedback.cpp` (rewritten); mirror-tested in `test/test_guidance_vec_field_feedback_pbt.cpp` (rewritten) |
+| `test/test_*_pbt.cpp` | done (8 tests total) | `test_haptic_types_mirror.cpp`, `test_first_order_filter_pbt.cpp`, `test_sync_feedback_component_pbt.cpp`, `test_guidance_impedance_feedback_pbt.cpp`, `test_sync_force_feedback_pbt.cpp`, `test_guidance_vec_field_feedback_pbt.cpp` added across both handoffs, plus the 2 pre-existing pulse tests. All PASS via `g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic` with zero warnings. |
+| `test/test_first_order_filter.cpp`, `test_sync_feedback_component.cpp`, `test_guidance_impedance_feedback.cpp`, `test_guidance_renderer_invariants.cpp`, `test_guidance_vec_field_feedback.cpp` | done (5 files, Objective A + C) | real `ament_cmake_gtest` tests against the actual production headers (not mirrors); wired into `CMakeLists.txt`/`package.xml`. Compiled+run in this sandbox against a local, non-committed Eigen3+gtest shim (see "Additional sandbox constraint" below) -- ALL PASS. |
 | `README.md` | done | rewritten with composable-component architecture, C/CF/CB/CFB table + condition-to-parameter mapping, guidance-renderer selector, debug topics, strategy catalog, legacy annotation, testing instructions |
 
 ## Commit sequence being followed (mirrors handoff Section 9)
@@ -173,7 +173,7 @@ still belongs on the hardware workstation.
 1. Bootstrap docs (this commit). **Done.**
 2. Haptic types + LPF + `W_sync` + `W_guide` components, pure unit tests. Low risk. **Done.**
 3. Refactor `pose_error` / `trajectory_guidance` to use the components. Medium risk (regression-sensitive) — verified against legacy formulas. **Done.**
-4. Add `ClutchSharedAutonomyStrategy` with guidance disabled by default. Low/medium risk. **Done** (debug topics/config/launch/registration wiring, i.e. commit sequence item 5, still pending).
+4. Add `SyncForceFeedback` with guidance disabled by default. Low/medium risk. **Done** (debug topics/config/launch/registration wiring, i.e. commit sequence item 5, still pending).
 5. Debug topics, freshness watchdogs, config/launch wiring. Low risk. **Done.**
 6. (Out of scope for this session — requires `shared_autonomy_arbitrator` to actually publish the guidance topics, which it does not yet) Wire arbitrator guidance publishers and validate CF/CFB end-to-end on real hardware/ROS.
 
@@ -224,7 +224,7 @@ tracked as a known gap below, not done in this session.
 A second handoff document ("Haption Force Manager — Completion, Upstream
 Contract, and Vector-Field Guidance Handoff") was supplied after the first
 refactor above landed and PR #12 was opened. It explicitly states the
-existing W_sync/W_guide/ClutchSharedAutonomyStrategy architecture is correct
+existing W_sync/W_guide/SyncForceFeedback architecture is correct
 and must NOT be redesigned. It asks for three additional objectives:
 
 - **Objective A — finish the refactor properly**: replace mirror-only
@@ -236,7 +236,7 @@ and must NOT be redesigned. It asks for three additional objectives:
   `shared_autonomy_arbitrator` actually publish
   `/arbitrator/guidance_target/<arm>` (pose = ProDMP look-ahead target,
   twist = `assist_lin`/`assist_ang`) and the covariance-derived stiffness
-  scale topics that `ClutchSharedAutonomyStrategy` already subscribes to but
+  scale topics that `SyncForceFeedback` already subscribes to but
   that nothing currently publishes. Without this, CF and CFB structurally
   exist but never actually feel guidance.
 - **Objective C — add a `vector_field` guidance renderer**: a second,
@@ -278,7 +278,7 @@ second handoff document, Section 17).
 ## Objective B status (second handoff): upstream guidance contract — DONE
 
 `shared_autonomy_arbitrator/arbitrator_node.py` now publishes the full
-guidance contract `ClutchSharedAutonomyStrategy` was already built to
+guidance contract `SyncForceFeedback` was already built to
 consume:
 
 - `/arbitrator/guidance_target/<arm>` (`triago_qp_msgs/QpTarget`): pose =
@@ -299,7 +299,7 @@ consume:
   `_timer_callback` is placed AFTER the three pre-existing early-returns
   (`not _tables_ready`, inactive arm, grasp active), so nothing is published
   in any of those states -- the guidance topics simply go stale, which
-  `ClutchSharedAutonomyStrategy` already degrades from safely. When no
+  `SyncForceFeedback` already degrades from safely. When no
   orientation model is loaded, angular assist and angular stiffness scale
   are explicitly published as zero (not left stale).
 
@@ -315,13 +315,13 @@ SUPERSEDED by the third handoff ("TRIAGo Trajectory-Flow Policy-Field
 Guidance") -- see that section below for the current behavior.** This
 section is kept for historical context (why the renderer was originally
 built to re-render `assist_lin`/`assist_ang`, and why that made it feel
-similar to `impedance`), but the CURRENT `PolicyFieldGuidanceComponent`
+similar to `impedance`), but the CURRENT `GuidanceVecFieldFeedback`
 does NOT work the way described immediately below any more.
 
-Added `include/haption_force_manager/components/policy_field_guidance_component.hpp`
-(`PolicyFieldGuidanceComponent`, `PolicyFieldGuidanceConfig`,
+Added `include/haption_force_manager/components/guidance_vec_field_feedback.hpp`
+(`GuidanceVecFieldFeedback`, `PolicyFieldGuidanceConfig`,
 `PolicyFieldGuidanceInput`): the "vector_field" alternative rendering of
-`W_guide`, alongside the pre-existing "impedance" (`GuidanceFeedbackComponent`).
+`W_guide`, alongside the pre-existing "impedance" (`GuidanceImpedanceFeedback`).
 
 - Renders the arbitrator's assistive velocity field
   (`assist_lin`/`assist_ang`, carried as the twist of
@@ -339,7 +339,7 @@ Added `include/haption_force_manager/components/policy_field_guidance_component.
 - Stays in the robot frame; no manual Haption axis mapping (matches every
   other component -- `HapticStrategyBase` performs that rotation once,
   centrally, for the composed wrench).
-- `ClutchSharedAutonomyStrategy` gained exactly ONE additional selector,
+- `SyncForceFeedback` gained exactly ONE additional selector,
   `feedback.clutch_shared_autonomy.guidance.renderer` (`"impedance"`
   default, or `"vector_field"`), validated in the constructor
   (`std::invalid_argument` on anything else). `compute_feedback_force()`
@@ -359,11 +359,11 @@ Added `include/haption_force_manager/components/policy_field_guidance_component.
   `declare_parameter<>()` string in the header has an exact match in the
   YAML and vice versa (29/29 parameter paths agree).
 - `test/test_guidance_renderer_invariants.cpp` gained two more cases proving
-  `PolicyFieldGuidanceComponent` also satisfies executed-reference
+  `GuidanceVecFieldFeedback` also satisfies executed-reference
   independence and CF==CFB agreement, mirroring the pre-existing impedance
   cases in the same file.
 
-**Verification gap:** the full `ClutchSharedAutonomyStrategy` header
+**Verification gap:** the full `SyncForceFeedback` header
 (depends on `rclcpp::Node`, ROS message types, publishers/subscriptions)
 could NOT be compiled in this sandbox -- building a full `rclcpp` shim was
 judged out of proportion given the underlying math is already covered by
@@ -396,12 +396,12 @@ construction stays in `shared_autonomy_arbitrator`,
 `haption_force_manager` only renders.** `shared_autonomy_arbitrator` already
 owns the generalized ProDMP trajectory distributions, nearest-point
 tracking, phase continuity, and per-arm confidence -- it is the correct
-place to construct the field. `PolicyFieldGuidanceComponent` must NOT
+place to construct the field. `GuidanceVecFieldFeedback` must NOT
 reconstruct any trajectory geometry; it must remain Eigen-only, ROS-free.
 
 ### What changed in this package
 
-- **`PolicyFieldGuidanceComponent`'s role changed**: it used to compute
+- **`GuidanceVecFieldFeedback`'s role changed**: it used to compute
   `raw_force_i = max_force * tanh(linear_field_gain * assist_lin_i /
   max_force)` per axis (i.e. re-render the arbitrator's blending-spring
   velocity). It now computes a direction-preserving, norm-bounded rendering
@@ -422,10 +422,10 @@ reconstruct any trajectory geometry; it must remain Eigen-only, ROS-free.
   the field's normal-recovery component upstream; applying Cartesian
   elementwise scaling again here could distort the field's direction and
   would double-gate the same confidence signal). This is a DIFFERENT
-  decision from `GuidanceFeedbackComponent` (`impedance`), which keeps both
+  decision from `GuidanceImpedanceFeedback` (`impedance`), which keeps both
   scaling options -- the two renderers are no longer symmetric in this
   respect, and that asymmetry is intentional.
-- **`ClutchSharedAutonomyStrategy` gained a dedicated subscription pair**
+- **`SyncForceFeedback` gained a dedicated subscription pair**
   (`left/right_policy_field_sub_`, `geometry_msgs/msg/TwistStamped` on
   `/arbitrator/policy_field/<arm>`) and a new `ArmData::policy_field_linear/
   angular/stamp`. The `vector_field` branch of `compute_feedback_force()`
@@ -444,12 +444,12 @@ reconstruct any trajectory geometry; it must remain Eigen-only, ROS-free.
   `guidance_enabled`, `guidance_mode`, and upstream blending -- this
   invariant is unchanged from the prior two handoffs.
 - **Test files were rewritten, not merely patched**, to match the new
-  contract: `test/test_policy_field_guidance_component.cpp` (gtest, real
+  contract: `test/test_guidance_vec_field_feedback.cpp` (gtest, real
   header) now checks zero-field, small-field linearity, force-norm-never-
   exceeds-max, saturated-force-preserves-direction, LPF reset, torque-
   disabled, and angular-norm-limiting -- the old covariance/authority-
   scaling test cases were removed since those inputs no longer exist.
-  `test/test_policy_field_guidance_component_pbt.cpp` (standalone C++17
+  `test/test_guidance_vec_field_feedback_pbt.cpp` (standalone C++17
   mirror) was rewritten to mirror `smooth_norm_bounded` instead of the old
   per-axis `tanh_bounded`. `test/test_guidance_renderer_invariants.cpp`
   needed only a comment fix (it already only touched `linear_field`, which
@@ -468,7 +468,7 @@ reconstruct any trajectory geometry; it must remain Eigen-only, ROS-free.
 
 ### What did NOT change in this package
 
-- `GuidanceFeedbackComponent` (`impedance`) and its subscriptions/config are
+- `GuidanceImpedanceFeedback` (`impedance`) and its subscriptions/config are
   completely unchanged.
 - `SyncFeedbackComponent` (`W_sync`) is unchanged.
 - The single `guidance_ready` per-tick modality branch structure in
@@ -493,7 +493,7 @@ reconstruct any trajectory geometry; it must remain Eigen-only, ROS-free.
 
 Same constraints as before (see "Sandbox / verification constraints"
 above): no real ROS 2/colcon/Eigen3 toolchain. The refactored
-`policy_field_guidance_component.hpp` and both rewritten test files were
+`guidance_vec_field_feedback.hpp` and both rewritten test files were
 sanity-compiled and run against the SAME local, non-committed Eigen3+gtest
 shim described above (extended slightly: added `Eigen::Quaterniond::
 w()/x()/y()/z()` accessors and an `EXPECT_NE` macro, neither of which this
@@ -501,12 +501,12 @@ handoff's new code actually needed -- they were missing gaps in the
 pre-existing shim, found while re-verifying the UNCHANGED
 `test_sync_feedback_component.cpp`/`test_guidance_renderer_invariants.cpp`
 still compile after this refactor). All resulting binaries pass:
-`test_policy_field_guidance_component` (7/7), `test_guidance_renderer_
-invariants` (4/4), `test_policy_field_guidance_component_pbt` (zero-field,
+`test_guidance_vec_field_feedback` (7/7), `test_guidance_renderer_
+invariants` (4/4), `test_guidance_vec_field_feedback_pbt` (zero-field,
 direction-preservation + cap over 2000 randomised trials, LPF first-step,
 reset-clears-state), plus every pre-existing test re-run for regression
 (`test_first_order_filter[_pbt]`, `test_sync_feedback_component[_pbt]`,
-`test_guidance_feedback_component[_pbt]`, `test_clutch_shared_autonomy_pbt`,
+`test_guidance_impedance_feedback[_pbt]`, `test_clutch_shared_autonomy_pbt`,
 `test_haptic_types_mirror`). A real `colcon build` on a ROS 2 workstation
 remains required before merging to a robot-facing branch -- this is an
 ADDITIONAL instance of the pre-existing "Known gaps" item, not a new
@@ -562,7 +562,7 @@ package. In `haption_force_manager` the ONLY changes were config
 `policy_field.*` gains, which output force-shaped units; `linear_field_gain`
 is now a unitless master trim), `max_force_n` `2.0 -> 4.0` (a 2 N wall is
 imperceptible; kept below peak W_sync so W_sync dominates), and `lpf_alpha`
-`0.09 -> 0.15`. `PolicyFieldGuidanceComponent` itself is UNCHANGED across
+`0.09 -> 0.15`. `GuidanceVecFieldFeedback` itself is UNCHANGED across
 both tunnel iterations -- it still just direction-preservingly bounds
 whatever field it is handed, so its rewritten gtest/PBT tests still pass
 unchanged.
@@ -590,7 +590,7 @@ launch.
 The legacy/unused strategy files were removed from the package:
 
 - `pose_error_strategy.hpp` (was a thin wrapper over SyncFeedbackComponent)
-- `trajectory_guidance_strategy.hpp` (was a thin wrapper over GuidanceFeedbackComponent)
+- `trajectory_guidance_strategy.hpp` (was a thin wrapper over GuidanceImpedanceFeedback)
 - `blended_guidance_strategy.hpp` (legacy alternative experiment)
 - `qp_residual_strategy.hpp`
 - `pulse_only_strategy.hpp`
@@ -599,7 +599,7 @@ Only two strategies remain:
 - `clutch_shared_autonomy` -- the canonical composite strategy for all
   C/CF/CB/CFB conditions.
 - `workspace_boundaries` -- kept for future integration as a component but
-  not yet wired into ClutchSharedAutonomyStrategy.
+  not yet wired into SyncForceFeedback.
 
 The corresponding parameter blocks (`feedback.qp_residual.*`,
 `feedback.pose_error.*`, `feedback.trajectory_guidance.*`,
@@ -703,3 +703,236 @@ physical-device trial is still required.
   the second handoff. The NEW `test/test_*.cpp` production-header tests
   (added for Objective A, see below) ARE wired into `ament_cmake_gtest` in
   `CMakeLists.txt` and `package.xml`.
+
+## Sync velocity filter: added, then reverted (superseded by the ringing diagnosis below)
+
+`SyncFeedbackComponent` gained a `velocity_lpf_alpha` config (first-order LPF
+on `actual_robot`'s velocity before the damping term, defaulting to `1.0` =
+no filtering so legacy-default gains stay numerically exact) on the
+hypothesis that raw `/joint_states`-derived velocity noise in `ee_real` was
+being amplified by `sync.*_damping_ns_per_m` into audible buzz. The Desktop
+profile initially shipped `velocity_lpf_alpha: 0.12` to match the guidance
+renderers' cutoff. On hardware this made the operator's reported vibration
+WORSE, not better.
+
+A live capture with `haption_force_diagnostics.py` (see its two new panels
+below) during a reproduced vibration event showed: the "actual EE velocity"
+(`ee_real`, the exact signal the filter touches) stayed essentially flat and
+uncorrelated with the burst, while `W_sync`'s position error swung from a
+steady ~6 cm baseline to over 13 cm exactly when the burst hit, in sync with
+a large spike in the Haption DEVICE's own measured velocity (a *different*
+signal -- the operator's hand, not the robot). This is the signature of a
+large, sustained tracking-error swing (the reference outrunning what the
+robot can actually track) that rings at a direction reversal -- a
+stored-spring-energy event, not sensor noise -- and adding phase lag to the
+damping term's input made that ring worse, exactly as this file's own
+"position spring... buzzes under the discrete-time + filter + device-dynamics
+loop" note (the tunnel-field history above) already predicted for filters in
+general. `velocity_lpf_alpha` was reverted to `1.0` in
+`haption_feedback_desktop.yaml`. The component and parameter are kept (a
+real, uncorrelated velocity-noise case would still want it), but the Desktop
+default no longer applies it speculatively.
+
+The `haption_force_diagnostics.py` dashboard gained two panels to
+distinguish these cases without guessing: `position_error` (`actual_robot -
+executed_reference`, reconstructed from `/qp_debug/ee_real` +
+`/qp/target_state/<arm>` + `/virtuose/active_arm`) and `ee_actual`
+(`ee_real`'s UNFILTERED velocity for the active arm -- explicitly NOT the
+same signal as the pre-existing "Virtuose linear velocity" panel, which is
+the device's own measured speed). See README.md's "Diagnosing vibration/buzz"
+section.
+
+Root-cause candidate for the underlying tracking-lag swing itself (not yet
+fixed at the time of writing, tracked separately): `target_manager`'s
+`haption.max_linear_speed_mps`/`max_angular_speed_radps` were `0.0`
+(disabled) in both `teleop_sim.yaml` and `teleop_robot.yaml`, so nothing
+capped how far the reference could run ahead of the robot's actual tracking
+speed. Set to `0.3`/`1.5` as a starting point.
+
+## Boundary pulse removed; replaced by an always-on proximity vibration warning
+
+> **SUPERSEDED (2026-09-21):** the proximity vibration described here was
+> removed and replaced by the grasp-module cues (see the last section of this
+> file). `proximity_vibration_component.hpp` and the `/perception/bounding_boxes`
+> subscription no longer exist.
+
+The discrete workspace-boundary pulse (`feedback.pulse.*` on
+`HapticStrategyBase`, `router.pulse.*`/`router.peak_max_force_n` on the
+router, the `damped_sine`/`half_sine` waveform code, `on_boundary_event()`,
+`WorkspaceBoundaryEvent` subscription, and the two dedicated pulse test
+files) has been REMOVED ENTIRELY, per an explicit operator request: replace
+it with a continuous, always-active-alongside-`W_sync` warning instead of a
+discrete boundary-crossing transient. Everything this section's earlier
+history describes about the pulse (waveform choice, the 2.8/6/10 N
+three-tier budget, the router's peak-admission state machine, the `40 ms`
+half-sine, `virtuose/pulse_force_cmd`) is HISTORICAL -- none of it exists in
+the code anymore. `haption_force_router` now has a simple two-tier budget:
+`router.continuous_max_force_n` (everything persistent, including the new
+warning) then `router.max_force_n` (hardware backstop).
+
+`ProximityVibrationComponent` (`components/proximity_vibration_component.hpp`)
+is the replacement: a continuous sinusoidal buzz, amplitude ramping from 0 at
+`warning_distance_m` to `max_amplitude_n` at `danger_distance_m`, along the
+axis away from the nearest known obstacle. `SyncForceFeedback`
+always calls it and sums its output directly into `sync.force` before
+publishing `debug/sync_wrench` -- there is deliberately NO enable flag and NO
+`guidance_enabled`-style gating, matching the request that it be "always
+active with sync force." It resets on the same two occasions
+`sync_component_`'s velocity filter does (arm switch, stale actual/reference
+data) via a new `sync_filter_arm_` != `current_active_arm_` check at the top
+of `compute_feedback_force()` -- note this check was ALSO necessary for the
+pre-existing sync filter reset, which turned out not to fire on a plain arm
+switch (both arms' topics stay continuously fresh regardless of which is
+active; only a genuine stale gap tripped the old reset branch).
+
+Obstacle geometry is read from `/perception/bounding_boxes`
+(`visualization_msgs/msg/MarkerArray`), the SAME topic
+`triago_cbf_constructor`'s `obstacleCallback` already consumes for collision
+geometry (ns = obstacle name, `DELETEALL`/`DELETE` actions, `pose`+`scale`
+per marker) -- deliberately NOT `PerceivedScene`'s `ROLE_OBSTACLE` field,
+which nothing in this codebase actually populates or consumes for obstacles
+today. Unlike the CBF's exact per-shape (box/cylinder/sphere) FCL geometry,
+this is intentionally a single conservative bounding sphere (half the scale
+diagonal) regardless of `marker.type`, per an explicit operator choice
+("point-distance, reference EE only" -- simplest option) since this is a
+warning cue, not a safety boundary. The proximity check runs on the
+COMMANDED REFERENCE's position (`arm.executed_reference.position`, the same
+input `W_sync` already reads), not the actual robot's position -- this is the
+entire point: the QP/CBF filter may keep the real robot safe while the
+operator is still steering the target into a collision, and this warning is
+meant to be felt regardless of what the QP does downstream.
+
+Verification: `sync_feedback_component.hpp`, `proximity_vibration_component.hpp`,
+and the four pre-existing `test/test_*.cpp` gtest suites plus
+`test_sync_feedback_component_pbt.cpp` were compiled/run standalone against
+the real headers with system Eigen3 + gtest (`-Wall -Wextra -Wpedantic`,
+zero warnings, all passing) -- this validates the sync-filter and
+proximity-vibration MATH directly. `sync_force_feedback.hpp`
+(the ROS-dependent wiring: the new obstacle subscription, member
+declarations, and `compute_feedback_force()` integration) was reviewed by
+hand rather than compiled in this sandbox: reconstructing a correct
+multi-package `-I` include path for `rclcpp`/`geometry_msgs`/`triago_qp_msgs`
+via shell globbing repeatedly produced glibc header corruption unrelated to
+this package's own code, and was not worth further sandbox time given the
+component-level math was already validated directly. **A real `colcon build
+--packages-select haption_force_manager`, plus a live launch, is still
+required before trusting this on hardware** -- the workspace's own build
+cache also has stale cross-machine absolute paths from before a machine
+switch (unrelated to this change, but blocking `colcon build` in this
+session; a full rebuild is needed regardless of this change).
+
+## Root cause of the vibration found: cross-process damping + wrong velocity API + no slew limit (2026-09-18)
+
+Traced by comparing this workspace against the operator's separate reference
+implementation (`/home/usainbot/exchange/ros2-ws/src`, NOT part of this
+repo/workspace and not modified) -- `haption_interface` and
+`haption_teleoperation` packages there implement the same C/CF/CB/CFB
+conditions and are reported healthy (no vibration). Three concrete
+mismatches found, all fixed here:
+
+1. **Cross-process, non-passive damping (the primary cause).** The
+   reference's every force-manager variant (`haptic_force_manager_C/CF/CB/
+   CFB.py`) hardcodes damping OFF (`ENABLE_GLOBAL_DAMPING* = False`,
+   `Kd_sync = 0.0`) with an identical comment in each: "a damper is only
+   passive if applied in the same tick its velocity was measured, which a
+   separate process cannot guarantee." ALL velocity-dependent damping in the
+   reference lives inside `virtuose_server_node.cpp`'s single 150 Hz loop,
+   applied using velocity read at the top of THAT SAME tick.
+   `SyncFeedbackComponent`/`GuidanceImpedanceFeedback` here violated this
+   directly: `linear_damping`/`angular_damping` were nonzero
+   (`sync.linear_damping_ns_per_m: 3.0` etc. in both configs) and computed
+   inside `haption_manager_node` -- a separate process from the device
+   server -- using `actual_robot.linear_velocity` sourced from
+   `/qp_debug/ee_real`, itself published by a THIRD process
+   (`qp_controller_node`). That is at least one ROS-topic hop before the
+   damping law even sees the velocity, plus more hops (`haption_manager_node`
+   -> `force_router_node` -> `virtuose_server_node_config`) before the
+   resulting force reaches the actuator. A damper with unbounded,
+   non-deterministic delay between measurement and application can inject
+   energy instead of dissipating it -- this fully explains the previously
+   undiagnosed "burst concentrated at a position-error direction reversal,
+   real device motion that isn't human" symptom (see live captures discussed
+   in this session), and retroactively explains why adding filter lag via
+   `sync.velocity_lpf_alpha` made it WORSE: it widened an already-nonpassive
+   delay window further.
+   **Fix**: zeroed `sync.*_damping_*` and `guidance.impedance.*_damping_*`
+   in both `haption_feedback.yaml` and `haption_feedback_desktop.yaml`
+   (computing damping here can never be passive regardless of the gain
+   value); moved damping into `haption_interface/src/
+   virtuose_server_node_config.cpp`'s `TimerCallback()`, applied using the
+   DEVICE's own velocity reading in the same tick as `virtSetForce`, exactly
+   mirroring the reference's `virtuose_server_node.cpp:279-296`. New
+   live-tunable params: `virtuose.damping_lin_ns_per_m` (0.35, matches
+   reference) / `virtuose.damping_ang_nms_per_rad` (0.01, scaled down from
+   the reference's 0.025 by our smaller `max_torque_nm` envelope: 0.20 vs
+   their 0.5 Nm) in `virtuose_config.yaml`.
+
+2. **`virtGetSpeed` instead of `virtGetPhysicalSpeed`.** Every reference
+   file (`haption_interface/src/virtuose_server_node.cpp:128`,
+   `haption_teleoperation/src/virtuose_server_node.cpp:162`, both
+   `virtuose_server_node_VIRTMECH.cpp` variants, in BOTH trees) calls
+   `virtGetPhysicalSpeed` exclusively. Our active node,
+   `virtuose_server_node_config.cpp`, called `virtGetSpeed` instead, with
+   `virtGetPhysicalSpeed` left commented out immediately above it and no
+   comment anywhere explaining the switch -- almost certainly an accidental
+   change that was never reverted. **Fix**: reverted to `virtGetPhysicalSpeed`.
+
+3. **No command slew-rate limiter.** The reference's `virtuose_server_node.cpp`
+   rate-limits the incoming (possibly-discontinuous, cross-process) force
+   command BEFORE damping/clipping, every tick (`SlewLimit`, capped at
+   `slew_lin_`/`slew_ang_` N/s and Nm/s), specifically because "every force
+   manager shares `current_force`, so a mode switch steps it in one tick."
+   We only had a magnitude clamp (`LimitCommand`), which does nothing to
+   prevent a step change in force -- exactly what excites mechanical
+   resonance/ringing on a reversal, mode switch, or arm switch. **Fix**:
+   added an identical `SlewLimit` helper and applied it in
+   `virtuose_server_node_config.cpp` before damping/clipping. New
+   live-tunable params: `virtuose.slew_lin_n_per_s` (10.0, matches
+   reference) / `virtuose.slew_ang_nm_per_s` (2.4, scaled down from the
+   reference's 6.0 by the same `max_torque_nm` ratio) in
+   `virtuose_config.yaml`.
+
+Verification: `virtuose_server_node_config.cpp` compiled clean via
+standalone `g++ -fsyntax-only` against the real rclcpp/geometry_msgs headers
+(zero errors, only the pre-existing rclcpp deprecation warning unrelated to
+this change). All three edited YAML configs parse via `yaml.safe_load`.
+**Not yet tested on real hardware** -- awaiting the operator's test run,
+which is the actual validation this fix needs.
+
+## Grasp-module cues replace the proximity vibration (2026-09-21)
+
+Operator request: the device must be kept still while the grasp module owns the
+arm, the vibration feature switches from obstacle proximity to signalling
+ownership, and pulses announce the grasp-ready condition.
+
+* While `triago_teleop_arms` reports the active arm as owned by a non-teleop
+  owner (`virtuose/autonomous_motion`), `force_router_node.cpp` (the sole
+  publisher of `virtuose/force_cmd`) suppresses external + joystick force
+  (`W_sync = K (p_actual - p_ref)` would otherwise drag the handle against the
+  gripper: the autonomous target leads the arm), parks the device with
+  `router.ownership_hold.*` anchored at the handle pose when ownership starts,
+  and adds a light constant vibration. The hold fades out over
+  `release_ramp_s`; the vibration stops within `cue.ownership.ramp_s`.
+* `ready` / `lost` one-shot cues (`virtuose/haptic_cue`) are pulses generated
+  by `HapticCueComponent` (Eigen-only, `test/test_haptic_cue_component.cpp`).
+  `lost` has a different rhythm (two weaker taps) so it cannot be mistaken for
+  `ready`; both are rate-limited and suppressed while ownership is active.
+* The bridge (`haption_interface/virtuose_server_node_config.cpp`) slew-limits the
+  whole `virtuose/force_cmd` at `virtuose.slew_lin_n_per_s` = 10 N/s, which flattened
+  the first cue version (0.3 N buzz, 2 N taps) to almost nothing. Cues therefore go on
+  `virtuose/cue_force_cmd` (router `router.cue.separate_channel`) and are added in
+  the bridge after the slew limit and before the 10 N clamp. Defaults were raised
+  to 1.5 N buzz, 6 N READY, 4.5 N LOST -- which then proved too strong on the
+  device (the unipolar taps also pushed the operator's hand out of the ready
+  pose). Then tuned on the device to 0.5 N at 40 Hz buzz, 2.25 N READY, 2 x 1.25 N LOST, capped by
+  `router.cue.max_force_n` = 4 N, and pulses are Hann-windowed whole-cycle
+  bursts (`router.cue.pulse_frequency_hz` = 50) with zero net impulse.
+* Fail-safe: a stale ownership flag means "not owned" (device released), never
+  a permanent hold. Cues are transient and bounded by the router's hardware
+  backstop.
+* `proximity_vibration_component.hpp`, its parameters and the obstacle
+  subscription in `SyncForceFeedback` were deleted.
+* Verified: `colcon build` + `colcon test` of this package (39 tests) in a
+  scratch overlay, and a live router integration run (ownership hold -3 N at
+  5 cm with 60 N/m, ext force suppressed while owned, ready peak 2 N, lost = 2
+  taps, retrigger guard, stale flag released). Not yet tried on the device.

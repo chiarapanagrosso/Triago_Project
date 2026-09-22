@@ -5,16 +5,15 @@
 //
 // SANDBOX NOTE: there is no Eigen3 available in this sandbox (see
 // CONTEXT.md). This test MIRRORS the exact math using a plain
-// quaternion-as-4-doubles implementation (no Eigen / no ROS), following the
-// convention established by test/test_pulse_force_pbt.cpp.
+// quaternion-as-4-doubles implementation (no Eigen / no ROS).
 //
 // *** IMPORTANT: if the force law, sign convention, or quaternion handling in
 //     sync_feedback_component.hpp changes, update the mirror below to match.
 //     ***
 //
 // Properties checked:
-//   P1 (regression anchor): with damping=0 and enable_torque=true, the
-//       mirror of SyncFeedbackComponent::compute() produces EXACTLY the same
+//   P1 (regression anchor): with damping=0, the mirror of
+//       SyncFeedbackComponent::compute() produces EXACTLY the same
 //       force/torque as the legacy PoseErrorStrategy::compute_feedback_force
 //       formula (force = Kp*(actual-target); torque = Kp_ang * AngleAxis(
 //       actual_q * target_q.conjugate())), for the same inputs and gains.
@@ -26,10 +25,13 @@
 //       force magnitude in that direction (attractive-toward-reference).
 //   P4: q and -q (same physical orientation) produce the SAME orientation
 //       error / torque (shortest-path handling).
-//   P5: enable_torque=false always returns EXACTLY zero torque, regardless
-//       of orientation/velocity inputs.
 //   P6: velocity damping contribution is numerically correct
 //       (Kd * (v_actual - v_ref) is added on top of the stiffness term).
+//
+// Torque is now unconditional -- there is no enable_torque toggle on any
+// force type (sync/guidance): whenever a force is active, its torque is
+// always felt. The former P5 ("enable_torque=false => zero torque") was
+// removed along with that toggle.
 //
 // Build & run (standalone, no ROS/Eigen):
 //   g++ -std=c++17 -O2 -Wall -Wextra test_sync_feedback_component_pbt.cpp -o t_sync
@@ -130,7 +132,6 @@ struct SyncFeedbackConfigMirror {
     double angular_stiffness{1.0};
     double linear_damping{0.0};
     double angular_damping{0.0};
-    bool enable_torque{true};
 };
 
 struct CartesianStateMirror {
@@ -152,21 +153,17 @@ Wrench6dMirror sync_compute(
         scale(sub(actual_robot.linear_velocity, executed_reference.linear_velocity),
               cfg.linear_damping));
 
-    if (cfg.enable_torque) {
-        Quat reference_orientation = executed_reference.orientation;
-        Quat actual_orientation = actual_robot.orientation;
-        if (dot(reference_orientation, actual_orientation) < 0.0) {
-            actual_orientation = negate(actual_orientation);
-        }
-        const AngleAxis rotation_error =
-            to_angle_axis(multiply(actual_orientation, conjugate(reference_orientation)));
-        result.torque = add(
-            scale(rotation_error.axis, cfg.angular_stiffness * rotation_error.angle),
-            scale(sub(actual_robot.angular_velocity, executed_reference.angular_velocity),
-                  cfg.angular_damping));
-    } else {
-        result.torque = {0.0, 0.0, 0.0};
+    Quat reference_orientation = executed_reference.orientation;
+    Quat actual_orientation = actual_robot.orientation;
+    if (dot(reference_orientation, actual_orientation) < 0.0) {
+        actual_orientation = negate(actual_orientation);
     }
+    const AngleAxis rotation_error =
+        to_angle_axis(multiply(actual_orientation, conjugate(reference_orientation)));
+    result.torque = add(
+        scale(rotation_error.axis, cfg.angular_stiffness * rotation_error.angle),
+        scale(sub(actual_robot.angular_velocity, executed_reference.angular_velocity),
+              cfg.angular_damping));
     return result;
 }
 
@@ -179,7 +176,7 @@ int main() {
     std::string reason;
 
     // --- P1: regression anchor vs. legacy PoseErrorStrategy formula ---
-    // (damping=0, enable_torque=true => must match exactly)
+    // (damping=0 => must match exactly)
     std::uint64_t p1_checks = 0;
     for (int trial = 0; trial < 2000 && !failed; ++trial) {
         const double kp_lin = std::uniform_real_distribution<double>(0.1, 100.0)(rng);
@@ -196,7 +193,6 @@ int main() {
         cfg.angular_stiffness = kp_ang;
         cfg.linear_damping = 0.0;
         cfg.angular_damping = 0.0;
-        cfg.enable_torque = true;
 
         const Wrench6dMirror sync_result = sync_compute(cfg, ref, actual);
 
@@ -230,7 +226,6 @@ int main() {
     if (!failed) {
         SyncFeedbackConfigMirror cfg;
         cfg.linear_stiffness = 10.0;
-        cfg.enable_torque = false;
         CartesianStateMirror ref, actual;
         ref.position = {0.0, 0.0, 0.0};
         actual.position = {1.0, 0.0, 0.0};  // actual is +1m ahead of ref on X
@@ -264,32 +259,12 @@ int main() {
         }
     }
 
-    // --- P5: enable_torque=false => exactly zero torque regardless of inputs ---
-    if (!failed) {
-        for (int trial = 0; trial < 200 && !failed; ++trial) {
-            SyncFeedbackConfigMirror cfg;
-            cfg.enable_torque = false;
-            cfg.angular_stiffness = 99.0;
-            cfg.angular_damping = 99.0;
-            CartesianStateMirror ref, actual;
-            ref.orientation = random_unit_quat(rng);
-            actual.orientation = random_unit_quat(rng);
-            actual.angular_velocity = random_vec(rng, 10.0);
-            const Wrench6dMirror result = sync_compute(cfg, ref, actual);
-            if (result.torque[0] != 0.0 || result.torque[1] != 0.0 || result.torque[2] != 0.0) {
-                failed = true;
-                reason = "P5: enable_torque=false did not return exactly zero torque";
-            }
-        }
-    }
-
     // --- P6: velocity damping contribution is numerically correct ---
     if (!failed) {
         for (int trial = 0; trial < 500 && !failed; ++trial) {
             SyncFeedbackConfigMirror cfg;
             cfg.linear_stiffness = 0.0;  // isolate the damping term
             cfg.linear_damping = std::uniform_real_distribution<double>(0.1, 20.0)(rng);
-            cfg.enable_torque = false;
             CartesianStateMirror ref, actual;
             ref.linear_velocity = random_vec(rng, 2.0);
             actual.linear_velocity = random_vec(rng, 2.0);
@@ -310,7 +285,7 @@ int main() {
         return 1;
     }
     std::printf("RESULT: PASSED (matches legacy PoseErrorStrategy exactly for damping=0; "
-                "zero-error, sign convention, shortest-path quaternion, torque-disable, "
+                "zero-error, sign convention, shortest-path quaternion, "
                 "and damping-term properties all hold)\n");
     return 0;
 }

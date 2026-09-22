@@ -142,3 +142,13 @@ qp_controller_node:
     # from the camera, in meters. Soft objective; the vision CBF above still
     # runs concurrently as the hard FOV safety backstop for that same arm.
     hand_tracking_distance_m: 0.5
+
+    # World-vertical reference used to keep the self-tracking camera image
+    # level with the environment (instead of rolling with the gripper's
+    # approach axis). Expressed in the Pinocchio root/URDF frame -- NOT
+    # [0,0,1]: this description's root link is oriented such that true
+    # gravity-vertical is local +X, confirmed empirically against the live
+    # RViz camera feed (`ros2 param set /qp_controller_node
+    # hand_tracking_world_up "[x,y,z]"`; [0,0,1] and [0,0,-1] both left the
+    # image visibly misaligned, [1,0,0] reads level).
+    hand_tracking_world_up: [1.0, 0.0, 0.0]

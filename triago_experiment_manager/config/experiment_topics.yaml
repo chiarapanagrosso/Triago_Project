@@ -87,7 +87,6 @@ topic_groups:
     - /virtuose/force_cmd
   task_and_safety:
     - /grasp_module/grasp_state
-    - /teleop/workspace_boundary_event
   perception:
     - /perception/bounding_boxes
     - /perception/tracked_scene

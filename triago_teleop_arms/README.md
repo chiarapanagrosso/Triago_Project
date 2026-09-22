@@ -203,12 +203,9 @@ one place:
 
 ```yaml
 use_sim_time: true
-grasp_module.approach_duration_s: 1.0
-grasp_module.final_approach_duration_s: 0.5
-grasp_module.lift_duration_s: 0.6
-grasp_module.pregrasp_timeout_s: 30.0
-grasp_module.final_approach_timeout_s: 20.0
-grasp_module.lift_timeout_s: 20.0
+grasp_module.align_timeout_s: 5.0
+grasp_module.final_approach_timeout_s: 10.0
+grasp_module.lift_timeout_s: 3.0
 grasp_module.timeout_scale: 1.0
 ```
 
@@ -405,7 +402,6 @@ Each arm runs an independent state machine, advanced every control tick by
 | State | Meaning / exit condition |
 | --- | --- |
 | `IDLE` | Teleop. A `close` request that is GRASP READY starts a grasp. |
-| `PREGRASP` | Move to the standoff pose (only used when a grasp/handover is started from farther out). Exits when the pose is reached. |
 | `GRASP_ALIGN` | Center precisely on the object's approach axis (null the lateral miss-distance, square up orientation) at a small standoff, so the fingers straddle the object instead of sweeping into it. Exits when centered. |
 | `FINAL_APPROACH` | Straight-line insertion to the grasp pose. Exits when the configured position and orientation tolerances are reached. |
 | `CLOSE` | Arm frozen at its achieved pose; fingers close. Exits after the close duration. |
@@ -414,7 +410,7 @@ Each arm runs an independent state machine, advanced every control tick by
 | `HOLD` | Object held; the arm is returned to teleop (the operator can move it). |
 | `DETACH` | Release ownership: Gazebo calls `DetachLink`; hardware opens the fingers. |
 | `HANDOVER_DEPART` | The giver backs out along its approach axis after a handover, then restores its CBF pairs. |
-| `ABORT_RETREAT` | A phase timed out; back out to the pregrasp pose, then restore the CBF and return to `IDLE`. |
+| `ABORT_RETREAT` | A phase timed out; back out along the approach axis, then restore the CBF and return to `IDLE`. |
 
 **Simple grasp:** `IDLE` →(button, GRASP READY)→ `GRASP_ALIGN` →
 `FINAL_APPROACH` → `CLOSE` → `ATTACH` → `LIFT` → `HOLD`; releasing
@@ -423,11 +419,9 @@ Each arm runs an independent state machine, advanced every control tick by
 ### Handover (object already held by the other arm)
 
 If the tracked object is already held by the other arm, a button press starts a
-handover instead of a normal pick. Because the CBF initially keeps the empty
-(receiver) arm away from the held object, the transfer is *armed* as soon as
-the receiver is within `grasp_module.handover_trigger_radius_m` — it does not
-have to reach the tight GRASP READY threshold first. The approach then runs the
-same `GRASP_ALIGN` → `FINAL_APPROACH` → `CLOSE` phases, after which the object
+handover instead of a normal pick. Like a normal pick it requires GRASP READY:
+without it the button only closes the fingers. The approach runs the same
+`GRASP_ALIGN` → `FINAL_APPROACH` → `CLOSE` phases, after which the object
 is **detached from the giver first and then attached to the receiver** (the
 link-attacher forbids attaching an already-attached link). The receiver goes to
 `HOLD`; the giver runs `HANDOVER_DEPART` (retreat) and only then reports the
@@ -467,10 +461,9 @@ collision pairs at each stage:
 | `grasp_module.manifold_activation_radius_m` | Only track objects within this radius of the EE. |
 | `grasp_module.grasp_position_threshold_m` / `_stay_m` | GRASP READY enter/stay position thresholds. |
 | `grasp_module.grasp_orientation_threshold_rad` / `_stay_rad` | GRASP READY enter/stay orientation thresholds. |
-| `grasp_module.handover_trigger_radius_m` | How close the receiver must be to arm a handover (before GRASP READY). |
 | `grasp_module.align_centering_tol_m` / `align_orientation_tol_rad` / `align_standoff_m` | `GRASP_ALIGN` centering tolerances and standoff. |
 | `grasp_module.pregrasp_distance_m`, `lift_distance_m` | Approach standoff and lift height. |
-| `grasp_module.*_duration_s`, `*_timeout_s`, `timeout_scale` | Phase trajectory durations and deadlines. |
+| `grasp_module.*_speed_mps`, `track_*`, `*_timeout_s`, `timeout_scale` | TRACK-mode speed caps/gains (`GRASP_ALIGN`, `FINAL_APPROACH`, `LIFT`, retreats) and phase deadlines. |
 | `grasp_module.scene_topic` / `snapshot_topic` | Live and frozen perceived-scene inputs. |
 | `grasp_module.attach_service` / `detach_service` | Gazebo-only link-attacher service names. |
 | `grasp_module.grasp_state_topic` | Topic for `GraspStateUpdate` to the CBF. |

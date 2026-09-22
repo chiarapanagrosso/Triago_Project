@@ -22,10 +22,10 @@ Feedback is off by default (`feedback.strategy: none`). The launches use
 for the Virtuose Desktop. The previous higher-force settings remain in
 `config/haption_feedback.yaml` as an explicit rollback/reference profile.
 The force router (`haption_force_router`) is the only publisher of
-`virtuose/force_cmd`; it accepts separate joystick, continuous-feedback, and
-transient-pulse requests. It first combines every sustained source with the
-released-deadman parking wrench under a continuous-force limit, then admits a
-fresh pulse under separate duration/retrigger/peak guards. Topics are relative by default, so the package
+`virtuose/force_cmd`; it accepts separate joystick and continuous-feedback
+requests, combining every sustained source with the released-deadman parking
+wrench under one continuous-force limit, then an independent hardware
+backstop. Topics are relative by default, so the package
 works under ROS namespaces. A feedback wrench is zero until the selected
 active arm and the strategy's required input messages are available.
 
@@ -49,13 +49,13 @@ include/haption_force_manager/
 ├── components/
 │   ├── first_order_filter.hpp       # FirstOrderVectorFilter (LPF)
 │   ├── sync_feedback_component.hpp  # W_sync: clutch synchronization spring
-│   ├── guidance_feedback_component.hpp       # W_guide, "impedance" renderer
-│   └── policy_field_guidance_component.hpp   # W_guide, "vector_field" renderer
+│   ├── haptic_cue_component.hpp              # ownership vibration + READY/LOST pulses (used by the router)
+│   ├── guidance_impedance_feedback.hpp       # W_guide, "impedance" renderer
+│   └── guidance_vec_field_feedback.hpp   # W_guide, "vector_field" renderer
 ├── ros_conversions.hpp              # ROS message <-> haptic_types.hpp helpers
-├── haption_strategy_base.hpp        # frame conversion, continuous + separate pulse publication
+├── haption_strategy_base.hpp        # frame conversion, continuous force publication
 └── strategies/
-    ├── clutch_shared_autonomy_strategy.hpp  # W_sync + optional W_guide, either renderer
-    └── workspace_boundaries_strategy.hpp    # workspace/CBF wrench forwarding (future use)
+    └── sync_force_feedback.hpp  # W_sync + optional W_guide, either renderer
 ```
 
 `W_sync` has one canonical implementation. `W_guide` has **two** canonical,
@@ -67,13 +67,13 @@ interchangeable implementations -- see "Guidance renderers" below.
   "clutch synchronization" feedback felt in **every** experimental condition.
   It has no notion of blending or guidance -- it only ever compares actual vs.
   executed reference.
-- **`GuidanceFeedbackComponent` (`W_guide`, renderer `"impedance"`)**: an
+- **`GuidanceImpedanceFeedback` (`W_guide`, renderer `"impedance"`)**: an
   attractive spring-damper from the operator's *raw* commanded pose
   (`/teleop/target_state/<arm>`, never the executed/blended reference) toward
   the ProDMP guidance target's *pose* (`/arbitrator/guidance_target/<arm>`),
   with per-axis covariance-derived stiffness scaling and optional authority
   scaling.
-- **`PolicyFieldGuidanceComponent` (`W_guide`, renderer `"vector_field"`)**: a
+- **`GuidanceVecFieldFeedback` (`W_guide`, renderer `"vector_field"`)**: a
   direction-preserving, norm-bounded rendering of a **dedicated anisotropic
   haptic tunnel field** -- FREE along the trajectory's twist direction at the
   current nearest point, RESISTIVE perpendicular (lateral walls) and
@@ -82,6 +82,9 @@ interchangeable implementations -- see "Guidance renderers" below.
   (`geometry_msgs/msg/TwistStamped`). This component does not compare any
   pose/position error and does not reconstruct any trajectory geometry --
   it only renders the field it is handed as a bounded wrench.
+- **`HapticCueComponent`** (used by the force router, not by the strategy):
+  the vibration/pulse cues that tell the operator what the grasp module is
+  doing -- see "Grasp-module cues" below.
 
 `impedance` consumes `/arbitrator/guidance_target/<arm>` (the look-ahead
 ProDMP attractor **pose**, used together with the raw operator pose).
@@ -95,12 +98,12 @@ executed QP reference, never knows whether B is enabled,
 a config-time choice (`feedback.clutch_shared_autonomy.guidance.renderer`),
 never a per-tick branch tied to B.
 
-`HapticStrategyBase` remains the sole owner of robot→Haption frame rotation,
-component-independent force/torque limiting, and boundary-pulse synthesis.
-It publishes steady feedback to `virtuose/external_force_cmd` and the pulse
-separately to `virtuose/pulse_force_cmd`; the router is the sole owner of the
-continuous-vs-peak composition. Components never touch frames or apply global
-limits -- they only compute robot-frame force/torque intent.
+`HapticStrategyBase` remains the sole owner of robot→Haption frame rotation
+and component-independent force/torque limiting. It publishes steady feedback
+to `virtuose/external_force_cmd`; the router (`haption_force_router`) is the
+sole owner of the continuous-vs-hardware-backstop composition. Components
+never touch frames or apply global limits -- they only compute robot-frame
+force/torque intent.
 
 ## The C/CF/CB/CFB shared-autonomy experiment
 
@@ -123,7 +126,7 @@ experiment with two independent axes:
 
 **Core experimental invariant:** CF and CFB use *exactly* the same `W_guide`
 law for identical operator/guidance inputs
-(`W_guide^CF == W_guide^CFB`, enforced by `test/test_clutch_shared_autonomy_pbt.cpp`).
+(`W_guide^CF == W_guide^CFB`, enforced by `test/test_sync_force_feedback_pbt.cpp`).
 The only difference between them is that `W_sync`'s reference input differs
 (human-only vs. blended) -- **B is controlled entirely upstream, by whatever
 `shared_autonomy_arbitrator` publishes on `/qp/target_state/<arm>`, not by a
@@ -194,8 +197,8 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
 
 | `renderer` | Component | Input topic | What it renders | Nested config namespace |
 |---|---|---|---|---|
-| `impedance` (default) | `GuidanceFeedbackComponent` | `/arbitrator/guidance_target/<arm>` (pose) | operator raw pose vs. guidance target pose (spring-damper) | `feedback.clutch_shared_autonomy.guidance.impedance.*` |
-| `vector_field` | `PolicyFieldGuidanceComponent` | `/arbitrator/policy_field/<arm>` (twist) | the dedicated anisotropic tunnel field (free along the trajectory tangent, resistive lateral/backward), direction-preservingly bounded | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
+| `impedance` (default) | `GuidanceImpedanceFeedback` | `/arbitrator/guidance_target/<arm>` (pose) | operator raw pose vs. guidance target pose (spring-damper) | `feedback.clutch_shared_autonomy.guidance.impedance.*` |
+| `vector_field` | `GuidanceVecFieldFeedback` | `/arbitrator/policy_field/<arm>` (twist) | the dedicated anisotropic tunnel field (free along the trajectory tangent, resistive lateral/backward), direction-preservingly bounded | `feedback.clutch_shared_autonomy.guidance.vector_field.*` |
 
 The tunnel is **pure dissipative damping** (no position spring), so the
 field is zero whenever the operator is not actively leaving the corridor --
@@ -233,44 +236,46 @@ per-renderer guidance cap. Impedance guidance uses `20 N/m`, `2 Ns/m`, and a
 Both guidance renderers use `lpf_alpha: 0.12`, approximately a 5 Hz cutoff at
 the 250 Hz update rate.
 
-Boundary feedback is an informative `40 ms` half-sine pulse. The event normal
-is outward in `base_footprint`; the force manager negates it and applies the
-configured robot→Haption rotation, so the pulse's single positive lobe pushes
-the operator inward toward the valid workspace. Invalid zero normals or frame
-mismatches suppress the pulse. Its requested magnitude is
-`min(2 N + 10 Ns/m * outward_speed, 4 N)`.
+### Grasp-module cues
 
-With the Desktop rotation `diag(-1, -1, +1)`, axis-aligned examples are:
+The old obstacle-proximity vibration was removed; the vibration feature now
+tells the operator what the **grasp module** (or any other autonomous
+component) is doing with the arm of the active device. `triago_teleop_arms`
+publishes two topics for the active arm; `haption_force_router` turns them into
+forces (`HapticCueComponent`, all cue forces along `router.cue.axis` in the
+device frame):
 
-| Outward boundary normal (robot) | Pulse direction (Haption) |
-|---|---|
-| `+X` | `+X` |
-| `-X` | `-X` |
-| `+Y` | `+Y` |
-| `-Y` | `-Y` |
-| `+Z` | `-Z` |
-| `-Z` | `+Z` |
+| Signal | Topic | Effect at the handle |
+| --- | --- | --- |
+| Arm owned by an autonomous component | `virtuose/autonomous_motion` (`Bool`, heartbeat) | Device parked with a stiffer hold (`router.ownership_hold.*`), **all feedback forces suppressed** (W_sync would drag the handle against the gripper), and a **constant vibration** (`router.cue.ownership.*`). All of it stops when ownership returns; the hold fades out over `release_ramp_s`. A silent publisher counts as "not owned" (`router.ownership.timeout_s`). |
+| `ready` | `virtuose/haptic_cue` (`String`) | One vibration burst when GRASP READY is reached. |
+| `lost` | `virtuose/haptic_cue` (`String`) | Double burst when GRASP READY is left before the grasp button was pressed (a different rhythm from `ready`). |
 
-In every case this is the Haption-frame representation of the inward robot
-direction, not the outward direction. Workspace events are produced only when
-the workspace limiter is active, for example:
-
-```bash
-ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
-  strategy:=haption_clutch feedback:=clutch_shared_autonomy workspace:=true
-```
+Cue forces travel on their **own topic**, `virtuose/cue_force_cmd`, and
+`haption_interface` adds them **after** its command slew limit
+(`virtuose.slew_lin_n_per_s`, 10 N/s): through that limit a 35 Hz buzz would be
+capped at about `slew / (4 f)` = 0.07 N and a 50 ms tap at 0.5 N, whatever
+the requested amplitude, so they would not be felt. They stay outside the
+continuous force budget, are bounded by `router.cue.max_force_n` (4 N) and the
+bridge's 10 N hardware clamp, are never played while the ownership vibration is
+active, and are rate-limited by `router.cue.retrigger_s`. Defaults: ownership
+buzz 0.5 N at 40 Hz, READY burst 2 N / 240 ms, LOST 2 × 2 N / 160 ms (80 ms gap).
+Pulses are Hann-windowed bursts of whole (at least 2) 50 Hz cosine cycles
+(`router.cue.pulse_frequency_hz`), so their **net impulse and first moment are
+zero**: a unipolar tap of the same peak pushes the hand and can pull it out of the
+ready pose, and a sine burst leaves a small residual displacement (a bump in the
+device pose, hence in the reference and the robot); the centred cosine burst is
+only felt. Starting a grasp with the button does
+not send `lost`. Tune `router.cue.*` in the yaml profiles.
 
 These values are derived from the Virtuose Desktop envelope (3 N continuous,
 10 N peak, 1000 N/m maximum translation stiffness, and 350 g apparent
-inertia). All persistent sources -- sync/guidance, joystick centering, and the
-released-deadman hold -- are summed and norm-limited to 2.8 N. A separate,
-fresh pulse may raise the result to an initial 6 N operating peak for at most
-40 ms, no more than once per second. An independent 10 N norm limit is the
-absolute router backstop, not the initial operating target. Immediately before
-`virtSetForce`, the Desktop bridge independently rejects non-finite commands,
-reapplies the 10 N cap, hard-zeros torque, and zeros a command not refreshed
-within 25 ms. Thus a router crash during a pulse cannot sustain the last peak.
-The sync stiffness is only 3% of the device stiffness ceiling and gives about
+inertia). All persistent sources -- sync, guidance, joystick centering, the
+released-deadman hold and the ownership hold -- are summed and norm-limited to 2.8 N continuously. An independent 10 N norm
+limit is the absolute router backstop. Immediately before `virtSetForce`, the
+Desktop bridge independently rejects non-finite commands, reapplies the 10 N
+cap, hard-zeros torque, and zeros a command not refreshed within 25 ms. The
+sync stiffness is only 3% of the device stiffness ceiling and gives about
 `0.3 N`, `1.5 N`, and `2.7 N` at
 `10 mm`, `50 mm`, and `90 mm` tracking error respectively, before damping and
 norm limiting. Guidance is capped below half the continuous-force rating so
@@ -282,14 +287,15 @@ specific device, operator, network, and robot. Keep
 budget, and the Desktop bridge now rejects values above 1.0 to prevent
 post-clamp amplification. Commission in this order:
 
-1. Run condition C with the robot clear of obstacles and pulse feedback
-   temporarily disabled. Confirm each axis sign at low speed and verify
+1. Run condition C with the robot idle (no grasp in progress, so
+   the cues stay silent) and confirm each axis sign at low speed; verify
    `/virtuose/force_cmd` never exceeds 2.8 N.
 2. If C is stable but too weak, raise sync stiffness in 5 N/m increments up
-   to 40 N/m. If it rings or buzzes, return to the last stable value first.
-   For slow spring-like overshoot with a clean velocity signal, try 0.5 Ns/m
-   more damping; for high-frequency buzz correlated with velocity noise, try
-   0.5 Ns/m less.
+   to 40 N/m. If it rings or buzzes, return to the last stable value first
+   and see "Diagnosing vibration/buzz" below -- damping now lives in
+   `virtuose_config.yaml` (device-facing, same-tick), not here, so reach for
+   `damping_lin_ns_per_m`/`damping_ang_nms_per_rad` there instead of
+   `sync.velocity_lpf_alpha`, which no longer feeds a damping term.
 3. Run CF with one renderer at a time. Adjust only its master strength
    (`impedance.linear_stiffness_n_per_m` or
    `vector_field.linear_field_gain`) and keep its 1.2 N cap unchanged during
@@ -297,17 +303,59 @@ post-clamp amplification. Commission in this order:
 4. Test CB and CFB only after C and both CF renderer variants are stable.
    Stop immediately on self-excited oscillation, unexpected axis direction,
    or repeated saturation.
-5. Enable the pulse at a known workspace face. Verify
-   `/virtuose/pulse_force_cmd` points opposite the event's transformed outward
-   normal, lasts no more than 40 ms, and the final norm remains at or below
-   6 N. Commission 8 N and finally 10 N only after Haption confirms the
-   permitted peak duration/duty cycle for the specific device revision.
+5. Cues: with the robot idle, publish `ros2 topic pub --once virtuose/haptic_cue std_msgs/msg/String "{data: ready}"`
+   (one burst), then `lost` (two bursts); publish `virtuose/autonomous_motion`
+   `true` at 10 Hz and verify the handle is held and buzzes lightly, and that
+   both stop when it goes `false` (or when publishing stops). Tune
+   `router.cue.*` amplitudes first.
 
-Torque is disabled explicitly in the sync, impedance, vector-field, and
-workspace-boundary components. In addition, `router.enable_torque: false`
-hard-zeros the final command's torque fields, including torque received from
-another source such as joystick centering. Do not use a zero torque cap as a
-kill switch: the router's norm limiter treats a non-positive cap as unlimited.
+### Diagnosing vibration/buzz
+
+**Root cause found and fixed** (by comparison against the reference
+`haption_teleoperation` implementation, not present in this workspace): the
+device-measured velocity bursts driving these vibrations were real physical
+handle motion caused by a **non-passive, cross-process damping term**, not
+sensor noise and not the operator's hand. `SyncFeedbackComponent`'s
+`linear_damping`/`angular_damping` used to compute a velocity-proportional
+force inside `haption_manager_node` -- a separate process from the device
+server -- using a velocity sample (`/qp_debug/ee_real`) that had already
+crossed a ROS topic hop from a *third* process (`qp_controller_node`). A
+damper is only passive if applied in the same tick its velocity was
+measured; one computed across multiple inter-process hops and independent
+timer loops can inject energy into the system instead of dissipating it --
+exactly the "high-frequency burst at a direction reversal" signature
+previously (mis)diagnosed here as a spring-release ring. The reference
+implementation encodes this as a hard rule (damping disabled in every
+force-manager variant, applied only inside `virtuose_server_node`'s single
+same-tick loop) and was missing here. Fixed by:
+1. Zeroing `sync.*_damping_*`/`guidance.impedance.*_damping_*` in this
+   package (damping computed here can never be passive regardless of value).
+2. Moving damping into `haption_interface`'s
+   `virtuose_server_node_config.cpp`, applied using the DEVICE's own
+   velocity (`virtGetPhysicalSpeed`, not `virtGetSpeed` -- also a mismatch
+   against the reference, which uses `virtGetPhysicalSpeed` exclusively) in
+   the same tick as `virtSetForce`. Tune `virtuose.damping_lin_ns_per_m`/
+   `damping_ang_nms_per_rad` in `virtuose_config.yaml` (live-tunable via
+   `ros2 param set`).
+3. Adding a command slew-rate limiter (`virtuose.slew_lin_n_per_s`/
+   `slew_ang_nm_per_s`) in the same device-facing loop, so a discontinuous
+   upstream command (mode switch, arm switch, a spring discharging) can
+   never reach the actuator as an instantaneous step.
+
+Use the live dashboard (`ros2 run haption_force_manager
+haption_force_diagnostics.py`) to verify: after this fix, a burst
+correlated with a `position_error` swing reversing direction should no
+longer appear, since the device-facing loop now damps and rate-limits
+regardless of what the strategy process computed or how late it arrived.
+
+Torque is always computed and felt whenever its owning force is active --
+there is no per-force-type or pipeline-stage enable/disable toggle for it
+(sync, impedance, and vector_field each always render torque; the router and
+`virtuose_server_node_config` no longer have a kill switch either). The only
+remaining torque limits are the positive `max_torque_nm` caps at each stage
+(component config, `router.max_torque_nm`, `virtuose.max_torque_nm`). Do not
+use a zero torque cap to try to silence torque: the router's norm limiter
+treats a non-positive cap as unlimited, not as zero.
 
 In joystick mode, `virtuose/joystick_force_cmd` is a master-frame centering
 spring-damper, `F_joystick = -K_j (p - p_neutral) - D_j v`. The Desktop robot
@@ -335,7 +383,9 @@ haption_force_manager/config/haption_feedback.yaml
 diagnostic wrenches (as `geometry_msgs/msg/WrenchStamped`, `frame_id:
 base_footprint`) so tuning and sign errors are directly observable:
 
-- `/haption_force_manager/debug/sync_wrench` — `W_sync` alone.
+- `/haption_force_manager/debug/sync_wrench` — `W_sync` alone (the
+  ownership/ready/lost cues are generated in the router and are not part of
+  this topic).
 - `/haption_force_manager/debug/guidance_wrench` — `W_guide` alone (zero when
   disabled or degraded to sync-only). The Desktop profile disables torque,
   so this topic's torque field should remain zero with that profile. The
@@ -344,18 +394,35 @@ base_footprint`) so tuning and sign errors are directly observable:
   `HapticStrategyBase`, before the robot→Haption rotation and global limits.
 - `/virtuose/external_force_cmd` — transformed and globally limited external
   continuous feedback before routing.
-- `/virtuose/pulse_force_cmd` — the separate inward boundary pulse before the
-  router's transient watchdog and peak limit.
 - `/virtuose/force_cmd` — the final wrench sent to `virtSetForce()`.
 
-The installed tuning dashboard presents eight focused panels: final Virtuose
-command force/torque, synchronization force/torque, guidance force/torque, and
-Virtuose linear/angular velocity. Every panel shows X/Y/Z and the vector norm.
-The synchronization and guidance panels are robot-frame, pre-transform
-components; the final command panels show the Haption-frame wrench sent to the
-device. The impedance-mode bridge deliberately does not call `virtGetForce()`:
-the Haption API only permits that function in VIRTMECH mode, so no
-measured-wrench topic is available in this setup.
+The installed tuning dashboard presents ten focused panels: final Virtuose
+command force/torque, synchronization force/torque, guidance force/torque,
+Virtuose linear/angular velocity, W_sync's position error, and the actual EE
+velocity that feeds W_sync's damping term. Every panel shows X/Y/Z and the
+vector norm. The synchronization and guidance panels are robot-frame,
+pre-transform components; the final command panels show the Haption-frame
+wrench sent to the device. The impedance-mode bridge deliberately does not
+call `virtGetForce()`: the Haption API only permits that function in
+VIRTMECH mode, so no measured-wrench topic is available in this setup.
+
+The last two panels are reconstructed from `/qp_debug/ee_real`,
+`/qp/target_state/<arm>`, and `/virtuose/active_arm` (whichever arm is
+currently active) rather than a dedicated debug topic, so they mirror
+`SyncFeedbackComponent`'s actual inputs:
+
+- **Position error** (`actual EE - executed reference`, robot frame) is the
+  direct input to `sync.linear_stiffness_n_per_m` -- a large, slow-varying
+  error here (not just a spike) means the robot is genuinely lagging the
+  operator's target, which is a different problem than device buzz and is
+  usually a control/velocity-limit issue upstream, not a feedback-tuning one.
+- **Actual EE velocity** is `ee_real`'s velocity for the active arm, i.e. the
+  UNFILTERED signal that `sync.velocity_lpf_alpha` filters before it reaches
+  the damping term. Note this is NOT the same signal as the "Virtuose linear
+  velocity" panel above, which is the Haption DEVICE's own measured speed
+  (the operator's hand) -- if a force burst appears in `sync`/`command` at a
+  moment when THIS panel is clean, the burst is not being driven by noise in
+  the damping term's input.
 
 ```bash
 ros2 run haption_force_manager haption_force_diagnostics.py
@@ -374,14 +441,15 @@ only after both force renderers are stable.
 
 ## Feedback strategies
 
-Choose exactly one `feedback.strategy`:
+`feedback.strategy` has one option:
 
 - **`clutch_shared_autonomy`** (canonical): composable `W_sync`
   (+ optional `W_guide`) strategy for the C/CF/CB/CFB experiment above. Use
-  this for any new shared-autonomy clutch experiment.
-- `workspace_boundaries`: forwards and scales per-arm workspace/CBF wrenches
-  supplied by the QP stack. Kept for future use (not yet wired into
-  `ClutchSharedAutonomyStrategy` as a component).
+  this for any shared-autonomy clutch experiment.
+
+(`workspace_boundaries` -- a separate strategy that forwarded/scaled per-arm
+CBF wrenches -- was removed; it was never wired into
+`SyncForceFeedback` and had no active users.)
 
 `clutch_shared_autonomy` (when `guidance_enabled:=true`) reads arbitrator
 topics that differ by the selected renderer: `impedance` reads
@@ -396,8 +464,8 @@ respective input is missing or stale.
 ## Build order
 
 This package depends on the shared `triago_qp_msgs` interfaces (notably
-`WorkspaceBoundaryEvent`, used by the boundary-hit pulse overlay). Always rebuild
-`triago_qp_msgs` before `haption_force_manager` so the generated headers are
+`QpTarget`/`QpState`, used throughout `SyncForceFeedback`). Always
+rebuild `triago_qp_msgs` before `haption_force_manager` so the generated headers are
 available; a plain `colcon build` honours this automatically because the
 `triago_qp_msgs` dependency is declared in `package.xml` and `CMakeLists.txt`,
 which places it earlier in the topological build order.
@@ -421,12 +489,11 @@ Two kinds of tests live in `test/`:
   C++ and can be compiled and run directly with any C++17 compiler (no
   `colcon`/ROS 2 required):
   ```bash
-  g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic test/test_clutch_shared_autonomy_pbt.cpp -o /tmp/t && /tmp/t
+  g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic test/test_sync_force_feedback_pbt.cpp -o /tmp/t && /tmp/t
   ```
-  These are supplementary regression checks (matching the pre-existing
-  convention for the original pulse-overlay tests) and remain useful even
-  though the production-header tests now also exist -- they protect the
-  math independently of whether the real headers happen to compile.
+  These are supplementary regression checks and remain useful even though
+  the production-header tests now also exist -- they protect the math
+  independently of whether the real headers happen to compile.
 
 Neither replaces a real `colcon build` + integration test on a ROS 2
 workstation/robot before deploying changes.

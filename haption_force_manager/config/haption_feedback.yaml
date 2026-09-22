@@ -16,39 +16,14 @@
     feedback.topics.qp_state: qp_debug/ee_real
     feedback.topics.target_left: qp/target_state/left
     feedback.topics.target_right: qp/target_state/right
-    feedback.topics.workspace_wrench_left: qp/cbf_haptic_wrench/left
-    feedback.topics.workspace_wrench_right: qp/cbf_haptic_wrench/right
     # Dedicated trajectory-flow haptic policy field (TRIAGo Trajectory-Flow
     # Policy-Field Guidance handoff, Section 9.1) -- the vector_field
     # renderer's ONLY input. A SEPARATE topic/contract from
     # feedback.topics.guidance_target_left/_right (declared with their own
-    # defaults in clutch_shared_autonomy_strategy.hpp, unchanged, still used
+    # defaults in sync_force_feedback.hpp, unchanged, still used
     # by the impedance renderer).
     feedback.topics.policy_field_left: "/arbitrator/policy_field/left"
     feedback.topics.policy_field_right: "/arbitrator/policy_field/right"
-
-    feedback.workspace_boundaries.force_gain: 5.0
-    feedback.workspace_boundaries.torque_gain: 1.0
-    feedback.workspace_boundaries.lpf_alpha: 0.4
-
-    # Pulse overlay: a short damped-sinusoid vibration fired on a workspace
-    # boundary hit (WorkspaceBoundaryEvent). Disabled by default so the
-    # published wrench is identical to current behaviour. When enabled, the
-    # pulse is summed onto virtuose/external_force_cmd on top of the continuous
-    # feedback and bounded first by feedback.max_force_n (which must be >=
-    # feedback.pulse.max_force_n) and then by router.max_force_n. Use
-    # feedback:=pulse_only to get the vibration alone with no continuous feedback.
-    feedback.pulse.enabled: false
-    feedback.pulse.event_topic: teleop/workspace_boundary_event
-    feedback.pulse.amplitude_n: 3.0
-    feedback.pulse.intensity_gain_ns_per_m: 8.0
-    feedback.pulse.frequency_hz: 60.0
-    feedback.pulse.duration_s: 0.15
-    feedback.pulse.decay_tau_s: 0.05
-    feedback.pulse.direction_haption: [1.0, 0.0, 0.0]
-    feedback.pulse.min_retrigger_interval_s: 0.20
-    feedback.pulse.max_force_n: 6.0
-    feedback.pulse.require_active_arm_match: true
 
     # clutch_shared_autonomy (feedback:=clutch_shared_autonomy): the NEW
     # canonical composite strategy for the C/CF/CB/CFB shared-autonomy
@@ -62,11 +37,26 @@
     feedback.clutch_shared_autonomy.input_timeout_s: 0.25
     feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
     # W_sync (clutch synchronization feedback, felt in EVERY condition).
+    # Damping (linear_damping_ns_per_m/angular_damping_nms_per_rad) is
+    # deliberately 0 here and NOT tunable back on: it moved to
+    # virtuose_config.yaml's damping_lin_ns_per_m/damping_ang_nms_per_rad,
+    # applied same-tick in virtuose_server_node_config.cpp instead. A damper
+    # is only passive if applied in the same tick its velocity was measured;
+    # this is a SEPARATE PROCESS from the device server (crossing at least
+    # one ROS topic hop just to receive /qp_debug/ee_real, then more hops to
+    # deliver the force), so a velocity-dependent term computed here cannot
+    # be passive -- see the reference haption_teleoperation implementation,
+    # which applies the identical rule (ENABLE_GLOBAL_DAMPING* = False in
+    # every force-manager variant, damping only in virtuose_server_node).
     feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m: 30.0
-    feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 3.0
+    feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 0.0
     feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 0.5
     feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
-    feedback.clutch_shared_autonomy.sync.enable_torque: true
+    # Low-pass filter (first-order, alpha in (0,1]) on v_actual; kept even
+    # with damping now zero, since W_sync's damping terms may be re-tuned on
+    # here again later -- 1.0 = no filtering (legacy behavior).
+    feedback.clutch_shared_autonomy.sync.velocity_lpf_alpha: 1.0
+
 
     # W_guide renderer selector: which physical law renders the explicit
     # ProDMP guidance signal when guidance_enabled is true. "impedance" and
@@ -80,8 +70,10 @@
     # W_guide "impedance" renderer (spring-damper toward the ProDMP
     # look-ahead POSE). Identical law for both CF and CFB -- see the core
     # experimental invariant in CONTEXT.md.
+    # Damping zeroed for the same cross-process-passivity reason as W_sync
+    # above -- this renderer runs in the same process, same rule applies.
     feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 45.0
-    feedback.clutch_shared_autonomy.guidance.impedance.linear_damping_ns_per_m: 3.0
+    feedback.clutch_shared_autonomy.guidance.impedance.linear_damping_ns_per_m: 0.0
     feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.5
     feedback.clutch_shared_autonomy.guidance.impedance.angular_damping_nms_per_rad: 0.0
     feedback.clutch_shared_autonomy.guidance.impedance.max_position_error_m: 0.05 # this could limit the total force
@@ -89,7 +81,6 @@
     feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 7.0 #4.0
     feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm: 1.0 #0.15
     feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha: 0.15
-    feedback.clutch_shared_autonomy.guidance.impedance.enable_torque: true
     feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling: false
     # Off by default: start with covariance scaling only (handoff Point 14).
     # Multiplying several confidence gates can make guidance disappear and
@@ -129,7 +120,6 @@
     feedback.clutch_shared_autonomy.guidance.vector_field.max_force_n: 7.0 #4.0
     feedback.clutch_shared_autonomy.guidance.vector_field.max_torque_nm: 1.0 #0.15
     feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.15
-    feedback.clutch_shared_autonomy.guidance.vector_field.enable_torque: true
     # use_covariance_scaling/use_authority_scaling REMOVED from this
     # renderer (handoff Section 7.1): confidence is already encoded
     # semantically in the policy field's normal-recovery component upstream
@@ -149,10 +139,51 @@
     router.joystick_mode_topic: virtuose/joystick_mode_active
     router.pose_topic: virtuose/pose
     router.velocity_topic: virtuose/velocity
-    router.enable_torque: true
     router.max_force_n: 20.0
     router.max_torque_nm: 2.0
     router.deadman_hold.enabled: true
     router.deadman_hold.linear_stiffness_n_per_m: 40.0
     router.deadman_hold.linear_damping_ns_per_m: 4.0
     router.deadman_hold.max_force_n: 12.0
+
+    # --- Grasp-module ownership cues (router) ---------------------------------
+    # While an autonomous component (the grasp module) owns the arm of the
+    # active device: the device is parked with a hold, every feedback force is
+    # suppressed and a light constant vibration signals "you are not in
+    # control". The flag comes from triago_teleop_arms on router.ownership.topic
+    # and is treated as "not owned" if it stops arriving.
+    router.ownership.enabled: true
+    router.ownership.topic: virtuose/autonomous_motion
+    router.ownership.timeout_s: 0.5
+    router.ownership_hold.linear_stiffness_n_per_m: 60.0
+    router.ownership_hold.linear_damping_ns_per_m: 5.0
+    router.ownership_hold.max_force_n: 12.0
+    router.ownership_hold.release_ramp_s: 0.3
+    # Cues (transient, added after the continuous budget; the hardware backstop
+    # still applies). All along router.cue.axis in the DEVICE frame.
+    #   ownership: light constant buzz for as long as the grasp module owns the arm
+    #   ready:     one burst when GRASP READY is reached
+    #   lost:      double burst when GRASP READY is left before the grasp
+    #              button was pressed
+    router.cue.topic: virtuose/haptic_cue
+    # Cue forces are sent on their own topic and added by haption_interface AFTER its
+    # command slew limit (which would otherwise attenuate them to almost nothing:
+    # slew 10 N/s caps a 35 Hz buzz at ~0.07 N whatever its amplitude).
+    router.cue.separate_channel: true
+    router.cue.force_topic: virtuose/cue_force_cmd
+    router.cue.max_force_n: 4.0
+    router.cue.axis: [0.0, 0.0, 1.0]
+    router.cue.ownership.amplitude_n: 0.5
+    router.cue.ownership.frequency_hz: 40.0
+    router.cue.ownership.ramp_s: 0.15
+    # Pulses are Hann-windowed whole-cycle (>= 2) cosine bursts of this carrier: zero
+    # net impulse and zero first moment, so they are felt without pushing the hand
+    # out of the ready pose or leaving a residual bump in the device pose/reference.
+    router.cue.pulse_frequency_hz: 50.0
+    router.cue.ready.peak_n: 2.0
+    router.cue.ready.duration_s: 0.24
+    router.cue.lost.peak_n: 2.0
+    router.cue.lost.duration_s: 0.16
+    router.cue.lost.gap_s: 0.08
+    router.cue.lost.count: 2
+    router.cue.retrigger_s: 0.4

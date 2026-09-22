@@ -30,6 +30,8 @@ from matplotlib.animation import FuncAnimation
 import rclpy
 from geometry_msgs.msg import Twist, Wrench, WrenchStamped
 from rclpy.node import Node
+from std_msgs.msg import String
+from triago_qp_msgs.msg import QpState, QpTarget
 
 
 AXIS_COLORS = ('tab:red', 'tab:green', 'tab:blue')
@@ -39,6 +41,15 @@ AXIS_COLORS = ('tab:red', 'tab:green', 'tab:blue')
 # The synchronization and guidance debug topics are intentionally labelled as
 # robot-frame signals: they are published before HapticStrategyBase applies the
 # robot-to-Haption rotation and the global continuous-force limit.
+#
+# 'position_error' and 'ee_actual' expose the INPUTS to SyncFeedbackComponent
+# itself (executed_reference vs actual_robot from /qp_debug/ee_real, for
+# whichever arm is currently active) -- as opposed to 'velocity', which is
+# the Haption DEVICE's own measured speed (/virtuose/velocity, the operator's
+# hand). These are two different physical signals: a burst that appears in
+# 'command'/'sync' force but NOT in 'ee_actual' velocity points at the
+# position term (Kp*(actual-ref)) or a reference/actual discontinuity, not at
+# noise in the velocity used by the damping term.
 PANEL_SPECS = (
     ('command', 'force', 0,
      'Final command force sent to Virtuose (Haption frame)', 'Force (N)', 'F'),
@@ -58,6 +69,12 @@ PANEL_SPECS = (
     ('velocity', 'angular', 3,
      'Virtuose angular velocity (configured observation frame)',
      'Velocity (rad/s)', 'ω'),
+    ('position_error', 'error', 0,
+     'W_sync position error: actual EE - executed reference '
+     '(robot frame, active arm)', 'Position (m)', 'e'),
+    ('ee_actual', 'linear', 0,
+     'Actual EE velocity fed to W_sync damping (ee_real, active arm, '
+     'UNFILTERED)', 'Velocity (m/s)', 'v'),
 )
 
 
@@ -106,12 +123,30 @@ class HaptionForceDiagnostics(Node):
                 'window_seconds must be positive, max_points >= 2, and '
                 'refresh_ms >= 1')
 
+        qp_state_topic = self.declare_parameter(
+            'qp_state_topic', 'qp_debug/ee_real').value
+        target_left_topic = self.declare_parameter(
+            'target_left_topic', 'qp/target_state/left').value
+        target_right_topic = self.declare_parameter(
+            'target_right_topic', 'qp/target_state/right').value
+        active_arm_topic = self.declare_parameter(
+            'active_arm_topic', 'virtuose/active_arm').value
+
         self._start_ns = self.get_clock().now().nanoseconds
         self.buffers = {
             name: SignalBuffer(max_points, 6)
             for name in self.WRENCH_SIGNALS
         }
         self.buffers['velocity'] = SignalBuffer(max_points, 6)
+        self.buffers['position_error'] = SignalBuffer(max_points, 3)
+        self.buffers['ee_actual'] = SignalBuffer(max_points, 6)
+
+        # Latest QpTarget pose per arm, so the ee_real callback (whatever
+        # rate it arrives at) can pair itself with the freshest reference for
+        # the CURRENTLY active arm -- mirroring what SyncForceFeedback
+        # actually does inside compute_feedback_force().
+        self._active_arm = 'right'
+        self._latest_target = {'left': None, 'right': None}
 
         self._diagnostic_subscriptions = []
         for name, (topic, message_type) in self.WRENCH_SIGNALS.items():
@@ -123,6 +158,16 @@ class HaptionForceDiagnostics(Node):
         self._diagnostic_subscriptions.extend([
             self.create_subscription(
                 Twist, '/virtuose/velocity', self._velocity_callback, 10),
+            self.create_subscription(
+                String, active_arm_topic, self._active_arm_callback, 10),
+            self.create_subscription(
+                QpTarget, target_left_topic,
+                lambda message: self._target_callback('left', message), 10),
+            self.create_subscription(
+                QpTarget, target_right_topic,
+                lambda message: self._target_callback('right', message), 10),
+            self.create_subscription(
+                QpState, qp_state_topic, self._ee_state_callback, 10),
         ])
         self.get_logger().info(
             'Haption force diagnostics ready; waiting for force topics.')
@@ -148,6 +193,33 @@ class HaptionForceDiagnostics(Node):
         self.buffers['velocity'].append(self.elapsed(), (
             message.linear.x, message.linear.y, message.linear.z,
             message.angular.x, message.angular.y, message.angular.z,
+        ))
+
+    def _active_arm_callback(self, message):
+        if message.data in ('left', 'right'):
+            self._active_arm = message.data
+
+    def _target_callback(self, arm, message):
+        self._latest_target[arm] = message.pose
+
+    def _ee_state_callback(self, message):
+        arm = self._active_arm
+        pose = message.ee_pose_left if arm == 'left' else message.ee_pose_right
+        twist = message.ee_twist_left if arm == 'left' else message.ee_twist_right
+        stamp = self.elapsed()
+        self.buffers['ee_actual'].append(stamp, (
+            twist.linear.x, twist.linear.y, twist.linear.z,
+            twist.angular.x, twist.angular.y, twist.angular.z,
+        ))
+        target_pose = self._latest_target[arm]
+        if target_pose is None:
+            return
+        # actual - reference, matching SyncFeedbackComponent's own sign
+        # convention (see sync_feedback_component.hpp).
+        self.buffers['position_error'].append(stamp, (
+            pose.position.x - target_pose.position.x,
+            pose.position.y - target_pose.position.y,
+            pose.position.z - target_pose.position.z,
         ))
 
     def snapshot(self):
@@ -184,8 +256,10 @@ def _make_lines(axes):
             axis, f'|{symbol}|', 'black', '--')
 
     # Keep this interface stable: the headless render smoke test checks that
-    # the dashboard contains all intended live traces.
-    assert len(lines) == 32
+    # the dashboard contains all intended live traces. 10 panels * 4 lines
+    # each (3 axes + norm) = 40 (was 32/8 panels before position_error and
+    # ee_actual were added).
+    assert len(lines) == 40
     for axis in axes:
         axis.legend(loc='upper left', fontsize=7, ncol=2)
     return lines
@@ -243,7 +317,7 @@ def main(args=None):
     spin_thread.start()
 
     figure, grid = plt.subplots(
-        4, 2, figsize=(15, 11), constrained_layout=True)
+        5, 2, figsize=(15, 13.5), constrained_layout=True)
     try:
         figure.canvas.manager.set_window_title(
             'Haption Force Component Diagnostics')

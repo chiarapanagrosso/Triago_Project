@@ -12,8 +12,8 @@
 // executed QP reference must not alter W_guide") and Section 8.2
 // ("Renderer-independent invariants").
 //
-// Covers BOTH renderers: the IMPEDANCE renderer (GuidanceFeedbackComponent)
-// and the vector_field renderer (PolicyFieldGuidanceComponent, now rendering
+// Covers BOTH renderers: the IMPEDANCE renderer (GuidanceImpedanceFeedback)
+// and the vector_field renderer (GuidanceVecFieldFeedback, now rendering
 // a dedicated trajectory-flow policy field -- see the "TRIAGo Trajectory-
 // Flow Policy-Field Guidance" handoff -- rather than assist_lin/assist_ang).
 //
@@ -21,8 +21,8 @@
 // file was sanity-compiled/run in this session against a local,
 // non-committed Eigen3 + gtest shim (see CONTEXT.md).
 
-#include "haption_force_manager/components/guidance_feedback_component.hpp"
-#include "haption_force_manager/components/policy_field_guidance_component.hpp"
+#include "haption_force_manager/components/guidance_impedance_feedback.hpp"
+#include "haption_force_manager/components/guidance_vec_field_feedback.hpp"
 #include "haption_force_manager/components/sync_feedback_component.hpp"
 #include "haption_force_manager/model/haptic_types.hpp"
 
@@ -35,7 +35,7 @@ namespace {
 
 TEST(GuidanceRendererInvariants, ImpedanceGuidanceIgnoresExecutedReference) {
     // Structural fact, verified by construction: GuidanceInput (the sole
-    // input type to GuidanceFeedbackComponent::compute()) has no field
+    // input type to GuidanceImpedanceFeedback::compute()) has no field
     // representing the executed QP reference at all -- there is nothing to
     // change. We prove this at runtime by computing W_sync for two DIFFERENT
     // executed references (simulating "human-only" vs. "blended" B) while
@@ -45,7 +45,7 @@ TEST(GuidanceRendererInvariants, ImpedanceGuidanceIgnoresExecutedReference) {
     guidance_config.linear_stiffness = 25.0;
     guidance_config.linear_damping = 2.0;
     guidance_config.lpf_alpha = 1.0;  // isolate the law from filter history
-    GuidanceFeedbackComponent guidance_component(guidance_config);
+    GuidanceImpedanceFeedback guidance_component(guidance_config);
 
     SyncFeedbackConfig sync_config;
     SyncFeedbackComponent sync_component(sync_config);
@@ -93,7 +93,7 @@ TEST(GuidanceRendererInvariants, ComposedTotalChangesOnlyThroughSyncWhenReferenc
 
     GuidanceFeedbackConfig guidance_config;
     guidance_config.lpf_alpha = 1.0;
-    GuidanceFeedbackComponent guidance_component(guidance_config);
+    GuidanceImpedanceFeedback guidance_component(guidance_config);
 
     CartesianState actual;
     actual.position = Eigen::Vector3d(0.05, -0.02, 0.01);
@@ -122,7 +122,7 @@ TEST(GuidanceRendererInvariants, ComposedTotalChangesOnlyThroughSyncWhenReferenc
         1e-9);
 }
 
-// --- vector_field renderer: the SAME invariants, for PolicyFieldGuidanceComponent ---
+// --- vector_field renderer: the SAME invariants, for GuidanceVecFieldFeedback ---
 
 TEST(GuidanceRendererInvariants, VectorFieldGuidanceIgnoresExecutedReference) {
     // Structural fact: PolicyFieldGuidanceInput (like GuidanceInput) has no
@@ -134,7 +134,7 @@ TEST(GuidanceRendererInvariants, VectorFieldGuidanceIgnoresExecutedReference) {
     field_config.linear_field_gain = 20.0;
     field_config.max_force = 1000.0;
     field_config.lpf_alpha = 1.0;
-    PolicyFieldGuidanceComponent field_component(field_config);
+    GuidanceVecFieldFeedback field_component(field_config);
 
     SyncFeedbackConfig sync_config;
     SyncFeedbackComponent sync_component(sync_config);
@@ -177,8 +177,8 @@ TEST(GuidanceRendererInvariants, BothRenderersAgreeOnCfEqualsCfbGivenIdenticalFi
     PolicyFieldGuidanceInput field_input;
     field_input.linear_field = Eigen::Vector3d(0.3, 0.1, -0.2);
 
-    PolicyFieldGuidanceComponent component_cf(field_config);
-    PolicyFieldGuidanceComponent component_cfb(field_config);
+    GuidanceVecFieldFeedback component_cf(field_config);
+    GuidanceVecFieldFeedback component_cfb(field_config);
 
     const Wrench6d guidance_cf = component_cf.compute(field_input);
     const Wrench6d guidance_cfb = component_cfb.compute(field_input);

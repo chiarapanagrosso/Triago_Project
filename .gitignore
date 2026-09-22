@@ -1,1 +1,17 @@
 **/__pycache__/
+# OS junk
+.DS_Store
+
+# Graphify generated cache/report (regenerated per run)
+graphify-out/
+
+# scratch git-status dumps
+status.txt
+# OS junk
+.DS_Store
+
+# Graphify generated cache/report (regenerated per run)
+graphify-out/
+
+# scratch git-status dumps
+status.txt

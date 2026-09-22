@@ -331,7 +331,7 @@ haptic guidance (the "F" axis) -- see "Haptic guidance publishers" below.
 ## Haptic guidance publishers (for `haption_force_manager`)
 
 Regardless of `guidance_mode`, this node ALSO publishes TWO explicit haptic
-guidance contracts for `haption_force_manager`'s `ClutchSharedAutonomyStrategy`
+guidance contracts for `haption_force_manager`'s `SyncForceFeedback`
 to render (W_guide), depending on which renderer is selected
 (`feedback.clutch_shared_autonomy.guidance.renderer:
 impedance|vector_field`) -- both derived from the SAME source of truth
@@ -342,7 +342,7 @@ second ProDMP policy is computed anywhere:
 | --- | --- | --- | --- |
 | `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | `pose` = the look-ahead attractor `mu_t[j_target]` (position) + look-ahead orientation; `twist` = `assist_lin`/`assist_ang`, the SAME assistive velocity used for `v_blend`; `duration` = the current generalized trajectory's `tau`. | `impedance` |
 | `/arbitrator/policy_field/<arm>` | `geometry_msgs/TwistStamped` | A DEDICATED anisotropic haptic TUNNEL field -- FREE along the trajectory's twist direction at the current nearest point `j*`, RESISTIVE perpendicular (lateral walls) and backward -- computed from the RAW operator target pose+twist (never `x_ref`). See "Haptic tunnel policy field" below for the full equation. `header.frame_id = "base_footprint"`; `twist.angular` is currently always zero (linear-only initial implementation). | `vector_field` |
-| `/arbitrator/<arm>/guidance_stiffness_scale_lin` | `geometry_msgs/Vector3` | Per-axis linear stiffness scale in `[0, 1]`, from the covariance at `j_target`. Namespaced per arm so two simultaneous instances (left + right) cannot clobber each other's value (see `haption_force_manager`'s `ClutchSharedAutonomyStrategy::ArmData`, which now subscribes to both arms' topics separately). Consumed by `impedance` ONLY -- `vector_field` no longer accepts a separate covariance-scaling input; see below. |
+| `/arbitrator/<arm>/guidance_stiffness_scale_lin` | `geometry_msgs/Vector3` | Per-axis linear stiffness scale in `[0, 1]`, from the covariance at `j_target`. Namespaced per arm so two simultaneous instances (left + right) cannot clobber each other's value (see `haption_force_manager`'s `SyncForceFeedback::ArmData`, which now subscribes to both arms' topics separately). Consumed by `impedance` ONLY -- `vector_field` no longer accepts a separate covariance-scaling input; see below. |
 | `/arbitrator/<arm>/guidance_stiffness_scale_ang` | `geometry_msgs/Vector3` | Per-axis angular stiffness scale in `[0, 1]`. Zero when no orientation model is loaded. Same per-arm namespacing and `impedance`-only consumption as above. |
 
 **`guidance_target` and `policy_field` are separate contracts, not

@@ -10,6 +10,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(triago_qp_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 
@@ -29,9 +30,15 @@ ament_target_dependencies(haption_manager_node
   rclcpp
   geometry_msgs
   std_msgs
+  visualization_msgs
   triago_qp_msgs
 )
 ament_target_dependencies(haption_force_router rclcpp geometry_msgs std_msgs)
+target_include_directories(haption_force_router PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  ${EIGEN3_INCLUDE_DIRS}
+)
 
 # Install rules for the executable
 install(TARGETS haption_manager_node haption_force_router
@@ -69,9 +76,9 @@ if(BUILD_TESTING)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     ${EIGEN3_INCLUDE_DIRS})
 
-  ament_add_gtest(test_guidance_feedback_component
-    test/test_guidance_feedback_component.cpp)
-  target_include_directories(test_guidance_feedback_component PUBLIC
+  ament_add_gtest(test_guidance_impedance_feedback
+    test/test_guidance_impedance_feedback.cpp)
+  target_include_directories(test_guidance_impedance_feedback PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     ${EIGEN3_INCLUDE_DIRS})
 
@@ -81,9 +88,15 @@ if(BUILD_TESTING)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     ${EIGEN3_INCLUDE_DIRS})
 
-  ament_add_gtest(test_policy_field_guidance_component
-    test/test_policy_field_guidance_component.cpp)
-  target_include_directories(test_policy_field_guidance_component PUBLIC
+  ament_add_gtest(test_guidance_vec_field_feedback
+    test/test_guidance_vec_field_feedback.cpp)
+  target_include_directories(test_guidance_vec_field_feedback PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    ${EIGEN3_INCLUDE_DIRS})
+
+  ament_add_gtest(test_haptic_cue_component
+    test/test_haptic_cue_component.cpp)
+  target_include_directories(test_haptic_cue_component PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     ${EIGEN3_INCLUDE_DIRS})
 endif()

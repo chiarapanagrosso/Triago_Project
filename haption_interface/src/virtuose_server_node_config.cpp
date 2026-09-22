@@ -72,6 +72,15 @@ public:
             std::bind(&VirtuoseServerNodeConfig::ForceCallback, this, std::placeholders::_1)
         );
 
+        // Transient haptic cues (ownership vibration, ready/lost taps) come on
+        // their own channel and are added AFTER the slew limit below: the slew
+        // limit exists to stop steps in the sustained force, but it would
+        // flatten a 30 Hz buzz or a 50 ms tap to a few hundredths of a newton.
+        cue_sub_ = this->create_subscription<geometry_msgs::msg::Wrench>(
+            "virtuose/cue_force_cmd", sub_queue_depth_,
+            std::bind(&VirtuoseServerNodeConfig::CueCallback, this, std::placeholders::_1)
+        );
+
         // ====================================> Main Loop Timer
         auto timer_period = std::chrono::microseconds(1000000 / frequency_hz_);
         timer_ = this->create_wall_timer(
@@ -104,8 +113,23 @@ private:
     float max_force_n_;
     float max_torque_nm_;
     double force_command_timeout_s_;
-    bool enable_torque_;
-    
+
+    // Damping and command slew-limiting live HERE, not in a separate
+    // force-manager process: a damper is only passive if applied in the
+    // same tick its velocity was measured, and a command slew limit is only
+    // meaningful applied at the actual last-hop write, both of which this
+    // node is (see the reference haption_teleoperation/virtuose_server_node
+    // for the identical pattern). Re-read every tick via get_parameter so
+    // both stay live-tunable with `ros2 param set`, exactly like there.
+    double damping_lin_ns_per_m_{0.35};
+    double damping_ang_nms_per_rad_{0.025};
+    double slew_lin_n_per_s_{10.0};
+    double slew_ang_nm_per_s_{6.0};
+    // Wrench actually rendered, ramping toward command_force at the slew
+    // limit above; starts at zero so the very first command fades in
+    // instead of stepping.
+    std::array<float, 6> applied_force_{};
+
     // Frame parameters (7D: [x, y, z, qx, qy, qz, qw])
     std::vector<float> base_frame_;
     std::vector<float> observation_frame_;
@@ -127,11 +151,29 @@ private:
     std::chrono::steady_clock::time_point force_command_stamp_{};
     bool force_command_received_{false};
     std::mutex force_mutex_;
+    // Cue channel (translation only), bypasses the slew limit; see cue_sub_.
+    std::array<float, 3> current_cue_{};
+    std::chrono::steady_clock::time_point cue_stamp_{};
+    bool cue_received_{false};
+
+    // ===============================> Control Loop Timing Diagnostics
+    // The device's internal servo loop assumes the fixed dt given to
+    // virtSetTimeStep(). If this ROS timer actually fires late (executor
+    // contention, extra blocking SDK calls, OS scheduling), the real
+    // elapsed time no longer matches what the device assumes, which is a
+    // known source of transient force/velocity bursts independent of any
+    // button/clutch state. Track it so bursts can be correlated against
+    // timing overruns directly instead of guessed at.
+    std::chrono::steady_clock::time_point last_tick_stamp_{};
+    bool have_last_tick_{false};
+    std::chrono::steady_clock::time_point last_hw_poll_stamp_{};
+    bool have_last_hw_poll_{false};
 
     // ROS 2 Objects
     rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr pose_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr velocity_pub_;
     rclcpp::Subscription<geometry_msgs::msg::Wrench>::SharedPtr force_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::Wrench>::SharedPtr cue_sub_;
     rclcpp::Publisher<std_msgs::msg::Int8MultiArray>::SharedPtr button_pub_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr deadman_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
@@ -201,8 +243,23 @@ private:
         force_command_timeout_s_ = this->declare_parameter<double>(
             "virtuose.force_command_timeout_s", 0.025
         );
-        enable_torque_ = this->declare_parameter<bool>(
-            "virtuose.enable_torque", true
+        // Same-tick damping (see the member comment above for why this must
+        // live here, not in a separate force-manager process).
+        damping_lin_ns_per_m_ = this->declare_parameter<double>(
+            "virtuose.damping_lin_ns_per_m", 0.35
+        );
+        damping_ang_nms_per_rad_ = this->declare_parameter<double>(
+            "virtuose.damping_ang_nms_per_rad", 0.025
+        );
+        // Command slew limit: bounds how fast the commanded wrench (however
+        // discontinuous upstream -- a mode switch, an arm switch, a spring
+        // discharging -- may have arrived) is allowed to change, so the
+        // actuator never sees a step. 0 disables that axis's limit.
+        slew_lin_n_per_s_ = this->declare_parameter<double>(
+            "virtuose.slew_lin_n_per_s", 10.0
+        );
+        slew_ang_nm_per_s_ = this->declare_parameter<double>(
+            "virtuose.slew_ang_nm_per_s", 6.0
         );
         if (!std::isfinite(force_factor_) || force_factor_ <= 0.0f ||
             force_factor_ > 1.0f || !std::isfinite(speed_factor_) ||
@@ -210,11 +267,18 @@ private:
             !std::isfinite(max_torque_nm_) ||
             !std::isfinite(force_command_timeout_s_) ||
             max_force_n_ <= 0.0f || max_torque_nm_ <= 0.0f ||
-            force_command_timeout_s_ <= 0.0) {
+            force_command_timeout_s_ <= 0.0 ||
+            !std::isfinite(damping_lin_ns_per_m_) ||
+            !std::isfinite(damping_ang_nms_per_rad_) ||
+            !std::isfinite(slew_lin_n_per_s_) ||
+            !std::isfinite(slew_ang_nm_per_s_) ||
+            damping_lin_ns_per_m_ < 0.0 || damping_ang_nms_per_rad_ < 0.0 ||
+            slew_lin_n_per_s_ < 0.0 || slew_ang_nm_per_s_ < 0.0) {
             throw std::invalid_argument(
                 "Virtuose scales/limits/timeout must be finite and positive; "
                 "force_factor must not exceed 1.0 so it cannot amplify a "
-                "command after the hardware-limit clamp.");
+                "command after the hardware-limit clamp; damping/slew must "
+                "be finite and non-negative.");
         }
         
         // Frame Configuration - Base Frame
@@ -286,7 +350,13 @@ private:
             RCLCPP_INFO(this->get_logger(), "  Indexing Mode: %d", indexing_mode_);
             RCLCPP_INFO(this->get_logger(), "  Force Factor: %.2f", force_factor_);
             RCLCPP_INFO(this->get_logger(), "  Speed Factor: %.2f", speed_factor_);
-            
+            RCLCPP_INFO(this->get_logger(),
+                "  Same-tick damping: lin=%.4f Ns/m, ang=%.4f Nms/rad",
+                damping_lin_ns_per_m_, damping_ang_nms_per_rad_);
+            RCLCPP_INFO(this->get_logger(),
+                "  Command slew limit: lin=%.2f N/s, ang=%.2f Nm/s (0 disables)",
+                slew_lin_n_per_s_, slew_ang_nm_per_s_);
+
             RCLCPP_INFO(this->get_logger(), 
                 "  Base Frame: [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f]",
                 base_frame_[0], base_frame_[1], base_frame_[2],
@@ -372,9 +442,12 @@ private:
         float *pose, float *velocity, int *btn1, int *btn2, int *deadman_state){
         // Get Virtuose Pose (in observation frame - already rotated to Triago base)
         virtGetPosition(VC, pose);
-        // Get Virtuose Velocity (in observation frame speed)
-        // virtGetPhysicalSpeed(VC, velocity);
-        virtGetSpeed(VC, velocity);
+        // Get Virtuose Velocity (in observation frame speed). Physical speed,
+        // not virtGetSpeed(): matches every reference implementation
+        // (haption_interface AND haption_teleoperation, VIRTMECH variant
+        // included) -- this is the raw device measurement the same-tick
+        // damping below assumes.
+        virtGetPhysicalSpeed(VC, velocity);
         // Get Button State: 1 is right button, 2 is left button
         virtGetButton(VC, 1, btn1);
         virtGetButton(VC, 2, btn2);
@@ -413,6 +486,49 @@ private:
         }
     }
 
+    // Moves a 3-vector (applied[offset..offset+3)) toward its target by at
+    // most max_step, limiting the CHANGE vector's magnitude so a transition
+    // keeps its direction instead of skewing axis by axis. max_step <= 0
+    // disables the limit (moves directly to target), matching LimitCommand's
+    // "non-positive disables" convention.
+    static void SlewLimit(
+        std::array<float, 6> & applied, const std::array<float, 6> & target,
+        std::size_t offset, float max_step) {
+        if (!(max_step > 0.0f)) {
+            for (std::size_t axis = offset; axis < offset + 3; ++axis) {
+                applied[axis] = target[axis];
+            }
+            return;
+        }
+        float delta[3] = {
+            target[offset] - applied[offset],
+            target[offset + 1] - applied[offset + 1],
+            target[offset + 2] - applied[offset + 2]};
+        const float norm = std::sqrt(
+            delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+        if (std::isfinite(norm) && norm > max_step) {
+            const float scale = max_step / norm;
+            delta[0] *= scale; delta[1] *= scale; delta[2] *= scale;
+        }
+        applied[offset] += delta[0];
+        applied[offset + 1] += delta[1];
+        applied[offset + 2] += delta[2];
+    }
+
+    void CueCallback(const geometry_msgs::msg::Wrench::SharedPtr msg) {
+        std::lock_guard<std::mutex> lock(force_mutex_);
+        current_cue_ = {static_cast<float>(msg->force.x), static_cast<float>(msg->force.y),
+                        static_cast<float>(msg->force.z)};
+        if (!std::all_of(current_cue_.begin(), current_cue_.end(),
+                [](float value) { return std::isfinite(value); })) {
+            current_cue_ = {};
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "Rejected non-finite Virtuose cue command.");
+        }
+        cue_stamp_ = std::chrono::steady_clock::now();
+        cue_received_ = true;
+    }
+
     void ForceCallback(const geometry_msgs::msg::Wrench::SharedPtr msg) {
         std::lock_guard<std::mutex> lock(force_mutex_);
         current_force_[0] = msg->force.x;
@@ -441,6 +557,25 @@ private:
 
     // Main Control Loop Executed at VIRTUOSE_FREQUENCY
     void TimerCallback() {
+        // ===============> Loop Timing Jitter Check
+        // Nominal period this timer was armed with (see timer_period in the
+        // constructor). A tick that lands well past this means the device's
+        // fixed-timestep assumption (virtSetTimeStep) was violated this cycle.
+        const auto steady_tick_now = std::chrono::steady_clock::now();
+        const double nominal_period_s = 1.0 / static_cast<double>(frequency_hz_);
+        if (have_last_tick_) {
+            const double actual_period_s = std::chrono::duration<double>(
+                steady_tick_now - last_tick_stamp_).count();
+            if (actual_period_s > 2.0 * nominal_period_s) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 200,
+                    "[TIMING] Control loop tick overran: expected %.1f ms, got %.1f ms "
+                    "(device servo loop assumed the nominal dt for this cycle).",
+                    nominal_period_s * 1000.0, actual_period_s * 1000.0);
+            }
+        }
+        last_tick_stamp_ = steady_tick_now;
+        have_last_tick_ = true;
+
         // ===============> State Interface Variables
         float pose[7];
         float velocity[6];
@@ -451,6 +586,7 @@ private:
         // VirtuoseStateInterface(pose, velocity, &button_state);
         VirtuoseStateInterface(pose, velocity, &btn1, &btn2, &deadman_state);
         std::array<float, 6> command_force;
+        std::array<float, 3> cue_force{};
         {
             std::lock_guard<std::mutex> lock(force_mutex_);
             const auto steady_now = std::chrono::steady_clock::now();
@@ -459,26 +595,69 @@ private:
                     steady_now - force_command_stamp_).count() <=
                     force_command_timeout_s_;
             command_force = command_fresh ? current_force_ : std::array<float, 6>{};
+            const bool cue_fresh = cue_received_ &&
+                std::chrono::duration<double>(steady_now - cue_stamp_).count() <=
+                    force_command_timeout_s_;
+            cue_force = cue_fresh ? current_cue_ : std::array<float, 3>{};
         }
-        LimitCommand(command_force, 0, max_force_n_);
-        if (enable_torque_) {
-            LimitCommand(command_force, 3, max_torque_nm_);
-        } else {
-            command_force[3] = 0.0f;
-            command_force[4] = 0.0f;
-            command_force[5] = 0.0f;
-        }
-        // Hardware diagnostics
-        if (debug_mode_) {
-            int power_state = 0;
-            virtGetPowerOn(VC, &power_state);
-            
-            unsigned int failure_state = 0;
-            virtGetFailure(VC, &failure_state);
+        // Live-tunable via `ros2 param set`, matching the reference pattern
+        // (re-read every tick rather than only at startup).
+        this->get_parameter("virtuose.damping_lin_ns_per_m", damping_lin_ns_per_m_);
+        this->get_parameter("virtuose.damping_ang_nms_per_rad", damping_ang_nms_per_rad_);
+        this->get_parameter("virtuose.slew_lin_n_per_s", slew_lin_n_per_s_);
+        this->get_parameter("virtuose.slew_ang_nm_per_s", slew_ang_nm_per_s_);
 
-            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000, 
-                "[DEBUG HARDWARE] Motor Power: %d | Failure: %d",
-                power_state, failure_state);
+        // Slew-limit the incoming (possibly discontinuous -- a mode switch,
+        // an arm switch, a spring discharging upstream) command toward
+        // applied_force_ BEFORE damping/clipping, so the actuator never sees
+        // a step no matter what produced the jump.
+        const float dt = 1.0f / static_cast<float>(frequency_hz_);
+        SlewLimit(applied_force_, command_force, 0, static_cast<float>(slew_lin_n_per_s_) * dt);
+        SlewLimit(applied_force_, command_force, 3, static_cast<float>(slew_ang_nm_per_s_) * dt);
+
+        // Same-tick damping: velocity was just read this tick (above, via
+        // virtGetPhysicalSpeed) and is applied before the tick ends, so no
+        // transport delay sits between measurement and reaction -- this is
+        // what makes it a physically passive damper (see the member comment
+        // on damping_lin_ns_per_m_ for why this cannot live in a separate
+        // process).
+        std::array<float, 6> total_force = applied_force_;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            total_force[axis] -= static_cast<float>(damping_lin_ns_per_m_) * velocity[axis];
+            total_force[axis + 3] -= static_cast<float>(damping_ang_nms_per_rad_) * velocity[axis + 3];
+            // Cues are added after the slew limit (they are smooth by
+            // construction) and still go through the hardware clamp below.
+            total_force[axis] += cue_force[axis];
+        }
+
+        LimitCommand(total_force, 0, max_force_n_);
+        LimitCommand(total_force, 3, max_torque_nm_);
+        // Hardware diagnostics -- polled at ~2Hz, NOT every control tick.
+        // virtGetPowerOn/virtGetFailure are synchronous round-trips to the
+        // device; calling them unconditionally at 250Hz just because
+        // debug_mode is on silently eats into the same tick budget the
+        // servo loop's fixed timestep depends on (see the jitter check
+        // above), and can itself be the thing causing the jitter that
+        // trips it. Only the log line used to be throttled -- now the
+        // actual SDK calls are too.
+        if (debug_mode_) {
+            const bool due_for_hw_poll = !have_last_hw_poll_ ||
+                std::chrono::duration<double>(
+                    steady_tick_now - last_hw_poll_stamp_).count() >= 0.5;
+            if (due_for_hw_poll) {
+                last_hw_poll_stamp_ = steady_tick_now;
+                have_last_hw_poll_ = true;
+
+                int power_state = 0;
+                virtGetPowerOn(VC, &power_state);
+
+                unsigned int failure_state = 0;
+                virtGetFailure(VC, &failure_state);
+
+                RCLCPP_INFO(this->get_logger(),
+                    "[DEBUG HARDWARE] Motor Power: %d | Failure: %d",
+                    power_state, failure_state);
+            }
         }
 
         // =================> Publish Virtuose State Interface
@@ -516,7 +695,7 @@ private:
         deadman_pub_->publish(deadman_msg);
 
         // =================> Command Interface
-        VirtuoseCommandInterface(command_force.data());
+        VirtuoseCommandInterface(total_force.data());
     }
 };
 

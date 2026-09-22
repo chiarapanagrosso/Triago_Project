@@ -5,8 +5,7 @@
       # Connection Parameters
       # ========================================
       ip_address: "127.0.0.1#53211"
-      # Match the force manager/router. The Desktop supports up to 1000 Hz;
-      # 250 Hz gives a 40 ms half-sine pulse ten command samples.
+      # Match the force manager/router. The Desktop supports up to 1000 Hz.
       frequency_hz: 250  # Control loop frequency (Hz)
       
       # ========================================
@@ -34,16 +33,42 @@
       # Safety contract: the bridge rejects values above 1.0, because SDK-side
       # amplification would occur after the software's 10 N norm clamp.
       force_factor: 1.0
+      # Reverted to 1.0: raising this to 2.0 to compensate for the smaller
+      # device made force glitching worse (see CONTEXT.md/README.md -- a live
+      # capture showed it correlated with sharp Virtuose-measured velocity
+      # spikes, not a clean scaling effect). Prefer
+      # haption.linear_scale/angular_scale in
+      # triago_teleop_arms/config/teleop_*.yaml for motion-range tuning
+      # instead of this parameter until the underlying glitch is understood.
       speed_factor: 1.0  # Scales all velocity outputs (0.1 - 2.0 recommended)
       # Last-line Desktop safeguards, applied immediately before virtSetForce.
       # The watchdog prevents a crashed/stalled router from holding its last
       # transient command indefinitely.
       max_force_n: 10.0
       max_torque_nm: 0.20
-      enable_torque: false
       force_command_timeout_s: 0.025
 
-      
+      # ========================================
+      # Same-Tick Damping and Command Slew Limit
+      # ========================================
+      # Live here (not in haption_force_manager, a separate process): a
+      # damper is only passive if applied in the same tick its velocity was
+      # measured, which a separate process cannot guarantee -- see the
+      # reference haption_teleoperation/virtuose_server_node.cpp, which uses
+      # the identical pattern. Both are live-tunable with `ros2 param set`.
+      # damping_ang scaled down from the reference's 0.025 Nms/rad by the
+      # ratio of our max_torque_nm (0.20) to theirs (0.5 Nm); retune live if
+      # it feels wrong once tested.
+      damping_lin_ns_per_m: 0.35
+      damping_ang_nms_per_rad: 0.01
+      # Bounds how fast the commanded wrench can change per second, so the
+      # actuator never sees a step regardless of what produced a sudden jump
+      # upstream (mode switch, arm switch, a spring discharging). 0 disables
+      # an axis's limit. slew_ang scaled down by the same max_torque_nm ratio.
+      slew_lin_n_per_s: 10.0
+      slew_ang_nm_per_s: 2.4
+
+
       # ========================================
       # Frame Definitions (7D: [x, y, z, qx, qy, qz, qw])
       # ========================================

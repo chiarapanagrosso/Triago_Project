@@ -130,7 +130,6 @@ CORE_TOPICS = [
     '/haption_force_manager/debug/sync_wrench',
     '/haption_force_manager/debug/guidance_wrench',
     '/haption_force_manager/debug/composed_wrench',
-    '/teleop/workspace_boundary_event',
 ]
 
 

@@ -152,6 +152,17 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     // (0.45-0.60 m) in triago_perception/config/tabletop_perception.yaml.
     this->declare_parameter<double>("hand_tracking_distance_m", 0.5);
 
+    // World-vertical reference (expressed in the Pinocchio root/URDF frame)
+    // used to keep the self-tracking camera image level with the
+    // environment instead of rolling with the gripper's approach axis. The
+    // "obvious" (0,0,1) guess is not always right -- it depends on how this
+    // robot's root link is oriented relative to true gravity-vertical in
+    // this sim -- so this is exposed as a parameter to calibrate without a
+    // rebuild: if the image is rolled by a fixed amount for every gaze
+    // direction, try swapping the axis (e.g. [0,1,0] or [0,-1,0]) or its
+    // sign until the horizon reads level.
+    this->declare_parameter<std::vector<double>>("hand_tracking_world_up", {0.0, 0.0, 1.0});
+
     // Production state contract: raw measured joint velocity only.
     this->declare_parameter<double>("control_rate_hz", 100.0);
     this->declare_parameter<double>("joint_velocity_uncertainty", 0.03);
@@ -182,8 +193,6 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     // --- Hard CBF safety gate ---
     this->declare_parameter<bool>("cbf_safety_gate", true);
     this->declare_parameter<double>("cbf_violation_tol", 1e-3);
-
-
 
     std::string left_gripper_base_link_name = this->get_parameter("left_gripper_base_link_name").as_string();
     std::string left_ee_frame_name = this->get_parameter("left_ee_frame_name").as_string();
@@ -231,6 +240,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     const std::vector<std::string> right_names = this->get_parameter("right_names").as_string_array();
     use_vision_ = this->get_parameter("use_vision").as_bool();
     hand_tracking_distance_m_ = this->get_parameter("hand_tracking_distance_m").as_double();
+    head_gaze_up_ = hand_tracking_world_up_;  // hand_tracking_world_up_ is read live -- see controlLoop().
     alpha_vis_ = this->get_parameter("vision_alpha").as_double();
     vision_max_rate_ = this->get_parameter("vision_max_rate").as_double();
     control_rate_hz_ = this->get_parameter("control_rate_hz").as_double();
@@ -620,8 +630,8 @@ void QPControllerNode::initCasadiSolver() {
     // Decoupled Slack Penalties - Lower weight for rotation allows the solver to 
     // sacrifice orientation near singularities to maintain position tracking.
     // Production values validated by the 100 Hz raw-state timer experiment.
-    double weight_slack_pos = 1000.0;
-    double weight_slack_rot = 500.0;
+    double weight_slack_pos = 10000.0;
+    double weight_slack_rot = 5000.0;
     double weight_vis_slack = 100.0;
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), mtimes(W_vel, u))  
@@ -1155,6 +1165,44 @@ void QPControllerNode::controlLoop() {
             gaze_direction /= gaze_distance;
             target_position = hand_position - hand_tracking_distance_m_ * gaze_direction;
         }
+        // Read live (not cached at configure time) so hand_tracking_world_up
+        // can be recalibrated with `ros2 param set /qp_controller_node
+        // hand_tracking_world_up "[x,y,z]"` while watching the RViz camera
+        // feed -- the recovery check just below adopts a changed value as
+        // soon as it's safe to, without needing a relaunch.
+        {
+            const auto raw = this->get_parameter("hand_tracking_world_up").as_double_array();
+            if (raw.size() == 3) {
+                const Eigen::Vector3d candidate(raw[0], raw[1], raw[2]);
+                const double candidate_norm = candidate.norm();
+                if (candidate_norm > 1.0e-6) {
+                    hand_tracking_world_up_ = candidate / candidate_norm;
+                }
+            }
+        }
+        // Keep the image aligned with the environment rather than the
+        // gripper: the "up" vector fed to the look-at rotation is, by
+        // construction, exactly the vector whose in-image projection becomes
+        // the vertical (optical Y) axis. head_gaze_up_ persists across
+        // cycles on purpose -- lookAtOpticalRotation()'s own hysteresis
+        // (only swapping to a fallback axis once gaze gets within ~11 deg of
+        // the CURRENT up, at |dot|>0.98) is what prevents a ~90 deg
+        // discontinuous image jump (jiggle) every tick the gaze hovers near
+        // that threshold; unconditionally reseeding every cycle defeats it.
+        //
+        // The one thing plain persistence gets wrong is recovery: after a
+        // single near-vertical gaze tick (e.g. looking straight down during
+        // tuck at startup) swaps head_gaze_up_ to the fallback axis, nothing
+        // ever moved it back, stranding every later frame on that fallback
+        // even once gaze was nowhere near vertical. Fix that with a second,
+        // looser threshold (0.9 vs lookAtOpticalRotation's 0.98) purely for
+        // recovering to the canonical axis -- a Schmitt trigger, so the two
+        // thresholds never fight and can't flip-flop tick to tick.
+        if (gaze_distance > 1.0e-9 &&
+            !head_gaze_up_.isApprox(hand_tracking_world_up_, 1e-9) &&
+            std::abs(gaze_direction.dot(hand_tracking_world_up_)) < 0.9) {
+            head_gaze_up_ = hand_tracking_world_up_;
+        }
         const Eigen::Matrix3d target_rotation =
             lookAtOpticalRotation(current_position, hand_position, head_gaze_up_);
 
@@ -1315,9 +1363,9 @@ void QPControllerNode::controlLoop() {
     for(int i=0; i<n_dof_; ++i) p_values.push_back(A_vis_right_joint(0, i));
     p_values.push_back(b_vis_right_active);
 
-    // F. Joint Limit Constraint Params 
+    // F. Joint Limit Constraint Params
     for(int i=0; i<n_dof_; ++i) p_values.push_back(q_local[joint_q_indices_[i]]);
-    p_values.push_back(0.5); 
+    p_values.push_back(0.5);
 
     // 4. Solve
     try {
@@ -1364,10 +1412,10 @@ void QPControllerNode::controlLoop() {
             RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 500,
                 "NaN/Inf in u_cmd — emergency stop, resetting warm start.");
 
-            cmd_msg_left.data.assign(head_arm_indices_v_.size(),  0.0); 
-            cmd_msg_left.data.assign(left_arm_indices_v_.size(),  0.0); 
-            cmd_msg_head.data.assign(right_arm_indices_v_.size(), 0.0); 
-                    
+            cmd_msg_head.data.assign(head_arm_indices_v_.size(), 0.0);
+            cmd_msg_left.data.assign(left_arm_indices_v_.size(), 0.0);
+            cmd_msg_right.data.assign(right_arm_indices_v_.size(), 0.0);
+
             cmd_pub_head->publish(cmd_msg_head);
             cmd_pub_left->publish(cmd_msg_left);
             cmd_pub_right->publish(cmd_msg_right);

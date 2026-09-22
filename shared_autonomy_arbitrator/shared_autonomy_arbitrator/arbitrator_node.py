@@ -193,7 +193,7 @@ _install_object_frame_tables explicitly clears it to None.
 HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager), PER ARM
 --------------------------------------------------------------------------
 This node also publishes the explicit-guidance contract that
-haption_force_manager's ClutchSharedAutonomyStrategy subscribes to for its
+haption_force_manager's SyncForceFeedback subscribes to for its
 optional W_guide term (F axis), for EACH arm context. This is NOT a second
 policy: it publishes the SAME j_target look-ahead point, mu_t[j_target] /
 assist_lin / assist_ang, that this node already computes for its own
@@ -1062,7 +1062,7 @@ class SharedAutonomyArbitrator(Node):
         # --- Haptic guidance covariance-to-stiffness mapping ---
         # Per-axis stiffness scale published on
         # /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang, consumed by
-        # haption_force_manager's GuidanceFeedbackComponent:
+        # haption_force_manager's GuidanceImpedanceFeedback:
         #   scale_i = clamp(sigma_ref_sq / (sigma_ref_sq + variance_i), 0, 1)
         # Small variance_i (tight covariance, demos agreed) -> scale near 1
         # (firm guidance); large variance_i (demos varied) -> scale near 0
@@ -2420,7 +2420,7 @@ class SharedAutonomyArbitrator(Node):
             scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
         variance_i is the i-th diagonal of sigma_j (per-axis variance, NOT
         the full covariance -- the scale is applied element-wise downstream
-        by GuidanceFeedbackComponent, matching this per-axis convention).
+        by GuidanceImpedanceFeedback, matching this per-axis convention).
         Small variance -> scale near 1 (firm guidance); large variance ->
         scale near 0 (compliant). See the guidance_stiffness_sigma_ref_m/_rad
         parameter docs above for sigma_ref's meaning. This is the single
