@@ -6,6 +6,7 @@ import threading
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 import numpy as np
 
@@ -294,25 +295,25 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, fig2, fig3
     artists = []
     window = node.window
 
-    # # --- WINDOW 1: JOINTS ---
-    # for j in node.all_joints:
-    #     t = list(node.time_joint[j])
-    #     if not t:
-    #         continue
+    # --- WINDOW 1: JOINTS ---
+    for j in node.all_joints:
+        t = list(node.time_joint[j])
+        if not t:
+            continue
 
-    #     _set_line_from_deques(lines_map[j + '_pos'], node.time_joint[j], node.q_buffers[j], artists)
-    #     _set_line_from_deques(lines_map[j + '_vel'], node.time_joint[j], node.dq_buffers[j], artists)
+        _set_line_from_deques(lines_map[j + '_pos'], node.time_joint[j], node.q_buffers[j], artists)
+        _set_line_from_deques(lines_map[j + '_vel'], node.time_joint[j], node.dq_buffers[j], artists)
 
-    #     cmd = list(node.u_cmd_buffers[j])
-    #     if cmd:
-    #         t_cmd, y_cmd = zip(*cmd)
-    #         lines_map[j + '_cmd'].set_data(t_cmd, y_cmd)
-    #         artists.append(lines_map[j + '_cmd'])
+        cmd = list(node.u_cmd_buffers[j])
+        if cmd:
+            t_cmd, y_cmd = zip(*cmd)
+            lines_map[j + '_cmd'].set_data(t_cmd, y_cmd)
+            artists.append(lines_map[j + '_cmd'])
 
-    # latest_joint_t = max((node.time_joint[j][-1] for j in node.all_joints if node.time_joint[j]), default=None)
-    # if latest_joint_t is not None:
-    #     for ax in ax_joints.flatten():
-    #         _set_sliding_axis(ax, latest_joint_t, window)
+    latest_joint_t = max((node.time_joint[j][-1] for j in node.all_joints if node.time_joint[j]), default=None)
+    if latest_joint_t is not None:
+        for ax in ax_joints.flatten():
+            _set_sliding_axis(ax, latest_joint_t, window)
 
     # --- WINDOW 2: QP SAFETY, CBF, LAGRANGE ---
     if node.slack_scalar_time:
@@ -327,9 +328,19 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, fig2, fig3
         _set_sliding_axis(ax_safe[0], t_s[-1], window)
 
     if node.cbf_time:
-        t_c, _ = _set_line_from_deques(lines_map['cbf'], node.cbf_time, node.cbf_val, artists)
+        t_c, y_c = _set_line_from_deques(lines_map['cbf'], node.cbf_time, node.cbf_val, artists)
         if t_c:
             _set_sliding_axis(ax_safe[1], t_c[-1], window)
+            # fill_between has no set_data(); redraw the violation region each frame.
+            old_fill = lines_map.get('cbf_violation_fill')
+            if old_fill is not None:
+                old_fill.remove()
+            t_arr = np.array(t_c)
+            y_arr = np.array(y_c)
+            lines_map['cbf_violation_fill'] = ax_safe[1].fill_between(
+                t_arr, y_arr, 0, where=(y_arr < 0),
+                color='red', alpha=0.3, interpolate=True,
+            )
 
     if node.lagrange_cbf_time:
         t_l, _ = _set_line_from_deques(lines_map['lag_cbf'], node.lagrange_cbf_time, node.lagrange_cbf, artists)
@@ -348,20 +359,20 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, fig2, fig3
 
     fig2.canvas.draw_idle()
 
-    # # --- WINDOW 3: CARTESIAN ERROR NORMS ---
-    # if node.err_time:
-    #     for key, buf in [
-    #         ('err_pos_r', node.err_pos_r),
-    #         ('err_pos_l', node.err_pos_l),
-    #         ('err_vel_r', node.err_vel_r),
-    #         ('err_vel_l', node.err_vel_l),
-    #     ]:
-    #         _set_line_from_deques(lines_map[key], node.err_time, buf, artists)
+    # --- WINDOW 3: CARTESIAN ERROR NORMS ---
+    if node.err_time:
+        for key, buf in [
+            ('err_pos_r', node.err_pos_r),
+            ('err_pos_l', node.err_pos_l),
+            ('err_vel_r', node.err_vel_r),
+            ('err_vel_l', node.err_vel_l),
+        ]:
+            _set_line_from_deques(lines_map[key], node.err_time, buf, artists)
 
-    #     latest_err_t = node.err_time[-1]
-    #     for ax in ax_error:
-    #         _set_sliding_axis(ax, latest_err_t, window)
-    #     fig3.canvas.draw_idle()
+        latest_err_t = node.err_time[-1]
+        for ax in ax_error:
+            _set_sliding_axis(ax, latest_err_t, window)
+        fig3.canvas.draw_idle()
 
     ## --- WINDOW 4: COMPUTATION FREQUENCIES ---
     # Frequency window intentionally commented out.
@@ -370,21 +381,21 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, fig2, fig3
     # if node.freq_cbf_time:
     #     _set_line_from_deques(lines_map['freq_cbf'], node.freq_cbf_time, node.freq_cbf, artists)
 
-    # # --- WINDOW 5: 3D TRAJECTORY ---
-    # if node.traj_time:
-    #     def update_3d_line(key, buffer_set):
-    #         x = list(buffer_set['x'])
-    #         y = list(buffer_set['y'])
-    #         z = list(buffer_set['z'])
-    #         lines_map[key].set_data(x, y)
-    #         lines_map[key].set_3d_properties(z)
-    #         artists.append(lines_map[key])
+    # --- WINDOW 5: 3D TRAJECTORY ---
+    if node.traj_time:
+        def update_3d_line(key, buffer_set):
+            x = list(buffer_set['x'])
+            y = list(buffer_set['y'])
+            z = list(buffer_set['z'])
+            lines_map[key].set_data(x, y)
+            lines_map[key].set_3d_properties(z)
+            artists.append(lines_map[key])
 
-    #     update_3d_line('traj_ref_r', node.pos_ref_r)
-    #     update_3d_line('traj_real_r', node.pos_real_r)
-    #     update_3d_line('traj_ref_l', node.pos_ref_l)
-    #     update_3d_line('traj_real_l', node.pos_real_l)
-    #     fig5.canvas.draw_idle()
+        update_3d_line('traj_ref_r', node.pos_ref_r)
+        update_3d_line('traj_real_r', node.pos_real_r)
+        update_3d_line('traj_ref_l', node.pos_ref_l)
+        update_3d_line('traj_real_l', node.pos_real_l)
+        fig5.canvas.draw_idle()
 
     return artists
 
@@ -456,8 +467,10 @@ def main(args=None):
     l_cbf, = axs2[1].plot([], [], 'g-', label='CBF Value')
     axs2[1].axhline(y=0, color='r', linestyle=':')
     axs2[1].set_ylabel('CBF Bounds')
-    axs2[1].legend(loc='upper right')
     lines_map['cbf'] = l_cbf
+    lines_map['cbf_violation_fill'] = None
+    cbf_violation_patch = Patch(color='red', alpha=0.3, label='Violation ($h<0$)')
+    axs2[1].legend(handles=[l_cbf, cbf_violation_patch], loc='upper right')
 
     l_lag_cbf, = axs2[2].plot([], [], 'm-', label=r'$\|\lambda_{CBF}\|$')
     axs2[2].axhline(y=0, color='r', linestyle=':')

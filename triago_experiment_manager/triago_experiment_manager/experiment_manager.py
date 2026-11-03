@@ -17,10 +17,12 @@ import yaml
 from triago_experiment_manager.bag_manager import BagManager
 from triago_experiment_manager.condition_scheduler import build_randomized_schedule, parse_condition_specs
 from triago_experiment_manager.launch_command import (
+    build_sim_launch_command,
     build_teleop_launch_command,
 )
 from triago_experiment_manager.metadata_manager import MetadataManager, now_iso
-from triago_experiment_manager.system_snapshot import capture_snapshot
+from triago_experiment_manager.system_snapshot import SnapshotJob, start_snapshot_async
+from triago_teleop_arms.condition_mapping import resolve_condition, uses_blending, uses_guidance
 
 
 class ExperimentEventNode(Node):
@@ -42,6 +44,13 @@ class ExperimentEventNode(Node):
 
 
 class ExperimentApp:
+    # The reproducibility snapshot of the running trial (see _start_snapshot) and
+    # the "recorder has subscribed" announcement still pending for it.
+    _snapshot_job: SnapshotJob | None = None
+    _snapshot_error_reported = True
+    _recording_ready_pending = False
+    _recording_requested_monotonic = 0.0
+
     def __init__(self, root: tk.Tk, node: ExperimentEventNode) -> None:
         self.root = root
         self.node = node
@@ -81,6 +90,9 @@ class ExperimentApp:
         self.health_text = tk.StringVar(value='ROS graph not checked yet.')
         self.current_trial_text = tk.StringVar(value='No active session')
         self.launch_command = tk.StringVar(value='')
+        self.sim_launch_command = tk.StringVar(value='')
+        self.practice_mode = False
+        self.practice_button: ttk.Button | None = None
         self.elapsed_text = tk.StringVar(value='00:00.0')
 
         self.metadata: MetadataManager | None = None
@@ -131,20 +143,19 @@ class ExperimentApp:
         self._directory_entry(session, 0, 'Dataset root', self.output_root, self._refresh_matriculus_preview)
         self._directory_entry(session, 1, 'Repository path', self.repository_path)
         self._combo(session, 2, 'Environment', self.environment, ('simulation', 'robot'))
-        self._entry(session, 3, 'World', self.world)
-        self._entry(session, 4, 'Task', self.task)
-        self._combo(session, 5, 'Recording profile', self.recording_profile, tuple(self.topics_config['profiles'].keys()))
-        self._entry(session, 6, 'Random seed (blank=random)', self.seed)
-        ttk.Label(session, text='Repetitions').grid(row=7, column=0, sticky='w', padx=4, pady=3)
-        ttk.Spinbox(session, from_=1, to=50, textvariable=self.repetitions, width=8).grid(row=7, column=1, sticky='w', padx=4, pady=3)
-        ttk.Button(session, text='Create Session + Randomize Order', command=self._create_session).grid(row=8, column=0, columnspan=3, sticky='ew', padx=4, pady=(8, 3))
+        # World, task and the sequence seed are not shown: the study design fixes
+        # them (per trial / base_seed), and the variables below still carry them.
+        self._combo(session, 3, 'Recording profile', self.recording_profile, tuple(self.topics_config['profiles'].keys()))
+        ttk.Label(session, text='Repetitions').grid(row=4, column=0, sticky='w', padx=4, pady=3)
+        ttk.Spinbox(session, from_=1, to=50, textvariable=self.repetitions, width=8).grid(row=4, column=1, sticky='w', padx=4, pady=3)
+        ttk.Button(session, text='Create Session + Randomize Order', command=self._create_session).grid(row=5, column=0, columnspan=3, sticky='ew', padx=4, pady=(8, 3))
 
         schedule_frame = ttk.LabelFrame(outer, text='Randomized presentation order', padding=8)
         schedule_frame.grid(row=1, column=0, sticky='nsew', padx=(0, 6))
         schedule_frame.rowconfigure(0, weight=1)
         schedule_frame.columnconfigure(0, weight=1)
         self.schedule_tree = ttk.Treeview(schedule_frame, columns=('n', 'label', 'block', 'status'), show='headings', height=18)
-        for column, title, width in (('n', '#', 40), ('label', 'Condition', 155), ('block', 'Block', 55), ('status', 'Status', 90)):
+        for column, title, width in (('n', '#', 40), ('label', 'Condition', 155), ('block', 'World', 95), ('status', 'Status', 90)):
             self.schedule_tree.heading(column, text=title)
             self.schedule_tree.column(column, width=width, anchor='center')
         self.schedule_tree.grid(row=0, column=0, sticky='nsew')
@@ -158,12 +169,17 @@ class ExperimentApp:
         ttk.Label(control, textvariable=self.current_trial_text, font=('TkDefaultFont', 14, 'bold')).grid(row=0, column=0, columnspan=5, sticky='w', pady=(0, 8))
         ttk.Label(control, text='Elapsed:').grid(row=1, column=0, sticky='w')
         ttk.Label(control, textvariable=self.elapsed_text, font=('TkDefaultFont', 12, 'bold')).grid(row=1, column=1, sticky='w')
-        ttk.Label(control, text='Expected teleop launch command:').grid(row=2, column=0, columnspan=5, sticky='w', pady=(8, 2))
-        ttk.Entry(control, textvariable=self.launch_command, state='readonly').grid(row=3, column=0, columnspan=4, sticky='ew')
-        ttk.Button(control, text='Copy', command=self._copy_launch_command).grid(row=3, column=4, sticky='ew', padx=(6, 0))
+        self.practice_button = ttk.Button(control, text='Practice commands (not recorded)', command=self._toggle_practice_mode)
+        self.practice_button.grid(row=1, column=3, columnspan=2, sticky='e')
+        ttk.Label(control, text='1. Simulation launch command (restart when the world changes):').grid(row=2, column=0, columnspan=5, sticky='w', pady=(8, 2))
+        ttk.Entry(control, textvariable=self.sim_launch_command, state='readonly').grid(row=3, column=0, columnspan=4, sticky='ew')
+        ttk.Button(control, text='Copy', command=self._copy_sim_launch_command).grid(row=3, column=4, sticky='ew', padx=(6, 0))
+        ttk.Label(control, text='2. Teleop launch command:').grid(row=4, column=0, columnspan=5, sticky='w', pady=(8, 2))
+        ttk.Entry(control, textvariable=self.launch_command, state='readonly').grid(row=5, column=0, columnspan=4, sticky='ew')
+        ttk.Button(control, text='Copy', command=self._copy_launch_command).grid(row=5, column=4, sticky='ew', padx=(6, 0))
 
         button_row = ttk.Frame(control)
-        button_row.grid(row=4, column=0, columnspan=5, sticky='ew', pady=10)
+        button_row.grid(row=6, column=0, columnspan=5, sticky='ew', pady=10)
         self.start_button = ttk.Button(button_row, text='Start Trial', command=self._start_trial, state='disabled')
         self.start_button.pack(side=tk.LEFT, padx=3)
         self.success_button = ttk.Button(button_row, text='Finish: Success', command=lambda: self._finish_trial('success'), state='disabled')
@@ -176,7 +192,7 @@ class ExperimentApp:
         self.note_button.pack(side=tk.LEFT, padx=3)
 
         ratings = ttk.LabelFrame(control, text='Post-trial ratings (1–100)', padding=6)
-        ratings.grid(row=5, column=0, columnspan=5, sticky='ew', pady=(4, 8))
+        ratings.grid(row=7, column=0, columnspan=5, sticky='ew', pady=(4, 8))
         ratings.columnconfigure(1, weight=1)
         rating_cfg = self.study_config['post_trial_ratings']
         for row, item in enumerate(rating_cfg['categories']):
@@ -195,7 +211,7 @@ class ExperimentApp:
         self._entry(ratings, len(rating_cfg['categories']), 'Trial notes', self.trial_notes)
 
         health = ttk.LabelFrame(control, text='Preflight / status', padding=6)
-        health.grid(row=6, column=0, columnspan=5, sticky='nsew')
+        health.grid(row=8, column=0, columnspan=5, sticky='nsew')
         health.columnconfigure(0, weight=1)
         ttk.Label(health, textvariable=self.health_text, justify='left').grid(row=0, column=0, sticky='w')
         ttk.Button(health, text='Refresh ROS Health', command=self._refresh_health).grid(row=0, column=1, sticky='e', padx=5)
@@ -304,11 +320,23 @@ class ExperimentApp:
         self.status_text.set(f'Session created at {session_dir}. Matriculus: {participant_id}. Random seed: {seed_value}')
         self._update_trial_preview()
 
+    @staticmethod
+    def _schedule_row_values(trial: dict[str, Any]) -> tuple[Any, ...]:
+        where = trial.get('world') or trial['repetition_block']
+        return (trial['trial_number'], trial['label'], where, trial['status'])
+
+    def _trial_world(self, trial: dict[str, Any]) -> str:
+        """World of a scheduled trial; the session field is only a fallback."""
+        return str(trial.get('world') or self.world.get()).strip()
+
+    def _trial_task(self, trial: dict[str, Any]) -> str:
+        return str(trial.get('task') or self.task.get()).strip()
+
     def _populate_schedule(self) -> None:
         for item in self.schedule_tree.get_children():
             self.schedule_tree.delete(item)
         for trial in self.schedule:
-            self.schedule_tree.insert('', 'end', iid=trial['trial_id'], values=(trial['trial_number'], trial['label'], trial['repetition_block'], trial['status']))
+            self.schedule_tree.insert('', 'end', iid=trial['trial_id'], values=self._schedule_row_values(trial))
 
     def _populate_ranking(self) -> None:
         self.ranking_list.delete(0, tk.END)
@@ -353,6 +381,44 @@ class ExperimentApp:
         self.root.update()
         self.status_text.set('Expected teleop launch command copied to clipboard.')
 
+    def _copy_sim_launch_command(self) -> None:
+        command = self.sim_launch_command.get().strip()
+        if not command or command.startswith('N/A'):
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(command)
+        self.root.update()
+        self.status_text.set('Simulation launch command copied to clipboard.')
+
+    def _toggle_practice_mode(self) -> None:
+        """Show the practice (tutorial world, not recorded) commands instead of the trial's."""
+        if self.current_trial is not None:
+            return
+        self.practice_mode = not self.practice_mode
+        self._update_trial_preview()
+
+    def _practice_spec(self) -> dict[str, Any]:
+        practice = self.study_config.get('practice') or {}
+        condition = str(practice.get('condition', 'C')).upper()
+        return {
+            'world': str(practice.get('world', 'tutorial')),
+            'condition': condition,
+            'renderer': resolve_condition(condition)['renderer'],
+        }
+
+    def _set_launch_commands(self, *, world: str, task: str, condition: str) -> None:
+        environment = self.environment.get()
+        if environment == 'simulation':
+            self.sim_launch_command.set(build_sim_launch_command(world=world))
+        else:
+            self.sim_launch_command.set('N/A (real robot: set up the physical scene for this world)')
+        self.launch_command.set(build_teleop_launch_command(
+            environment=environment,
+            task=task,
+            world=world,
+            condition=condition,
+        ))
+
     def _current_pending_trial(self) -> dict[str, Any] | None:
         while self.current_index < len(self.schedule):
             trial = self.schedule[self.current_index]
@@ -362,22 +428,37 @@ class ExperimentApp:
         return None
 
     def _update_trial_preview(self) -> None:
+        if self.practice_mode and self.current_trial is None:
+            practice = self._practice_spec()
+            self.current_trial_text.set(
+                f"PRACTICE (not recorded): condition {practice['condition']} in {practice['world']}")
+            self._set_launch_commands(
+                world=practice['world'],
+                task=self.task.get(),
+                condition=practice['condition'],
+            )
+            if self.practice_button is not None:
+                self.practice_button.configure(text='Back to the scheduled trial')
+            return
+        if self.practice_button is not None:
+            self.practice_button.configure(text='Practice commands (not recorded)')
         trial = self.current_trial or self._current_pending_trial()
         if trial is None:
             if self.schedule:
                 self.current_trial_text.set('Session complete')
                 self.launch_command.set('')
+                self.sim_launch_command.set('')
             return
         prefix = 'RECORDING' if self.current_trial else 'NEXT'
         renderer = trial.get('renderer') or 'N/A'
-        self.current_trial_text.set(f"{prefix}: {trial['trial_id']} — {trial['label']}  (renderer: {renderer})")
-        self.launch_command.set(build_teleop_launch_command(
-            environment=self.environment.get(),
-            task=self.task.get(),
-            world=self.world.get(),
+        world = self._trial_world(trial)
+        self.current_trial_text.set(
+            f"{prefix}: {trial['trial_id']} — {trial['label']} in {world}  (renderer: {renderer})")
+        self._set_launch_commands(
+            world=world,
+            task=self._trial_task(trial),
             condition=trial['condition'],
-            renderer=trial.get('renderer'),
-        ))
+        )
 
     def _profile_topics(self) -> list[str]:
         groups = self.topics_config['profiles'][self.recording_profile.get()]['groups']
@@ -394,11 +475,36 @@ class ExperimentApp:
         available = self.node.available_topics()
         checks = self.topics_config.get('preflight', {})
         result = {'core': [t for t in checks.get('core_topics', []) if t not in available], 'F': [], 'B': []}
-        if trial['condition'] in ('CF', 'CFB'):
+        if uses_guidance(trial['condition']):
             result['F'] = [t for t in checks.get('f_condition_topics', []) if t not in available]
-        if trial['condition'] in ('CB', 'CFB'):
+        if uses_blending(trial['condition']):
             result['B'] = [t for t in checks.get('b_condition_topics', []) if t not in available]
         return result
+
+    def _start_snapshot(self, trial_dir: Path) -> None:
+        """Capture the system/parameter snapshot in the background.
+
+        It shells out to ros2/git many times and can take many seconds. It runs
+        after the recorder has been started, never in front of it, so pressing
+        "Start Trial" begins recording at once.
+        """
+        self._snapshot_job = start_snapshot_async(
+            trial_dir=trial_dir,
+            repository_path=Path(self.repository_path.get()) if self.repository_path.get().strip() else None,
+            parameter_nodes=list(self.study_config['snapshot']['parameter_nodes']),
+            package_names=list(self.study_config['snapshot']['package_names']),
+        )
+        self._snapshot_error_reported = False
+        self._recording_ready_pending = True
+        self._recording_requested_monotonic = time.monotonic()
+
+    def _wait_snapshot(self, timeout_s: float = 20.0) -> None:
+        """Let a snapshot still running finish before the trial folder is finalized or removed."""
+        job = self._snapshot_job
+        if job is not None and not job.done:
+            self.status_text.set('Finishing the system snapshot...')
+            self.root.update_idletasks()
+            job.join(timeout_s)
 
     def _start_trial(self) -> None:
         if self.metadata is None or self.session is None or self.bag_manager.running:
@@ -407,6 +513,9 @@ class ExperimentApp:
         if trial is None:
             messagebox.showinfo('Session complete', 'No pending trials remain.')
             return
+        if self.practice_mode:
+            self.practice_mode = False
+            self._update_trial_preview()
         missing = self._missing_topics_for(trial)
         missing_all = missing['core'] + missing['F'] + missing['B']
         if missing_all:
@@ -419,12 +528,13 @@ class ExperimentApp:
             'participant_id': self.session['participant_id'],
             'session_id': self.session['session_id'],
             'environment': self.environment.get(),
-            'world': self.world.get().strip(),
-            'task': self.task.get().strip(),
+            'world': self._trial_world(trial),
+            'task': self._trial_task(trial),
             'recording_profile': self.recording_profile.get(),
             'status': 'starting',
             'started_at': now_iso(),
             'expected_launch_command': self.launch_command.get(),
+            'expected_sim_launch_command': self.sim_launch_command.get(),
             'preflight_missing_topics': missing,
             'subjective': {},
         })
@@ -433,14 +543,6 @@ class ExperimentApp:
             topics = self._profile_topics()
             (trial_dir / 'recorded_topics.txt').write_text('\n'.join(topics) + '\n', encoding='utf-8')
             self.metadata.write_yaml(trial_dir / 'trial.yaml', trial_data)
-            self.status_text.set('Capturing system and parameter snapshot...')
-            self.root.update_idletasks()
-            capture_snapshot(
-                trial_dir=trial_dir,
-                repository_path=Path(self.repository_path.get()) if self.repository_path.get().strip() else None,
-                parameter_nodes=list(self.study_config['snapshot']['parameter_nodes']),
-                package_names=list(self.study_config['snapshot']['package_names']),
-            )
             bag_command = self.bag_manager.start(
                 output_path=trial_dir / 'bag',
                 topics=topics,
@@ -449,6 +551,7 @@ class ExperimentApp:
                 compression_mode=str(self.study_config['rosbag'].get('compression_mode', '')),
                 compression_format=str(self.study_config['rosbag'].get('compression_format', '')),
             )
+            self._start_snapshot(trial_dir)
         except Exception as exc:
             messagebox.showerror('Failed to start trial', str(exc))
             self.status_text.set(f'Failed to start trial: {exc}')
@@ -477,6 +580,7 @@ class ExperimentApp:
         self._emit_event(event_name, {'outcome': outcome})
         self._emit_event('TRIAL_END', {'outcome': outcome})
         time.sleep(0.25)
+        self._wait_snapshot()
         bag_code = self.bag_manager.stop()
         duration = 0.0 if self.started_monotonic is None else time.monotonic() - self.started_monotonic
         subjective = {
@@ -547,7 +651,7 @@ class ExperimentApp:
             MetadataManager.append_event(self.events_path, enriched)
 
     def _refresh_schedule_row(self, trial: dict[str, Any]) -> None:
-        self.schedule_tree.item(trial['trial_id'], values=(trial['trial_number'], trial['label'], trial['repetition_block'], trial['status']))
+        self.schedule_tree.item(trial['trial_id'], values=self._schedule_row_values(trial))
         self.schedule_tree.see(trial['trial_id'])
 
     def _refresh_health(self) -> None:
@@ -563,7 +667,7 @@ class ExperimentApp:
         for key in ('core', 'F', 'B'):
             if missing[key]:
                 lines.append(f'Missing {key}: ' + ', '.join(missing[key]))
-            elif key == 'core' or (key == 'F' and trial['condition'] in ('CF', 'CFB')) or (key == 'B' and trial['condition'] in ('CB', 'CFB')):
+            elif key == 'core' or (key == 'F' and uses_guidance(trial['condition'])) or (key == 'B' and uses_blending(trial['condition'])):
                 lines.append(f'{key} preflight: OK')
         self.health_text.set('\n'.join(lines))
 
@@ -575,7 +679,22 @@ class ExperimentApp:
             self.elapsed_text.set(f'{minutes:02d}:{seconds:04.1f}')
             if not self.bag_manager.running and self.current_trial is not None:
                 self.status_text.set('WARNING: rosbag recorder is no longer running. Finish/abort the trial and inspect recorder.log.')
+            self._poll_recording_state()
         self.root.after(200, self._tick)
+
+    def _poll_recording_state(self) -> None:
+        """Report, without blocking, when the recorder is capturing and if the snapshot failed."""
+        if self._recording_ready_pending and self.current_trial is not None:
+            waited = time.monotonic() - self._recording_requested_monotonic
+            confirmed = self.bag_manager.subscribed('/experiment/events')
+            if confirmed or waited > 5.0:
+                self._recording_ready_pending = False
+                # Lands in the bag too: everything before it may be missing from it.
+                self._emit_event('RECORDING_READY', {'latency_s': round(waited, 3), 'confirmed': confirmed})
+        job = self._snapshot_job
+        if job is not None and job.done and job.error and not self._snapshot_error_reported:
+            self._snapshot_error_reported = True
+            self.status_text.set(f'WARNING: the system snapshot failed ({job.error}); the trial itself is unaffected.')
 
     def _on_close(self) -> None:
         if self.bag_manager.running:

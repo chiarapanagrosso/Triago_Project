@@ -1,9 +1,11 @@
 """Best-effort reproducibility snapshots captured before each trial."""
 from __future__ import annotations
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import platform
 import subprocess
+import threading
 from typing import Any
 import yaml
 
@@ -61,11 +63,14 @@ def capture_snapshot(
     parameters_dir.mkdir(parents=True, exist_ok=True)
     node_list = _run(['ros2', 'node', 'list']).get('stdout', '').splitlines()
     known_nodes = {line.strip() for line in node_list}
+    live_nodes = [node for node in parameter_nodes if node in known_nodes]
     for node in parameter_nodes:
         if node not in known_nodes:
             snapshot['parameters'][node] = {'available': False}
-            continue
-        result = _run(['ros2', 'param', 'dump', node], timeout=8.0)
+    # One ros2 call per node, each seconds long on a big node: run them side by side.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        dumps = list(pool.map(lambda node: _run(['ros2', 'param', 'dump', node], timeout=8.0), live_nodes))
+    for node, result in zip(live_nodes, dumps):
         snapshot['parameters'][node] = {'available': True, 'returncode': result.get('returncode')}
         safe_name = node.strip('/').replace('/', '_') or 'root'
         (parameters_dir / f'{safe_name}.yaml').write_text(result.get('stdout', '') + result.get('stderr', ''), encoding='utf-8')
@@ -73,3 +78,42 @@ def capture_snapshot(
     with (trial_dir / 'system_snapshot.yaml').open('w', encoding='utf-8') as stream:
         yaml.safe_dump(snapshot, stream, sort_keys=False, allow_unicode=True)
     return snapshot
+
+
+class SnapshotJob:
+    """A snapshot running in a background thread.
+
+    The snapshot shells out to ``ros2`` and ``git`` many times (node, topic and
+    service lists, one ``ros2 param dump`` per node, ...) and can take many
+    seconds, so it must never sit between "Start Trial" and the recorder.
+    Nothing here touches the GUI: the owner polls :attr:`done` / :attr:`error`.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.error: str | None = None
+        self._kwargs = kwargs
+        self._thread = threading.Thread(target=self._run, name='trial-snapshot', daemon=True)
+
+    def start(self) -> 'SnapshotJob':
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        try:
+            capture_snapshot(**self._kwargs)
+        except Exception as exc:  # best effort: a failed snapshot must not break the trial
+            self.error = str(exc)
+
+    @property
+    def done(self) -> bool:
+        return not self._thread.is_alive()
+
+    def join(self, timeout_s: float | None = None) -> bool:
+        """Wait for the snapshot; True when it has finished."""
+        self._thread.join(timeout_s)
+        return self.done
+
+
+def start_snapshot_async(**kwargs: Any) -> SnapshotJob:
+    """Run :func:`capture_snapshot` in the background (same arguments)."""
+    return SnapshotJob(**kwargs).start()

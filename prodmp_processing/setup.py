@@ -3,6 +3,17 @@ import os
 from glob import glob
 package_name = 'prodmp_processing'
 
+
+def _learning_model_data_files():
+    """Per-world prodmp_learning models: data/<world>/<arm>/prodmp_learning_model_<arm>.npz
+    installs to share/<pkg>/data/<world>/<arm>/ (the arbitrator's and the
+    generator's learning_model_dir)."""
+    entries = []
+    for path in sorted(glob('data/*/*/prodmp_learning_model_*.npz')):
+        world, arm = path.split(os.sep)[1:3]
+        entries.append((os.path.join('share', package_name, 'data', world, arm), [path]))
+    return entries
+
 setup(
     name=package_name,
     version='0.0.0',
@@ -18,6 +29,7 @@ setup(
         (os.path.join('share', package_name, 'data', 'left'),
          glob('data/left/*.npz')),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
+        *_learning_model_data_files(),
         (os.path.join('share', package_name, 'rviz'), glob('rviz/*.rviz')),
     ],
     install_requires=['setuptools'],

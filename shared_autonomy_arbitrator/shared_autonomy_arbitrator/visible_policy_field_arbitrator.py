@@ -2,7 +2,7 @@
 """Shared-autonomy arbitrator with deterministic RViz marker visibility.
 
 In addition to the runtime arbitration behavior inherited from
-``policy_field_arbitrator``, this wrapper publishes the nominal terminal EE
+``arbitrator_node``, this wrapper publishes the nominal terminal EE
 orientation encoded by each loaded ProDMP model.  The handover coordinator uses
 that startup-known orientation to select the lateral grasp candidate compatible
 with the demonstrated motion, before any left-arm generalization is requested.
@@ -18,12 +18,12 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
 from scipy.spatial.transform import Rotation
 from visualization_msgs.msg import Marker, MarkerArray
 
-from shared_autonomy_arbitrator.policy_field_arbitrator import (
-    SharedAutonomyArbitrator as PolicyFieldSharedAutonomyArbitrator,
+from shared_autonomy_arbitrator.arbitrator_node import (
+    SharedAutonomyArbitrator as BaseSharedAutonomyArbitrator,
 )
 
 
-class VisiblePolicyFieldArbitrator(PolicyFieldSharedAutonomyArbitrator):
+class VisiblePolicyFieldArbitrator(BaseSharedAutonomyArbitrator):
     """Remove stale markers and expose model-terminal orientation metadata."""
 
     def __init__(self) -> None:

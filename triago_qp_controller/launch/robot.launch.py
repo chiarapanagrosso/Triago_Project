@@ -2,6 +2,7 @@ import os
 import subprocess
 import yaml
 from ament_index_python.packages import get_package_share_directory
+
 from launch import LaunchDescription
 from launch.substitutions import LaunchConfiguration
 from launch.actions import (
@@ -55,7 +56,7 @@ def generate_launch_description():
     multi_view_rviz_arg = DeclareLaunchArgument(
         'multi_view_rviz',
         default_value='true',
-        description='Launch table-side and object-front RViz windows in addition '
+        description='Launch left-arm and right-arm RViz windows in addition '
                     'to the rear teleoperation view.'
     )
 
@@ -82,44 +83,72 @@ def generate_launch_description():
         condition=IfCondition(use_vision)
     )
 
-    rviz_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'),
-        'rviz',
-        'rviz2.conf.rviz'
-    ])
-    rviz_table_side_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'),
-        'rviz',
-        'rviz2.table_side.rviz'
-    ])
-    rviz_object_front_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'),
-        'rviz',
-        'rviz2.object_front.rviz'
-    ])
+    # -d points straight at the installed share/ config -- no temp-copy
+    # patching. Window Geometry (position/size) is therefore whatever is
+    # baked into the .rviz file itself, edited and saved directly in
+    # triago_qp_controller/rviz/ (e.g. from an open RViz session's own
+    # File > Save Config).
+    rviz_configs_dir = os.path.join(pkg_share, 'rviz')
 
     rviz_visual = Node(
         package='rviz2',
         executable='rviz2',
         name='rviz2',
         output='screen',
-        arguments=['-d', rviz_config_path]
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.conf.rviz')]
     )
-    rviz_table_side = Node(
+    rviz_left_arm = Node(
         package='rviz2',
         executable='rviz2',
-        name='rviz2_table_side',
+        name='rviz2_left_arm',
         output='screen',
-        arguments=['-d', rviz_table_side_config_path],
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.left_arm.rviz')],
         condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
     )
-    rviz_object_front = Node(
+    rviz_right_arm = Node(
         package='rviz2',
         executable='rviz2',
-        name='rviz2_object_front',
+        name='rviz2_right_arm',
         output='screen',
-        arguments=['-d', rviz_object_front_config_path],
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.right_arm.rviz')],
         condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
+    )
+    rviz_image_view = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2_image_view',
+        output='screen',
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.image_view.rviz')],
+        condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
+    )
+
+    # Two republished robot_description variants, for RViz displays that opt
+    # in via Description Source: Topic (see scripts/robot_model_filter.py for
+    # why this exists instead of RViz's own per-link Links toggles, which
+    # don't survive a relaunch). One instance per variant:
+    #   - /robot_description_no_head:            head arm + head camera removed
+    #   - /robot_description_no_head_no_torso:    head arm + head camera + torso removed
+    robot_model_filter_no_head_node = Node(
+        package='triago_qp_controller',
+        executable='robot_model_filter.py',
+        name='robot_model_filter_no_head',
+        output='screen',
+        parameters=[{
+            'use_sim_time': False,
+            'remove_link_substrings': ['head', 'camera'],
+            'filtered_topic': '/robot_description_no_head',
+        }],
+    )
+    robot_model_filter_no_head_no_torso_node = Node(
+        package='triago_qp_controller',
+        executable='robot_model_filter.py',
+        name='robot_model_filter_no_head_no_torso',
+        output='screen',
+        parameters=[{
+            'use_sim_time': False,
+            'remove_link_substrings': ['head', 'camera', 'torso_'],
+            'filtered_topic': '/robot_description_no_head_no_torso',
+        }],
     )
 
     image_visualizer_node = Node(
@@ -364,8 +393,11 @@ def generate_launch_description():
         static_tf_right,
         static_tf_camera,
         rviz_visual,
-        rviz_table_side,
-        rviz_object_front,
+        rviz_left_arm,
+        rviz_right_arm,
+        rviz_image_view,
+        robot_model_filter_no_head_node,
+        robot_model_filter_no_head_no_torso_node,
         image_visualizer_node,
         cbf_node,
         start_qp_action

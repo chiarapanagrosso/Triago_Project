@@ -1,0 +1,931 @@
+<?xml version="1.0" ?>
+<sdf version="1.4">
+  <world name="bimanual_manipulation_world">
+
+    <!-- ================================================================
+         PHYSICS: same tuning as shield_world.world.
+    ================================================================ -->
+    <physics type="ode">
+      <gravity>0 0 -9.81</gravity>
+      <ode>
+        <solver>
+          <type>quick</type>
+          <iters>150</iters>
+          <sor>1.3</sor>
+        </solver>
+        <constraints>
+          <cfm>0.0</cfm>
+          <erp>0.5</erp>
+          <contact_max_correcting_vel>2.0</contact_max_correcting_vel>
+          <contact_surface_layer>0.001</contact_surface_layer>
+        </constraints>
+      </ode>
+      <real_time_update_rate>1000</real_time_update_rate>
+      <max_step_size>0.001</max_step_size>
+    </physics>
+
+    <!-- Startup camera: gzclient reads this once at launch, replacing Gazebo's
+         stock default view. Symmetric third-person operator view: centered on
+         the robot's own y=0 centerline (zero yaw, zero roll), directly behind
+         the spawn point (x=-1.5) and a bit above head height (z=2.0), pitched
+         down ~24 deg to look forward along +x: how someone standing behind
+         the robot and looking over it would actually see the workspace.
+         Reposition by hand in gzclient, then File > Save World As over this
+         file to bake in your own preferred pose instead. -->
+    <gui fullscreen="0">
+      <camera name="user_camera">
+        <pose>-1.50 0.00 1.85 0 0.41 0.00</pose>
+        <view_controller>orbit</view_controller>
+      </camera>
+    </gui>
+
+    <plugin name="ros2_linkattacher" filename="libgazebo_link_attacher.so"/>
+    <plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so"/>
+
+    <!-- Standard illumination and ground -->
+    <include><uri>model://sun</uri></include>
+    <include><uri>model://ground_plane</uri></include>
+
+    <!-- ================================================================
+         RACK + CONVEYOR HANDOVER SCENARIO (TRIAGo)
+         Storage rack over the work table forces SIDE grasps (its shelf
+         underside blocks the top-grasp corridor over the red battery).
+         New station: a CONVEYOR on the robot's right (negative y) carrying
+         the Final placement disk.
+
+         TASK: only the RED battery moves, and it must end on the conveyor's
+         Final station. It sits on the left, out of the conveyor's reach for
+         the left arm, so the LEFT arm picks it (side grasp), passes it to
+         the RIGHT arm (Handover disk, table centreline), and the RIGHT arm
+         places it on the conveyor. The BLUE battery is a static obstacle at
+         the rear-left of the table, clear of both trajectories. No divider:
+         the handover is forced by reach, not an obstacle.
+
+         LOAD-BEARING GEOMETRY:
+           work table   top z=0.70            x[0.64,1.24]  y[-0.21,0.21] (trimmed
+                        4cm off each of the R/-y and L/+y sides from the original
+                        y[-0.25,0.25], to open up the SIDE-grasp corridor; table+
+                        rack+Handover moved 3cm closer to the robot together,
+                        see the storage_rack/placement_area comments below)
+           rack shelf   underside z=1.10       x[0.61,1.27]  y[-0.47,0.47]
+           conveyor     belt top z=0.70 (== table top)  x[0.55,1.75]  y[-1.03,-0.67]
+                        collision envelope: box [1.15,-0.85,0.35] size [1.20,0.48,0.70]
+                        (whole conveyor moved 10cm ahead of the robot; the near
+                        end carries the full shift, the far end held fixed and
+                        the belt shortened 10cm off the near end instead, so it
+                        clears pallet_stack in the room scenery, see the
+                        conveyor model's own comment below)
+           Handover     [0.86,-0.09,0.701]  r=0.07  (moved 14cm closer to the robot,
+                        decentred 9cm right of the table centreline, shrunk 2cm
+                        in radius from its original 0.09)
+           Final        [0.800,-0.85,0.701] r=0.15  (on the conveyor belt, moved
+                        10cm ahead with it; same 0.25m offset from the belt's
+                        near edge as before)
+           cylinders    red x=0.77 y=+0.17; blue (static obstacle) x=1.12 y=+0.14; z_center=0.780  length=0.16 (1cm taller
+                        than the original 0.15, bottom kept flush with the table;
+                        did NOT move with the table, see the Handover comment
+                        below for the resulting clearance)
+
+         Run: ros2 launch triago_gazebo triago_gazebo.launch.py ... world_name:=rack_world
+         CBF obstacles / graspable objects are NOT configured separately:
+         triago_perception/scripts/gazebo_groundtruth_obstacles.py parses this
+         file directly and classifies every model whose first link has a
+         <collision> (static=true -> obstacle, static=false -> graspable).
+         Consequences for editing: (a) one collision per model, and (b) the
+         model's own <pose> must carry the real position, because /model_states
+         only reports model poses, never collision-local offsets. Decorative
+         scenery (no <collision>) is invisible to it by construction.
+    ================================================================ -->
+
+    <!-- ================================================================
+         WORK TABLE: same pose/material as tutorial.world, but 4cm narrower
+         on each side (y: 0.5 -> 0.42) to widen the SIDE-grasp corridor around
+         the Handover platform (see the header note above).
+    ================================================================ -->
+    <model name="work_table">
+      <static>true</static>
+      <pose>0.940 0.0 0.35 0 0 0</pose>
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.6 0.42 0.7</size></box></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <kp>1000000</kp>
+                <kd>100</kd>
+                <max_vel>0.5</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>0.8</mu><mu2>0.8</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.6 0.42 0.7</size></box></geometry>
+          <material>
+            <script>
+              <uri>file://media/materials/scripts/gazebo.material</uri>
+              <name>Gazebo/Wood</name>
+            </script>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- HANDOVER platform (yellow): disk spans x[0.79,0.93] y[-0.16,-0.02]:
+         14cm closer to the robot and 9cm decentred right (-y) of the table
+         centreline from its original pose, radius shrunk 2cm (0.09 -> 0.07).
+         Moved with the table+rack (see their own comments below), so its
+         clearances to THEM are unchanged (0.10 m rack leg, 0.15 m table
+         front edge, 0.05 m table right edge). Clearance to the red cylinder
+         [0.77,0.17] is 0.28 m, to the static blue obstacle [1.12,0.14] 0.36 m. -->
+    <model name="placement_area">
+      <static>true</static>
+      <pose>0.86 -0.09 0.701 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><cylinder><radius>0.07</radius><length>0.002</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Yellow</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- FINAL platform (green): sits on the conveyor belt, inside its
+         [-1.03,-0.67] width with a 0.03 m margin each side, 0.25 m from the
+         belt's near edge. -->
+    <model name="placement_area_final">
+      <static>true</static>
+      <pose>0.800 -0.85 0.701 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><cylinder><radius>0.15</radius><length>0.002</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Green</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ================================================================
+         RED CYLINDER: the only battery to move. The LEFT arm picks it (it
+         sits on the left, y=+0.17, 2cm off the table's trimmed left edge
+         y=0.21), passes it to the RIGHT arm on the Handover disk, and the
+         RIGHT arm places it on the conveyor's Final disk.
+    ================================================================ -->
+    <model name="red_cylinder">
+      <static>false</static>
+      <pose>0.83 0.10 0.780 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose>
+          <mass>0.15</mass>
+          <inertia>
+            <ixx>0.000309</ixx>
+            <iyy>0.000309</iyy>
+            <izz>0.000030</izz>
+            <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.02</radius><length>0.16</length></cylinder></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <soft_cfm>0.0</soft_cfm>
+                <soft_erp>0.5</soft_erp>
+                <kp>20000</kp>
+                <kd>50</kd>
+                <max_vel>1.0</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>0.6</mu><mu2>0.6</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.02</radius><length>0.16</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material>
+        </visual>
+
+        <!-- Battery-look details (visual only): grey top cap, gold terminal
+             nub (protrudes above the body's top face z=0.080 - the only
+             element outside the body envelope), dark-grey bottom cap, black
+             label bands + white label patch. -->
+        <visual name="cap_top">
+          <pose>0 0 0.0725 0 0 0</pose>
+          <geometry><cylinder><radius>0.0205</radius><length>0.0149</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="terminal_nub">
+          <pose>0 0 0.0843 0 0 0</pose>
+          <geometry><cylinder><radius>0.008</radius><length>0.0085</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Gold</name></script></material>
+        </visual>
+        <visual name="cap_bottom">
+          <pose>0 0 -0.0736 0 0 0</pose>
+          <geometry><cylinder><radius>0.0205</radius><length>0.0128</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="label_band_top">
+          <pose>0 0 0.0373 0 0 0</pose>
+          <geometry><cylinder><radius>0.0206</radius><length>0.0107</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material>
+        </visual>
+        <visual name="label_band_bottom">
+          <pose>0 0 -0.0373 0 0 0</pose>
+          <geometry><cylinder><radius>0.0206</radius><length>0.0107</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material>
+        </visual>
+        <visual name="label_patch">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry><cylinder><radius>0.0207</radius><length>0.0320</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/White</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ================================================================
+         BLUE CYLINDER: a STATIC obstacle (static=true => the groundtruth
+         parser registers it as a CBF obstacle, not a graspable object). It
+         stands at the rear-left of the table, x=1.12 y=0.14: 0.35 m behind
+         the red battery and 0.26 m behind the Handover disk, i.e. off both
+         arms' task trajectories but still on the table.
+    ================================================================ -->
+    <model name="blue_cylinder">
+      <static>true</static>
+      <pose>1.120 0.14 0.780 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <pose>0 0 0 0 0 0</pose>
+          <mass>0.15</mass>
+          <inertia>
+            <ixx>0.000309</ixx>
+            <iyy>0.000309</iyy>
+            <izz>0.000030</izz>
+            <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+          </inertia>
+        </inertial>
+        <collision name="col">
+          <geometry><cylinder><radius>0.02</radius><length>0.16</length></cylinder></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <soft_cfm>0.0</soft_cfm>
+                <soft_erp>0.5</soft_erp>
+                <kp>20000</kp>
+                <kd>50</kd>
+                <max_vel>1.0</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>0.6</mu><mu2>0.6</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="vis">
+          <geometry><cylinder><radius>0.02</radius><length>0.16</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
+        </visual>
+
+        <!-- Battery-look details (visual only): same accent styling as
+             red_cylinder; only the body color differs. -->
+        <visual name="cap_top">
+          <pose>0 0 0.0725 0 0 0</pose>
+          <geometry><cylinder><radius>0.0205</radius><length>0.0149</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="terminal_nub">
+          <pose>0 0 0.0843 0 0 0</pose>
+          <geometry><cylinder><radius>0.008</radius><length>0.0085</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Gold</name></script></material>
+        </visual>
+        <visual name="cap_bottom">
+          <pose>0 0 -0.0736 0 0 0</pose>
+          <geometry><cylinder><radius>0.0205</radius><length>0.0128</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="label_band_top">
+          <pose>0 0 0.0373 0 0 0</pose>
+          <geometry><cylinder><radius>0.0206</radius><length>0.0107</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material>
+        </visual>
+        <visual name="label_band_bottom">
+          <pose>0 0 -0.0373 0 0 0</pose>
+          <geometry><cylinder><radius>0.0206</radius><length>0.0107</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material>
+        </visual>
+        <visual name="label_patch">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry><cylinder><radius>0.0207</radius><length>0.0320</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/White</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ================================================================
+         STORAGE RACK: new for this world. A shelf carried by TWO rear posts
+         (on the floor behind the table) PLUS ONE front-center post that stands
+         ON THE TABLE at the front edge, centered between the two cylinders, so
+         the table carries it and it props the front of the shelf. (The original
+         floor-standing FRONT corner posts were removed: they sat near the robot
+         and collided with it at spawn.) The shelf underside sits ~0.40 m above
+         the table top (z = 1.10), directly over BOTH cylinders, forming a
+         ceiling that blocks the vertical top-grasp corridor, so the operator
+         must grasp the cylinders from the SIDE. Matches config/worlds/
+         the obstacle set exactly. Split into four single-collision models
+         (shelf + 3 legs), each positioned by its own model pose, because the
+         groundtruth parser reads only one collision per model.
+    ================================================================ -->
+    <model name="storage_rack_shelf">
+      <static>true</static>
+      <pose>0.94 0.0 1.12 0 0 0</pose>
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.66 0.94 0.04</size></box></geometry>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.66 0.94 0.04</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="storage_rack_leg_bl">
+      <static>true</static>
+      <pose>1.24 -0.42 0.55 0 0 0</pose>
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.05 0.05 1.10</size></box></geometry>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.05 0.05 1.10</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="storage_rack_leg_br">
+      <static>true</static>
+      <pose>1.24 0.42 0.55 0 0 0</pose>
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.05 0.05 1.10</size></box></geometry>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.05 0.05 1.10</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="storage_rack_leg_fc">
+      <static>true</static>
+      <pose>0.665 0.0 0.90 0 0 0</pose>
+      <link name="link">
+        <collision name="col">
+          <geometry><box><size>0.05 0.05 0.40</size></box></geometry>
+        </collision>
+        <visual name="vis">
+          <geometry><box><size>0.05 0.05 0.40</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ================================================================
+         CONVEYOR: single CBF collision envelope (belt top flush with the
+         table top plane, z=0.70) carrying a generous visual-only shell -
+         belt, drums, side frames, rollers, legs, motor and an e-stop. Every
+         visual below stays inside the envelope box [0.55,1.75]x[-1.09,-0.61]
+         and never crosses z=0.70 over the belt (the end drums' rims are
+         flush with 0.70, not above it). The model pose sits at the collision
+         envelope's centre; every visual is expressed relative to it.
+    ================================================================ -->
+    <model name="conveyor">
+      <static>true</static>
+      <pose>1.15 -0.85 0.35 0 0 0</pose>
+      <link name="link">
+
+        <!-- Conveyor assembly, belt span 1.20, far (x+) edge pinned at 1.75:
+             pallet_stack (room scenery, x in [1.80,2.60]) sits only 0.05 m
+             beyond it, so extending the envelope that way drives it into the
+             stack. -->
+        <collision name="col">
+          <pose>0 0 0 0 0 0</pose>
+          <geometry><box><size>1.20 0.48 0.70</size></box></geometry>
+          <surface>
+            <contact>
+              <ode>
+                <kp>1000000</kp>
+                <kd>100</kd>
+                <max_vel>0.5</max_vel>
+                <min_depth>0.001</min_depth>
+              </ode>
+            </contact>
+            <friction><ode><mu>0.8</mu><mu2>0.8</mu2></ode></friction>
+          </surface>
+        </collision>
+
+        <visual name="belt_slab">
+          <pose>0 0 0.34 0 0 0</pose>
+          <geometry><box><size>1.20 0.36 0.02</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material>
+        </visual>
+
+        <!-- End drums: axis along y (roll=90deg), length == belt width, rims
+             flush with the belt top (z=0.70). Radius pokes ~1cm past the
+             envelope's x ends - realistic (real idler drums overhang the
+             frame slightly) and still visual-only. -->
+        <visual name="drum_near">
+          <pose>-0.565 0 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.045</radius><length>0.36</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="drum_far">
+          <pose>0.565 0 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.045</radius><length>0.36</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+
+        <visual name="frame_near">
+          <pose>0 0.2 0.29 0 0 0</pose>
+          <geometry><box><size>1.20 0.04 0.12</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material>
+        </visual>
+        <visual name="frame_far">
+          <pose>0 -0.2 0.29 0 0 0</pose>
+          <geometry><box><size>1.20 0.04 0.12</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material>
+        </visual>
+
+        <!-- Roller ends through the near frame (belt-side face), 8x spaced 0.13 m. -->
+        <visual name="roller_1">
+          <pose>-0.45 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="roller_2">
+          <pose>-0.32 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="roller_3">
+          <pose>-0.19 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="roller_4">
+          <pose>-0.06 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="roller_5">
+          <pose>0.07 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="roller_6">
+          <pose>0.2 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="roller_7">
+          <pose>0.33 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="roller_8">
+          <pose>0.46 0.225 0.305 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.022</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+
+        <!-- 4 legs: top (z=0.58) flush with the side frames' underside. -->
+        <visual name="leg_fl">
+          <pose>-0.48 0.17 -0.06 0 0 0</pose>
+          <geometry><box><size>0.06 0.06 0.58</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="leg_fr">
+          <pose>-0.48 -0.17 -0.06 0 0 0</pose>
+          <geometry><box><size>0.06 0.06 0.58</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="leg_bl">
+          <pose>0.48 0.17 -0.06 0 0 0</pose>
+          <geometry><box><size>0.06 0.06 0.58</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="leg_br">
+          <pose>0.48 -0.17 -0.06 0 0 0</pose>
+          <geometry><box><size>0.06 0.06 0.58</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+
+        <visual name="brace_near">
+          <pose>-0.48 0 -0.27 0 0 0</pose>
+          <geometry><box><size>0.04 0.36 0.04</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material>
+        </visual>
+        <visual name="brace_far">
+          <pose>0.48 0 -0.27 0 0 0</pose>
+          <geometry><box><size>0.04 0.36 0.04</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material>
+        </visual>
+
+        <visual name="motor_housing">
+          <pose>0.5 0 0.25 0 0 0</pose>
+          <geometry><box><size>0.10 0.14 0.10</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="motor_gearbox">
+          <pose>0.43 0 0.25 0 1.5708 0</pose>
+          <geometry><cylinder><radius>0.05</radius><length>0.08</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+
+        <visual name="estop_plate">
+          <pose>-0.48 0.205 0.1 0 0 0</pose>
+          <geometry><box><size>0.015 0.05 0.08</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material>
+        </visual>
+        <visual name="estop_button">
+          <pose>-0.48 0.215 0.13 0 0 0</pose>
+          <geometry><cylinder><radius>0.015</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material>
+        </visual>
+
+      </link>
+    </model>
+
+    <!-- ================================================================
+         BATTERY CHEST: a crate riding the far end of the belt, holding
+         RED stock only (6 red), matching the single red battery task.
+         Visual-only, deliberately without a <collision> like the rest
+         of the scenery. Sits on the belt (floor at z=0.70), pulled 4cm short
+         of the far drum's edge (drum face at x=1.670) so its floor slab
+         doesn't clip the drum's rim, which is flush with the belt at the
+         same height.
+    ================================================================ -->
+    <model name="battery_chest">
+      <static>true</static>
+      <pose>1.48 -0.85 0 0 0 0</pose>
+      <link name="link">
+        <visual name="chest_floor">
+          <pose>0 0 0.710 0 0 0</pose>
+          <geometry><box><size>0.34 0.34 0.02</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+        <visual name="wall_far">
+          <pose>0.16 0 0.790 0 0 0</pose>
+          <geometry><box><size>0.02 0.34 0.14</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+        <visual name="wall_near">
+          <pose>-0.16 0 0.790 0 0 0</pose>
+          <geometry><box><size>0.02 0.34 0.14</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+        <visual name="wall_outer">
+          <pose>0 -0.16 0.790 0 0 0</pose>
+          <geometry><box><size>0.34 0.02 0.14</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+        <visual name="wall_inner">
+          <pose>0 0.16 0.790 0 0 0</pose>
+          <geometry><box><size>0.34 0.02 0.14</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+
+        <!-- Stock placard. -->
+        <visual name="label_plate">
+          <pose>-0.172 0 0.790 0 0 0</pose>
+          <geometry><box><size>0.005 0.14 0.06</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+
+        <!-- Stock: 6 red batteries standing on the crate floor, tops
+             peeking just above the 0.14 m rim. -->
+        <visual name="battery_1"><pose>-0.08 -0.10 0.795 0 0 0</pose><geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material></visual>
+        <visual name="battery_1_cap"><pose>-0.08 -0.10 0.876 0 0 0</pose><geometry><cylinder><radius>0.021</radius><length>0.012</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+        <visual name="battery_2"><pose>-0.08 0.00 0.795 0 0 0</pose><geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material></visual>
+        <visual name="battery_2_cap"><pose>-0.08 0.00 0.876 0 0 0</pose><geometry><cylinder><radius>0.021</radius><length>0.012</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+        <visual name="battery_3"><pose>-0.08 0.10 0.795 0 0 0</pose><geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material></visual>
+        <visual name="battery_3_cap"><pose>-0.08 0.10 0.876 0 0 0</pose><geometry><cylinder><radius>0.021</radius><length>0.012</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+        <visual name="battery_4"><pose>0.08 -0.10 0.795 0 0 0</pose><geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material></visual>
+        <visual name="battery_4_cap"><pose>0.08 -0.10 0.876 0 0 0</pose><geometry><cylinder><radius>0.021</radius><length>0.012</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+        <visual name="battery_5"><pose>0.08 0.00 0.795 0 0 0</pose><geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material></visual>
+        <visual name="battery_5_cap"><pose>0.08 0.00 0.876 0 0 0</pose><geometry><cylinder><radius>0.021</radius><length>0.012</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+        <visual name="battery_6"><pose>0.08 0.10 0.795 0 0 0</pose><geometry><cylinder><radius>0.02</radius><length>0.15</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material></visual>
+        <visual name="battery_6_cap"><pose>0.08 0.10 0.876 0 0 0</pose><geometry><cylinder><radius>0.021</radius><length>0.012</length></cylinder></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+      </link>
+    </model>
+
+    <!-- ================================================================
+         INDUSTRIAL CELL SCENERY (visual only, no <collision> anywhere below -
+         none of it is a CBF obstacle). Everything stays >=1.3 m
+         horizontally from the robot origin EXCEPT the overhead gantry beam
+         and its ceiling lights: those exist only above z=2.3 m, well above
+         any reachable height, so their horizontal position doesn't matter -
+         it's the gantry's support COLUMNS (floor to ceiling) that keep the
+         1.3 m clearance instead. Cell footprint: back wall x=2.4/2.6,
+         side fences/walls y=+-1.4/+-1.6, open at the front (robot side).
+    ================================================================ -->
+
+    <!-- Paper-thin floor decal (z~1mm): not a 3D obstacle, so it's allowed
+         to run under the robot - ground_plane already provides the real
+         floor collision; this is purely a painted-floor look. -->
+    <model name="cell_floor">
+      <static>true</static>
+      <pose>1.2 0.0 0.001 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><box><size>2.8 3.2 0.002</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Hazard-stripe border along the fenced perimeter (back/left/right; the
+         front stays open, matching the fence). -->
+    <model name="cell_hazard_stripes">
+      <static>true</static>
+      <pose>0 0 0.006 0 0 0</pose>
+      <link name="link">
+        <visual name="back_1"><pose>2.35 -1.00 0 0 0 0</pose><geometry><box><size>0.10 0.40 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material></visual>
+        <visual name="back_2"><pose>2.35 -0.60 0 0 0 0</pose><geometry><box><size>0.10 0.40 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material></visual>
+        <visual name="back_3"><pose>2.35 -0.20 0 0 0 0</pose><geometry><box><size>0.10 0.40 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material></visual>
+        <visual name="back_4"><pose>2.35 0.20 0 0 0 0</pose><geometry><box><size>0.10 0.40 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material></visual>
+        <visual name="back_5"><pose>2.35 0.60 0 0 0 0</pose><geometry><box><size>0.10 0.40 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material></visual>
+        <visual name="back_6"><pose>2.35 1.00 0 0 0 0</pose><geometry><box><size>0.10 0.40 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material></visual>
+
+        <visual name="left_1"><pose>0.80 1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material></visual>
+        <visual name="left_2"><pose>1.20 1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material></visual>
+        <visual name="left_3"><pose>1.60 1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material></visual>
+        <visual name="left_4"><pose>2.00 1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material></visual>
+
+        <visual name="right_1"><pose>0.80 -1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material></visual>
+        <visual name="right_2"><pose>1.20 -1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material></visual>
+        <visual name="right_3"><pose>1.60 -1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/ZincYellow</name></script></material></visual>
+        <visual name="right_4"><pose>2.00 -1.35 0 0 0 0</pose><geometry><box><size>0.40 0.10 0.01</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/FlatBlack</name></script></material></visual>
+      </link>
+    </model>
+
+    <!-- Safety guard fence: posts + 2 rails, back/left/right, open at the
+         front (robot side). Nearest post to the origin is 1.36 m out.
+         DarkGrey (not the ZincYellow used on the conveyor's own frame/braces)
+         so the fence reads as structural steel, not a second hazard marking. -->
+    <model name="safety_fence">
+      <static>true</static>
+      <pose>0 0 0.5 0 0 0</pose>
+      <link name="link">
+        <visual name="post_back_1"><pose>2.40 -1.40 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_back_2"><pose>2.40 -0.70 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_back_3"><pose>2.40 0.00 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_back_4"><pose>2.40 0.70 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_back_5"><pose>2.40 1.40 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_left_1"><pose>0.60 1.40 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_left_2"><pose>1.50 1.40 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_right_1"><pose>0.60 -1.40 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="post_right_2"><pose>1.50 -1.40 0 0 0 0</pose><geometry><box><size>0.04 0.04 1.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+
+        <visual name="rail_back_top"><pose>2.40 0.0 0.4 0 0 0</pose><geometry><box><size>0.03 2.80 0.03</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="rail_back_bottom"><pose>2.40 0.0 -0.2 0 0 0</pose><geometry><box><size>0.03 2.80 0.03</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="rail_left_top"><pose>1.50 1.40 0.4 0 0 0</pose><geometry><box><size>1.80 0.03 0.03</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="rail_left_bottom"><pose>1.50 1.40 -0.2 0 0 0</pose><geometry><box><size>1.80 0.03 0.03</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="rail_right_top"><pose>1.50 -1.40 0.4 0 0 0</pose><geometry><box><size>1.80 0.03 0.03</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+        <visual name="rail_right_bottom"><pose>1.50 -1.40 -0.2 0 0 0</pose><geometry><box><size>1.80 0.03 0.03</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material></visual>
+      </link>
+    </model>
+
+    <!-- Back/side wall panels, set back 0.2 m behind the fence for depth.
+         Flat Grey (matches cell_floor), not the textured PaintedWall material:
+         that texture has a yellow-to-orange gradient baked into the image
+         itself (cream at the top fading to burnt-orange at the bottom), which
+         reads as a lighting artifact but isn't one. -->
+    <model name="cell_walls">
+      <static>true</static>
+      <pose>0 0 1.0 0 0 0</pose>
+      <link name="link">
+        <visual name="wall_back"><pose>2.60 0.0 0 0 0 0</pose><geometry><box><size>0.05 3.2 2.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+        <visual name="wall_left"><pose>1.55 1.60 0 0 0 0</pose><geometry><box><size>2.10 0.05 2.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+        <visual name="wall_right"><pose>1.55 -1.60 0 0 0 0</pose><geometry><box><size>2.10 0.05 2.0</size></box></geometry><material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material></visual>
+      </link>
+    </model>
+
+    <!-- Overhead gantry: 2 floor-to-ceiling columns (respect the 1.3 m rule)
+         carry a back beam, a cantilever beam over the table, a branch beam
+         over the conveyor, a cable tray, and 2 light-fixture housings. The
+         beams/tray/fixtures sit at z>=2.35 m - above any reachable height -
+         which is why they're allowed to run out over the workspace: the
+         ceiling lights need to actually be above what they light. -->
+    <model name="overhead_gantry">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="link">
+        <visual name="column_left">
+          <pose>2.30 1.30 1.2 0 0 0</pose>
+          <geometry><cylinder><radius>0.05</radius><length>2.4</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="column_right">
+          <pose>2.30 -1.30 1.2 0 0 0</pose>
+          <geometry><cylinder><radius>0.05</radius><length>2.4</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="beam_back">
+          <pose>2.30 0.0 2.45 0 0 0</pose>
+          <geometry><box><size>0.10 2.70 0.10</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="beam_centerline">
+          <pose>1.55 0.0 2.45 0 0 0</pose>
+          <geometry><box><size>1.50 0.10 0.10</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="beam_branch_conveyor">
+          <pose>1.45 -0.45 2.45 0 0 0</pose>
+          <geometry><box><size>0.10 0.90 0.10</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="cable_tray">
+          <pose>1.55 0.0 2.38 0 0 0</pose>
+          <geometry><box><size>1.40 0.15 0.04</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="light_fixture_table">
+          <pose>1.00 0.0 2.38 0 0 0</pose>
+          <geometry><cylinder><radius>0.06</radius><length>0.05</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/WhiteGlow</name></script></material>
+        </visual>
+        <visual name="light_fixture_conveyor">
+          <pose>1.45 -0.90 2.38 0 0 0</pose>
+          <geometry><cylinder><radius>0.06</radius><length>0.05</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/WhiteGlow</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Real point lights matching the fixture housings above (modest
+         attenuation - meant to lift the render, not floodlight it). -->
+    <light type="point" name="ceiling_light_table">
+      <pose>1.00 0.0 2.30 0 0 0</pose>
+      <diffuse>0.9 0.9 0.85 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <attenuation>
+        <range>10</range>
+        <constant>0.4</constant>
+        <linear>0.08</linear>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <cast_shadows>false</cast_shadows>
+    </light>
+    <light type="point" name="ceiling_light_conveyor">
+      <pose>1.45 -0.90 2.30 0 0 0</pose>
+      <diffuse>0.9 0.9 0.85 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <attenuation>
+        <range>10</range>
+        <constant>0.4</constant>
+        <linear>0.08</linear>
+        <quadratic>0.01</quadratic>
+      </attenuation>
+      <cast_shadows>false</cast_shadows>
+    </light>
+
+    <!-- Control cabinet: body + HMI screen + 3 pilot lights. -->
+    <model name="control_cabinet">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="link">
+        <visual name="body">
+          <pose>2.20 1.20 0.70 0 0 0</pose>
+          <geometry><box><size>0.5 0.4 1.4</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
+        </visual>
+        <visual name="hmi_panel">
+          <pose>1.94 1.20 1.00 0 0 0</pose>
+          <geometry><box><size>0.02 0.25 0.20</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Turquoise</name></script></material>
+        </visual>
+        <visual name="indicator_red">
+          <pose>1.94 1.10 1.15 0 1.5708 0</pose>
+          <geometry><cylinder><radius>0.02</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/RedGlow</name></script></material>
+        </visual>
+        <visual name="indicator_yellow">
+          <pose>1.94 1.15 1.15 0 1.5708 0</pose>
+          <geometry><cylinder><radius>0.02</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/YellowGlow</name></script></material>
+        </visual>
+        <visual name="indicator_green">
+          <pose>1.94 1.20 1.15 0 1.5708 0</pose>
+          <geometry><cylinder><radius>0.02</radius><length>0.02</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/GreenGlow</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Andon / stack tower light on a post. -->
+    <model name="andon_tower">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="link">
+        <visual name="post">
+          <pose>1.80 1.30 0.75 0 0 0</pose>
+          <geometry><cylinder><radius>0.02</radius><length>1.5</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="lens_green">
+          <pose>1.80 1.30 1.55 0 0 0</pose>
+          <geometry><cylinder><radius>0.04</radius><length>0.08</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/GreenGlow</name></script></material>
+        </visual>
+        <visual name="lens_yellow">
+          <pose>1.80 1.30 1.65 0 0 0</pose>
+          <geometry><cylinder><radius>0.04</radius><length>0.08</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/YellowGlow</name></script></material>
+        </visual>
+        <visual name="lens_red">
+          <pose>1.80 1.30 1.75 0 0 0</pose>
+          <geometry><cylinder><radius>0.04</radius><length>0.08</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/RedGlow</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Pallet + crate stack (staging area). -->
+    <model name="pallet_stack">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="link">
+        <visual name="pallet">
+          <pose>2.20 -1.20 0.04 0 0 0</pose>
+          <geometry><box><size>0.8 0.6 0.08</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/WoodPallet</name></script></material>
+        </visual>
+        <visual name="crate_1">
+          <pose>2.05 -1.20 0.23 0 0 0</pose>
+          <geometry><box><size>0.35 0.35 0.30</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+        <visual name="crate_2">
+          <pose>2.35 -1.20 0.23 0 0 0</pose>
+          <geometry><box><size>0.35 0.35 0.30</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+        <visual name="crate_top">
+          <pose>2.20 -1.20 0.53 0 0 0.4</pose>
+          <geometry><box><size>0.32 0.32 0.28</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Wood</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Wall-mounted battery charging rack, echoing the Task-1 battery look. -->
+    <model name="battery_charging_rack">
+      <static>true</static>
+      <pose>0 0 0 0 0 0</pose>
+      <link name="link">
+        <visual name="shelf">
+          <pose>1.00 1.50 0.90 0 0 0</pose>
+          <geometry><box><size>0.9 0.10 0.03</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="bracket_left">
+          <pose>0.60 1.50 0.825 0 0 0</pose>
+          <geometry><box><size>0.03 0.10 0.15</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="bracket_right">
+          <pose>1.40 1.50 0.825 0 0 0</pose>
+          <geometry><box><size>0.03 0.10 0.15</size></box></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/DarkGrey</name></script></material>
+        </visual>
+        <visual name="battery_1">
+          <pose>0.65 1.50 0.96 0 0 0</pose>
+          <geometry><cylinder><radius>0.018</radius><length>0.09</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material>
+        </visual>
+        <visual name="battery_2">
+          <pose>0.775 1.50 0.96 0 0 0</pose>
+          <geometry><cylinder><radius>0.018</radius><length>0.09</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
+        </visual>
+        <visual name="battery_3">
+          <pose>0.90 1.50 0.96 0 0 0</pose>
+          <geometry><cylinder><radius>0.018</radius><length>0.09</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material>
+        </visual>
+        <visual name="battery_4">
+          <pose>1.025 1.50 0.96 0 0 0</pose>
+          <geometry><cylinder><radius>0.018</radius><length>0.09</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Blue</name></script></material>
+        </visual>
+        <visual name="battery_5">
+          <pose>1.15 1.50 0.96 0 0 0</pose>
+          <geometry><cylinder><radius>0.018</radius><length>0.09</length></cylinder></geometry>
+          <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Red</name></script></material>
+        </visual>
+      </link>
+    </model>
+
+  </world>
+</sdf>

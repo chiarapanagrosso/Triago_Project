@@ -23,7 +23,6 @@ from triago_experiment_manager.experiment_manager_refactored import (
     ExperimentApp as RefactoredExperimentApp,
 )
 from triago_experiment_manager.metadata_manager import now_iso
-from triago_experiment_manager.system_snapshot import capture_snapshot
 
 
 TRIAL_CSV_FIELDS = [
@@ -133,6 +132,9 @@ class ExperimentApp(RefactoredExperimentApp):
         if schedule_trial is None:
             messagebox.showinfo('Session complete', 'No pending trials remain.')
             return
+        if self.practice_mode:
+            self.practice_mode = False
+            self._update_trial_preview()
 
         missing = self._missing_topics_for(schedule_trial)
         missing_all = missing['core'] + missing['F'] + missing['B']
@@ -159,12 +161,13 @@ class ExperimentApp(RefactoredExperimentApp):
             'participant_id': self.session['participant_id'],
             'session_id': self.session['session_id'],
             'environment': self.environment.get(),
-            'world': self.world.get().strip(),
-            'task': self.task.get().strip(),
+            'world': self._trial_world(schedule_trial),
+            'task': self._trial_task(schedule_trial),
             'recording_profile': self.recording_profile.get(),
             'status': 'starting',
             'started_at': now_iso(),
             'expected_launch_command': self.launch_command.get(),
+            'expected_sim_launch_command': self.sim_launch_command.get(),
             'preflight_missing_topics': missing,
             'subjective': {},
         })
@@ -176,18 +179,6 @@ class ExperimentApp(RefactoredExperimentApp):
                 '\n'.join(topics) + '\n', encoding='utf-8'
             )
             self.metadata.write_yaml(trial_dir / 'trial.yaml', trial_data)
-            self.status_text.set('Capturing system and parameter snapshot...')
-            self.root.update_idletasks()
-            capture_snapshot(
-                trial_dir=trial_dir,
-                repository_path=(
-                    None
-                    if not self.repository_path.get().strip()
-                    else Path(self.repository_path.get())
-                ),
-                parameter_nodes=list(self.study_config['snapshot']['parameter_nodes']),
-                package_names=list(self.study_config['snapshot']['package_names']),
-            )
             bag_command = self.bag_manager.start(
                 output_path=trial_dir / 'bag',
                 topics=topics,
@@ -200,6 +191,7 @@ class ExperimentApp(RefactoredExperimentApp):
                     self.study_config['rosbag'].get('compression_format', '')
                 ),
             )
+            self._start_snapshot(trial_dir)
         except Exception as exc:
             messagebox.showerror('Failed to start trial', str(exc))
             self.status_text.set(f'Failed to start trial: {exc}')
@@ -265,6 +257,7 @@ class ExperimentApp(RefactoredExperimentApp):
         self._emit_event('TRIAL_ABORT', {'outcome': 'aborted'})
         self._emit_event('TRIAL_END', {'outcome': 'aborted'})
         time.sleep(0.25)
+        self._wait_snapshot()
         bag_code = self.bag_manager.stop()
         duration = (
             0.0

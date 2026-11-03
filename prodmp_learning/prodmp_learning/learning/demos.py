@@ -65,6 +65,12 @@ def load_demonstrations(directory, pattern="*.csv"):
     for f in files:
         data = np.genfromtxt(f, delimiter=",", names=True)
         names = data.dtype.names
+        # The recorder can log the same sim-clock stamp more than once (the
+        # state topic runs faster than the simulation clock advances). Times
+        # must be strictly increasing for interpolation, so keep the first
+        # row of every repeated stamp and drop the rest.
+        keep = np.concatenate([[True], np.diff(data["time"]) > 0.0])
+        data = data[keep]
         t = data["time"] - data["time"][0]
         position = np.stack([data["pos_x"], data["pos_y"], data["pos_z"]], axis=1)
         quat = np.stack([data["quat_x"], data["quat_y"], data["quat_z"], data["quat_w"]], axis=1)

@@ -18,11 +18,11 @@ from triago_experiment_manager.metadata_manager import MetadataManager
 
 SPECS = [
     {'label': 'C', 'condition': 'C'},
-    {'label': 'CF-impedance', 'condition': 'CF', 'renderer': 'impedance'},
-    {'label': 'CF-vector_field', 'condition': 'CF', 'renderer': 'vector_field'},
+    {'label': 'CFI', 'condition': 'CFI', 'renderer': 'impedance'},
+    {'label': 'CFV', 'condition': 'CFV', 'renderer': 'vector_field'},
     {'label': 'CB', 'condition': 'CB'},
-    {'label': 'CFB-impedance', 'condition': 'CFB', 'renderer': 'impedance'},
-    {'label': 'CFB-vector_field', 'condition': 'CFB', 'renderer': 'vector_field'},
+    {'label': 'CFBI', 'condition': 'CFBI', 'renderer': 'impedance'},
+    {'label': 'CFBV', 'condition': 'CFBV', 'renderer': 'vector_field'},
 ]
 
 

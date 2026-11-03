@@ -15,6 +15,7 @@ from triago_experiment_manager.counterbalancing_manager import (
 from triago_experiment_manager.experiment_manager_rating_reset import (
     ExperimentApp as RatingResetExperimentApp,
 )
+from triago_experiment_manager.latin_square import normalize_worlds
 from triago_experiment_manager.metadata_manager import MetadataManager, now_iso
 
 
@@ -24,7 +25,9 @@ COUNTERBALANCED_TRIAL_CSV_FIELDS = [
     'assigned_sequence_id', 'block_sequence_id', 'sequence_position',
     'assignment_index', 'cohort_cycle', 'slot_in_cycle',
     'schedule_trial_id', 'trial_id', 'attempt_number', 'trial_number',
-    'repetition_block', 'condition', 'renderer', 'label', 'started_at',
+    'repetition_block', 'world', 'task', 'world_index',
+    'condition_block_id', 'is_last_in_condition_block',
+    'condition', 'renderer', 'label', 'started_at',
     'ended_at', 'duration_s', 'status', 'outcome',
     'guidance_helpfulness_1_100', 'predictability_1_100',
     'comfort_1_100', 'physical_effort_1_100', 'notes',
@@ -41,10 +44,20 @@ class ExperimentApp(RatingResetExperimentApp):
             return
 
         self.seed.set(str(int(randomization.get('base_seed', 0))))
+        worlds = self._study_worlds()
+        if worlds:
+            self.world.set(' → '.join(world['name'] for world in worlds))
+            self.task.set(' / '.join(world['task'] for world in worlds))
+        locked_world_variables = (
+            {str(self.world), str(self.task)} if worlds else set()
+        )
         seed_variable_name = str(self.seed)
         repetitions_variable_name = str(self.repetitions)
         for widget in self._walk_widgets(self.root):
-            if isinstance(widget, ttk.Label):
+            if isinstance(widget, ttk.LabelFrame):
+                if str(widget.cget('text')) == 'Randomized presentation order':
+                    widget.configure(text='Condition order (Williams Latin square)')
+            elif isinstance(widget, ttk.Label):
                 text = str(widget.cget('text'))
                 if text == 'Random seed (blank=random)':
                     widget.configure(text='Study sequence seed (read-only)')
@@ -54,11 +67,18 @@ class ExperimentApp(RatingResetExperimentApp):
                 if str(widget.cget('textvariable')) == repetitions_variable_name:
                     widget.configure(state='readonly')
             elif isinstance(widget, ttk.Entry):
-                if str(widget.cget('textvariable')) == seed_variable_name:
+                variable_name = str(widget.cget('textvariable'))
+                if variable_name == seed_variable_name:
+                    widget.configure(state='readonly')
+                elif variable_name in locked_world_variables:
+                    # World and task are defined per trial by the study design.
                     widget.configure(state='readonly')
             elif isinstance(widget, ttk.Button):
                 if str(widget.cget('text')) == 'Create Session + Randomize Order':
                     widget.configure(text='Create Session + Assign Latin Square')
+
+    def _study_worlds(self) -> list[dict[str, str]]:
+        return normalize_worlds(self.study_config.get('worlds'))
 
     def _create_session(self) -> None:
         randomization = self.study_config.get('randomization', {})
@@ -94,6 +114,7 @@ class ExperimentApp(RatingResetExperimentApp):
             'environment': self.environment.get(),
             'world': self.world.get().strip(),
             'task': self.task.get().strip(),
+            'worlds': self._study_worlds(),
             'recording_profile': self.recording_profile.get(),
             'repetitions': self.repetitions.get(),
             'study_config': str(self.study_config_path),
@@ -111,6 +132,7 @@ class ExperimentApp(RatingResetExperimentApp):
                     participant_prefix=str(participant_cfg['matriculus_prefix']),
                     participant_width=int(participant_cfg['matriculus_width']),
                     randomization_config=randomization,
+                    worlds=self._study_worlds(),
                 )
             )
         except (CounterbalancingError, ValueError, TypeError, OSError) as exc:

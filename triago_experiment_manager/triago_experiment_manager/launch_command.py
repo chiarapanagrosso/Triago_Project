@@ -3,15 +3,32 @@
 from __future__ import annotations
 
 
+def build_sim_launch_command(*, world: str) -> str:
+    """Return the Gazebo/QP launch command that loads ``world``.
+
+    The simulation must be restarted whenever the world changes, and its
+    ``world_name`` must match the one passed to the teleop launch.
+    """
+    world = world.strip()
+    if not world:
+        raise ValueError('world must not be empty')
+    return (
+        'ros2 launch triago_qp_controller simulation.launch.py '
+        f'world_name:={world}')
+
+
 def build_teleop_launch_command(
     *,
     environment: str,
     task: str,
     world: str,
     condition: str,
-    renderer: str | None,
 ) -> str:
-    """Return the command matching the selected teleop launch interface."""
+    """Return the command matching the selected teleop launch interface.
+
+    ``condition`` (C, CFI, CFV, CB, CFBI, CFBV) already determines blending,
+    guidance and the guidance renderer, so no ``guidance_renderer`` is passed.
+    """
     if environment == 'simulation':
         parts = [
             'ros2',
@@ -22,8 +39,6 @@ def build_teleop_launch_command(
             'haption_mode:=clutch',
             f'condition:={condition}',
         ]
-        if renderer:
-            parts.append(f'guidance_renderer:={renderer}')
         if world.strip():
             parts.append(f'world_name:={world.strip()}')
         return ' '.join(parts)
@@ -45,6 +60,4 @@ def build_teleop_launch_command(
     ]
     if 'handover' in task.strip().lower():
         parts.append('left_handover:=true')
-    if renderer:
-        parts.append(f'guidance_renderer:={renderer}')
     return ' '.join(parts)

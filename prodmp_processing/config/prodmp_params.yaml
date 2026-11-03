@@ -172,20 +172,14 @@ prodmp_reference_generator:
     publish_rviz: true        # publish the MarkerArray (planned path, tube, target, trail)
     rviz_rate_hz: 20.0        # MarkerArray publish rate (independent of the control rate)
     rviz_tube_samples: 30     # number of translucent spheres drawn along the tube
+    rviz_show_tube: false     # variance tube hidden for now
+    rviz_arrow_count: 6       # orientation arrows along the path
     rviz_sigma_scale: 2.0     # tube radius in standard deviations (2.0 ~= 95% band)
     # Keep the learned trajectory clean: no orientation arrows unless explicitly enabled.
     rviz_show_orientation_arrows: false
-    # Draw the expected gripper pose at the arbitrator's current phase on the
-    # startup-generalized rollout produced by this node.
-    rviz_show_arbitrator_phase_gripper: true
-    # Per-arm j_star topic (single-arbitrator-dual-arm refactor): the
-    # arbitrator now publishes /arbitrator/<arm>/j_star for EACH arm
-    # context, so this instance (arm="right") reads its OWN phase.
-    arbitrator_phase_topic: "/arbitrator/right/j_star"
-    rviz_phase_gripper_color_rgba: [0.0, 0.75, 1.0, 0.85]
-    rviz_gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
-                         -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
-                         -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
+    # Opacity (0-1) of the learned-trajectory line and of the uncertainty tube.
+    rviz_line_alpha: 0.3
+    rviz_tube_alpha: 0.05
     # Explicit frame/skill metadata (informational -- logging/validation
     # only; see the matching comment in prodmp_reference_generator_left
     # below). Right always publishes trajectory_frame=BASE.
@@ -205,8 +199,18 @@ prodmp_reference_generator:
     # overrides these with single_box + empty ID so RGB-D track IDs may vary.
     grasp_goal.selection_mode: "object_id"
     grasp_goal.object_id: "black_box"
-    grasp_goal.pregrasp_distance_m: 0.18
-    grasp_goal.top_down_pregrasp_distance_m: 0.10
+    # Kept equal to grasp_module.pregrasp_distance_m /
+    # top_down_pregrasp_distance_m in triago_teleop_arms's teleop_sim.yaml /
+    # teleop_robot.yaml (single source of truth for this physical standoff --
+    # see the README's "Pregrasp distances have one source of truth" note).
+    # These two values are ALWAYS overridden at launch time by
+    # prodmp_reference.launch.py's own pregrasp_distance_m /
+    # top_down_pregrasp_distance_m arguments when launched through it
+    # (standalone or via teleop_arms_sim/robot.launch.py); kept in sync here
+    # too so this file reads correctly and matches on its own, e.g. for a
+    # node started without going through that launch file.
+    grasp_goal.pregrasp_distance_m: 0.10
+    grasp_goal.top_down_pregrasp_distance_m: 0.07
     grasp_goal.top_down_candidate_index: 0
     grasp_goal.use_orientation: true
 
@@ -263,17 +267,12 @@ prodmp_reference_generator_left:
     publish_rviz: true
     rviz_rate_hz: 20.0
     rviz_tube_samples: 30
+    rviz_show_tube: false
+    rviz_arrow_count: 6
     rviz_sigma_scale: 2.0
     rviz_show_orientation_arrows: false
-    rviz_show_arbitrator_phase_gripper: true
-    # Per-arm j_star topic (single-arbitrator-dual-arm refactor): this
-    # instance (arm="left") reads its OWN phase from the single
-    # arbitrator's left ArmContext, never the right arm's.
-    arbitrator_phase_topic: "/arbitrator/left/j_star"
-    rviz_phase_gripper_color_rgba: [0.0, 0.75, 1.0, 0.85]
-    rviz_gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
-                         -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
-                         -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
+    rviz_line_alpha: 0.3
+    rviz_tube_alpha: 0.05
     # --- Held-object goal source: Option A hybrid-frame shared autonomy,
     # unified ProDMP generalization interface (triago-unified-prodmp-
     # generalization-migration-handoff, Section 8.2) ------------------------

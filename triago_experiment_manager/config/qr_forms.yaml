@@ -1,0 +1,31 @@
+# Forms shown as a QR code by `experiment_manager`. Nothing is read back:
+# the manager only builds the link, the responses stay in Google Forms and are
+# joined to the dataset through the Participant ID field of each form.
+#
+# How to get a url_template for a form:
+#   1. In Google Forms add (or rename the old "response token" question to) a
+#      short-answer question called "Participant ID".
+#   2. More (three dots) > Get pre-filled link > type any text in that field >
+#      Get link > copy the link.
+#   3. Replace the typed text in the copied link with {participant_id}.
+# Optional extra pre-filled fields use the same trick with these placeholders:
+#   {participant_id} {session_id} {study_name}
+#   {label} (e.g. CFI)  {condition} (C, CFI, CFV, CB, CFBI, CFBV)
+#   {blending} (absent/present)  {feedback} (sync_only/impedance/vector_field)
+#   {sequence_position}  {assigned_sequence_id}  {block_id}
+#   {worlds} (e.g. shield_world,rack_world)  {trial_ids}
+#   final ranking form only: {rank_1} ... {rank_6} (best first), {ranking}
+# Both literal and percent-encoded braces are accepted.
+forms:
+  intake:
+    title: Participant intake
+    url_template: >-
+      https://docs.google.com/forms/d/e/1FAIpQLSdviwAXyZlvHOXZhV0EZF0wATBA_ypIAlOELSlAMuatHxFv8w/viewform?usp=pp_url&entry.1076619304={participant_id}
+  condition:
+    title: Condition questionnaire (after both worlds)
+    url_template: >-
+      https://docs.google.com/forms/d/e/1FAIpQLSeMwSPC03LloeELN_hyc-rWUxEk2HkkVmFTYoG0qwTbvG4MnA/viewform?usp=pp_url&entry.1392501501={participant_id}&entry.592248182={label}
+  final_ranking:
+    title: Final modality ranking
+    url_template: >-
+      https://docs.google.com/forms/d/e/1FAIpQLSfyLJcsFt_fWt7Ypv00goqnBxYGd6Sjv5sIcpZ4Hc57sYeL8Q/viewform?usp=pp_url&entry.1963146497={participant_id}

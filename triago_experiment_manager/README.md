@@ -1,15 +1,14 @@
 # TRIAGo Experiment Session Manager
 
 `triago_experiment_manager` is the experimenter's control panel for the
-C/CF/CB/CFB shared-autonomy user study. It manages:
+C/CFI/CFV/CB/CFBI/CFBV shared-autonomy user study. It manages:
 
 - study-level Williams Latin-square allocation;
 - participant/session/trial metadata;
 - rosbag recording and experiment events;
-- an optional Google Forms + QR workflow;
-- a local 1–7 questionnaire fallback;
+- QR codes that open the Google Forms questionnaires on the participant's phone;
 - iterative and final modality ranking;
-- automatic participant reports;
+- an automatic participant report;
 - software, ROS-graph and parameter snapshots.
 
 The robot/simulation and teleoperation stacks remain separate from the manager.
@@ -21,38 +20,85 @@ For the standalone recorder, see
 
 ## Experimental modalities
 
-The default study contains:
+The default study contains six conditions. The name of a condition is also the
+label used for sequences, trial folders, questionnaires and rankings, and it
+alone fixes blending, guidance and the guidance renderer (resolved by
+`triago_teleop_arms/condition_mapping.py`, the same table the launch files use):
 
-- `C`
-- `CF-impedance`
-- `CF-vector_field`
-- `CB`
-- `CFB-impedance`
-- `CFB-vector_field`
+| Condition | Blending (B) | Haptic guidance (F) | Renderer |
+| --- | --- | --- | --- |
+| `C` | off | off | none |
+| `CFI` | off | on | impedance |
+| `CFV` | off | on | tube / vector field |
+| `CB` | on | off | none |
+| `CFBI` | on | on | impedance |
+| `CFBV` | on | on | tube / vector field |
 
 `C` and `CB` have no haptic renderer because explicit guidance F is disabled.
+`conditions:` in `config/study_config.yaml` therefore lists only
+`- condition: <name>`; a `renderer:` that contradicts the condition is rejected,
+and the former `CF`/`CFB` names (renderer-ambiguous) are no longer accepted.
 
-For simulation trials, the GUI now emits the simulation launch's public
-device interface, for example:
+## Study design: 6 conditions × 2 worlds, one trial each
+
+Every participant tests each of the six conditions once in each world, always
+in the same world order (`shield_world`, then `rack_world`), for 12 recorded
+trials. The worlds and their tasks are defined in the `worlds` section of
+`config/study_config.yaml`:
+
+| World | Task |
+| --- | --- |
+| `shield_world` | right-arm pick, left-arm handover |
+| `rack_world` | left-arm pick |
+
+Each condition is a *condition block* of two consecutive trials (shield, rack).
+The Williams square permutes the six blocks; the world order inside a block is
+fixed and is therefore not counterbalanced (world is confounded with the
+position inside the block).
+
+**Questionnaire.** The condition questionnaire (Google Form, shown as a QR) is
+filled in once per condition, after the rack trial of the block; after the
+shield trial the manager moves straight on to the next trial. The final
+modality ranking form is a copy of the ranking built condition by condition.
+
+**Practice.** Before the first trial the participant tries plain teleoperation
+(condition `C`) in the `tutorial` world to learn the device and the on-screen
+information. It is not recorded, not rated and outside the Latin square; the
+**Practice commands** button shows its launch commands.
+
+## Launch commands
+
+The simulation needs two terminals. The GUI shows both commands for the
+current trial, with a Copy button each:
 
 ```bash
+# 1. Gazebo / QP controller (restart whenever the world changes)
+ros2 launch triago_qp_controller simulation.launch.py world_name:=shield_world
+
+# 2. Teleoperation stack (the condition also resolves the guidance renderer)
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
   teleop_device:=haption haption_mode:=clutch \
-  condition:=CFB guidance_renderer:=vector_field world_name:=tutorial
+  condition:=CFBV world_name:=shield_world
 ```
 
+Both launches must use the same `world_name`. Because the world alternates
+inside every condition block, both launches are restarted before every trial.
 The condition derives the complete simulated handover stack. Real-robot
 commands retain the robot launch's existing `strategy` and `left_handover`
-arguments.
+arguments, and no simulation command is shown.
 
 ## Williams Latin-square counterbalancing
 
 The formal configuration uses `balanced_latin_square` in
 `config/study_config.yaml`. Across every complete cohort of six participants:
 
-- every modality appears once in every presentation position;
+- every modality (condition block) appears once in every presentation position;
 - every modality immediately precedes every other modality once;
 - every Williams row is assigned once.
+
+A Williams square is a Latin square for an even number of conditions that also
+balances first-order carry-over, so each condition always follows a different
+one instead of the same predecessor.
 
 Assignments are serialized and persisted in:
 
@@ -62,110 +108,102 @@ Assignments are serialized and persisted in:
 
 The manager locks allocation across processes and rejects:
 
-- modality/design/seed/repetition changes after the study begins;
+- modality/world/design/seed/repetition changes after the study begins;
 - participant folders without a counterbalancing ledger;
 - ledger/filesystem inconsistencies.
 
 Aborted attempts retain their bag and metadata, do not consume the schedule
 position, and are retried with a new attempt ID.
 
-## Google Forms + QR workflow
+## Data check after a trial (`analyze_trial`)
 
-Google Forms integration is optional and disabled in the committed template
-until form IDs and OAuth credentials are configured.
+Verifies that a trial was recorded properly; it computes no study metrics.
 
-The local experiment dataset remains authoritative. A Google response is never
-considered complete merely because it exists online: the manager must match its
-unique token, validate every value, and import it into local YAML/CSV files.
-
-The recommended workflow uses three forms.
-
-### 1. Participant intake form
-
-Before a Latin-square sequence is allocated, the GUI displays a QR code for a
-single intake form. It should collect only:
-
-- age;
-- teleoperation arm;
-- robotics experience;
-- haptics experience;
-- optional notes;
-- the required prefilled response token.
-
-Do not collect name, email address or another direct identity field. After the
-matching response is imported, the GUI fields are populated and the operator
-may create the participant session. Sequence allocation therefore happens only
-after valid intake data are available.
-
-### 2. Reusable post-trial form
-
-After each Success or Failure:
-
-1. the trial and bag are closed;
-2. the GUI issues a new random response token;
-3. a prefilled URL and QR code are generated for that exact attempt;
-4. the participant fills the form on a phone/tablet;
-5. the manager polls the Google Forms API in a background thread;
-6. the matching response is validated and copied to `trial.yaml` and
-   `trials.csv`;
-7. only then are the next trial and iterative ranking controls unlocked.
-
-This lets the experimenter prepare the next robot/simulation condition while
-the participant completes the questionnaire.
-
-The prefilled URL may also include participant/session/trial/modality metadata,
-but the random response token is the authoritative join key. The manager stores
-only its SHA-256 hash in the experiment metadata.
-
-### 3. Final ranking form
-
-The participant builds the preference order **iteratively in the GUI** after
-each imported post-trial questionnaire. No Google ranking submission is needed
-between trials.
-
-After the final trial:
-
-1. the participant finishes arranging all six modalities in the GUI;
-2. the operator presses **Save Session Ranking**;
-3. the GUI freezes the current order and displays a final QR code;
-4. the QR window shows the selected best-to-worst order as a copying reference;
-5. the participant manually copies it into the final Google Form;
-6. the manager validates that every modality appears exactly once and that the
-   submitted order exactly matches the GUI;
-7. only then is `session_ranking.yaml` finalized.
-
-Use six required dropdown questions:
-
-```text
-Rank 1 (best)
-Rank 2
-Rank 3
-Rank 4
-Rank 5
-Rank 6 (worst)
+```bash
+ros2 run triago_experiment_manager analyze_trial --participant P0001 --condition C --world shield_world
+# optional: --session <session_dir> (several sessions), --root <dataset_root>
 ```
 
-Each dropdown must contain the exact six modality labels. Do not use free-text
-ranking fields. The form should permit another submission so an invalid or
-mismatching response can be corrected.
+It writes into the trial folder `data_check.txt/json` and, in its `plots/` subfolder, `plot_health.png` (message raster per requested
+topic + mean rate vs the expected minimum, with the verdict), `plot_triago_<arm>.png`
+(robot side, ALWAYS one per arm; the assisted spans are tinted and arm switches marked), `plot_haption.png` (device side;
+rows adapt to feedback/blending); the verdict is OK / WARN / FAIL.
+A "no data" panel means the topic was not recorded. The exit status is 1 if a
+trial FAILS. What is judged (expected rates, which topics are streams, events or
+latched, arms per task, tolerated gaps) is the `TOPIC_SPEC` block at the top of
+`analyze_trial.py`: edit it to match your system. Topics expected by the study
+but absent from the recorded profile are reported as such (for example
+`/arbitrator/<arm>/reference_debug` for bags recorded before it was added to `experiment_topics.yaml`).
+Needs `matplotlib` and a sourced ROS 2 environment.
 
-### Local fallback
+## Running the manager and the QR questionnaires
 
-The QR window includes **Use Local GUI Fallback** for the post-trial
-questionnaire. This preserves experiment continuity during:
+`experiment_manager` is the only GUI. The manager shows a QR code, the participant fills the
+Google Form on a phone, and nothing is read back (no Google API, no OAuth, no
+polling, no extra Python packages). Responses stay in Google Forms and are
+joined to the dataset through the **Participant ID** field of each form.
 
-- internet failure;
-- Google authentication failure;
-- phone/tablet problems;
-- Google service interruption;
-- form configuration mistakes.
+```bash
+ros2 run triago_experiment_manager experiment_manager
+```
 
-Both paths write the same seven questionnaire fields. The data source is
-recorded as `google_form`, `gui_fallback`, or `gui`.
+The window has one **Session and recording** section (the Participant ID is
+generated automatically), the **Condition order** (the Williams Latin-square row
+assigned to the participant, one line per condition with its progress), the
+**ranking** and the **Participant questionnaires (QR)** panel.
+
+**Resuming a participant.** In *Session and recording*, **Resume participant**
+lists every participant of the dataset with its progress (the unfinished one
+is preselected). **Resume session** reloads the latest session: completed
+trials, the ranking built so far, the forms already shown and the next trial.
+A recording interrupted by a crash or a closed window is kept as an `aborted`
+attempt (`outcome: interrupted`) and its slot is repeated with a new attempt
+number; if a finished condition was not yet placed in the ranking, the
+placement is asked again. The sequence is never reallocated. Restart the
+simulation and teleop before the next trial. Each resume is logged in
+`session_resume.jsonl`.
+
+**Participant report.** **Open Participant Report** (QR panel) opens
+`participant_report.html` in the browser or a built-in viewer. The file is
+regenerated after the session is created or resumed, after every finished trial
+and after every confirmed ranking placement; a failure to write it is only
+printed and never interrupts the experiment. Because the questionnaires live in
+Google Forms and are not read back, the report lists attempts, outcomes,
+durations, notes and the ranking, and shows the questionnaire columns as empty.
+
+**Ranking.** It starts empty. After a condition is finished in both worlds it
+is added at the bottom; the participant moves it to its place (Move Up / Move
+Down, earlier entries can be adjusted too) and you press **Confirm placement**.
+The next trial unlocks only after that. Every confirmation is saved to
+`session_ranking.yaml` and appended to `ranking_history.jsonl`, so the final
+ranking form is just a copy of the ranking built trial after trial.
+
+The QR panel has one button per form and you decide when to switch:
+
+- *Intake*: shown before the session with the next Participant ID. The manager
+  no longer stores age/arm/experience (`participant.yaml` says they were
+  collected in the intake form).
+- *Condition questionnaire*: pre-filled with the condition of the last
+  completed trial. Show it after the rack trial of the block.
+- *Final ranking*: available once every condition is placed. It shows the
+  ranking to copy and can pre-fill the six rank fields with `{rank_1}` ...
+  `{rank_6}` (the choice text must equal the condition label).
+
+A line above the buttons suggests the next form; it never blocks anything.
+Every QR you show is logged to `form_events.jsonl` in the session folder.
+
+Form links live in `config/qr_forms.yaml`. For each form add (or rename the old
+"response token" question to) a short-answer question **Participant ID**, then
+*More > Get pre-filled link*, type any text in it, copy the link and replace the
+text with `{participant_id}`. You may pre-fill more fields with `{label}`,
+`{condition}`, `{blending}`, `{feedback}`, `{worlds}`, `{trial_ids}`,
+`{sequence_position}`, `{assigned_sequence_id}`, `{block_id}`, `{session_id}`
+and `{study_name}`. The committed templates assume the old token question was
+renamed (same entry ID); edit them if you created a new field.
 
 ## Post-trial questionnaire
 
-The post-trial form and local fallback use the same 1–7 protocol.
+The condition questionnaire (Google Form) uses this 1–7 protocol.
 
 ### Section A — retained NASA-TLX items
 
@@ -174,10 +212,10 @@ The post-trial form and local fallback use the same 1–7 protocol.
 2. **Physical Demand** — How physically demanding was the task?
    `1 = Very Low`, `7 = Very High`.
 3. **Performance** — How successful were you in accomplishing the task?
-   `1 = Perfect`, `7 = Failure`.
+   `1 = Failure`, `7 = Perfect` (as published on the Google Form).
 
-Performance is lower-is-better and must not be silently combined with
-higher-is-better HRI items.
+Performance is higher-is-better, unlike the original NASA-TLX item
+(`1 = Perfect`), so it must not be reverse-coded.
 
 ### Section B — all retained
 
@@ -189,205 +227,34 @@ higher-is-better HRI items.
 Section B uses `1 = Strongly Disagree`, `7 = Strongly Agree`.
 
 For `C`, where no haptic guidance or robot blending is active, Trust may be
-submitted as `N/A` and is stored as blank. For `CF-*`, `CB`, and `CFB-*`, Trust
+submitted as `N/A` and is stored as blank. For `CFI`, `CFV`, `CB`, `CFBI`, and `CFBV`, Trust
 must be a valid integer from 1 to 7.
-
-## Configure Google Forms
-
-### Install Python dependencies
-
-The package declares the required Python dependencies. In an existing ROS
-environment they can also be installed explicitly:
-
-```bash
-python3 -m pip install --upgrade \
-  qrcode[pil] \
-  google-api-python-client \
-  google-auth-httplib2 \
-  google-auth-oauthlib
-```
-
-### Create Google Cloud credentials
-
-1. Create/select a Google Cloud project.
-2. Enable the **Google Forms API**.
-3. Configure the OAuth consent screen.
-4. Create an OAuth client of type **Desktop app**.
-5. Save the downloaded JSON as:
-
-```text
-~/.config/triago/google_forms/credentials.json
-```
-
-The first API check opens a browser for authorization and then stores the local
-refresh token at:
-
-```text
-~/.config/triago/google_forms/token.json
-```
-
-Keep both files outside Git and outside the participant dataset.
-
-### Create and publish the forms
-
-Create and publish the three forms described above. Recommended responder
-settings:
-
-- do not collect email addresses;
-- do not require participant sign-in unless the approved protocol requires it;
-- do not enable “limit to one response”;
-- do not shuffle questions;
-- require every applicable questionnaire/ranking answer;
-- keep the token question required and label it “Do not edit”.
-
-### Generate each prefilled URL template
-
-For each form:
-
-1. Open **More → Pre-fill form**.
-2. Put a distinctive marker such as `TRIAGO_RESPONSE_TOKEN` in the token field.
-3. Generate and copy the prefilled responder link.
-4. Replace that marker in the copied URL with `{response_token}`.
-5. Paste the result into `config/google_forms.yaml`.
-
-The renderer also accepts Google-encoded `%7Bresponse_token%7D`.
-
-Other available post-trial placeholders include:
-
-```text
-{participant_id}
-{session_id}
-{trial_id}
-{schedule_trial_id}
-{condition}
-{renderer}
-{modality}
-{sequence_position}
-{assigned_sequence_id}
-```
-
-Only add a placeholder when the corresponding Google Form field is included in
-the generated prefilled URL.
-
-### Obtain Forms API question IDs
-
-The `entry.*` numbers in a prefilled URL are not the Forms API question IDs.
-After inserting each form's API `form_id` in `config/google_forms.yaml`, run:
-
-```bash
-ros2 run triago_experiment_manager google_forms_inspect --form intake
-ros2 run triago_experiment_manager google_forms_inspect --form post_trial
-ros2 run triago_experiment_manager google_forms_inspect --form final_ranking
-```
-
-Copy the printed question IDs into the YAML mappings.
-
-For the final ranking, list the six API question IDs in best-to-worst order:
-
-```yaml
-rank_question_ids:
-  - <Rank 1 question ID>
-  - <Rank 2 question ID>
-  - <Rank 3 question ID>
-  - <Rank 4 question ID>
-  - <Rank 5 question ID>
-  - <Rank 6 question ID>
-```
-
-Finally set:
-
-```yaml
-google_forms:
-  enabled: true
-```
-
-Rebuild after changing the installed configuration source:
-
-```bash
-colcon build --symlink-install --packages-up-to triago_experiment_manager
-source install/setup.bash
-```
 
 ## Trial lifecycle
 
-1. Import participant intake through its QR code.
+1. Show the **Intake** QR before the session; the participant fills it in.
 2. Create the session and inspect the assigned Latin-square sequence.
-3. Launch the requested teleoperation condition.
+3. Launch the requested teleoperation condition (the GUI shows both commands).
 4. Press **Start Trial** immediately before the participant starts.
 5. Press Success, Failure or Abort.
-6. For Success/Failure, let the participant complete the post-trial QR form.
-7. While waiting, prepare the next condition.
-8. When the manager imports the response, update the provisional ranking.
-9. Repeat for every assigned condition.
-10. After the final questionnaire, arrange the final GUI ranking.
-11. Press **Save Session Ranking** and let the participant copy it into the
-    final ranking form.
-12. Continue only after the manager confirms an exact match.
+6. After the second world of a condition, the participant places the condition
+   in the ranking and you press **Confirm placement**; the next trial unlocks
+   only then. Show the **Condition questionnaire** QR meanwhile.
+7. Repeat for every assigned condition.
+8. When every condition is placed, show the **Final ranking** QR, which
+   pre-fills the ranking built so far.
 
-A rejected Google submission does not unlock the next state. The QR remains
-valid and the participant may submit a corrected response.
+## Form events
 
-## Google Forms metadata
-
-Imported responses record:
-
-```text
-form_id
-response_id
-token_sha256
-issued_at
-submitted_at
-imported_at
-source
-status
-```
-
-Post-trial attempts additionally record:
-
-```text
-questionnaire_version
-questionnaire_status
-questionnaire_completed_at
-mental_demand_1_7
-physical_demand_1_7
-performance_1_7
-control_1_7
-trust_1_7
-smoothness_comfort_1_7
-safety_1_7
-```
-
-The final ranking confirmation is copied to both `session.yaml` and
+Every QR you show is appended to `form_events.jsonl` in the session folder
+(form, participant, URL, condition/block). Ranking placements are appended to
+`ranking_history.jsonl` and the current ranking is kept in
 `session_ranking.yaml`.
-
-## Iterative and final ranking
-
-After every valid questionnaire import, **Move Up** and **Move Down** become
-available for provisional ranking changes. Final save remains locked until:
-
-- every scheduled modality is complete;
-- the final trial questionnaire is imported/saved;
-- the final Google ranking submission matches the current GUI order.
-
-The final ranking remains independent from presentation order.
-
-## Automatic participant report
-
-Each participant directory contains:
-
-```text
-P0001/participant_report.html
-```
-
-The report includes attempts, outcomes, durations, questionnaire results,
-condition-level means and final ranking. Trust N/A is excluded from Trust means.
-The report is regenerated after local or Google questionnaire imports and after
-ranking confirmation.
 
 ## Dataset layout
 
 ```text
-<output_root>/triago_shared_autonomy_latin_square_v1/
+<output_root>/triago_shared_autonomy_latin_square_v3/
   counterbalancing.yaml
   .counterbalancing.lock
   P0001/
@@ -398,7 +265,7 @@ ranking confirmation.
       trial_schedule.yaml
       session_ranking.yaml
       trials.csv
-      trial_003_attempt_01_CF-vector_field/
+      trial_003_attempt_01_CFV/
         trial.yaml
         recorded_topics.txt
         events.jsonl
@@ -409,7 +276,6 @@ ranking confirmation.
         bag/
 ```
 
-Google credentials and OAuth tokens must never be stored in this tree.
 
 ## Run
 

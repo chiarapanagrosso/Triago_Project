@@ -21,6 +21,7 @@
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/wrench.hpp>
+#include <triago_qp_msgs/msg/guidance_geometry.hpp>
 #include <triago_qp_msgs/msg/qp_target.hpp>
 
 namespace haption_force_manager {
@@ -64,6 +65,28 @@ inline CartesianState from_qp_pose_twist(
         pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
     result.linear_velocity = {twist.linear.x, twist.linear.y, twist.linear.z};
     result.angular_velocity = {twist.angular.x, twist.angular.y, twist.angular.z};
+    return result;
+}
+
+// from_guidance_geometry: GuidanceGeometry.msg -> GuidanceGeometry.
+inline GuidanceGeometry from_guidance_geometry(
+    const triago_qp_msgs::msg::GuidanceGeometry & message) {
+    GuidanceGeometry result;
+    result.position = {
+        message.point.position.x, message.point.position.y, message.point.position.z};
+    result.orientation = Eigen::Quaterniond(
+        message.point.orientation.w, message.point.orientation.x,
+        message.point.orientation.y, message.point.orientation.z);
+    result.tangent = {message.tangent.x, message.tangent.y, message.tangent.z};
+    result.tangent_angular = {
+        message.tangent_ang.x, message.tangent_ang.y, message.tangent_ang.z};
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            result.covariance_linear(row, col) = message.cov_lin[3 * row + col];
+            result.covariance_angular(row, col) = message.cov_ang[3 * row + col];
+        }
+    }
+    result.has_orientation = message.has_orientation;
     return result;
 }
 

@@ -187,3 +187,12 @@ generalized band on the real fitted model at synthetic start/goal pairs it was n
 The model file gained one field for this (`y0_d`, the mean path's own demonstrated start position —
 needed to measure Cai & Liu's rotation against; format version 2). Every model regenerates freely
 from `extract_model`, so nothing needed migrating.
+
+
+## Wired into the arbitrator (Stage 9)
+
+`prodmp_learning.online.tables.build_reference_tables` turns a model plus a generalization spec into the
+mean path and per-sample 3x3 covariances the arbitrator consumes. Configure an arm with
+`learning_model_arms` / `learning_model_dir` (arbitrator) and `model_backend:=prodmp_learning` (reference
+generator); `teleop_arms_sim.launch.py` does it automatically for a world that ships
+`data/<world>/right/prodmp_learning_model_right.npz`. See ARCHITECTURE_STATUS.md, "Stage 9".

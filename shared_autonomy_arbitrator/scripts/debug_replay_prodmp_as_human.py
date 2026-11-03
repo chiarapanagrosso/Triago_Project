@@ -17,7 +17,7 @@ isolation:
     So a perfect on-path replay drives alpha to at most 0.5, never higher:
     at high C_R (start/goal, tight tube) alpha -> 0.5; at low C_R (mid-path,
     wide tube) alpha -> 0. Values above 0.5 require the operator to be OFF
-    the path, and alpha is capped at alpha_max (0.8) regardless.
+    the path, and alpha is capped at alpha_max (1.0 by default, i.e. no cap) regardless.
     Use --lateral-offset-m to exercise the C_Hs half of the law.
 
   * If C_H does NOT converge to 1.0 in this test, the bug is in the

@@ -51,12 +51,9 @@ same across both, so it is worth being explicit:
 - `prodmp_reference_generator_with_arbitrator_phase.py` defines
   `ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator)`,
   which is what the `prodmp_reference_generator` executable actually runs
-  (see `setup.py`). It adds two things on top of the base class: (1)
-  optionally replacing the trained nominal goal with a live, perception
-  -derived top-down pre-grasp pose for a configured object (see "Grasp-derived
-  goal" below), and (2) a phase-locked gripper marker on the RViz view,
-  placed at the arbitrator's current index `j*` (read from
-  `arbitrator_phase_topic`) on this node's own generalized rollout.
+  (see `setup.py`). It adds on top of the base class the option of
+  replacing the trained nominal goal with a live, perception-derived top-down
+  pre-grasp pose for a configured object (see "Grasp-derived goal" below).
 
 Keep any behavioral change to the base rollout in
 `prodmp_reference_generator.py`; keep grasp-goal selection and RViz-only
@@ -277,9 +274,13 @@ Key launch arguments:
 | --- | --- | --- |
 | `arm` | `right` | Which arm to drive (only `right` has recorded demonstrations today). |
 | `both_arms` | `false` | Also start a second generator for the left arm. |
-| `rviz_phase_gripper_source` | `prodmp_rollout` | `prodmp_rollout` shows the generalized ProDMP reference at `j*`; `blended_reference` shows the arbitrator's actual blended command instead (used when `guidance_mode:=haptic_and_blending`). |
+| `rviz_line_alpha` | `0.3` | Opacity (0-1) of the learned-trajectory line in RViz. |
+| `rviz_tube_alpha` | `0.05` | Opacity (0-1) of each translucent sphere of the uncertainty tube. |
+| `rviz_show_tube` | `false` | Draw the variance tube. Hidden for now. |
+| `rviz_arrow_count` | `6` | Orientation arrows along the learned path (was 5-20, by path length). |
 | `use_sim_time` | `true` | Must match the QP controller / `target_manager` / arbitrator clock policy. |
-| `top_down_pregrasp_distance_m` | `0.10` | Forwarded to `grasp_goal.top_down_pregrasp_distance_m`; keep this equal to `triago_teleop_arms`'s `grasp_module.top_down_pregrasp_distance_m` (single source of truth — see below). |
+| `top_down_pregrasp_distance_m` | `0.07` | Forwarded to `grasp_goal.top_down_pregrasp_distance_m`; keep this equal to `triago_teleop_arms`'s `grasp_module.top_down_pregrasp_distance_m` (single source of truth — see below). |
+| `pregrasp_distance_m` | `0.10` | Forwarded to `grasp_goal.pregrasp_distance_m`; keep this equal to `triago_teleop_arms`'s `grasp_module.pregrasp_distance_m` (single source of truth — see below). |
 
 ### Perception-derived box goal
 

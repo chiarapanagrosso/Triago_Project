@@ -19,7 +19,6 @@ def _node(*, forward_only=True, window=20):
 def _context(*, previous, active_length):
     return SimpleNamespace(
         j_prev=previous,
-        policy_j_prev=previous,
         n_active=active_length,
         mu_t=None,
         mu_t_ori=None,
@@ -82,17 +81,6 @@ def test_endpoint_orientation_target_does_not_roll_back_with_position_phase():
     np.testing.assert_allclose(orientation[target], orientation[-1])
 
 
-def test_haptic_policy_phase_uses_the_same_forward_only_guarantee():
-    trajectory = _straight_path()
-    ctx = _context(previous=95, active_length=len(trajectory))
-
-    phase = _node(forward_only=True)._find_policy_nearest_point(
-        ctx, trajectory[85], trajectory)
-
-    assert phase == 95
-    assert ctx.policy_j_prev == 95
-
-
 def test_rewind_remains_available_only_when_explicitly_enabled():
     trajectory = _straight_path()
     ctx = _context(previous=95, active_length=len(trajectory))
@@ -106,6 +94,7 @@ def test_rewind_remains_available_only_when_explicitly_enabled():
 def _terminal_selector():
     return SimpleNamespace(
         lookahead_steps=3,
+        lookahead_distance_m=0.0,
         terminal_target_lock_enabled=True,
         terminal_target_lock_radius_m=0.05,
         terminal_target_unlock_radius_m=0.10,

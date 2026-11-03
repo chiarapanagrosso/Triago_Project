@@ -10,7 +10,7 @@ from rclpy.qos import (
     DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
 from scipy.spatial.transform import Rotation
 from std_msgs.msg import String
-from visualization_msgs.msg import Marker, MarkerArray
+from visualization_msgs.msg import MarkerArray
 
 from prodmp_processing.prodmp_reference_generator_with_arbitrator_phase import (
     ProDMPReferenceGeneratorWithArbitratorPhase,
@@ -19,7 +19,7 @@ from prodmp_processing.prodmp_reference_generator_with_arbitrator_phase import (
 
 class RuntimeVisualizationProDMPReferenceGenerator(
         ProDMPReferenceGeneratorWithArbitratorPhase):
-    """Hide inactive phase markers and reproject all object-relative visuals."""
+    """Track the active arm and reproject all object-relative visuals."""
 
     def __init__(self) -> None:
         self._runtime_active_arm: str | None = None
@@ -38,26 +38,14 @@ class RuntimeVisualizationProDMPReferenceGenerator(
             String, self.active_arm_topic, self._active_arm_callback,
             active_arm_qos)
         self.get_logger().info(
-            f"RViz phase marker visibility follows active arm on "
+            f"RViz marker visibility follows active arm on "
             f"'{self.active_arm_topic}'.")
 
     def _active_arm_callback(self, msg: String) -> None:
         value = str(msg.data).strip().lower()
         if value not in ('left', 'right'):
             return
-        previous = self._runtime_active_arm
         self._runtime_active_arm = value
-        if previous == self.arm and value != self.arm:
-            self.rviz_pub.publish(MarkerArray(
-                markers=self._expected_gripper_delete_markers(
-                    self.get_clock().now().to_msg())))
-
-    def _skill_activation_callback(self, msg) -> None:
-        super()._skill_activation_callback(msg)
-        if msg.receiver_arm == self.arm and not msg.active:
-            self.rviz_pub.publish(MarkerArray(
-                markers=self._expected_gripper_delete_markers(
-                    self.get_clock().now().to_msg())))
 
     def _build_static_markers(self) -> None:
         super()._build_static_markers()
@@ -99,60 +87,8 @@ class RuntimeVisualizationProDMPReferenceGenerator(
             and self._held_object_position is not None
             and self._held_object_orientation is not None)
 
-    def _expected_gripper_delete_markers(self, stamp) -> list[Marker]:
-        markers = []
-        for part_id in range(len(self.rviz_gripper_parts)):
-            marker = Marker()
-            marker.header.frame_id = 'base_footprint'
-            marker.header.stamp = stamp
-            marker.ns = f"prodmp_{self.arm}_expected_gripper_at_phase"
-            marker.id = 200 + part_id
-            marker.action = Marker.DELETE
-            markers.append(marker)
-        return markers
-
-    def _expected_gripper_markers(self, stamp):
-        if self._runtime_active_arm != self.arm:
-            return []
-
-        if (self.rviz_phase_gripper_source == 'blended_reference'
-                and self._blended_ref_position is not None
-                and self._blended_ref_orientation is not None):
-            return self._make_gripper_markers(
-                stamp, self._blended_ref_position, self._blended_ref_orientation)
-
-        if (
-            self._arbitrator_j_star is None
-            or self._rviz_pos_plan is None
-            or self._rviz_quat_plan is None
-        ):
-            return []
-
-        idx = int(round(self._arbitrator_j_star))
-        idx = max(0, min(len(self._rviz_pos_plan) - 1, idx))
-        position = np.asarray(self._rviz_pos_plan[idx], dtype=float)
-        orientation = np.asarray(self._rviz_quat_plan[idx], dtype=float)
-
-        if (
-            self.grasp_goal_source == 'held_object'
-            and self._anchor_object_position is not None
-            and self._anchor_object_orientation is not None
-            and self._held_object_position is not None
-            and self._held_object_orientation is not None
-        ):
-            R_anchor = Rotation.from_quat(self._anchor_object_orientation)
-            R_live = Rotation.from_quat(self._held_object_orientation)
-            position_object = R_anchor.inv().apply(
-                position - self._anchor_object_position)
-            orientation_object = (
-                R_anchor.inv() * Rotation.from_quat(orientation))
-            position = self._held_object_position + R_live.apply(position_object)
-            orientation = (R_live * orientation_object).as_quat()
-
-        return self._make_gripper_markers(stamp, position, orientation)
-
     def publish_reference_markers(self) -> None:
-        """Publish trajectory, tube, arrows and phase gripper in live coordinates."""
+        """Publish trajectory, tube and arrows in live coordinates."""
         arr = MarkerArray()
         stamp = self.get_clock().now().to_msg()
 
@@ -204,13 +140,6 @@ class RuntimeVisualizationProDMPReferenceGenerator(
                     marker.pose.orientation.z = float(orientation_live[2])
                     marker.pose.orientation.w = float(orientation_live[3])
             arr.markers.append(marker)
-
-        if self.rviz_show_arbitrator_phase_gripper:
-            expected = self._expected_gripper_markers(stamp)
-            if expected:
-                arr.markers.extend(expected)
-            else:
-                arr.markers.extend(self._expected_gripper_delete_markers(stamp))
 
         self._travelled.clear()
         self.rviz_pub.publish(arr)

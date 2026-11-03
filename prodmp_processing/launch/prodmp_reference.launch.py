@@ -61,6 +61,16 @@ Arguments:
                         instance started by both_arms:=true (default
                         held_object; see prodmp_reference_generator_with_
                         arbitrator_phase.py).
+    receiver_arm:=left|right  arm of that second (handover-receiver) instance
+                        (default left; rack_world uses right, with arm:=left
+                        as the giver).
+    receiver_model_backend:=prodmp_processing|prodmp_learning  model format of
+                        the receiver instance; with prodmp_learning it loads
+                        receiver_learning_model_dir/<receiver_arm>/
+                        prodmp_learning_model_<receiver_arm>.npz (the arbitrator
+                        must load the same file) and the trajectory is still
+                        generalized once and held in the object frame by the
+                        arbitrator.
     pick_selection_mode:=object_id|single_box  right-pick selector. The
                         standalone launch defaults to the deterministic
                         simulation contract object_id + black_box; the real
@@ -84,16 +94,70 @@ def generate_launch_description():
         get_package_share_directory('prodmp_processing'), 'data')
     arm = LaunchConfiguration("arm")
     both_arms = LaunchConfiguration("both_arms")
-    rviz_phase_gripper_source = LaunchConfiguration("rviz_phase_gripper_source")
     use_sim_time = LaunchConfiguration("use_sim_time")
     left_grasp_goal_source = LaunchConfiguration("left_grasp_goal_source")
     pick_selection_mode = LaunchConfiguration("pick_selection_mode")
     pick_object_id = LaunchConfiguration("pick_object_id")
+    model_backend = LaunchConfiguration("model_backend")
+    pick_goal_enabled = LaunchConfiguration("pick_goal_enabled")
+    learning_model_dir = LaunchConfiguration("learning_model_dir")
+    receiver_arm = LaunchConfiguration("receiver_arm")
+    receiver_model_backend = LaunchConfiguration("receiver_model_backend")
+    receiver_learning_model_dir = LaunchConfiguration("receiver_learning_model_dir")
+    cylinder_grasp = LaunchConfiguration("cylinder_grasp")
+    publish_rviz = ParameterValue(
+        LaunchConfiguration("publish_rviz"), value_type=bool)
 
     return LaunchDescription([
         DeclareLaunchArgument("arm", default_value="right",
                               description="Arm to drive: left or right. Trained models for "
                                           "the right pick and left handover are installed."),
+        DeclareLaunchArgument("pick_goal_enabled", default_value="true",
+                              choices=["true", "false"],
+                              description="true: resolve the primary generator's goal from the "
+                                          "perceived object (default). false: use the model's own "
+                                          "nominal goal (grasp_goal.enabled=false) -- for a "
+                                          "prodmp_learning model of a pick whose object does not "
+                                          "move and whose pre-grasp is the demonstrated end pose."),
+        DeclareLaunchArgument("cylinder_grasp", default_value="top_down",
+                              choices=["top_down", "lateral"],
+                              description="How the primary generator's goal grasps a cylinder: "
+                                          "'top_down' (default) or 'lateral' -- a side grasp "
+                                          "with the model's learned final orientation, whose "
+                                          "pre-grasp follows the cylinder wherever it stands."),
+        DeclareLaunchArgument("model_backend", default_value="prodmp_processing",
+                              choices=["prodmp_processing", "prodmp_learning"],
+                              description="Model format of the primary (arm:=...) generator: "
+                                          "'prodmp_processing' (extractor_node's .npz, default) "
+                                          "or 'prodmp_learning' (extract_model's .npz, loaded "
+                                          "from learning_model_dir/<arm>/). The arbitrator must "
+                                          "load the same model for that arm."),
+        DeclareLaunchArgument("learning_model_dir", default_value="",
+                              description="Directory holding <arm>/prodmp_learning_model_<arm>.npz "
+                                          "(e.g. <share>/data/shield_world). Empty -> the data dir."),
+        DeclareLaunchArgument("receiver_arm", default_value="left",
+                              choices=["left", "right"],
+                              description="Arm of the handover-RECEIVER generator started by "
+                                          "both_arms:=true (default left; rack_world, where the "
+                                          "left arm picks and the right arm receives, passes "
+                                          "right). Must differ from arm:=..., the giver's "
+                                          "generator."),
+        DeclareLaunchArgument("receiver_model_backend", default_value="prodmp_processing",
+                              choices=["prodmp_processing", "prodmp_learning"],
+                              description="Model format of the receiver generator, same meaning "
+                                          "as model_backend. The arbitrator must load the same "
+                                          "model for the receiver arm (learning_model_arms)."),
+        DeclareLaunchArgument("receiver_learning_model_dir", default_value="",
+                              description="Directory holding "
+                                          "<receiver_arm>/prodmp_learning_model_<receiver_arm>.npz "
+                                          "(e.g. <share>/data/shield_world). Empty -> the data dir."),
+        DeclareLaunchArgument("publish_rviz", default_value="true",
+                              choices=["true", "false"],
+                              description="Draw the learned trajectory (planned path, "
+                                          "uncertainty tube, start/goal, live target) in "
+                                          "RViz. false in pure teleoperation (condition C): "
+                                          "the generators still publish the generalization "
+                                          "the arbitrator needs, only the display is off."),
         DeclareLaunchArgument("both_arms", default_value="false",
                               description="Also start the learned LEFT handover generator. "
                                           "For the shared-autonomy skill, "
@@ -113,25 +177,27 @@ def generate_launch_description():
                                           "graspable box in the canonical frozen "
                                           "PerceivedScene; only useful for a "
                                           "standalone left-arm pick skill)."),
-        DeclareLaunchArgument("rviz_phase_gripper_source", default_value="prodmp_rollout",
-                              description="What the RViz phase gripper marker shows: "
-                                          "'prodmp_rollout' (the generalized ProDMP "
-                                          "reference at j*) or 'blended_reference' "
-                                          "(the actual blended command the QP tracks "
-                                          "when guidance_mode:=haptic_and_blending)."),
         DeclareLaunchArgument("use_sim_time", default_value="true",
                               description="Use simulation time (/clock). Must match the "
                                           "QP controller and target_manager so the "
                                           "generator's timer, header stamps, and the "
                                           "generalization broadcast are on the same clock."),
-        DeclareLaunchArgument("top_down_pregrasp_distance_m", default_value="0.15",
+        DeclareLaunchArgument("top_down_pregrasp_distance_m", default_value="0.07",
                               description="Top-down pregrasp standoff distance [m]. "
-                                          "Should match grasp_module.top_down_pregrasp_distance_m "
-                                          "in the teleop config (single source of truth)."),
-        DeclareLaunchArgument("pregrasp_distance_m", default_value="0.15",
+                                          "Must match grasp_module.top_down_pregrasp_distance_m "
+                                          "in the teleop config (single source of truth) -- "
+                                          "this default mirrors that config's current value."),
+        DeclareLaunchArgument("pregrasp_height_offset_m", default_value="0.0",
+                              description="Lift of the top-down pre-grasp goal along the vertical. "
+                                          "Must equal grasp_module.pregrasp_height_offset_m in the "
+                                          "teleop config (the pose where GRASP READY is declared); "
+                                          "the parent teleop launch passes it."),
+        DeclareLaunchArgument("pregrasp_distance_m", default_value="0.10",
                               description="Lateral pregrasp standoff distance [m]. "
                                           "The parent teleop launch passes the same value to "
-                                          "the grasp manager and handover coordinator."),
+                                          "the grasp manager and handover coordinator -- this "
+                                          "default mirrors grasp_module.pregrasp_distance_m's "
+                                          "current value in the teleop config."),
         DeclareLaunchArgument(
             "pick_selection_mode", default_value="object_id",
             choices=["single_box", "object_id"],
@@ -160,13 +226,20 @@ def generate_launch_description():
             output="screen",
             parameters=[{"arm": arm,
                          "data_dir": model_data_dir,
-                         "rviz_phase_gripper_source": rviz_phase_gripper_source,
+                         "model_backend": model_backend,
+                         "grasp_goal.enabled": ParameterValue(pick_goal_enabled, value_type=bool),
+                         "learning_model_dir": learning_model_dir,
                          "use_sim_time": ParameterValue(
                              use_sim_time, value_type=bool),
+                         "grasp_goal.cylinder_grasp": cylinder_grasp,
+                         "publish_rviz": publish_rviz,
                          "grasp_goal.selection_mode": pick_selection_mode,
                          "grasp_goal.object_id": pick_object_id,
                          "grasp_goal.pregrasp_distance_m": ParameterValue(
                              LaunchConfiguration("pregrasp_distance_m"),
+                             value_type=float),
+                         "grasp_goal.pregrasp_height_offset_m": ParameterValue(
+                             LaunchConfiguration("pregrasp_height_offset_m"),
                              value_type=float),
                          "grasp_goal.top_down_pregrasp_distance_m":
                              ParameterValue(
@@ -178,14 +251,17 @@ def generate_launch_description():
         Node(
             package="prodmp_processing",
             executable="prodmp_reference_generator",
-            name="prodmp_reference_generator_left",
+            name=["prodmp_reference_generator_", receiver_arm],
             output="screen",
-            parameters=[{"arm": "left",
+            parameters=[{"arm": receiver_arm,
                          "data_dir": model_data_dir,
-                         "arbitrator_phase_topic": "/arbitrator/left/j_star",
-                         "blended_reference_topic":
-                             "/arbitrator/blended_reference/left",
-                         "rviz_phase_gripper_source": rviz_phase_gripper_source,
+                         "model_backend": receiver_model_backend,
+                         "learning_model_dir": receiver_learning_model_dir,
+                         # The held_object goal source always publishes the
+                         # object frame; say so, or the node warns about the
+                         # 'base' default.
+                         "generalization.trajectory_frame": "object",
+                         "publish_rviz": publish_rviz,
                          "use_sim_time": ParameterValue(
                              use_sim_time, value_type=bool),
                          "grasp_goal.source": left_grasp_goal_source,

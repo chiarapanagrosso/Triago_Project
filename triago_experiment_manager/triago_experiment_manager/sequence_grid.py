@@ -132,6 +132,21 @@ def _markdown_escape(value: Any) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ")
 
 
+def _world_lines(registry: dict[str, Any]) -> list[str]:
+    worlds = [
+        str(world.get("name")) for world in registry.get("worlds") or []
+    ]
+    if not worlds:
+        return []
+    return [
+        "- Worlds per condition (fixed order, one trial each): "
+        + " → ".join(f"`{_markdown_escape(name)}`" for name in worlds),
+        "- Each position below is a condition block of "
+        f"{len(worlds)} consecutive trials; the questionnaire is administered "
+        "once, after the last world of the block.",
+    ]
+
+
 def _render_markdown(
     registry: dict[str, Any],
     fields: list[str],
@@ -174,7 +189,8 @@ def _render_markdown(
         f"- Design type: `{_markdown_escape(registry.get('design_type') or '')}`",
         f"- Design hash: `{_markdown_escape(registry.get('design_hash') or '')}`",
         f"- Repetitions: `{int(registry.get('repetitions') or 1)}`",
-        f"- Allocated participants: `{int(registry.get('next_allocation_index') or 0)}`",
+        *_world_lines(registry),
+        f"- Allocated participants: `{len(registry.get('assignments') or {})}`",
         f"- Ledger updated: `{_markdown_escape(registry.get('updated_at') or registry.get('created_at') or '')}`",
         "",
         "The participant column is empty for sequence slots that have not yet been allocated.",

@@ -152,6 +152,17 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     // (0.45-0.60 m) in triago_perception/config/tabletop_perception.yaml.
     this->declare_parameter<double>("hand_tracking_distance_m", 0.5);
 
+    // World-vertical reference (expressed in the Pinocchio root/URDF frame)
+    // used to keep the self-tracking camera image level with the
+    // environment instead of rolling with the gripper's approach axis. The
+    // "obvious" (0,0,1) guess is not always right -- it depends on how this
+    // robot's root link is oriented relative to true gravity-vertical in
+    // this sim -- so this is exposed as a parameter to calibrate without a
+    // rebuild: if the image is rolled by a fixed amount for every gaze
+    // direction, try swapping the axis (e.g. [0,1,0] or [0,-1,0]) or its
+    // sign until the horizon reads level.
+    this->declare_parameter<std::vector<double>>("hand_tracking_world_up", {0.0, 0.0, 1.0});
+
     // Production state contract: raw measured joint velocity only.
     this->declare_parameter<double>("control_rate_hz", 100.0);
     this->declare_parameter<double>("joint_velocity_uncertainty", 0.03);
@@ -182,8 +193,6 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     // --- Hard CBF safety gate ---
     this->declare_parameter<bool>("cbf_safety_gate", true);
     this->declare_parameter<double>("cbf_violation_tol", 1e-3);
-
-
 
     std::string left_gripper_base_link_name = this->get_parameter("left_gripper_base_link_name").as_string();
     std::string left_ee_frame_name = this->get_parameter("left_ee_frame_name").as_string();
@@ -231,6 +240,7 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     const std::vector<std::string> right_names = this->get_parameter("right_names").as_string_array();
     use_vision_ = this->get_parameter("use_vision").as_bool();
     hand_tracking_distance_m_ = this->get_parameter("hand_tracking_distance_m").as_double();
+    head_gaze_up_ = hand_tracking_world_up_;  // hand_tracking_world_up_ is read live -- see controlLoop().
     alpha_vis_ = this->get_parameter("vision_alpha").as_double();
     vision_max_rate_ = this->get_parameter("vision_max_rate").as_double();
     control_rate_hz_ = this->get_parameter("control_rate_hz").as_double();
@@ -531,7 +541,9 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     freq_qp_pub_ = this->create_publisher<std_msgs::msg::Float64>("/qp_debug/freq_qp", 10);
     g_head_tracking_debug_publisher = this->create_publisher<std_msgs::msg::Float64MultiArray>(
         "/qp_debug/head_tracking", 10);
-    
+    hand_gaze_target_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/qp/head_tracking_hand/target", 10);
+
     if (use_vision_) {
         camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
             camera_info_topic, rclcpp::SensorDataQoS(), std::bind(&QPControllerNode::cameraInfoCallback, this, std::placeholders::_1));
@@ -620,8 +632,8 @@ void QPControllerNode::initCasadiSolver() {
     // Decoupled Slack Penalties - Lower weight for rotation allows the solver to 
     // sacrifice orientation near singularities to maintain position tracking.
     // Production values validated by the 100 Hz raw-state timer experiment.
-    double weight_slack_pos = 1000.0;
-    double weight_slack_rot = 500.0;
+    double weight_slack_pos = 10000.0;
+    double weight_slack_rot = 5000.0;
     double weight_vis_slack = 100.0;
 
     MX obj = 0.5 * weight_vel * mtimes(u.T(), mtimes(W_vel, u))  
@@ -832,6 +844,7 @@ void QPControllerNode::initCasadiSolver() {
     
     J_left_full_.resize(6, model_.nv);
     J_right_full_.resize(6, model_.nv);
+    J_head_full_.resize(6, model_.nv);
     J_tot_.resize(12, n_dof_);
     
     J_head_optical_local_ = Eigen::MatrixXd::Zero(6, model_.nv);
@@ -1021,9 +1034,11 @@ void QPControllerNode::controlLoop() {
 
 
     J_left_full_.setZero();
-    pinocchio::getFrameJacobian(model_, data_, ee_left_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_left_full_); 
-    J_right_full_.setZero(); 
-    pinocchio::getFrameJacobian(model_, data_, ee_right_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_right_full_); 
+    pinocchio::getFrameJacobian(model_, data_, ee_left_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_left_full_);
+    J_right_full_.setZero();
+    pinocchio::getFrameJacobian(model_, data_, ee_right_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_right_full_);
+    J_head_full_.setZero();
+    pinocchio::getFrameJacobian(model_, data_, ee_opt_id_, pinocchio::LOCAL_WORLD_ALIGNED, J_head_full_);
     J_tot_.setZero();
 
     for (size_t i = 0; i < left_arm_indices_v_.size(); ++i) {
@@ -1098,6 +1113,10 @@ void QPControllerNode::controlLoop() {
     double head_tracking_activation = 0.0;
     double head_position_error_norm = 0.0;
     double head_orientation_error_norm = 0.0;
+    // Only true on ticks where the autonomous hand-gaze branch below actually
+    // computes a target; gates the /qp/head_tracking_hand/target publish so the
+    // topic doesn't emit a stale target while explorer-driven tracking is active.
+    hand_gaze_target_valid_ = false;
 
     if (head_tracking_active) {
         Eigen::Vector3d target_position;
@@ -1155,8 +1174,50 @@ void QPControllerNode::controlLoop() {
             gaze_direction /= gaze_distance;
             target_position = hand_position - hand_tracking_distance_m_ * gaze_direction;
         }
+        // Read live (not cached at configure time) so hand_tracking_world_up
+        // can be recalibrated with `ros2 param set /qp_controller_node
+        // hand_tracking_world_up "[x,y,z]"` while watching the RViz camera
+        // feed -- the recovery check just below adopts a changed value as
+        // soon as it's safe to, without needing a relaunch.
+        {
+            const auto raw = this->get_parameter("hand_tracking_world_up").as_double_array();
+            if (raw.size() == 3) {
+                const Eigen::Vector3d candidate(raw[0], raw[1], raw[2]);
+                const double candidate_norm = candidate.norm();
+                if (candidate_norm > 1.0e-6) {
+                    hand_tracking_world_up_ = candidate / candidate_norm;
+                }
+            }
+        }
+        // Keep the image aligned with the environment rather than the
+        // gripper: the "up" vector fed to the look-at rotation is, by
+        // construction, exactly the vector whose in-image projection becomes
+        // the vertical (optical Y) axis. head_gaze_up_ persists across
+        // cycles on purpose -- lookAtOpticalRotation()'s own hysteresis
+        // (only swapping to a fallback axis once gaze gets within ~11 deg of
+        // the CURRENT up, at |dot|>0.98) is what prevents a ~90 deg
+        // discontinuous image jump (jiggle) every tick the gaze hovers near
+        // that threshold; unconditionally reseeding every cycle defeats it.
+        //
+        // The one thing plain persistence gets wrong is recovery: after a
+        // single near-vertical gaze tick (e.g. looking straight down during
+        // tuck at startup) swaps head_gaze_up_ to the fallback axis, nothing
+        // ever moved it back, stranding every later frame on that fallback
+        // even once gaze was nowhere near vertical. Fix that with a second,
+        // looser threshold (0.9 vs lookAtOpticalRotation's 0.98) purely for
+        // recovering to the canonical axis -- a Schmitt trigger, so the two
+        // thresholds never fight and can't flip-flop tick to tick.
+        if (gaze_distance > 1.0e-9 &&
+            !head_gaze_up_.isApprox(hand_tracking_world_up_, 1e-9) &&
+            std::abs(gaze_direction.dot(hand_tracking_world_up_)) < 0.9) {
+            head_gaze_up_ = hand_tracking_world_up_;
+        }
         const Eigen::Matrix3d target_rotation =
             lookAtOpticalRotation(current_position, hand_position, head_gaze_up_);
+
+        hand_gaze_target_position_ = target_position;
+        hand_gaze_target_rotation_ = target_rotation;
+        hand_gaze_target_valid_ = true;
 
         const Eigen::Vector3d raw_position_error = current_position - target_position;
         const Eigen::Vector3d raw_orientation_error =
@@ -1315,9 +1376,9 @@ void QPControllerNode::controlLoop() {
     for(int i=0; i<n_dof_; ++i) p_values.push_back(A_vis_right_joint(0, i));
     p_values.push_back(b_vis_right_active);
 
-    // F. Joint Limit Constraint Params 
+    // F. Joint Limit Constraint Params
     for(int i=0; i<n_dof_; ++i) p_values.push_back(q_local[joint_q_indices_[i]]);
-    p_values.push_back(0.5); 
+    p_values.push_back(0.5);
 
     // 4. Solve
     try {
@@ -1364,10 +1425,10 @@ void QPControllerNode::controlLoop() {
             RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 500,
                 "NaN/Inf in u_cmd — emergency stop, resetting warm start.");
 
-            cmd_msg_left.data.assign(head_arm_indices_v_.size(),  0.0); 
-            cmd_msg_left.data.assign(left_arm_indices_v_.size(),  0.0); 
-            cmd_msg_head.data.assign(right_arm_indices_v_.size(), 0.0); 
-                    
+            cmd_msg_head.data.assign(head_arm_indices_v_.size(), 0.0);
+            cmd_msg_left.data.assign(left_arm_indices_v_.size(), 0.0);
+            cmd_msg_right.data.assign(right_arm_indices_v_.size(), 0.0);
+
             cmd_pub_head->publish(cmd_msg_head);
             cmd_pub_left->publish(cmd_msg_left);
             cmd_pub_right->publish(cmd_msg_right);
@@ -1529,6 +1590,29 @@ void QPControllerNode::controlLoop() {
             for(int i=0; i<current_slack.size(); ++i) slack_msg.data.push_back(current_slack(i));
             slack_pub_->publish(slack_msg);
 
+            if (hand_gaze_target_valid_) {
+                Eigen::Quaterniond q_hand_gaze_target(hand_gaze_target_rotation_);
+                if (q_hand_gaze_target_prev_initialized_) {
+                    if (q_hand_gaze_target.dot(q_hand_gaze_target_prev_) < 0.0) {
+                        q_hand_gaze_target.coeffs() *= -1.0;
+                    }
+                }
+                q_hand_gaze_target_prev_ = q_hand_gaze_target;
+                q_hand_gaze_target_prev_initialized_ = true;
+
+                geometry_msgs::msg::PoseStamped hand_gaze_target_msg;
+                hand_gaze_target_msg.header.stamp = this->now();
+                hand_gaze_target_msg.header.frame_id = "base_footprint";
+                hand_gaze_target_msg.pose.position.x = hand_gaze_target_position_(0);
+                hand_gaze_target_msg.pose.position.y = hand_gaze_target_position_(1);
+                hand_gaze_target_msg.pose.position.z = hand_gaze_target_position_(2);
+                hand_gaze_target_msg.pose.orientation.x = q_hand_gaze_target.x();
+                hand_gaze_target_msg.pose.orientation.y = q_hand_gaze_target.y();
+                hand_gaze_target_msg.pose.orientation.z = q_hand_gaze_target.z();
+                hand_gaze_target_msg.pose.orientation.w = q_hand_gaze_target.w();
+                hand_gaze_target_pub_->publish(hand_gaze_target_msg);
+            }
+
             if (use_vision_) {
                 std_msgs::msg::Float64MultiArray slack_vis_msg;
                 for(int i=0; i<current_delta_vis.size(); ++i) slack_vis_msg.data.push_back(current_delta_vis(i));
@@ -1546,8 +1630,11 @@ void QPControllerNode::controlLoop() {
         {
             Eigen::VectorXd twist_left_cart = J_left_full_ * v_local;
             Eigen::VectorXd twist_right_cart = J_right_full_ * v_local;
+            Eigen::VectorXd twist_head_cart = J_head_full_ * v_local;
             Eigen::Quaterniond q_right_curr(R_right_curr_);
             Eigen::Quaterniond q_left_curr(R_left_curr_);
+            Eigen::Quaterniond q_head_curr(data_.oMf[ee_opt_id_].rotation());
+            const Eigen::Vector3d head_pos_curr = data_.oMf[ee_opt_id_].translation();
 
             // Enforce quaternion hemisphere consistency: Eigen::Quaterniond(R) can
             // return either q or -q (both represent the same rotation). Without this
@@ -1557,9 +1644,11 @@ void QPControllerNode::controlLoop() {
             if (q_prev_initialized_) {
                 if (q_left_curr.dot(q_left_prev_) < 0.0) q_left_curr.coeffs() *= -1.0;
                 if (q_right_curr.dot(q_right_prev_) < 0.0) q_right_curr.coeffs() *= -1.0;
+                if (q_head_curr.dot(q_head_prev_) < 0.0) q_head_curr.coeffs() *= -1.0;
             }
             q_left_prev_ = q_left_curr;
             q_right_prev_ = q_right_curr;
+            q_head_prev_ = q_head_curr;
             q_prev_initialized_ = true;
 
             triago_qp_msgs::msg::QpState real_msg;
@@ -1590,10 +1679,24 @@ void QPControllerNode::controlLoop() {
             real_msg.ee_twist_left.linear.x = twist_left_cart(0);  
             real_msg.ee_twist_left.linear.y = twist_left_cart(1);  
             real_msg.ee_twist_left.linear.z = twist_left_cart(2);  
-            real_msg.ee_twist_left.angular.x = twist_left_cart(3);  
-            real_msg.ee_twist_left.angular.y = twist_left_cart(4);  
-            real_msg.ee_twist_left.angular.z = twist_left_cart(5);  
-            
+            real_msg.ee_twist_left.angular.x = twist_left_cart(3);
+            real_msg.ee_twist_left.angular.y = twist_left_cart(4);
+            real_msg.ee_twist_left.angular.z = twist_left_cart(5);
+
+            real_msg.ee_pose_head.position.x = head_pos_curr(0);
+            real_msg.ee_pose_head.position.y = head_pos_curr(1);
+            real_msg.ee_pose_head.position.z = head_pos_curr(2);
+            real_msg.ee_pose_head.orientation.x = q_head_curr.x();
+            real_msg.ee_pose_head.orientation.y = q_head_curr.y();
+            real_msg.ee_pose_head.orientation.z = q_head_curr.z();
+            real_msg.ee_pose_head.orientation.w = q_head_curr.w();
+            real_msg.ee_twist_head.linear.x = twist_head_cart(0);
+            real_msg.ee_twist_head.linear.y = twist_head_cart(1);
+            real_msg.ee_twist_head.linear.z = twist_head_cart(2);
+            real_msg.ee_twist_head.angular.x = twist_head_cart(3);
+            real_msg.ee_twist_head.angular.y = twist_head_cart(4);
+            real_msg.ee_twist_head.angular.z = twist_head_cart(5);
+
             {
                 std::lock_guard<std::mutex> lock(ee_state_mutex_);
                 latest_ee_state_ = real_msg;
@@ -1691,59 +1794,64 @@ void QPControllerNode::controlLoop() {
 
         // ==============================================================================
         // HAPTIC CBF WRENCH COMPUTATION (HIGHLY OPTIMIZED DUAL-SPACE PROJECTION)
+        // Disabled 2026-09-22: nothing on the device actually renders this wrench
+        // (only live_plotter_QP_wrench.py and the experiment rosbag recorder ever
+        // subscribed to /qp/cbf_haptic_wrench/<arm>); kept as reference while we
+        // investigate a continuous sim-only device vibration unrelated to this path.
         // ==============================================================================
+        /*
         int joint_cbf_base_idx = MAX_CBF_CONSTRAINTS + 6;
-        
+
         // 1. Allocate Joint Torque Arrays for Left and Right Arms
         Eigen::VectorXd tau_left = Eigen::VectorXd::Zero(num_left_joints);
         Eigen::VectorXd tau_right = Eigen::VectorXd::Zero(num_right_joints);
-        
+
         // 2. Compute Joint-Space Torques for Left Arm Barrier Limits
         for (int i = 0; i < num_left_joints; ++i) {
             int global_dof_idx = left_col_offset_ + i;
             int lam_idx = joint_cbf_base_idx + global_dof_idx;
             double lam_val = std::abs(lam_g[lam_idx]);
-            
+
             double q_curr = q_local[joint_q_indices_[global_dof_idx]];
             double q_min = q_min_lims_[global_dof_idx];
             double q_max = q_max_lims_[global_dof_idx];
             double q_mid = 0.5 * (q_max + q_min);
-            
+
             // Parabolic derivative sign assignment (Self-Flipping logic)
             // Near upper limit: opposes positive velocity -> negative torque
             // Near lower limit: opposes negative velocity -> positive torque
             tau_left(i) = (q_curr > q_mid) ? -lam_val : lam_val;
         }
-        
+
         // 3. Compute Joint-Space Torques for Right Arm Barrier Limits
         for (int i = 0; i < num_right_joints; ++i) {
             int global_dof_idx = right_col_offset_ + i;
             int lam_idx = joint_cbf_base_idx + global_dof_idx;
             double lam_val = std::abs(lam_g[lam_idx]);
-            
+
             double q_curr = q_local[joint_q_indices_[global_dof_idx]];
             double q_min = q_min_lims_[global_dof_idx];
             double q_max = q_max_lims_[global_dof_idx];
             double q_mid = 0.5 * (q_max + q_min);
-            
+
             tau_right(i) = (q_curr > q_mid) ? -lam_val : lam_val;
         }
-        
+
         // 4. Operational Space Projection via Damped Pseudo-Inverse: F = (J*J^T)^-1 * J * tau
         // We use a small damping factor (regularizer) to guarantee numerical stability near singularities.
         double regularizer = 1e-4;
-        
+
         // Left Arm Wrench Projection
         Eigen::MatrixXd JJT_left = J_left_active * J_left_active.transpose();
         JJT_left.diagonal().array() += regularizer;
         // ldlt().solve() is O(m^3) with m=6, executing in negligible stack-time
         Eigen::VectorXd F_left = JJT_left.ldlt().solve(J_left_active * tau_left);
-        
+
         // Right Arm Wrench Projection
         Eigen::MatrixXd JJT_right = J_right_active * J_right_active.transpose();
         JJT_right.diagonal().array() += regularizer;
         Eigen::VectorXd F_right = JJT_right.ldlt().solve(J_right_active * tau_right);
-        
+
         // 5. Pack and Publish Left Arm Haptic Wrench
         geometry_msgs::msg::Wrench wrench_left_msg;
         wrench_left_msg.force.x = F_left(0);
@@ -1753,7 +1861,7 @@ void QPControllerNode::controlLoop() {
         wrench_left_msg.torque.y = F_left(4);
         wrench_left_msg.torque.z = F_left(5);
         haptic_wrench_left_pub_->publish(wrench_left_msg);
-        
+
         // 6. Pack and Publish Right Arm Haptic Wrench
         geometry_msgs::msg::Wrench wrench_right_msg;
         wrench_right_msg.force.x = F_right(0);
@@ -1763,6 +1871,7 @@ void QPControllerNode::controlLoop() {
         wrench_right_msg.torque.y = F_right(4);
         wrench_right_msg.torque.z = F_right(5);
         haptic_wrench_right_pub_->publish(wrench_right_msg);
+        */
         // ==============================================================================
 
         }

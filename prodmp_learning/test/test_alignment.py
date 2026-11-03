@@ -195,3 +195,64 @@ def test_dba_converges_on_real_left_arm_demonstrations():
     mean_duration = np.mean([d.t[-1] for d in cleaned])
     assert aligned[0].t[-1] == pytest.approx(mean_duration, abs=1e-6)
     assert 30.0 < aligned[0].t[-1] < 38.0  # measured ~33.8 s
+
+
+# --- regularized time map -------------------------------------------------
+
+from prodmp_learning.learning.alignment import regularize_time_map, warp_to_barycenter  # noqa: E402
+
+
+def _staircase_map(n=400, span=30.0):
+    """A DTW-like map: a jump of ~10 s, then a long flat run."""
+    b = np.linspace(0.0, 24.0, n)
+    demo = np.interp(b, [0, 6, 6.2, 15, 24], [0.0, 6.0, 16.0, 16.0, span])
+    return b, demo
+
+
+def test_regularized_map_is_increasing_and_keeps_both_end_points():
+    b, raw = _staircase_map()
+    tau = regularize_time_map(b, raw)
+    assert tau[0] == pytest.approx(raw[0]) and tau[-1] == pytest.approx(raw[-1])
+    assert np.all(np.diff(tau) > 0.0)
+
+
+def test_regularized_map_bounds_the_local_rate_and_removes_the_jump():
+    b, raw = _staircase_map()
+    tau = regularize_time_map(b, raw)
+    mean_rate = (raw[-1] - raw[0]) / (b[-1] - b[0])
+    rate = np.diff(tau) / np.diff(b)
+    assert rate.max() < 4.05 * mean_rate       # the 10 s jump is gone
+    assert rate.min() > 0.24 * mean_rate       # the flat run is no longer flat
+    assert np.abs(np.diff(rate)).max() < 0.2 * mean_rate * 4  # the rate itself changes gradually
+
+
+def test_an_already_smooth_map_is_left_almost_unchanged():
+    b = np.linspace(0.0, 20.0, 400)
+    raw = 1.3 * b
+    assert np.abs(regularize_time_map(b, raw) - raw).max() < 1e-6
+
+
+def test_warp_to_barycenter_uses_slerp_for_orientation():
+    demos = [_warped_demo(p, angle_rate=20.0, source=f"d{i}") for i, p in enumerate((0.8, 1.0, 1.3))]
+    aligned, barycenter, _, _ = align_with_dba(demos, dtw_points=200)
+    demo = demos[0]
+    tm = time_map_to_barycenter(demo, barycenter, aligned[0].t, dtw_points=200)
+    expected_angle = 20.0 * tm
+    actual_angle = aligned[0].orientation.as_euler("zyx", degrees=True)[:, 0]
+    diff = (actual_angle - expected_angle + 180) % 360 - 180
+    assert np.abs(diff).max() < 0.05  # interpolated, not the nearest sample (~0.5 deg before)
+
+
+def test_regularization_reduces_the_sharpness_of_aligned_demonstrations():
+    demos = [_warped_demo(p) for p in (0.6, 0.9, 1.0, 1.3, 1.7)]
+    raw, _, _, _ = align_with_dba(demos, dtw_points=200, regularize=False)
+    smooth, _, _, _ = align_with_dba(demos, dtw_points=200, regularize=True)
+
+    def sharpness(aligned):
+        out = []
+        for d in aligned:
+            step = np.linalg.norm(np.diff(d.position, axis=0), axis=1)
+            out.append(step.max() / max(step.mean(), 1e-12))
+        return np.mean(out)
+
+    assert sharpness(smooth) < sharpness(raw)

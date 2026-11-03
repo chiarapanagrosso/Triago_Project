@@ -86,7 +86,7 @@ class DataRecorderNode(Node):
         self.buttons_topic = self.declare_parameter(
             'buttons_topic', 'virtuose/buttons').get_parameter_value().string_value
         self.gripper_button = self.declare_parameter(
-            'gripper_button', 1).get_parameter_value().integer_value
+            'gripper_button', 0).get_parameter_value().integer_value
 
         self.auto_stop_duration = self.declare_parameter(
             'auto_stop_duration', 0.0).get_parameter_value().double_value
@@ -197,6 +197,7 @@ class DataRecorderNode(Node):
             'vel_x', 'vel_y', 'vel_z',
         ])
         self._row_count = 0
+        self._last_t_rel = -1.0
         self._start_time = self.get_clock().now()
         self._recording = True
         self.get_logger().info(f'Recording started -> {self._current_path}')
@@ -238,6 +239,11 @@ class DataRecorderNode(Node):
 
         now = self.get_clock().now()
         t_rel = (now - self._start_time).nanoseconds * 1e-9
+        # With use_sim_time the same stamp can arrive twice; a repeated time
+        # value breaks interpolation downstream, so log each stamp once.
+        if self._row_count > 0 and t_rel <= self._last_t_rel:
+            return
+        self._last_t_rel = t_rel
 
         pose = getattr(msg, self._pose_field)
         twist = getattr(msg, self._twist_field, None)

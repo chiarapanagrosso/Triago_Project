@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>triago_experiment_manager</name>
-  <version>0.5.3</version>
+  <version>0.6.0</version>
   <description>Separate local and Google Forms GUIs with Latin-square allocation, persistent sequence grids, inline QR workflow, questionnaires, ranking, rosbag recording, and resilient participant reports.</description>
   <maintainer email="user@todo.todo">user</maintainer>
   <license>Apache-2.0</license>

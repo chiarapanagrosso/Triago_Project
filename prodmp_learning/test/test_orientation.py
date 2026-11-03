@@ -77,11 +77,47 @@ def test_quaternion_sign_does_not_affect_rotation_vectors():
 
 @pytest.mark.skipif(not REAL_LEFT_DEMOS.exists(), reason="real demonstration data not present in this checkout")
 def test_max_angle_on_real_left_arm_demonstrations_matches_measured_range():
-    """Regression check against your actual recordings: the largest turn
-    away from the reference should stay near the 112 degrees already
-    measured, comfortably below the 180 degrees where a rotation vector's
-    direction stops being well defined."""
+    """Regression check against your actual recordings: measured from the
+    mid-path reference, the largest turn should stay well below the 112
+    degrees a start-based reference gave, and far from the 180 degrees
+    where a rotation vector's direction stops being well defined."""
     demos = [clean(d) for d in load_demonstrations(REAL_LEFT_DEMOS)]
     ref = reference_orientation(demos)
     angles = [np.degrees(max_angle_from_reference(d.orientation, ref)) for d in demos]
-    assert 90.0 < max(angles) < 130.0
+    assert max(angles) < 100.0
+
+
+def _yaw_sweep(total_deg, n=200, wobble=0.0, seed=0):
+    rng = np.random.default_rng(seed)
+    yaw = np.linspace(0.0, total_deg, n) + wobble * rng.standard_normal(n)
+    return Rotation.from_euler("z", yaw, degrees=True)
+
+
+def test_a_180_degree_turn_has_a_continuous_rotation_vector():
+    """The shield_world regression: a top-down grasp turns the hand by ~180
+    degrees. Measured from the mid-path reference the
+    rotation vector has no 2*pi jumps."""
+    demos = [_demo_with_orientation(_yaw_sweep(-178.0 - 4.0 * k, wobble=0.5, seed=k))
+             for k in range(5)]
+    ref = reference_orientation(demos)
+    for d in demos:
+        smooth = np.linalg.norm(np.diff(to_rotation_vectors(d.orientation, ref), axis=0), axis=1).max()
+        assert smooth < 0.2  # no jumps
+        assert np.degrees(max_angle_from_reference(d.orientation, ref)) < 110.0
+
+
+def test_a_turn_past_180_degrees_from_the_start_does_not_wrap():
+    demos = [_demo_with_orientation(_yaw_sweep(-195.0)) for _ in range(3)]
+    ref = reference_orientation(demos)
+    rv = to_rotation_vectors(demos[0].orientation, ref)
+    assert np.linalg.norm(np.diff(rv, axis=0), axis=1).max() < 0.1
+    start_based = demos[0].orientation[0]
+    assert np.linalg.norm(np.diff(to_rotation_vectors(demos[0].orientation, start_based), axis=0), axis=1).max() > 3.0
+
+
+def test_reference_stays_on_the_demonstrated_side_of_a_180_degree_turn():
+    """Start and end are 180 degrees apart, so 'the middle' is ambiguous
+    (+90 or -90 about z); the demonstrated path decides."""
+    demos = [_demo_with_orientation(_yaw_sweep(-180.0)) for _ in range(3)]
+    ref = reference_orientation(demos)
+    assert (ref.inv() * Rotation.from_euler("z", -90, degrees=True)).magnitude() < np.radians(2.0)

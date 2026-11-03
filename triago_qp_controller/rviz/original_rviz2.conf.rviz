@@ -807,32 +807,6 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /triago/vision_debug_image
       Value: true
-    - Class: rviz_default_plugins/Marker
-      Enabled: true
-      Name: Left Gripper Target
-      Namespaces:
-        left_gripper_target: true
-      Topic:
-        Depth: 5
-        Durability Policy: Volatile
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /visualization_marker/left
-      Value: true
-    - Class: rviz_default_plugins/Marker
-      Enabled: true
-      Name: Right Gripper Target
-      Namespaces:
-        right_gripper_target: true
-      Topic:
-        Depth: 5
-        Durability Policy: Volatile
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /visualization_marker/right
-      Value: true
     - Class: rviz_default_plugins/InteractiveMarkers
       Enable Transparency: true
       Enabled: true

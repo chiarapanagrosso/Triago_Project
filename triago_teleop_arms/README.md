@@ -114,7 +114,7 @@ ros2 launch triago_qp_controller robot.launch.py use_vision:=true
 
 # 2. Complete low-bandwidth trial recorder (set include_rgbd:=true when needed).
 ros2 launch triago_experiment_manager experiment_record.launch.py \
-  trial_id:=T001 condition:=CF \
+  trial_id:=T001 condition:=CFI \
   include_rgbd:=false notes:="real RGB-D right pick, left handover"
 
 # 3. Detect the single parallelepiped, inspect it, return the head and freeze.
@@ -123,13 +123,14 @@ ros2 launch triago_perception world_exploration.launch.py \
 
 # 4. After /perception/world_state reports FROZEN, start the full task.
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
-  strategy:=haption_clutch condition:=CF left_handover:=true \
+  strategy:=haption_clutch condition:=CFI left_handover:=true \
   use_sim_time:=false
 ```
 
-Use `condition:=CFB` in both the recorder metadata and teleoperation command
-for the blended-motion trial. `CF` retains learned-trajectory haptic guidance
-but passes the human target to the QP; `CFB` also sends the blended target.
+Use `condition:=CFBI` (or `CFBV`) in both the recorder metadata and
+teleoperation command for the blended-motion trial. `CFI`/`CFV` retain
+learned-trajectory haptic guidance but pass the human target to the QP;
+`CFBI`/`CFBV` also send the blended target.
 On real hardware the pick target is selected as the only graspable box, so its
 RGB-D track ID is deliberately not configured.
 
@@ -203,12 +204,9 @@ one place:
 
 ```yaml
 use_sim_time: true
-grasp_module.approach_duration_s: 1.0
-grasp_module.final_approach_duration_s: 0.5
-grasp_module.lift_duration_s: 0.6
-grasp_module.pregrasp_timeout_s: 30.0
-grasp_module.final_approach_timeout_s: 20.0
-grasp_module.lift_timeout_s: 20.0
+grasp_module.align_timeout_s: 5.0
+grasp_module.final_approach_timeout_s: 10.0
+grasp_module.lift_timeout_s: 3.0
 grasp_module.timeout_scale: 1.0
 ```
 
@@ -268,9 +266,9 @@ Grasping is unaffected by shared execution: the grasp module always runs in
 full autonomy, and the arbitrator pauses blending (passes the teleop target
 straight through) whenever a grasp is `APPROACHING` or `ATTACHED` on its arm.
 
-## The C/CF/CB/CFB shared-autonomy experiment
+## The C/CFI/CFV/CB/CFBI/CFBV shared-autonomy experiment
 
-Both entry points accept a single `condition:=C|CF|CB|CFB` argument that
+Both entry points accept a single `condition:=C|CFI|CFV|CB|CFBI|CFBV` argument that
 selects the complete clutch shared-autonomy factorial condition, instead of
 having to hand-coordinate `mode`, `guidance_mode`, `feedback`, and
 `feedback.clutch_shared_autonomy.guidance_enabled` yourself:
@@ -278,16 +276,31 @@ having to hand-coordinate `mode`, `guidance_mode`, `feedback`, and
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
   teleop_device:=haption haption_mode:=clutch \
-  condition:=CFB guidance_renderer:=vector_field \
-  world_name:=tutorial
+  condition:=CFBV world_name:=tutorial
 ```
 
-| Condition | `mode` | `guidance_mode` | `feedback` | `guidance_enabled` |
-| --- | --- | --- | --- | --- |
-| `C`   | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `false` |
-| `CF`  | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `true`  |
-| `CB`  | `shared` | `blending_only`       | `clutch_shared_autonomy` | `false` |
-| `CFB` | `shared` | `haptic_and_blending` | `clutch_shared_autonomy` | `true`  |
+The condition name also fixes the guidance renderer, so no
+`guidance_renderer:=` is needed (see below).
+
+| Condition | `mode` | `guidance_mode` | `feedback` | `guidance_enabled` | renderer |
+| --- | --- | --- | --- | --- | --- |
+| `C`    | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `false` | none |
+| `CFI`  | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `true`  | `impedance` |
+| `CFV`  | `shared` | `haptic_only`         | `clutch_shared_autonomy` | `true`  | `vector_field` (tube) |
+| `CB`   | `shared` | `blending_only`       | `clutch_shared_autonomy` | `false` | none |
+| `CFBI` | `shared` | `haptic_and_blending` | `clutch_shared_autonomy` | `true`  | `impedance` |
+| `CFBV` | `shared` | `haptic_and_blending` | `clutch_shared_autonomy` | `true`  | `vector_field` (tube) |
+
+Reading the names: **F** = explicit haptic guidance, **B** = blending, and the
+last letter is the guidance renderer (**I**mpedance, tube / **V**ector field).
+`C` and `CB` render no guidance, so they have no renderer.
+
+Pure teleoperation (`C`) also **draws no learned trajectory**, in every world:
+the ProDMP generators run with `publish_rviz:=false` (no planned path, tube,
+start/goal or live target) and the arbitrator drops its look-ahead arrow
+(`rviz_guidance_arrow:=false`). Only the reference (x_ref) marker and the grasp
+pose solution stay on screen. The pipeline itself is unchanged; the decision
+is `condition_mapping.shows_learned_trajectory()`.
 
 `condition` is case-insensitive and validated: an unrecognized value fails
 the launch with a clear error rather than silently falling back to a
@@ -302,8 +315,14 @@ files, so it cannot drift out of sync between them.
 In simulation, a condition requires `teleop_device:=haption` and
 `haption_mode:=clutch`, starts the complete handover stack for every
 experimental cell, and overrides `blending` and `feedback_mode`.
-`guidance_renderer:=impedance|vector_field` remains orthogonal to the
-condition and selects how explicit guidance force F is rendered.
+The guidance renderer is part of the condition name and is resolved
+automatically (`CFI`/`CFBI`: `impedance`, `CFV`/`CFBV`: `vector_field`), so
+`guidance_renderer:=` must be left empty or agree with the condition: a
+contradicting value (e.g. `condition:=CFI guidance_renderer:=vector_field`)
+fails the launch. For `C` and `CB` no guidance is rendered and the renderer is
+inert. Without `condition:=`, `guidance_renderer:=impedance|vector_field` keeps
+its manual meaning. The old names `CF` and `CFB` no longer identify a single
+condition and are rejected with a hint.
 
 ## Optional force feedback
 
@@ -323,7 +342,7 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
 ```
 
 Available types are `clutch_shared_autonomy` (canonical, composable W_sync +
-optional W_guide for the C/CF/CB/CFB experiment) and `workspace_boundaries`
+optional W_guide for the C/CFI/CFV/CB/CFBI/CFBV experiment) and `workspace_boundaries`
 (kept for future use, forwards CBF wrenches from the QP stack). They are
 implemented by `haption_force_manager`. Robot, simulation, and standalone
 feedback launches default to the conservative Virtuose Desktop profile,
@@ -397,6 +416,25 @@ error crosses the entry threshold it marks the arm **GRASP READY** (with
 hysteresis so the RViz marker doesn't flicker) — the cue that a button press
 will grasp.
 
+The pre-grasp is steadied so it does not slide away while the operator lines
+up with it. The solvers place the candidate's free parameters (cylinder yaw and
+height, box height) at a *query point*, not at the raw EE: the point stays
+still while the EE moves within `grasp_module.candidate_leash_m` of it, and is
+dragged along, trailing by the leash, only by larger motions. So small
+corrections see a fixed target, and walking around the object still moves it
+smoothly. Another candidate (face, grasp type, object) must also beat the
+shown one by `grasp_module.candidate_switch_margin` to replace it. Both at `0`
+restore the old follow-the-EE behavior.
+
+The leash is only for lining up, so it shrinks when the EE is *misplaced*
+with respect to the shown pose: it is full up to the GRASP READY stay
+thresholds (`grasp_position_threshold_stay_m`,
+`grasp_orientation_threshold_stay_rad`), and gone at
+`grasp_module.candidate_leash_release_position_m` /
+`candidate_leash_release_orientation_rad` (position and orientation error to
+the shown pre-grasp; the worse of the two decides). Beyond that the solvers
+follow the raw EE, so a far-off hand gets a pose that adapts to it at once.
+
 ### Per-arm grasp state machine
 
 Each arm runs an independent state machine, advanced every control tick by
@@ -405,7 +443,6 @@ Each arm runs an independent state machine, advanced every control tick by
 | State | Meaning / exit condition |
 | --- | --- |
 | `IDLE` | Teleop. A `close` request that is GRASP READY starts a grasp. |
-| `PREGRASP` | Move to the standoff pose (only used when a grasp/handover is started from farther out). Exits when the pose is reached. |
 | `GRASP_ALIGN` | Center precisely on the object's approach axis (null the lateral miss-distance, square up orientation) at a small standoff, so the fingers straddle the object instead of sweeping into it. Exits when centered. |
 | `FINAL_APPROACH` | Straight-line insertion to the grasp pose. Exits when the configured position and orientation tolerances are reached. |
 | `CLOSE` | Arm frozen at its achieved pose; fingers close. Exits after the close duration. |
@@ -414,7 +451,7 @@ Each arm runs an independent state machine, advanced every control tick by
 | `HOLD` | Object held; the arm is returned to teleop (the operator can move it). |
 | `DETACH` | Release ownership: Gazebo calls `DetachLink`; hardware opens the fingers. |
 | `HANDOVER_DEPART` | The giver backs out along its approach axis after a handover, then restores its CBF pairs. |
-| `ABORT_RETREAT` | A phase timed out; back out to the pregrasp pose, then restore the CBF and return to `IDLE`. |
+| `ABORT_RETREAT` | A phase timed out; back out along the approach axis, then restore the CBF and return to `IDLE`. |
 
 **Simple grasp:** `IDLE` →(button, GRASP READY)→ `GRASP_ALIGN` →
 `FINAL_APPROACH` → `CLOSE` → `ATTACH` → `LIFT` → `HOLD`; releasing
@@ -423,11 +460,9 @@ Each arm runs an independent state machine, advanced every control tick by
 ### Handover (object already held by the other arm)
 
 If the tracked object is already held by the other arm, a button press starts a
-handover instead of a normal pick. Because the CBF initially keeps the empty
-(receiver) arm away from the held object, the transfer is *armed* as soon as
-the receiver is within `grasp_module.handover_trigger_radius_m` — it does not
-have to reach the tight GRASP READY threshold first. The approach then runs the
-same `GRASP_ALIGN` → `FINAL_APPROACH` → `CLOSE` phases, after which the object
+handover instead of a normal pick. Like a normal pick it requires GRASP READY:
+without it the button only closes the fingers. The approach runs the same
+`GRASP_ALIGN` → `FINAL_APPROACH` → `CLOSE` phases, after which the object
 is **detached from the giver first and then attached to the receiver** (the
 link-attacher forbids attaching an already-attached link). The receiver goes to
 `HOLD`; the giver runs `HANDOVER_DEPART` (retreat) and only then reports the
@@ -467,10 +502,11 @@ collision pairs at each stage:
 | `grasp_module.manifold_activation_radius_m` | Only track objects within this radius of the EE. |
 | `grasp_module.grasp_position_threshold_m` / `_stay_m` | GRASP READY enter/stay position thresholds. |
 | `grasp_module.grasp_orientation_threshold_rad` / `_stay_rad` | GRASP READY enter/stay orientation thresholds. |
-| `grasp_module.handover_trigger_radius_m` | How close the receiver must be to arm a handover (before GRASP READY). |
+| `grasp_module.candidate_leash_m` / `candidate_switch_margin` | Pre-grasp steadiness: dead zone before the pose follows the EE, and selection hysteresis between candidates. |
+| `grasp_module.candidate_leash_release_position_m` / `_orientation_rad` | EE error to the shown pre-grasp at which the leash is fully gone (it shrinks from the READY stay thresholds). |
 | `grasp_module.align_centering_tol_m` / `align_orientation_tol_rad` / `align_standoff_m` | `GRASP_ALIGN` centering tolerances and standoff. |
 | `grasp_module.pregrasp_distance_m`, `lift_distance_m` | Approach standoff and lift height. |
-| `grasp_module.*_duration_s`, `*_timeout_s`, `timeout_scale` | Phase trajectory durations and deadlines. |
+| `grasp_module.*_speed_mps`, `track_*`, `*_timeout_s`, `timeout_scale` | TRACK-mode speed caps/gains (`GRASP_ALIGN`, `FINAL_APPROACH`, `LIFT`, retreats) and phase deadlines. |
 | `grasp_module.scene_topic` / `snapshot_topic` | Live and frozen perceived-scene inputs. |
 | `grasp_module.attach_service` / `detach_service` | Gazebo-only link-attacher service names. |
 | `grasp_module.grasp_state_topic` | Topic for `GraspStateUpdate` to the CBF. |

@@ -11,127 +11,30 @@ from pathlib import Path
 import re
 import socket
 
+from ament_index_python.packages import get_package_share_directory
 import yaml
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 
 
-CORE_TOPICS = [
-    # Time, transforms, robot state and hardware commands.
-    '/tf',
-    '/tf_static',
-    '/clock',
-    '/joint_states',
-    '/robot_description',
-    '/diagnostics',
-    '/parameter_events',
-    '/rosout',
-    '/arm_left_joint_space_controller_vel/joint_velocity_cmd',
-    '/arm_right_joint_space_controller_vel/joint_velocity_cmd',
-    '/arm_head_joint_space_controller_vel/joint_velocity_cmd',
-    '/gripper_left_controller/joint_trajectory',
-    '/gripper_right_controller/joint_trajectory',
-    '/gripper_left_controller/controller_state',
-    '/gripper_right_controller/controller_state',
+def profile_topics(profile: str) -> list[str]:
+    """Topics of one recording profile of config/experiment_topics.yaml.
 
-    # RGB-D scene contract and exploration lifecycle.
-    '/perception/bounding_boxes',
-    '/perception/tracked_scene',
-    '/perception/world_snapshot',
-    '/perception/shape_debug',
-    '/perception/world_state',
-    '/perception/world_exploration_debug',
-    '/perception/integration_enabled',
-    '/perception/head_control_owner',
-
-    # CBF and QP: requested, executed and constrained motion.
-    '/triago/cbf_results',
-    '/triago/cbf_val',
-    '/triago/wls_metrics',
-    '/triago/freq_cbf',
-    '/qp_debug/ee_real',
-    '/qp_debug/slack_scalar',
-    '/qp_debug/slack_vision',
-    '/qp_debug/clf_lambdas',
-    '/qp_debug/clf_gamma',
-    '/qp_debug/manip_info',
-    '/qp_debug/lagrange_cbf_multipliers',
-    '/qp_debug/lagrange_joints_multipliers',
-    '/qp_debug/lagrange_vision_multipliers',
-    '/qp_debug/freq_qp',
-    '/qp_debug/head_tracking',
-    '/qp/cbf_vision_constraint',
-    '/qp/cbf_haptic_wrench/left',
-    '/qp/cbf_haptic_wrench/right',
-    '/teleop/target_state/left',
-    '/teleop/target_state/right',
-    '/qp/target_state/left',
-    '/qp/target_state/right',
-
-    # Grasp lifecycle and the moving object representation.
-    '/grasp_module/grasp_state',
-    '/grasp_module/error/left',
-    '/grasp_module/error/right',
-    '/handover/held_object_pose',
-    '/handover/held_object_twist',
-    '/handover/held_object_valid',
-    '/handover/held_object_id',
-    '/handover/held_object_owner',
-    '/handover/assistance_arm',
-    '/handover/left_skill_command',
-    '/handover/left_skill_ready',
-
-    # Learned references and per-arm generalization contracts.
-    '/prodmp/generalization/left',
-    '/prodmp/generalization/right',
-    '/prodmp/learned_terminal_orientation/left',
-    '/prodmp/learned_terminal_orientation/right',
-
-    # Arbitrator outputs. Record both arms even when one is pass-through.
-    '/arbitrator/guidance_target/left',
-    '/arbitrator/guidance_target/right',
-    '/arbitrator/policy_field/left',
-    '/arbitrator/policy_field/right',
-    '/arbitrator/left/alpha_lin',
-    '/arbitrator/left/alpha_ang',
-    '/arbitrator/right/alpha_lin',
-    '/arbitrator/right/alpha_ang',
-    '/arbitrator/left/j_star',
-    '/arbitrator/right/j_star',
-    '/arbitrator/left/guidance_stiffness_scale_lin',
-    '/arbitrator/left/guidance_stiffness_scale_ang',
-    '/arbitrator/right/guidance_stiffness_scale_lin',
-    '/arbitrator/right/guidance_stiffness_scale_ang',
-    '/arbitrator/confidence_debug_lin',
-    '/arbitrator/confidence_debug_ang',
-    '/arbitrator/C_R_lin',
-    '/arbitrator/C_R_ang',
-    '/arbitrator/C_H_lin',
-    '/arbitrator/C_H_ang',
-    '/arbitrator/C_Rs_lin',
-    '/arbitrator/C_Rs_ang',
-    '/arbitrator/C_Hs_lin',
-    '/arbitrator/C_Hs_ang',
-
-    # Generic operator selection, Haption input, trial gates, rendered
-    # feedback and final device command.
-    '/teleop/active_arm',
-    '/virtuose/pose',
-    '/virtuose/velocity',
-    '/virtuose/buttons',
-    '/virtuose/deadman',
-    '/virtuose/active_arm',
-    '/virtuose/feedback_enabled',
-    '/virtuose/joystick_mode_active',
-    '/virtuose/external_force_cmd',
-    '/virtuose/joystick_force_cmd',
-    '/virtuose/force_cmd',
-    '/haption_force_manager/debug/sync_wrench',
-    '/haption_force_manager/debug/guidance_wrench',
-    '/haption_force_manager/debug/composed_wrench',
-    '/teleop/workspace_boundary_event',
-]
+    The experiment-manager GUI records from the same file, so a bag made with
+    this launch file and one made from the GUI always hold the same topics.
+    """
+    path = Path(get_package_share_directory('triago_experiment_manager')) / 'config' / 'experiment_topics.yaml'
+    with path.open(encoding='utf-8') as stream:
+        config = yaml.safe_load(stream)
+    if profile not in config['profiles']:
+        raise RuntimeError(
+            f"Unknown recording profile '{profile}'; choose one of {sorted(config['profiles'])}.")
+    topics = [
+        topic
+        for group in config['profiles'][profile]['groups']
+        for topic in config['topic_groups'][group]]
+    return list(dict.fromkeys(topics))
 
 
 def _safe_label(value: str, fallback: str) -> str:
@@ -167,7 +70,7 @@ def _start_recorder(context):
     timestamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S_%z')
     bag_path = output_root / f'{timestamp}_{condition}_{trial}'
 
-    topics = list(CORE_TOPICS)
+    topics = profile_topics(value('profile'))
     if include_rgbd:
         topics.extend(_rgbd_topics(value('camera_prefix')))
     topics = list(dict.fromkeys(topics))
@@ -179,6 +82,7 @@ def _start_recorder(context):
         'trial_id': value('trial_id'),
         'condition': value('condition'),
         'notes': value('notes'),
+        'profile': value('profile'),
         'include_rgbd': include_rgbd,
         'camera_prefix': value('camera_prefix'),
         'storage_id': value('storage_id'),
@@ -212,10 +116,15 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'trial_id', default_value='T001'),
         DeclareLaunchArgument(
-            'condition', default_value='CF',
-            description='Trial condition label, normally CF or CFB.'),
+            'condition', default_value='CFI',
+            description='Trial condition: C, CFI, CFV, CB, CFBI or CFBV.'),
         DeclareLaunchArgument(
             'notes', default_value=''),
+        DeclareLaunchArgument(
+            'profile', default_value='full_with_logs',
+            description=(
+                'Recording profile of config/experiment_topics.yaml: full, '
+                'full_with_logs (adds /rosout) or lightweight.')),
         DeclareLaunchArgument(
             'include_rgbd', default_value='false', choices=['true', 'false'],
             description='Also record point clouds and RGB/depth images.'),

@@ -3,10 +3,9 @@
 static_plot_shared_autonomy.py
 
 STATIC (offline, non-animated) plots of the shared-control parameters from a
-recorded run. This is the offline counterpart of
-shared_autonomy_arbitrator/live_plotter_shared_autonomy.py: same quantities,
-but rendered once to PNG from a finished recording instead of animated from
-live subscriptions, so a run can be analysed after the fact.
+recorded run. This is the offline counterpart of the live view: the same
+quantities, rendered once to PNG from a finished recording instead of animated
+from live subscriptions, so a run can be analysed after the fact.
 
 INPUT is the CSV written by bag_dump_confidence.py, NOT the bag itself. That
 is deliberate: bag_dump_confidence.py already owns the rosbag2 reader and the
@@ -44,7 +43,7 @@ import matplotlib
 matplotlib.use('Agg')          # headless: write files, never open a window
 import matplotlib.pyplot as plt
 
-ALPHA_MAX_DEFAULT = 0.8
+ALPHA_MAX_DEFAULT = 1.0
 C_HS_CEILING = 0.5             # C_Hs = 0.5*(1-C_H) is bounded above by 0.5
 
 

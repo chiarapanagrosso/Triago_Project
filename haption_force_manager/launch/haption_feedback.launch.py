@@ -14,7 +14,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'strategy', default_value='clutch_shared_autonomy',
-            description='clutch_shared_autonomy or workspace_boundaries'),
+            description='clutch_shared_autonomy (the only feedback strategy)'),
         DeclareLaunchArgument(
             'config',
             default_value=os.path.join(

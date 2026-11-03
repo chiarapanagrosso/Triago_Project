@@ -6,10 +6,11 @@ Panels:
       Expanded:
         - /Global Options1
         - /Status1
+        - /RobotModel1
         - /TF1/Frames1
         - /MarkerArray1
       Splitter Ratio: 0.5
-    Tree Height: 531
+    Tree Height: 413
   - Class: rviz_common/Selection
     Name: Selection
   - Class: rviz_common/Tool Properties
@@ -59,7 +60,7 @@ Visualization Manager:
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /robot_description
+        Value: /robot_description_no_head
       Enabled: true
       Links:
         All Links Enabled: true
@@ -464,297 +465,19 @@ Visualization Manager:
       Value: true
       Visual Enabled: true
     - Class: rviz_default_plugins/TF
-      Enabled: true
+      Enabled: false
       Frame Timeout: 15
       Frames:
         All Enabled: false
-        arm_head_1_link:
-          Value: false
-        arm_head_2_link:
-          Value: false
-        arm_head_3_link:
-          Value: false
-        arm_head_4_link:
-          Value: false
-        arm_head_5_link:
-          Value: false
-        arm_head_6_link:
-          Value: false
-        arm_head_7_link:
-          Value: false
-        arm_head_tool_link:
-          Value: false
-        arm_left_1_link:
-          Value: false
-        arm_left_2_link:
-          Value: false
-        arm_left_3_link:
-          Value: false
-        arm_left_4_link:
-          Value: false
-        arm_left_5_link:
-          Value: false
-        arm_left_6_link:
-          Value: false
-        arm_left_7_link:
-          Value: false
-        arm_left_tool_link:
-          Value: false
-        arm_right_1_link:
-          Value: false
-        arm_right_2_link:
-          Value: false
-        arm_right_3_link:
-          Value: false
-        arm_right_4_link:
-          Value: false
-        arm_right_5_link:
-          Value: false
-        arm_right_6_link:
-          Value: false
-        arm_right_7_link:
-          Value: false
-        arm_right_tool_link:
-          Value: false
-        base_antenna_left_link:
-          Value: false
-        base_antenna_right_link:
-          Value: false
-        base_dock_link:
-          Value: false
-        base_footprint:
-          Value: false
-        base_front_laser_link:
-          Value: false
-        base_imu_link:
-          Value: false
-        base_link:
-          Value: false
-        base_rear_laser_link:
-          Value: false
-        camera_head_camera_link:
-          Value: true
-        camera_head_camera_rgbd_bottom_screw_frame:
-          Value: true
-        camera_head_camera_rgbd_link:
-          Value: true
-        camera_optical_frame:
-          Value: true
-        gripper_left_base_finger_left_link:
-          Value: false
-        gripper_left_base_finger_right_link:
-          Value: false
-        gripper_left_base_link:
-          Value: false
-        gripper_left_fingertip_left_link:
-          Value: false
-        gripper_left_fingertip_right_link:
-          Value: false
-        gripper_left_grasping_link:
-          Value: true
-        gripper_left_inner_finger_left_link:
-          Value: false
-        gripper_left_inner_finger_right_link:
-          Value: false
-        gripper_left_outer_finger_left_link:
-          Value: false
-        gripper_left_outer_finger_right_link:
-          Value: false
-        gripper_left_screw_left_link:
-          Value: false
-        gripper_left_screw_right_link:
-          Value: false
-        gripper_right_base_finger_left_link:
-          Value: false
-        gripper_right_base_finger_right_link:
-          Value: false
-        gripper_right_base_link:
-          Value: false
-        gripper_right_fingertip_left_link:
-          Value: false
-        gripper_right_fingertip_right_link:
-          Value: false
-        gripper_right_grasping_link:
-          Value: true
-        gripper_right_inner_finger_left_link:
-          Value: false
-        gripper_right_inner_finger_right_link:
-          Value: false
-        gripper_right_outer_finger_left_link:
-          Value: false
-        gripper_right_outer_finger_right_link:
-          Value: false
-        gripper_right_screw_left_link:
-          Value: false
-        gripper_right_screw_right_link:
-          Value: false
-        suspension_front_left_link:
-          Value: false
-        suspension_front_right_link:
-          Value: false
-        suspension_rear_left_link:
-          Value: false
-        suspension_rear_right_link:
-          Value: false
-        torso_arm_head_link:
-          Value: false
-        torso_arm_left_link:
-          Value: false
-        torso_arm_right_link:
-          Value: false
-        torso_fixed_column_link:
-          Value: false
-        torso_fixed_link:
-          Value: false
-        torso_imu_link:
-          Value: false
-        torso_lift_link:
-          Value: false
-        virtual_base_laser_link:
-          Value: false
-        wheel_front_left_link:
-          Value: false
-        wheel_front_right_link:
-          Value: false
-        wheel_rear_left_link:
-          Value: false
-        wheel_rear_right_link:
-          Value: false
-        wrist_left_ft_sensor_base_link:
-          Value: false
-        wrist_left_ft_sensor_link:
-          Value: false
-        wrist_left_ft_tool_link:
-          Value: false
-        wrist_right_ft_sensor_base_link:
-          Value: false
-        wrist_right_ft_sensor_link:
-          Value: false
-        wrist_right_ft_tool_link:
-          Value: false
       Marker Scale: 0.5
       Name: TF
       Show Arrows: true
       Show Axes: true
       Show Names: false
       Tree:
-        base_footprint:
-          base_link:
-            base_antenna_left_link:
-              {}
-            base_antenna_right_link:
-              {}
-            base_dock_link:
-              {}
-            base_front_laser_link:
-              {}
-            base_imu_link:
-              {}
-            base_rear_laser_link:
-              {}
-            suspension_front_left_link:
-              wheel_front_left_link:
-                {}
-            suspension_front_right_link:
-              wheel_front_right_link:
-                {}
-            suspension_rear_left_link:
-              wheel_rear_left_link:
-                {}
-            suspension_rear_right_link:
-              wheel_rear_right_link:
-                {}
-            torso_fixed_column_link:
-              {}
-            torso_fixed_link:
-              torso_lift_link:
-                arm_head_1_link:
-                  arm_head_2_link:
-                    arm_head_3_link:
-                      arm_head_4_link:
-                        arm_head_5_link:
-                          arm_head_6_link:
-                            arm_head_7_link:
-                              arm_head_tool_link:
-                                camera_head_camera_link:
-                                  camera_head_camera_rgbd_bottom_screw_frame:
-                                    camera_head_camera_rgbd_link:
-                                      camera_optical_frame:
-                                        {}
-                arm_left_1_link:
-                  arm_left_2_link:
-                    arm_left_3_link:
-                      arm_left_4_link:
-                        arm_left_5_link:
-                          arm_left_6_link:
-                            arm_left_7_link:
-                              arm_left_tool_link:
-                                wrist_left_ft_sensor_base_link:
-                                  wrist_left_ft_sensor_link:
-                                    {}
-                                  wrist_left_ft_tool_link:
-                                    gripper_left_base_link:
-                                      gripper_left_base_finger_left_link:
-                                        gripper_left_inner_finger_left_link:
-                                          gripper_left_fingertip_left_link:
-                                            {}
-                                        gripper_left_screw_left_link:
-                                          {}
-                                      gripper_left_base_finger_right_link:
-                                        gripper_left_inner_finger_right_link:
-                                          gripper_left_fingertip_right_link:
-                                            {}
-                                        gripper_left_screw_right_link:
-                                          {}
-                                      gripper_left_grasping_link:
-                                        {}
-                                      gripper_left_outer_finger_left_link:
-                                        {}
-                                      gripper_left_outer_finger_right_link:
-                                        {}
-                arm_right_1_link:
-                  arm_right_2_link:
-                    arm_right_3_link:
-                      arm_right_4_link:
-                        arm_right_5_link:
-                          arm_right_6_link:
-                            arm_right_7_link:
-                              arm_right_tool_link:
-                                wrist_right_ft_sensor_base_link:
-                                  wrist_right_ft_sensor_link:
-                                    {}
-                                  wrist_right_ft_tool_link:
-                                    gripper_right_base_link:
-                                      gripper_right_base_finger_left_link:
-                                        gripper_right_inner_finger_left_link:
-                                          gripper_right_fingertip_left_link:
-                                            {}
-                                        gripper_right_screw_left_link:
-                                          {}
-                                      gripper_right_base_finger_right_link:
-                                        gripper_right_inner_finger_right_link:
-                                          gripper_right_fingertip_right_link:
-                                            {}
-                                        gripper_right_screw_right_link:
-                                          {}
-                                      gripper_right_grasping_link:
-                                        {}
-                                      gripper_right_outer_finger_left_link:
-                                        {}
-                                      gripper_right_outer_finger_right_link:
-                                        {}
-                torso_arm_head_link:
-                  {}
-                torso_arm_left_link:
-                  {}
-                torso_arm_right_link:
-                  {}
-                torso_imu_link:
-                  {}
-            virtual_base_laser_link:
-              {}
+        {}
       Update Interval: 0
-      Value: true
+      Value: false
     - Class: rviz_default_plugins/MarkerArray
       Enabled: false
       Name: RobotCollisions
@@ -781,7 +504,7 @@ Visualization Manager:
         Value: /triago/debug/closest_distance
       Value: true
     - Class: rviz_default_plugins/Image
-      Enabled: true
+      Enabled: false
       Max Value: 1
       Median window: 5
       Min Value: 0
@@ -793,32 +516,6 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /triago/vision_debug_image
-      Value: true
-    - Class: rviz_default_plugins/Marker
-      Enabled: false
-      Name: Left Gripper Target
-      Namespaces:
-        {}
-      Topic:
-        Depth: 5
-        Durability Policy: Volatile
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /visualization_marker/left
-      Value: false
-    - Class: rviz_default_plugins/Marker
-      Enabled: false
-      Name: Right Gripper Target
-      Namespaces:
-        {}
-      Topic:
-        Depth: 5
-        Durability Policy: Volatile
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /visualization_marker/right
       Value: false
     - Class: rviz_default_plugins/InteractiveMarkers
       Enable Transparency: true
@@ -833,7 +530,7 @@ Visualization Manager:
       Enabled: true
       Name: Frozen Perception Scene
       Namespaces:
-        {}
+        world_snapshot/objects: true
       Topic:
         Depth: 1
         Durability Policy: Transient Local
@@ -1015,35 +712,35 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 1.6549394130706787
+      Distance: 1.7566527128219604
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.49208202958106995
-        Y: 0.0370565764605999
-        Z: 0.7632291913032532
+        X: 1.0503908395767212
+        Y: -0.017509236931800842
+        Z: -0.14476752281188965
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 1.1549996137619019
-      Target Frame: <Fixed Frame>
+      Pitch: 0.9399999976158142
+      Target Frame: torso_lift_link
       Value: Orbit (rviz)
-      Yaw: 3.16658878326416
+      Yaw: 3.1415929794311523
     Saved: ~
 Window Geometry:
   Displays:
-    collapsed: false
+    collapsed: true
   Head Camera Color:
     collapsed: false
-  Height: 1011
-  Hide Left Dock: false
+  Height: 996
+  Hide Left Dock: true
   Hide Right Dock: true
-  QMainWindow State: 000000ff00000000fd0000000400000000000001560000039dfc0200000009fb0000001200530065006c0065006300740069006f006e00000001e10000009b0000005c00fffffffb0000001e0054006f006f006c002000500072006f007000650072007400690065007302000001ed000001df00000185000000a3fb000000120056006900650077007300200054006f006f02000001df000002110000018500000122fb000000200054006f006f006c002000500072006f0070006500720074006900650073003203000002880000011d000002210000017afb000000100044006900730070006c006100790073010000003b0000024e000000c700fffffffb0000002000730065006c0065006300740069006f006e00200062007500660066006500720200000138000000aa0000023a00000294fb00000014005700690064006500530074006500720065006f02000000e6000000d2000003ee0000030bfb0000000c004b0069006e0065006300740200000186000001060000030c00000261fb000000220048006500610064002000430061006d00650072006100200043006f006c006f0072010000028f000001490000002800ffffff000000010000010f00000379fc0200000003fb0000001e0054006f006f006c002000500072006f00700065007200740069006500730100000041000000780000000000000000fb0000000a00560069006500770073000000003b00000379000000a000fffffffb0000001200530065006c0065006300740069006f006e010000025a000000b200000000000000000000000200000490000000a9fc0100000001fb0000000a00560069006500770073030000004e00000080000002e10000019700000003000003c000000037fc0100000002fb0000000800540069006d00650000000000000003c00000025300fffffffb0000000800540069006d00650100000000000004500000000000000000000002640000039d00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd0000000400000000000001da00000399fc0200000009fb0000001200530065006c0065006300740069006f006e00000001e10000009b000000ab00fffffffb0000001e0054006f006f006c002000500072006f007000650072007400690065007302000001ed000001df00000185000000a3fb000000120056006900650077007300200054006f006f02000001df000002110000018500000122fb000000200054006f006f006c002000500072006f0070006500720074006900650073003203000002880000011d000002210000017afb000000100044006900730070006c0061007900730000000022000003990000017800fffffffb0000002000730065006c0065006300740069006f006e00200062007500660066006500720200000138000000aa0000023a00000294fb00000014005700690064006500530074006500720065006f02000000e6000000d2000003ee0000030bfb0000000c004b0069006e0065006300740200000186000001060000030c00000261fb000000220048006500610064002000430061006d00650072006100200043006f006c006f007200000001a6000002150000004500ffffff000000010000010f00000379fc0200000003fb0000001e0054006f006f006c002000500072006f00700065007200740069006500730100000041000000780000000000000000fb0000000a00560069006500770073000000003b000003790000012300fffffffb0000001200530065006c0065006300740069006f006e010000025a000000b200000000000000000000000200000490000000a9fc0100000001fb0000000a00560069006500770073030000004e00000080000002e10000019700000003000003c000000037fc0100000002fb0000000800540069006d00650000000000000003c00000046000fffffffb0000000800540069006d00650100000000000004500000000000000000000005fa0000039900000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730000000000ffffffff0000000000000000
   Selection:
     collapsed: false
   Time:
@@ -1052,6 +749,6 @@ Window Geometry:
     collapsed: false
   Views:
     collapsed: true
-  Width: 960
-  X: 66
-  Y: 32
+  Width: 1530
+  X: 140
+  Y: 930

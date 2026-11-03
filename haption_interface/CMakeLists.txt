@@ -21,7 +21,7 @@ include_directories(include/haption_interface)
 # ==============================================================================
 # 2. Add the executables
 # ==============================================================================
-# Original Node
+# Virtuose server: config-file-driven, watchdog/slew/damping safety layer.
 add_executable(virtuose_server_node src/virtuose_server_node.cpp)
 target_include_directories(virtuose_server_node PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -33,16 +33,9 @@ target_include_directories(virtuose_server_node_VIRTMECH PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 
-# [NEW] Config-based Node (Triago base_footprint aligned)
-add_executable(virtuose_server_node_config src/virtuose_server_node_config.cpp)
-target_include_directories(virtuose_server_node_config PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
-
 # ==============================================================================
 # 3. Link the C++ executables to ROS 2
 # ==============================================================================
-# Original Node
 ament_target_dependencies(virtuose_server_node
   rclcpp
   geometry_msgs
@@ -57,42 +50,26 @@ ament_target_dependencies(virtuose_server_node_VIRTMECH
   sensor_msgs
 )
 
-# [NEW] Config-based Node
-ament_target_dependencies(virtuose_server_node_config
-  rclcpp
-  geometry_msgs
-  sensor_msgs
-  std_msgs
-)
-
 # ==============================================================================
 # 4. Link the Virtuose shared library (.so file) AND the TIRPC library
 # ==============================================================================
-# Original Node
-target_link_libraries(virtuose_server_node 
-  ${CMAKE_CURRENT_SOURCE_DIR}/lib/libVirtuoseAPI.so 
+target_link_libraries(virtuose_server_node
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/libVirtuoseAPI.so
   ${TIRPC_LIBRARIES}
 )
 
 # [NEW] VIRTMECH Node
-target_link_libraries(virtuose_server_node_VIRTMECH 
-  ${CMAKE_CURRENT_SOURCE_DIR}/lib/libVirtuoseAPI.so 
-  ${TIRPC_LIBRARIES}
-)
-
-# [NEW] Config-based Node
-target_link_libraries(virtuose_server_node_config 
-  ${CMAKE_CURRENT_SOURCE_DIR}/lib/libVirtuoseAPI.so 
+target_link_libraries(virtuose_server_node_VIRTMECH
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/libVirtuoseAPI.so
   ${TIRPC_LIBRARIES}
 )
 
 # ==============================================================================
 # 5. Install the executables so 'ros2 run' can find them
 # ==============================================================================
-install(TARGETS 
+install(TARGETS
   virtuose_server_node
   virtuose_server_node_VIRTMECH
-  virtuose_server_node_config
   DESTINATION lib/${PROJECT_NAME})
 
 # 6. Install the include directory

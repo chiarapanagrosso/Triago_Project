@@ -16,7 +16,7 @@ def generate_launch_description():
         default_value=PathJoinSubstitution([
             FindPackageShare('haption_interface'),
             'config',
-            'virtuose_config.yaml'
+            'virtuose_config_desktop.yaml'
         ]),
         description='Path to the Virtuose server YAML configuration file'
     )
@@ -31,8 +31,8 @@ def generate_launch_description():
     # Node to run when debug is true (output='screen')
     virtuose_node_debug = Node(
         package='haption_interface',
-        executable='virtuose_server_node_config',
-        name='virtuose_server_node_config',
+        executable='virtuose_server_node',
+        name='virtuose_server_node',
         output='screen',
         parameters=[config_file],
         condition=IfCondition(debug)
@@ -41,8 +41,8 @@ def generate_launch_description():
     # Node to run when debug is false (output='log')
     virtuose_node_log = Node(
         package='haption_interface',
-        executable='virtuose_server_node_config',
-        name='virtuose_server_node_config',
+        executable='virtuose_server_node',
+        name='virtuose_server_node',
         output='log',
         parameters=[config_file],
         condition=UnlessCondition(debug)

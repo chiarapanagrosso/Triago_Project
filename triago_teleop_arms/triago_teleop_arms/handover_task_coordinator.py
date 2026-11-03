@@ -235,6 +235,10 @@ class HandoverTaskCoordinator(Node):
         self._held_object_orientation = None
         self._receiver_ee_position = None
         self._receiver_ee_orientation = None
+        # Giver hand position: where along the held object the giver grips
+        # decides which part of it the receiver may take (see
+        # handover_grasp_band.py).
+        self._giver_ee_position = None
         # Pending activation context: set when the giver reports HOLDING but
         # the held-object tracker has not yet caught up.
         self._pending_object_id = None
@@ -250,6 +254,7 @@ class HandoverTaskCoordinator(Node):
 
         ee_field = f'ee_pose_{self.receiver_arm}'
         self._receiver_pose_field = ee_field
+        self._giver_pose_field = f'ee_pose_{self.giver_arm}'
 
         # --- ROS interfaces ------------------------------------------------
         self.sub_grasp_state = self.create_subscription(
@@ -345,6 +350,9 @@ class HandoverTaskCoordinator(Node):
         self._receiver_ee_orientation = np.array([
             pose.orientation.x, pose.orientation.y,
             pose.orientation.z, pose.orientation.w])
+        giver_pose = getattr(msg, self._giver_pose_field)
+        self._giver_ee_position = np.array([
+            giver_pose.position.x, giver_pose.position.y, giver_pose.position.z])
 
     # ------------------------------------------------------------------
     def _grasp_state_callback(self, msg: GraspStateUpdate) -> None:
@@ -398,7 +406,18 @@ class HandoverTaskCoordinator(Node):
                                        self.LEFT_HANDOVER_PREPARING,
                                        self.LEFT_HANDOVER_ASSISTED)):
                 self._abort('giver released the object before the left arm received it')
-            elif self.state == self.LEFT_HANDOVER_ARMED and not self._left_skill_active:
+            elif (not self._left_skill_active
+                  and self.state in (self.RIGHT_PICK_ASSISTED,
+                                     self.RIGHT_GRASP_TRANSACTION,
+                                     self.WAIT_RIGHT_LIFT_COMPLETE,
+                                     self.LEFT_HANDOVER_ARMED)):
+                # The giver let go before the handover started (e.g. one Haption
+                # press, which toggles the gripper, instead of the double press
+                # that switches hand) -- also while the lift was still running,
+                # when no HOLDING had been published yet. Without this the
+                # assistance stayed at 'none' for good: nothing else restores
+                # it. Back to the giver's pick approach; the learned path is
+                # NOT regenerated (the arbitrator keeps the one it identified).
                 self._reset_to_idle()
             return
 

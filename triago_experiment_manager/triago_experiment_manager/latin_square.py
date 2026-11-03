@@ -4,6 +4,11 @@ The experiment has an even number of modalities, so one Williams square with
 ``n`` rows balances both presentation position and first-order carry-over:
 across a complete cohort of ``n`` participants, every modality appears once in
 every position and immediately precedes every other modality once.
+
+When the study defines worlds, each modality is a *condition block*: one trial
+per world, always in the configured world order. The square permutes the
+blocks; the world order inside a block is fixed and therefore not
+counterbalanced.
 """
 
 from __future__ import annotations
@@ -56,6 +61,19 @@ def _design_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(serialized.encode('utf-8')).hexdigest()
 
 
+def normalize_worlds(worlds: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Validate the ordered world list; an empty list means no world blocking."""
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in worlds or []:
+        name = str(item.get('name') or '').strip()
+        if not name or name in seen:
+            raise ValueError(f'Duplicate or empty world name: {name!r}')
+        seen.add(name)
+        result.append({'name': name, 'task': str(item.get('task') or '').strip()})
+    return result
+
+
 def build_williams_design(
     conditions: list[TrialCondition],
     *,
@@ -63,10 +81,12 @@ def build_williams_design(
     base_seed: int,
     repetitions: int,
     randomize_sequence_assignment_order: bool = True,
+    worlds: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the immutable study design stored in ``counterbalancing.yaml``."""
     if repetitions <= 0:
         raise ValueError('repetitions must be positive')
+    world_list = normalize_worlds(worlds)
     rows = build_williams_square(conditions)
     sequence_ids = [f'LS{index:02d}' for index in range(1, len(rows) + 1)]
     sequences = {
@@ -90,6 +110,10 @@ def build_williams_design(
         'sequences': sequences,
         'sequence_assignment_order': assignment_order,
     }
+    if world_list:
+        # Only present for world-blocked designs so that the hash of a design
+        # without worlds is unchanged.
+        core['worlds'] = world_list
     return {**core, 'design_hash': _design_hash(core)}
 
 
@@ -138,6 +162,11 @@ def build_counterbalanced_schedule(
     deterministically. Therefore each repetition remains balanced across a
     complete participant cohort and an individual participant does not simply
     repeat the same ordering.
+
+    When the design defines worlds, every condition expands into one trial per
+    world (in design order) forming one condition block. The block is the unit
+    of the post-trial questionnaire: only its last trial is flagged
+    ``is_last_in_condition_block``.
     """
     if repetitions <= 0:
         raise ValueError('repetitions must be positive')
@@ -151,6 +180,7 @@ def build_counterbalanced_schedule(
         raise ValueError(f'Unknown assigned sequence: {assigned_sequence_id}')
     assigned_index = sequence_ids.index(assigned_sequence_id)
 
+    worlds = normalize_worlds(design.get('worlds'))
     schedule: list[dict[str, Any]] = []
     for block in range(1, repetitions + 1):
         block_sequence_id = sequence_ids[
@@ -158,21 +188,32 @@ def build_counterbalanced_schedule(
         ]
         labels = list(design['sequences'][block_sequence_id])
         for sequence_position, label in enumerate(labels, start=1):
-            trial_number = len(schedule) + 1
-            entry = by_label[label].as_dict()
-            entry.update({
-                'trial_number': trial_number,
-                'trial_id': f'trial_{trial_number:03d}',
-                'repetition_block': block,
-                'status': 'pending',
-                'counterbalancing_design_id': design['design_id'],
-                'counterbalancing_design_hash': design['design_hash'],
-                'assigned_sequence_id': assigned_sequence_id,
-                'block_sequence_id': block_sequence_id,
-                'sequence_position': sequence_position,
-                'assignment_index': assignment_metadata['assignment_index'],
-                'cohort_cycle': assignment_metadata['cohort_cycle'],
-                'slot_in_cycle': assignment_metadata['slot_in_cycle'],
-            })
-            schedule.append(entry)
+            for world_index, world in enumerate(worlds or [None], start=1):
+                trial_number = len(schedule) + 1
+                entry = by_label[label].as_dict()
+                entry.update({
+                    'trial_number': trial_number,
+                    'trial_id': f'trial_{trial_number:03d}',
+                    'repetition_block': block,
+                    'status': 'pending',
+                    'counterbalancing_design_id': design['design_id'],
+                    'counterbalancing_design_hash': design['design_hash'],
+                    'assigned_sequence_id': assigned_sequence_id,
+                    'block_sequence_id': block_sequence_id,
+                    'sequence_position': sequence_position,
+                    'assignment_index': assignment_metadata['assignment_index'],
+                    'cohort_cycle': assignment_metadata['cohort_cycle'],
+                    'slot_in_cycle': assignment_metadata['slot_in_cycle'],
+                })
+                if world is not None:
+                    entry.update({
+                        'world': world['name'],
+                        'task': world['task'],
+                        'world_index': world_index,
+                        'condition_block_id': (
+                            f'block{block}_pos{sequence_position}_{label}'
+                        ),
+                        'is_last_in_condition_block': world_index == len(worlds),
+                    })
+                schedule.append(entry)
     return schedule

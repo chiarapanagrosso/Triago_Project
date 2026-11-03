@@ -33,6 +33,13 @@
     <plugin name="ros2_linkattacher" filename="libgazebo_link_attacher.so"/>
     <plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so"/>
 
+    <gui fullscreen="0">
+      <camera name="user_camera">
+        <pose>-1.50 0.00 1.50 0 0.41 0.00</pose>
+        <view_controller>orbit</view_controller>
+      </camera>
+    </gui>
+
     <include><uri>model://sun</uri></include>
     <include><uri>model://ground_plane</uri></include>
 
@@ -59,22 +66,21 @@
     </model>
 
     <!-- ================================================================
-         PLACEMENT PLATFORM: 0.30 x 0.30 x 0.60, on the LEFT side.
-         x=0.70, y=0.75, table top at z=0.60
+         PLACEMENT PLATFORM: 0.30 x 0.30 x 0.40, on the LEFT side.
     ================================================================ -->
     <model name="placement_platform">
       <static>true</static>
-      <pose>0.70 0.70 0.30 0 0 0</pose>
+      <pose>0.5 0.70 0.30 0 0 0</pose>
       <link name="link">
         <collision name="col">
-          <geometry><box><size>0.30 0.30 0.60</size></box></geometry>
+          <geometry><box><size>0.30 0.30 0.40</size></box></geometry>
           <surface>
             <contact><ode><kp>100000</kp><kd>20</kd><max_vel>0.2</max_vel><min_depth>0.001</min_depth></ode></contact>
             <friction><ode><mu>2.0</mu><mu2>2.0</mu2></ode></friction>
           </surface>
         </collision>
         <visual name="vis">
-          <geometry><box><size>0.30 0.30 0.60</size></box></geometry>
+          <geometry><box><size>0.30 0.30 0.40</size></box></geometry>
           <material><script><uri>file://media/materials/scripts/gazebo.material</uri><name>Gazebo/Grey</name></script></material>
         </visual>
       </link>

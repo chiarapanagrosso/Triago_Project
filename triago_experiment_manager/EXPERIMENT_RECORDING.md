@@ -5,11 +5,12 @@ exploration. Stop it with `Ctrl-C` only after the handover is complete.
 
 ```bash
 ros2 launch triago_experiment_manager experiment_record.launch.py \
-  trial_id:=T001 condition:=CF \
+  trial_id:=T001 condition:=CFI \
   include_rgbd:=true notes:="right pick then left handover"
 ```
 
-For the blended trial use `condition:=CFB`. The output defaults to
+For the blended trial use `condition:=CFBI` (or `CFBV` for the tube / vector-field
+renderer; `CFV` is the unblended tube variant). The output defaults to
 `~/triago_bags/<timestamp>_<condition>_<trial>` and a neighboring
 `*_trial.yaml` records the trial labels and exact topic list.
 
@@ -17,14 +18,14 @@ After the real RGB-D explorer reports `FROZEN`, launch the matching task in a
 separate terminal:
 
 ```bash
-# Human motion with learned-trajectory haptic feedback
+# Human motion with learned-trajectory haptic feedback (impedance renderer)
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
-  strategy:=haption_clutch condition:=CF left_handover:=true \
+  strategy:=haption_clutch condition:=CFI left_handover:=true \
   use_sim_time:=false
 
 # Blended motion with the same feedback law
 ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
-  strategy:=haption_clutch condition:=CFB left_handover:=true \
+  strategy:=haption_clutch condition:=CFBI left_handover:=true \
   use_sim_time:=false
 ```
 
@@ -44,13 +45,27 @@ For the requested experiment, both conditions provide trajectory haptics:
 
 | Trial | Launch condition | Robot command | Haptic signal |
 | --- | --- | --- | --- |
-| Human-only motion + feedback | `CF` | operator target passes through the arbitrator | synchronization + learned-trajectory guidance |
-| Blended motion + feedback | `CFB` | operator and learned targets are blended | the same synchronization + learned-trajectory guidance law |
+| Human-only motion + feedback | `CFI` / `CFV` | operator target passes through the arbitrator | synchronization + learned-trajectory guidance |
+| Blended motion + feedback | `CFBI` / `CFBV` | operator and learned targets are blended | the same synchronization + learned-trajectory guidance law |
 
 This is preferable to comparing `mode:=pure` against `mode:=shared`: the
-trajectory-guidance haptics consume arbitrator outputs, so `CF` keeps the
+trajectory-guidance haptics consume arbitrator outputs, so `CFI`/`CFV` keep the
 arbitrator running but makes the robot motion human-only. That isolates the
 effect of blending while retaining haptic feedback in both trials.
+
+## What is recorded
+
+The topic list lives in one place, `config/experiment_topics.yaml`. The
+experiment-manager GUI records its `recording_profile` (default `full`) and this
+launch file records `profile:=full_with_logs` by default (`full` plus `/rosout`),
+so both produce the same bag. `lightweight` drops perception, QP and ProDMP.
+
+Pressing **Start Trial** in the GUI starts `ros2 bag record` immediately; the
+reproducibility snapshot (ROS graph, parameter dumps, git state) is captured in
+the background afterwards. `ros2 bag record` only captures a topic once it has
+discovered it, so the first moment of the bag can miss data: the manager emits a
+`RECORDING_READY` event (in `events.jsonl` and in the bag) as soon as the
+recorder has subscribed, with the delay in `latency_s`.
 
 ## Topic groups
 

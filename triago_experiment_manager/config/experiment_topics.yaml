@@ -1,10 +1,9 @@
-# Keep the same schema across C/CF/CB/CFB whenever possible. Topics that are
+# Keep the same schema across C/CFI/CFV/CB/CFBI/CFBV whenever possible. Topics that are
 # not published in a given condition simply remain absent from that bag.
 topic_groups:
   qp_performance:
     - /qp/target_state/right
     - /qp/target_state/left
-    - /qp_debug/slack
     - /qp_debug/slack_scalar
     - /qp_debug/lagrange_cbf_multipliers
     - /qp_debug/lagrange_joints_multipliers
@@ -12,6 +11,15 @@ topic_groups:
     - /triago/cbf_val
     - /arm_left_joint_space_controller_vel/joint_velocity_cmd
     - /arm_right_joint_space_controller_vel/joint_velocity_cmd
+    # Head command and tracking: the head moves the camera that feeds perception.
+    - /arm_head_joint_space_controller_vel/joint_velocity_cmd
+    - /qp_debug/head_tracking
+    # Velocity the QP actually selected (vs. the per-arm commands above).
+    - /triago/qp/selected_joint_velocity
+    # CBF parameters (constraint geometry) and the haptic wrench derived from them.
+    - /triago/cbf_results
+    - /qp/cbf_haptic_wrench/left
+    - /qp/cbf_haptic_wrench/right
     - /joint_states
     - /qp_debug/freq_qp
     - /triago/freq_cbf
@@ -25,24 +33,18 @@ topic_groups:
     - /teleop/target_state/right
     - /teleop/target_state/left
   shared_autonomy:
-    - /arbitrator/guidance_target/right
-    - /arbitrator/guidance_target/left
+    - /arbitrator/guidance_geometry/right
+    - /arbitrator/guidance_geometry/left
     # Legacy unqualified alpha topics (single-arm arbitrator deployments only
     # -- with two simultaneous instances, whichever arm published last
     # "wins" here; kept for backward compatibility with existing bag-analysis
-    # tooling / live_plotter_*.py). guidance_stiffness_scale_lin/_ang have NO
-    # unqualified equivalent (per-arm topics only, see below) since nothing
-    # in this repo consumed the unqualified form before this change.
+    # tooling / live_plotter_*.py).
     - /arbitrator/alpha_lin
     - /arbitrator/alpha_ang
     # Per-arm topics (handoff Section 11): the authoritative source once two
     # arbitrator instances (left + right) run simultaneously.
-    - /arbitrator/right/guidance_stiffness_scale_lin
-    - /arbitrator/right/guidance_stiffness_scale_ang
     - /arbitrator/right/alpha_lin
     - /arbitrator/right/alpha_ang
-    - /arbitrator/left/guidance_stiffness_scale_lin
-    - /arbitrator/left/guidance_stiffness_scale_ang
     - /arbitrator/left/alpha_lin
     - /arbitrator/left/alpha_ang
     - /arbitrator/C_R_lin
@@ -56,19 +58,24 @@ topic_groups:
     - /arbitrator/j_star
     - /arbitrator/right/j_star
     - /arbitrator/left/j_star
-    - /arbitrator/policy_field/right
-    - /arbitrator/policy_field/left
+    - /arbitrator/right/reference_debug
+    - /arbitrator/left/reference_debug
     - /arbitrator/confidence_debug_lin
     - /arbitrator/confidence_debug_ang
   prodmp:
     - /prodmp/generalization/right
     - /prodmp/generalization/left
+    # The arbitrator re-anchors the path start to the EE; without this the plan it
+    # really followed cannot be rebuilt from the generalization + the .npz weights.
+    - /prodmp/reanchor/right
+    - /prodmp/reanchor/left
     # /prodmp/target_state/<arm> was REMOVED (no subscriber; the generator's own
     # clock desynchronised from the arbitrator's geometric j*, so it was not even
     # a clean autonomous baseline). The plan is fully recoverable offline from the
     # latched /prodmp/generalization/<arm> above plus the .npz weights, and the
-    # per-tick autonomous contribution is /arbitrator/guidance_target/<arm>,
-    # already recorded in the shared_autonomy group.
+    # per-tick guided path sample is /arbitrator/guidance_geometry/<arm>
+    # (position/orientation/covariance only; the assist twist is no longer
+    # published), already recorded in the shared_autonomy group.
   haption_device:
     - /teleop/active_arm
     - /virtuose/pose
@@ -78,6 +85,8 @@ topic_groups:
     - /virtuose/active_arm
     - /virtuose/feedback_enabled
     - /virtuose/joystick_mode_active
+    # 1 while the grasp module (not the operator) owns the arm.
+    - /virtuose/autonomous_motion
   haptic_feedback:
     - /haption_force_manager/debug/sync_wrench
     - /haption_force_manager/debug/guidance_wrench
@@ -85,9 +94,21 @@ topic_groups:
     - /virtuose/external_force_cmd
     - /virtuose/joystick_force_cmd
     - /virtuose/force_cmd
+    # Vibration channel (ownership buzz + ready/lost taps; its own force budget)
+    # and the cue events that trigger it.
+    - /virtuose/cue_force_cmd
+    - /virtuose/haptic_cue
   task_and_safety:
     - /grasp_module/grasp_state
-    - /teleop/workspace_boundary_event
+  grippers:
+    - /gripper_left_controller/joint_trajectory
+    - /gripper_right_controller/joint_trajectory
+    - /gripper_left_controller/controller_state
+    - /gripper_right_controller/controller_state
+  simulation_ground_truth:
+    # Gazebo object poses (absent on the real robot): ground truth for object
+    # displacement / success checks independent of perception.
+    - /model_states
   perception:
     - /perception/bounding_boxes
     - /perception/tracked_scene
@@ -100,6 +121,12 @@ topic_groups:
   handover:
     - /grasp_module/error/left
     - /grasp_module/error/right
+    # The grasp pose shown to the operator, its type/READY flag/errors
+    # (triago_teleop_arms/grasp_solution_layout.py) and its label on change.
+    - /grasp_module/solution/left
+    - /grasp_module/solution/right
+    - /grasp_module/solution_key/left
+    - /grasp_module/solution_key/right
     - /handover/held_object_pose
     - /handover/held_object_twist
     - /handover/held_object_valid
@@ -115,6 +142,8 @@ topic_groups:
   transforms:
     - /tf
     - /tf_static
+    # Latched URDF: needed offline for forward kinematics / joint-limit metrics.
+    - /robot_description
   simulation_clock:
     - /clock
   system_diagnostics:
@@ -124,11 +153,11 @@ topic_groups:
     - /rosout
 profiles:
   full:
-    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, perception, handover, experiment, transforms, simulation_clock, system_diagnostics]
+    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, grippers, simulation_ground_truth, perception, handover, experiment, transforms, simulation_clock, system_diagnostics]
   full_with_logs:
-    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, perception, handover, experiment, transforms, simulation_clock, system_diagnostics, system_logs]
+    groups: [qp_performance, human_input, shared_autonomy, prodmp, haption_device, haptic_feedback, task_and_safety, grippers, simulation_ground_truth, perception, handover, experiment, transforms, simulation_clock, system_diagnostics, system_logs]
   lightweight:
-    groups: [human_input, shared_autonomy, haption_device, haptic_feedback, task_and_safety, handover, experiment]
+    groups: [human_input, shared_autonomy, haption_device, haptic_feedback, task_and_safety, grippers, handover, experiment]
 preflight:
   core_topics:
     - /qp_debug/ee_real
@@ -139,7 +168,7 @@ preflight:
     - /virtuose/force_cmd
     - /perception/world_snapshot
   f_condition_topics:
-    - /arbitrator/guidance_target/right
+    - /arbitrator/guidance_geometry/right
     - /haption_force_manager/debug/guidance_wrench
     - /haption_force_manager/debug/composed_wrench
   b_condition_topics:

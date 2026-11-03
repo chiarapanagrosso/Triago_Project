@@ -30,6 +30,7 @@ setup(
             'target_manager = triago_teleop_arms.scene_target_manager:main',
             'real_target_manager = triago_teleop_arms.real_scene_target_manager:main',
             'held_object_tracker = triago_teleop_arms.held_object_tracker:main',
+            'pick_assistance_gate = triago_teleop_arms.pick_assistance_gate:main',
             # Select the lateral handover candidate compatible with the learned
             # terminal orientation stored in the left ProDMP model.
             'handover_task_coordinator = triago_teleop_arms.handover_task_coordinator_learned_orientation:main',

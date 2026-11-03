@@ -4,7 +4,7 @@ Every formal study directory now contains two generated views of the sequence
 plan:
 
 ```text
-triago_shared_autonomy_latin_square_v1/
+triago_shared_autonomy_latin_square_v3/
 ├── counterbalancing.yaml
 ├── sequence_grid.csv
 ├── sequence_grid.md
@@ -48,3 +48,11 @@ new cycle.
 For multiple repetitions, each allocation slot has one row per repetition. The
 `assigned_sequence_id` identifies the participant's starting Williams row, while
 `block_sequence_id` identifies the actual row used for that repetition block.
+
+## World-blocked designs
+
+When `study_config.yaml` defines `worlds`, every position in the grid is a
+condition block of one trial per world, always in the configured world order.
+The ledger stores the ordered `worlds`, they are part of the locked design hash,
+and `sequence_grid.md` lists them above the table. The grid itself still has
+one column per condition position, so it is unchanged in shape.

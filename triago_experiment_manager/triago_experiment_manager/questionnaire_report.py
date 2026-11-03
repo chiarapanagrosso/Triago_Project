@@ -8,7 +8,7 @@ from triago_experiment_manager import report_generator as _base
 RATING_FIELDS = [
     ('mental_demand_1_7', 'Mental demand'),
     ('physical_demand_1_7', 'Physical demand'),
-    ('performance_1_7', 'Performance (1 perfect, 7 failure)'),
+    ('performance_1_7', 'Performance (1 failure, 7 perfect)'),
     ('control_1_7', 'Control'),
     ('trust_1_7', 'Trust'),
     ('smoothness_comfort_1_7', 'Smoothness / comfort'),

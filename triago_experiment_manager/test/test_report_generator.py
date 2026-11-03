@@ -55,7 +55,7 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
 ):
     participant_dir = tmp_path / "triago_shared_autonomy" / "P0001"
     session_dir = participant_dir / "session_20260715_120000"
-    trial_dir = session_dir / "trial_001_attempt_01_CF-vector_field"
+    trial_dir = session_dir / "trial_001_attempt_01_CFV"
     trial_dir.mkdir(parents=True)
 
     _write_yaml(
@@ -81,7 +81,7 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
     )
     _write_yaml(
         session_dir / "session_ranking.yaml",
-        {"ranking": ["CF-vector_field", "C", "CB"]},
+        {"ranking": ["CFV", "C", "CB"]},
     )
     _write_yaml(
         trial_dir / "trial.yaml",
@@ -106,9 +106,9 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
             "attempt_number": "1",
             "trial_number": "1",
             "repetition_block": "1",
-            "condition": "CF",
+            "condition": "CFV",
             "renderer": "vector_field",
-            "label": "CF-vector_field",
+            "label": "CFV",
             "duration_s": "42.0",
             "status": "complete",
             "outcome": "success",
@@ -184,9 +184,9 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
     assert "Finished (success)" in html
     assert "Finished (failure)" in html
     assert "Abort" in html
-    assert "CF-vector_field" in html
+    assert "CFV" in html
     assert "Mental demand" in html
-    assert "Performance (1 perfect, 7 failure)" in html
+    assert "Performance (1 failure, 7 perfect)" in html
     assert "6.0" in html
     assert "N/A" in html
     assert "Post-trial notes" in html

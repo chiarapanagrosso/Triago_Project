@@ -2,8 +2,7 @@
 """Active-arm-gated RViz visualization for the ProDMP reference generator.
 
 The underlying runtime visualizer already reprojects the held-object trajectory,
-covariance tube, orientation arrows and expected gripper with the live object
-pose.  This wrapper adds the missing visibility contract: no ProDMP markers for
+covariance tube and orientation arrows with the live object pose.  This wrapper adds the missing visibility contract: no ProDMP markers for
 an arm remain visible while that arm is inactive, and the held-object skill is
 also hidden before activation or after deactivation.
 """
@@ -37,6 +36,8 @@ class ActiveArmVisibleProDMPReferenceGenerator(
         self._all_reference_markers_hidden = True
 
     def _reference_should_be_visible(self) -> bool:
+        if not self.publish_rviz:
+            return False
         if self._runtime_active_arm != self.arm:
             return False
         if self.grasp_goal_source == 'held_object' and not self._skill_active:

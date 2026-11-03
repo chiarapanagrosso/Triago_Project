@@ -83,7 +83,6 @@ class TriagoExperimentLogger(Node):
         self.create_subscription(QpTarget, '/qp/target_state/left', self.target_left_callback, 10)
 
         # 6. Data Subscribers
-        self.create_subscription(Float64MultiArray, '/qp_debug/slack', self.slack_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/slack_scalar', self.slack_scalar_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_cbf_multipliers', self.lagrange_cbf_callback, qos_profile)
         self.create_subscription(Float64MultiArray, '/qp_debug/lagrange_joints_multipliers', self.lagrange_joints_callback, qos_profile)
@@ -116,7 +115,6 @@ class TriagoExperimentLogger(Node):
             'q': {j: [] for j in self.all_joints}, 
             'dq': {j: [] for j in self.all_joints}, 
             'u_cmd': {j: [] for j in self.all_joints},
-            'time_slack': [], 'slack_l': [], 'slack_r': [],
             'time_slack_scalar': [], 'slack_scalar_l_pos': [], 'slack_scalar_l_rot': [],'slack_scalar_r_pos': [], 'slack_scalar_r_rot': [],
             'time_cbf': [], 'cbf': [],
             'time_lag_cbf': [], 'lag_cbf': [], 
@@ -159,7 +157,7 @@ class TriagoExperimentLogger(Node):
 
             'time_freq_qp': [], 'freq_qp': [],
             'time_freq_cbf': [], 'freq_cbf': [],
-            'time_clf_lambdas': [], 'lambda_l': [],'lambda_r': [],
+            'time_clf_lambdas': [], 'lambda_l_pos': [], 'lambda_l_rot': [], 'lambda_r_pos': [], 'lambda_r_rot': [],
             'time_clf_gamma': [],
             'gamma_l_pos': [], 'gamma_l_rot': [], 'gamma_r_pos': [], 'gamma_r_rot': [],
             'rate_l_pos': [], 'rate_l_rot': [], 'rate_r_pos': [], 'rate_r_rot': [],
@@ -376,9 +374,6 @@ class TriagoExperimentLogger(Node):
             self.data['err_vel_l']['w_x'].append(0.0); self.data['err_vel_l']['w_y'].append(0.0); self.data['err_vel_l']['w_z'].append(0.0)
             self.data['err_quat_l']['w'].append(0.0); self.data['err_quat_l']['x'].append(0.0); self.data['err_quat_l']['y'].append(0.0); self.data['err_quat_l']['z'].append(0.0)
 
-    def slack_callback(self, msg):
-        if self.is_recording: self.mark_record_activity(); self.data['time_slack'].append(self.get_time()); self.data['slack_l'].append(msg.data[0]); self.data['slack_r'].append(msg.data[1])
-
     def slack_scalar_callback(self, msg):
         if self.is_recording: 
             self.mark_record_activity()
@@ -457,11 +452,16 @@ class TriagoExperimentLogger(Node):
                 self.data['dq'][j].append(vel)
 
     def clf_lambdas_callback(self, msg):
+        # Layout published by qp_controller.cpp: [lambda_pos_left, lambda_rot_left,
+        # lambda_pos_right, lambda_rot_right].
         if not self.is_recording: return
+        if len(msg.data) < 4: return
         self.mark_record_activity()
         self.data['time_clf_lambdas'].append(self.get_time())
-        self.data['lambda_l'].append(msg.data[0])
-        self.data['lambda_r'].append(msg.data[1])
+        self.data['lambda_l_pos'].append(msg.data[0])
+        self.data['lambda_l_rot'].append(msg.data[1])
+        self.data['lambda_r_pos'].append(msg.data[2])
+        self.data['lambda_r_rot'].append(msg.data[3])
 
     def clf_gamma_callback(self, msg):
         # Layout: [gamma_pos_l, gamma_rot_l, gamma_pos_r, gamma_rot_r,
@@ -725,6 +725,13 @@ class TriagoExperimentLogger(Node):
         
         axs2[1].plot(self.data['time_cbf'], self.data['cbf'], 'g-', label=r'CBF Value')
         axs2[1].axhline(y=0, color='r', linestyle=':')
+        cbf_t = np.asarray(self.data['time_cbf'])
+        cbf_v = np.asarray(self.data['cbf'])
+        if cbf_v.size:
+            axs2[1].fill_between(
+                cbf_t, cbf_v, 0, where=(cbf_v < 0),
+                color='red', alpha=0.3, interpolate=True, label='Violation ($h<0$)',
+            )
         axs2[1].set_ylabel('CBF Bounds'); axs2[1].legend(loc='upper right')
         
         axs2[2].plot(self.data['time_lag_cbf'], self.data['lag_cbf'], 'm-', label=r'$\lambda_{CBF}$')
@@ -732,7 +739,7 @@ class TriagoExperimentLogger(Node):
         axs2[2].set_title('Lagrangian Constraints', fontsize=9, pad=3)
         axs2[2].set_ylabel(r'$\lambda_{CBF}$'); axs2[2].legend(loc='upper right') 
 
-        axs2[3].set_ylabel(r'$\lambda_{LEFT}$'); axs2[3].set_ylabel(r'$\lambda_{RIGHT}$'); 
+        axs2[3].set_ylabel(r'$\lambda_{LEFT}$'); axs2[4].set_ylabel(r'$\lambda_{RIGHT}$')
         axs2[3].set_title('Left Arm Box Constraints', fontsize=9, pad=3)
         axs2[4].set_title('Right Arm Box Constraints', fontsize=9, pad=3)
         axs2[4].set_xlabel('Time [s]')
@@ -767,23 +774,23 @@ class TriagoExperimentLogger(Node):
         axs3[0,1].plot(t_err, self.data['ref_pos_l']['z'], 'b--', label=r'$refP_{Left,z}$')
 
         axs3[1,0].plot(t_err, self.data['real_ori_r']['w'], 'k-', label=r'$q_{Right,w}$')
-        axs3[1,0].plot(t_err, self.data['real_ori_r']['x'], 'c-', label=r'$q_{Right,x}$')
-        axs3[1,0].plot(t_err, self.data['real_ori_r']['y'], 'm-', label=r'$q_{Right,y}$')
-        axs3[1,0].plot(t_err, self.data['real_ori_r']['z'], 'y-', label=r'$q_{Right,z}$')
+        axs3[1,0].plot(t_err, self.data['real_ori_r']['x'], 'r-', label=r'$q_{Right,x}$')
+        axs3[1,0].plot(t_err, self.data['real_ori_r']['y'], 'g-', label=r'$q_{Right,y}$')
+        axs3[1,0].plot(t_err, self.data['real_ori_r']['z'], 'b-', label=r'$q_{Right,z}$')
         axs3[1,0].plot(t_err, self.data['ref_ori_r']['w'], 'k--', label=r'$refQ_{Right,w}$')
-        axs3[1,0].plot(t_err, self.data['ref_ori_r']['x'], 'c--', label=r'$refQ_{Right,x}$')
-        axs3[1,0].plot(t_err, self.data['ref_ori_r']['y'], 'm--', label=r'$refQ_{Right,y}$')
-        axs3[1,0].plot(t_err, self.data['ref_ori_r']['z'], 'y--', label=r'$refQ_{Right,z}$')
+        axs3[1,0].plot(t_err, self.data['ref_ori_r']['x'], 'r--', label=r'$refQ_{Right,x}$')
+        axs3[1,0].plot(t_err, self.data['ref_ori_r']['y'], 'g--', label=r'$refQ_{Right,y}$')
+        axs3[1,0].plot(t_err, self.data['ref_ori_r']['z'], 'b--', label=r'$refQ_{Right,z}$')
         axs3[1,0].set_title('Right Arm: Quaternion Error'); axs3[1,0].legend()
-        
+
         axs3[1,1].plot(t_err, self.data['real_ori_l']['w'], 'k-', label=r'$q_{Left,w}$')
-        axs3[1,1].plot(t_err, self.data['real_ori_l']['x'], 'c-', label=r'$q_{Left,x}$')
-        axs3[1,1].plot(t_err, self.data['real_ori_l']['y'], 'm-', label=r'$q_{Left,y}$')
-        axs3[1,1].plot(t_err, self.data['real_ori_l']['z'], 'y-', label=r'$q_{Left,z}$')
+        axs3[1,1].plot(t_err, self.data['real_ori_l']['x'], 'r-', label=r'$q_{Left,x}$')
+        axs3[1,1].plot(t_err, self.data['real_ori_l']['y'], 'g-', label=r'$q_{Left,y}$')
+        axs3[1,1].plot(t_err, self.data['real_ori_l']['z'], 'b-', label=r'$q_{Left,z}$')
         axs3[1,1].plot(t_err, self.data['ref_ori_l']['w'], 'k--', label=r'$refQ_{Left,w}$')
-        axs3[1,1].plot(t_err, self.data['ref_ori_l']['x'], 'c--', label=r'$refQ_{Left,x}$')
-        axs3[1,1].plot(t_err, self.data['ref_ori_l']['y'], 'm--', label=r'$refQ_{Left,y}$')
-        axs3[1,1].plot(t_err, self.data['ref_ori_l']['z'], 'y--', label=r'$refQ_{Left,z}$')
+        axs3[1,1].plot(t_err, self.data['ref_ori_l']['x'], 'r--', label=r'$refQ_{Left,x}$')
+        axs3[1,1].plot(t_err, self.data['ref_ori_l']['y'], 'g--', label=r'$refQ_{Left,y}$')
+        axs3[1,1].plot(t_err, self.data['ref_ori_l']['z'], 'b--', label=r'$refQ_{Left,z}$')
         axs3[1,1].set_title('Left Arm: Quaternion Error'); axs3[1,1].legend()
         axs3[0,0].set_ylabel('Error [m]'); axs3[0,0].legend(); axs3[0,1].legend()
         axs3[1,0].set_xlabel('Time [s]'); axs3[1,1].set_xlabel('Time [s]')
@@ -842,8 +849,10 @@ class TriagoExperimentLogger(Node):
         axs6[0].set_title('Kinematic Manipulability', fontsize=10)
         axs6[0].legend(loc='upper right')
 
-        axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_l'], 'b-', label=r'$\lambda_{Left}$')
-        axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_r'], 'r-', label=r'$\lambda_{Right}$')
+        axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_l_pos'], 'b-',  label=r'$\lambda_{Left,Pos}$')
+        axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_l_rot'], 'b--', label=r'$\lambda_{Left,Rot}$')
+        axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_r_pos'], 'r-',  label=r'$\lambda_{Right,Pos}$')
+        axs6[1].plot(self.data['time_clf_lambdas'], self.data['lambda_r_rot'], 'r--', label=r'$\lambda_{Right,Rot}$')
         axs6[1].set_ylabel('Adaptive Gain')
         axs6[1].set_xlabel('Time [s]')
         axs6[1].set_title('CLF Decay Rates (Autonomy Arbitration)', fontsize=10)
@@ -881,6 +890,8 @@ class TriagoExperimentLogger(Node):
         axs7[1, 0].plot(t_err, self.data['err_quat_r']['x'], 'r-', label=r'$e_{q,x}$')
         axs7[1, 0].plot(t_err, self.data['err_quat_r']['y'], 'g-', label=r'$e_{q,y}$')
         axs7[1, 0].plot(t_err, self.data['err_quat_r']['z'], 'b-', label=r'$e_{q,z}$')
+        # e_q = q_ref * conj(q_real): perfect tracking -> identity quaternion (w=1, x=y=z=0), not all-zero.
+        axs7[1, 0].axhline(y=1, color='k', linestyle=':', linewidth=1, alpha=0.5)
         axs7[1, 0].axhline(y=0, color='gray', linestyle=':', linewidth=1)
         axs7[1, 0].set_title('Right Arm – Orientation Error'); axs7[1, 0].set_ylabel('Quat error [-]'); axs7[1, 0].legend()
 
@@ -888,6 +899,7 @@ class TriagoExperimentLogger(Node):
         axs7[1, 1].plot(t_err, self.data['err_quat_l']['x'], 'r-', label=r'$e_{q,x}$')
         axs7[1, 1].plot(t_err, self.data['err_quat_l']['y'], 'g-', label=r'$e_{q,y}$')
         axs7[1, 1].plot(t_err, self.data['err_quat_l']['z'], 'b-', label=r'$e_{q,z}$')
+        axs7[1, 1].axhline(y=1, color='k', linestyle=':', linewidth=1, alpha=0.5)
         axs7[1, 1].axhline(y=0, color='gray', linestyle=':', linewidth=1)
         axs7[1, 1].set_title('Left Arm – Orientation Error'); axs7[1, 1].legend()
 

@@ -161,6 +161,7 @@ class ExperimentApp(BaseExperimentApp):
         self._emit_event(event_name, {'outcome': outcome})
         self._emit_event('TRIAL_END', {'outcome': outcome})
         time.sleep(0.25)
+        self._wait_snapshot()
         bag_code = self.bag_manager.stop()
         duration = (
             0.0 if self.started_monotonic is None
@@ -237,6 +238,7 @@ class ExperimentApp(BaseExperimentApp):
         ):
             return
 
+        self._wait_snapshot()
         self.bag_manager.stop()
         trial_dir = self.current_trial_dir
         schedule_trial = self.schedule[self.current_index]
@@ -363,6 +365,7 @@ class ExperimentApp(BaseExperimentApp):
                 'A trial is recording. Abort it, discard this attempt, and close?',
             ):
                 return
+            self._wait_snapshot()
             self.bag_manager.stop()
             if self.current_trial_dir is not None:
                 shutil.rmtree(self.current_trial_dir, ignore_errors=True)

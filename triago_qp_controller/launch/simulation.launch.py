@@ -1,6 +1,13 @@
 import os
+import sys
 import yaml
 from ament_index_python.packages import get_package_share_directory
+
+sys.path.insert(0, os.path.dirname(__file__))
+from window_layout import (  # noqa: E402
+    saved_layout,
+    write_gazebo_gui_ini,
+)
 from launch import LaunchDescription
 from launch.actions import (
     IncludeLaunchDescription,
@@ -67,20 +74,29 @@ GROUNDTRUTH_OBSTACLES_CONFIG = 'groundtruth_obstacles.yaml'
 # Per-world target pose (x, y, yaw) for the Gazebo-only base_stabilizer node,
 # overriding base_sim.yaml's shared default of (0.0, 0.0, 0.0). Gazebo always
 # spawns TRIAGo at world (0,0,0) and runs tuck_arm there before anything else;
-# factory.world's furniture sits 1.0 m further out precisely so that tuck has
-# open space around it (see that file's WORLD-ORIGIN OFFSET comment). Once
-# tuck finishes, base_stabilizer drives the base from its spawn pose to this
-# target. The two concerns are independent: the 1.0 m furniture offset only
-# exists to keep tuck collision-free, while THIS target_x is the actual
+# a world whose furniture sits close to the origin may need tuck to happen
+# somewhere with open space around it, and then rely on base_stabilizer to
+# drive the base from its spawn pose to the actual operating distance once
+# tuck finishes. The two concerns are independent: a world-file origin offset
+# only exists to keep tuck collision-free, while an entry here is the actual
 # operating distance and can be tuned freely without touching the world file.
-# 1.20 puts the base's front collision edge (x=0.36, robot-relative) 0.14 m
-# from work_table's front edge (world x=1.70, so robot-relative
-# 1.70-1.20=0.50) - the same base-to-table clearance already used by
-# tutorial.world's picking_table, i.e. as close as this project already
-# trusts elsewhere. Worlds not listed here keep the shared (0.0, 0.0, 0.0)
-# default unchanged.
+# Worlds not listed here keep the shared (0.0, 0.0, 0.0) default unchanged.
+#
+# Targets below give the same base-to-table clearance as tutorial.world: its
+# picking_table front edge is 0.50 m ahead of the operating base pose, and
+# the base's front collision edge is at x=0.36 (robot-relative), so 0.14 m
+# clearance. Target x = (table front edge, world frame) - 0.50. This puts
+# every table 0.50 m ahead of the robot, which also brings the reused
+# tutorial ProDMP model closer to the geometry it was trained on and makes
+# top-down grasps reachable. All objects are perceived in the base frame
+# (gazebo_groundtruth_obstacles uses the live robot pose), so nothing else
+# needs shifting. Tune the x values freely.
+#   shield_world: work_table x=1.00, half-depth 0.30 -> front edge 0.70
+#   rack_world:   work_table x=0.94, half-depth 0.30 -> front edge 0.64
+#                 (backed off a further 0.12 m for shelf clearance: target x = 0.02)
 BASE_TARGET_POSE_BY_WORLD = {
-    'factory': (1.20, 0.0, 0.0),
+    'shield_world': (0.20, 0.0, 0.0),
+    'rack_world': (0.02, 0.0, 0.0),
 }
 
 
@@ -116,6 +132,15 @@ def generate_launch_description():
         value=custom_models_path
     )
 
+    # Gazebo's window position/size (top-left of the standard layout, see
+    # window_layout.py) is seeded into ~/.gazebo/gui.ini here, synchronously
+    # at launch-description build time -- before gzclient actually starts --
+    # so it picks up the geometry on its very first frame. RViz windows
+    # below load their Window Geometry directly from their own .rviz files
+    # instead (no equivalent seeding step needed).
+    window_layout = saved_layout()
+    write_gazebo_gui_ini(*window_layout['gazebo'])
+
     use_vision_arg = DeclareLaunchArgument(
         'use_vision',
         default_value='false',
@@ -124,16 +149,17 @@ def generate_launch_description():
     multi_view_rviz_arg = DeclareLaunchArgument(
         'multi_view_rviz',
         default_value='true',
-        description='Launch table-side and object-front RViz windows in addition '
+        description='Launch left-arm and right-arm RViz windows in addition '
                     'to the rear teleoperation view.',
     )
+
 
     use_vision = LaunchConfiguration('use_vision')
 
     world_name_arg = DeclareLaunchArgument(
         'world_name',
         default_value=_default_world_name(),
-        description='World to load: tutorial. Defaults to the '
+        description='World to load: tutorial, shield_world, rack_world. Defaults to the '
                     'world_name field in qp_controller_sim.yaml, shared with '
                     'teleop_arms_sim.launch.py so both launches agree on the '
                     'same world without repeating the argument.'
@@ -202,44 +228,72 @@ def generate_launch_description():
         output='screen'
     )
 
-    rviz_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'),
-        'rviz',
-        'rviz2.conf.rviz'
-    ])
-    rviz_table_side_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'),
-        'rviz',
-        'rviz2.table_side.rviz'
-    ])
-    rviz_object_front_config_path = PathJoinSubstitution([
-        FindPackageShare('triago_qp_controller'),
-        'rviz',
-        'rviz2.object_front.rviz'
-    ])
+    # -d points straight at the installed share/ config -- no temp-copy
+    # patching. Window Geometry (position/size) is therefore whatever is
+    # baked into the .rviz file itself, edited and saved directly in
+    # triago_qp_controller/rviz/ (e.g. from an open RViz session's own
+    # File > Save Config), not overwritten per-launch from saved_layout().
+    rviz_configs_dir = os.path.join(pkg_share, 'rviz')
 
     rviz_visual = Node(
         package='rviz2',
         executable='rviz2',
         name='rviz2',
         output='screen',
-        arguments=['-d', rviz_config_path]
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.conf.rviz')]
     )
-    rviz_table_side = Node(
+    rviz_left_arm = Node(
         package='rviz2',
         executable='rviz2',
-        name='rviz2_table_side',
+        name='rviz2_left_arm',
         output='screen',
-        arguments=['-d', rviz_table_side_config_path],
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.left_arm.rviz')],
         condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
     )
-    rviz_object_front = Node(
+    rviz_right_arm = Node(
         package='rviz2',
         executable='rviz2',
-        name='rviz2_object_front',
+        name='rviz2_right_arm',
         output='screen',
-        arguments=['-d', rviz_object_front_config_path],
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.right_arm.rviz')],
         condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
+    )
+    rviz_image_view = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2_image_view',
+        output='screen',
+        arguments=['-d', os.path.join(rviz_configs_dir, 'rviz2.image_view.rviz')],
+        condition=IfCondition(LaunchConfiguration('multi_view_rviz')),
+    )
+
+    # Two republished robot_description variants, for RViz displays that opt
+    # in via Description Source: Topic (see scripts/robot_model_filter.py for
+    # why this exists instead of RViz's own per-link Links toggles, which
+    # don't survive a relaunch). One instance per variant:
+    #   - /robot_description_no_head:            head arm + head camera removed
+    #   - /robot_description_no_head_no_torso:    head arm + head camera + torso removed
+    robot_model_filter_no_head_node = Node(
+        package='triago_qp_controller',
+        executable='robot_model_filter.py',
+        name='robot_model_filter_no_head',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'remove_link_substrings': ['head', 'camera'],
+            'filtered_topic': '/robot_description_no_head',
+        }],
+    )
+    robot_model_filter_no_head_no_torso_node = Node(
+        package='triago_qp_controller',
+        executable='robot_model_filter.py',
+        name='robot_model_filter_no_head_no_torso',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'remove_link_substrings': ['head', 'camera', 'torso_'],
+            'filtered_topic': '/robot_description_no_head_no_torso',
+        }],
     )
 
     image_visualizer_node = Node(
@@ -397,13 +451,13 @@ def generate_launch_description():
     # This listens for any process exiting. If the exited process contains 'tuck_arm', it triggers the switch.
     #
     # base_stabilizer_action is gated here too, not launched at the top level:
-    # it commands the omni-base toward its target pose (0,0,0 by default, or
-    # factory.world's (1.0,0,0) relocation - see BASE_TARGET_POSE_BY_WORLD
-    # above) as soon as it receives odometry, with no notion of tuck_arm's
-    # progress. Starting it before tuck_arm exits let the base drive while
-    # the arms were still mid-tuck, defeating the whole point of
-    # factory.world's WORLD-ORIGIN OFFSET fix (tuck is only guaranteed
-    # collision-free while the base is stationary at its spawn pose).
+    # it commands the omni-base toward its target pose ((0,0,0) by default,
+    # or a per-world relocation - see BASE_TARGET_POSE_BY_WORLD above) as
+    # soon as it receives odometry, with no notion of tuck_arm's progress.
+    # Starting it before tuck_arm exits would let the base drive while the
+    # arms were still mid-tuck, defeating the point of any world-file origin
+    # offset (tuck is only guaranteed collision-free while the base is
+    # stationary at its spawn pose).
     handle_tuck_arm_exit = RegisterEventHandler(
         event_handler=OnProcessExit(
             on_exit=lambda event, context: (
@@ -413,8 +467,11 @@ def generate_launch_description():
                     switch_left_arm,
                     switch_head_arm,
                     rviz_visual,
-                    rviz_table_side,
-                    rviz_object_front,
+                    rviz_left_arm,
+                    rviz_right_arm,
+                    rviz_image_view,
+                    robot_model_filter_no_head_node,
+                    robot_model_filter_no_head_no_torso_node,
                     image_visualizer_node,
                     base_stabilizer_action,
                 ]

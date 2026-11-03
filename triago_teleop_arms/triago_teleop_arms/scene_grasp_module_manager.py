@@ -216,8 +216,9 @@ class SceneGraspModuleManager(GraspModuleManager):
             return None
 
         solver_entry = self._box_solvers.get(object_id)
+        cylinder_entries = getattr(self, '_manifolds', {}).get(object_id)
         object_config = self.registry.get(object_id)
-        if solver_entry is None or object_config is None:
+        if object_config is None or (solver_entry is None and not cylinder_entries):
             return None
         model = str(object_config.get('gazebo_model', object_id))
         state = self.model_states.get(model)
@@ -236,6 +237,24 @@ class SceneGraspModuleManager(GraspModuleManager):
         pregrasp_orientation = (
             object_rotation
             * Rotation.from_quat(lock['relative_orientation'])).as_quat()
+
+        if solver_entry is None:
+            # Cylinder: the locked pregrasp is authoritative; the contact
+            # point is on the axis (plus the manifold's grasp radius) at the
+            # pregrasp's own height, so it does not depend on the standoff
+            # distance either side used.
+            manifold = cylinder_entries[0][2]
+            axis_world = object_rotation.apply(manifold.cylinder_axis)
+            height = float(np.dot(pregrasp_position - object_position, axis_world))
+            outward = -Rotation.from_quat(pregrasp_orientation).apply(
+                manifold.approach_axis_grasp)
+            grasp_position = (
+                object_position + height * axis_world
+                + manifold.grasp_radius * outward)
+            return self._handover_candidate_result(
+                arm, object_id, model, object_config, object_position,
+                object_orientation, pregrasp_position, pregrasp_orientation,
+                grasp_position, lock)
 
         _object_config, solver, box_dimensions = solver_entry
         candidates = solver.solve(
@@ -260,6 +279,16 @@ class SceneGraspModuleManager(GraspModuleManager):
 
         _solver_pregrasp, _solver_orientation, grasp_position = min(
             candidates, key=candidate_error)
+        return self._handover_candidate_result(
+            arm, object_id, model, object_config, object_position,
+            object_orientation, pregrasp_position, pregrasp_orientation,
+            grasp_position, lock)
+
+    def _handover_candidate_result(
+        self, arm, object_id, model, object_config, object_position,
+        object_orientation, pregrasp_position, pregrasp_orientation,
+        grasp_position, lock,
+    ) -> dict[str, Any] | None:
         ee_position = getattr(self.manager, f'p_real_{arm}')
         ee_orientation = getattr(self.manager, f'q_real_{arm}')
         if ee_position is None or ee_orientation is None:

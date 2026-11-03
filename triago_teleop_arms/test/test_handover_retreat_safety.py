@@ -1,4 +1,21 @@
-"""Regression tests for safe post-handover command ownership."""
+"""Regression tests for post-handover/retreat command ownership.
+
+RELEASED (which restores the CBF collision pairs) and handing the arm back
+to teleop happen either once the EE is MEASURED at the retreat target, or
+once retreat_timeout_s elapses without reaching it -- whichever comes
+first. The timeout is a deliberate give-up: a retreat that cannot complete
+(a joint limit, a real blockage) must not leave the arm stuck indefinitely,
+so control and collision are restored anyway once the cap is hit. See
+GraspModuleManager._tick_abort_retreat / _tick_handover_departure.
+
+A later version tried alternative retreat directions (up, sideways) once
+stalled instead of giving up. That was reverted after it caused the two arms
+to collide live: during a handover departure the CBF's giver<->receiver
+end-effector pair is deliberately relaxed, so a direction chosen blind to the
+other arm's position was unsafe. The retreat now always retries the single
+planned direction and gives up (restoring CBF, handing back control) on
+timeout -- see target_manager.py's grasp_module.retreat_timeout_s comment.
+"""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -29,8 +46,9 @@ def _departure_backend(actual_position, elapsed):
     backend.retreat_position_tolerance = 0.02
     backend.retreat_timeout = 8.0
     backend.retreat_debug_period = 0.25
+    backend.log_period = 0.5
     backend._last_retreat_debug = {'left': -float('inf'), 'right': -float('inf')}
-    backend._retreat_timeout_reported = {'left': False, 'right': False}
+    backend._logged_state = {'left': backend.IDLE, 'right': backend.IDLE}
     backend._publish_grasp_state = MagicMock()
     return backend
 
@@ -57,15 +75,56 @@ def test_departure_releases_only_after_position_is_reached():
     assert backend.state['right'] == backend.IDLE
 
 
-def test_departure_timeout_keeps_safe_owner_and_relaxed_pairs():
+def test_departure_past_timeout_gives_up_and_hands_back_anyway():
+    """Past retreat_timeout_s without measured clearance: RELEASED (CBF
+    restored) and handed back to teleop anyway -- the retreat is not
+    retried forever."""
     backend = _departure_backend([0.46, -0.20, 1.00], elapsed=8.1)
 
     backend._tick_handover_departure('right')
 
-    assert backend.state['right'] == backend.HANDOVER_DEPART
+    backend._publish_grasp_state.assert_called_once_with(
+        'right', 'black_box', GraspStateUpdate.RELEASED)
+    backend.manager.release_motion.assert_called_once_with(
+        'right', 'grasp_module')
+    assert backend.state['right'] == backend.IDLE
+
+
+def test_departure_does_not_time_out_before_the_timeout():
+    backend = _departure_backend([0.46, -0.20, 1.00], elapsed=4.0)
+
+    backend._tick_handover_departure('right')
+
     backend._publish_grasp_state.assert_not_called()
     backend.manager.release_motion.assert_not_called()
-    backend.manager.get_logger.return_value.error.assert_called_once()
+    assert backend.state['right'] == backend.HANDOVER_DEPART
+
+
+def test_abort_retreat_gives_up_on_timeout_too():
+    """Same rule for the abort/release-retreat path (_tick_abort_retreat)."""
+    backend = _departure_backend([0.46, -0.20, 1.00], elapsed=8.1)
+    backend.state['right'] = backend.ABORT_RETREAT
+
+    backend._tick_abort_retreat('right')
+
+    backend._publish_grasp_state.assert_called_once_with(
+        'right', 'black_box', GraspStateUpdate.RELEASED)
+    backend.manager.release_motion.assert_called_once_with(
+        'right', 'grasp_module')
+    assert backend.state['right'] == backend.IDLE
+
+
+def test_abort_retreat_releases_once_measured_clear():
+    backend = _departure_backend([0.405, -0.20, 1.00], elapsed=2.1)
+    backend.state['right'] = backend.ABORT_RETREAT
+
+    backend._tick_abort_retreat('right')
+
+    backend._publish_grasp_state.assert_called_once_with(
+        'right', 'black_box', GraspStateUpdate.RELEASED)
+    backend.manager.release_motion.assert_called_once_with(
+        'right', 'grasp_module')
+    assert backend.state['right'] == backend.IDLE
 
 
 def test_release_motion_reanchors_shared_mode_at_achieved_pose():
@@ -84,8 +143,11 @@ def test_release_motion_reanchors_shared_mode_at_achieved_pose():
     manager._anchor_quat = {
         'left': None, 'right': np.array([0.0, 0.0, 0.0, 1.0])}
     manager.get_logger = MagicMock()
+    manager.now_seconds = lambda: 12.0
+    manager.teleop_resume_time = {'left': None, 'right': None}
 
     assert manager.release_motion('right', 'grasp_module')
+    assert manager.teleop_resume_time['right'] == 12.0
 
     np.testing.assert_allclose(manager.p_curr_right, manager.p_real_right)
     np.testing.assert_allclose(manager._anchor_pos['right'], manager.p_real_right)

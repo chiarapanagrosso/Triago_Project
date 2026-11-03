@@ -6,9 +6,9 @@
 // SANDBOX NOTE: there is no Eigen3 available in this sandbox (no package
 // manager network access to install eigen3-devel; see CONTEXT.md). This test
 // therefore MIRRORS the semantics of haptic_types.hpp using plain
-// double/array types (same pattern as test/test_pulse_force_pbt.cpp), so the
-// *behavioral contract* (default-zero state, Wrench6d addition) is checked
-// even though the real Eigen-based header cannot be compiled here.
+// double/array types, so the *behavioral contract* (default-zero state,
+// Wrench6d addition) is checked even though the real Eigen-based header
+// cannot be compiled here.
 //
 // This test intentionally does NOT re-implement CartesianState/GuidanceInput
 // field-by-field beyond what's needed to check the Wrench6d operator+=

@@ -12,6 +12,7 @@ class BagManager:
         self.process: subprocess.Popen[str] | None = None
         self.log_stream = None
         self.command: list[str] = []
+        self.log_path: Path | None = None
 
     @property
     def running(self) -> bool:
@@ -20,6 +21,20 @@ class BagManager:
     @property
     def pid(self) -> int | None:
         return None if self.process is None else self.process.pid
+
+    def subscribed(self, topic: str) -> bool:
+        """True once the recorder has logged a subscription to ``topic``.
+
+        ``ros2 bag record`` only captures a topic after discovering it, so what
+        was published before this returns True is not in the bag.
+        """
+        if self.log_path is None:
+            return False
+        try:
+            return f"Subscribed to topic '{topic}'" in self.log_path.read_text(
+                encoding='utf-8', errors='replace')
+        except OSError:
+            return False
 
     def start(
         self,
@@ -44,6 +59,7 @@ class BagManager:
         if compression_format:
             command += ['--compression-format', compression_format]
         command += topics
+        self.log_path = log_path
         self.log_stream = log_path.open('w', encoding='utf-8')
         self.process = subprocess.Popen(
             command,

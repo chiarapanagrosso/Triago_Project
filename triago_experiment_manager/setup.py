@@ -6,14 +6,13 @@ package_name = 'triago_experiment_manager'
 
 setup(
     name=package_name,
-    version='0.5.3',
+    version='0.6.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, [
             'package.xml',
             'README.md',
-            'GUI_VARIANTS.md',
             'SEQUENCE_GRID.md',
             'EXPERIMENT_RECORDING.md',
             'EXPERIMENT_ARCHITECTURE_AND_METRICS.md',
@@ -24,26 +23,22 @@ setup(
     install_requires=[
         'setuptools',
         'PyYAML',
-        'qrcode[pil]>=7.4',
-        'google-api-python-client>=2.100',
-        'google-auth-httplib2>=0.2',
-        'google-auth-oauthlib>=1.1',
+        'qrcode>=7.4',
     ],
     zip_safe=True,
     maintainer='user',
     maintainer_email='user@todo.todo',
     description=(
-        'Local and Google Forms experiment GUIs with Latin-square, rosbag, '
-        'questionnaire, iterative ranking, and participant reports.'
+        'Experiment session manager: Williams Latin-square scheduling, rosbag '
+        'recording, QR links to the Google Forms questionnaires, ranking and '
+        'participant reports, plus offline trial analysis.'
     ),
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'experiment_manager = triago_experiment_manager.experiment_manager_local_entry:main',
-            'experiment_manager_local = triago_experiment_manager.experiment_manager_local_entry:main',
-            'experiment_manager_google = triago_experiment_manager.experiment_manager_google_entry:main',
-            'google_forms_inspect = triago_experiment_manager.google_forms_inspect:main',
+            'experiment_manager = triago_experiment_manager.experiment_manager_qr:main',
+            'analyze_trial = triago_experiment_manager.analyze_trial:main',
         ],
     },
 )

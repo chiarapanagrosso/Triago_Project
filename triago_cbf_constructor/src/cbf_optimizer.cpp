@@ -28,6 +28,8 @@
 
 // FCL Geometry 
 #include <hpp/fcl/shape/geometric_shapes.h>
+#include <hpp/fcl/distance.h>
+#include <pinocchio/collision/fcl-pinocchio-conversions.hpp>
 
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tinyxml2.h>
@@ -48,6 +50,8 @@ CBFConstructor::CBFConstructor(
     alpha_             = this->declare_parameter<double>("cbf_alpha", alpha_);
     safety_margin_     = this->declare_parameter<double>("cbf_safety_margin", safety_margin_);
     detection_horizon_ = this->declare_parameter<double>("cbf_detection_horizon", detection_horizon_);
+    release_extra_clearance_ = this->declare_parameter<double>(
+        "cbf_release_extra_clearance", release_extra_clearance_);
     k_brake_           = this->declare_parameter<double>("cbf_k_brake", k_brake_);
     selected_velocity_timeout_ = this->declare_parameter<double>(
         "selected_velocity_timeout", selected_velocity_timeout_);
@@ -1418,6 +1422,10 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
             ? qp_selected_v_ : Eigen::VectorXd::Zero(model_.nv);
     }
 
+    // Re-enable released collision pairs once all of them are clear (see
+    // processPendingReleases). Done before this cycle's pair indices are read.
+    processPendingReleases(q_local);
+
     if (!qp_selected_is_fresh) {
         RCLCPP_WARN_THROTTLE(
             this->get_logger(), *this->get_clock(), 1000,
@@ -1733,6 +1741,11 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
             // Relax collision between the approaching arm's gripper and the target object
             // so the QP can bring the end-effector to the object without the CBF blocking it.
             relaxGripperObjectPairs(arm, object_id);
+            // A new transaction supersedes a restore still waiting from the last one.
+            pending_releases_.erase(
+                std::remove_if(pending_releases_.begin(), pending_releases_.end(),
+                    [&](const PendingRelease& p) { return p.arm == arm && p.object_id == object_id; }),
+                pending_releases_.end());
 
             if (other_arm_holds_object) {
                 // Handover: the object is still held by `other_arm` while `arm`
@@ -1783,10 +1796,20 @@ void CBFConstructor::graspStateCallback(const triago_cbf_msgs::msg::GraspStateUp
             // pairs that were relaxed for the transfer -- the giver has
             // retreated clear by the time this is published (see
             // grasp_module_manager.py).
-            restoreObjectCollisionPairs(arm, object_id);
-            restoreHandoverContactPairs(object_id);
             arm_grasp_states_[arm].phase = 0;
             arm_grasp_states_[arm].object_id = "";
+            // Restore now if every pair is already clear, otherwise as soon as
+            // it is (a restore into an already violated barrier makes the QP
+            // infeasible).
+            pending_releases_.push_back({arm, object_id});
+            {
+                Eigen::VectorXd q_now;
+                {
+                    std::lock_guard<std::mutex> state_lock(state_mutex_);
+                    q_now = current_q_;
+                }
+                processPendingReleases(q_now);
+            }
             break;
 
         case triago_cbf_msgs::msg::GraspStateUpdate::IDLE:
@@ -2231,6 +2254,94 @@ void CBFConstructor::restoreHandoverContactPairs(const std::string& object_id) {
     RCLCPP_INFO(this->get_logger(),
         "[GraspState] HANDOVER: Restored %zu end-effector collision pairs for '%s'. Total pairs: %zu.",
         restored_count, object_id.c_str(), geom_model_.collisionPairs.size());
+}
+
+double CBFConstructor::minDistanceOfPairsToRestore(
+        const std::string& arm, const std::string& object_id,
+        std::string& closest_a, std::string& closest_b) const {
+    auto present = [&](size_t a, size_t b) {
+        for (const auto& e : geom_model_.collisionPairs) {
+            if ((e.first == a && e.second == b) || (e.first == b && e.second == a)) return true;
+        }
+        return false;
+    };
+
+    // Pairs a release would re-enable: the object against every robot link not
+    // holding it (as in restoreObjectCollisionPairs), plus the relaxed
+    // end-effector<->end-effector pairs of this object's handover.
+    std::vector<std::pair<size_t, size_t>> candidates;
+    if (geom_model_.existGeometryName(object_id)) {
+        const size_t obj = geom_model_.getGeometryId(object_id);
+        std::set<size_t> skip;
+        const std::string other_arm = (arm == "left") ? "right" : "left";
+        auto other_it = arm_grasp_states_.find(other_arm);
+        if (other_it != arm_grasp_states_.end()
+            && other_it->second.phase == triago_cbf_msgs::msg::GraspStateUpdate::ATTACHED
+            && other_it->second.object_id == object_id) {
+            for (size_t gi : getArmGeomIndices(other_arm)) skip.insert(gi);
+        }
+        for (size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
+            if (i == obj || skip.count(i)) continue;
+            if (geom_model_.geometryObjects[i].parentJoint > 0 && !present(i, obj)) {
+                candidates.emplace_back(i, obj);
+            }
+        }
+    }
+    auto hc = handover_contact_pairs_.find(object_id);
+    if (hc != handover_contact_pairs_.end()) {
+        for (const auto& p : hc->second) {
+            if (!present(p.first, p.second)) candidates.emplace_back(p.first, p.second);
+        }
+    }
+
+    double min_d = std::numeric_limits<double>::infinity();
+    for (const auto& [a, b] : candidates) {
+        const auto& ga = geom_model_.geometryObjects[a];
+        const auto& gb = geom_model_.geometryObjects[b];
+        hpp::fcl::DistanceRequest request;
+        hpp::fcl::DistanceResult result;
+        hpp::fcl::distance(ga.geometry.get(), pinocchio::toFclTransform3f(geom_data_.oMg[a]),
+                           gb.geometry.get(), pinocchio::toFclTransform3f(geom_data_.oMg[b]),
+                           request, result);
+        if (result.min_distance < min_d) {
+            min_d = result.min_distance;
+            closest_a = ga.name;
+            closest_b = gb.name;
+        }
+    }
+    return min_d;
+}
+
+void CBFConstructor::processPendingReleases(const Eigen::VectorXd& q) {
+    if (pending_releases_.empty()) return;
+
+    const double required = safety_margin_ + release_extra_clearance_;
+    std::vector<PendingRelease> waiting;
+    for (const auto& pr : pending_releases_) {
+        double min_d;
+        std::string a, b;
+        {
+            std::lock_guard<std::mutex> lock(geom_mutex_);
+            pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q);
+            min_d = minDistanceOfPairsToRestore(pr.arm, pr.object_id, a, b);
+        }
+        if (min_d >= required) {
+            RCLCPP_INFO(this->get_logger(),
+                "[GraspState] RELEASED: all pairs of '%s' (%s) are clear (min %.3f m >= %.3f m) "
+                "-> restoring collision pairs.",
+                pr.object_id.c_str(), pr.arm.c_str(), min_d, required);
+            restoreObjectCollisionPairs(pr.arm, pr.object_id);
+            restoreHandoverContactPairs(pr.object_id);
+        } else {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                "[GraspState] RELEASED: restore of '%s' (%s) deferred, [%s] <--> [%s] at %.3f m "
+                "(< %.3f m); the pairs stay relaxed until clear, otherwise the QP would start "
+                "infeasible.",
+                pr.object_id.c_str(), pr.arm.c_str(), a.c_str(), b.c_str(), min_d, required);
+            waiting.push_back(pr);
+        }
+    }
+    pending_releases_ = std::move(waiting);
 }
 
 } // namespace triago_cbfc

@@ -80,6 +80,20 @@ def _validate_registry_filesystem(
     )
 
 
+def _released_allocations(
+    registry: dict[str, Any],
+    next_allocation: int,
+) -> list[int]:
+    """Zero-based allocation slots below ``next_allocation`` with no assignment."""
+    used = set()
+    for assignment in (registry.get('assignments') or {}).values():
+        try:
+            used.add(int((assignment or {}).get('assignment_index')) - 1)
+        except (TypeError, ValueError):
+            continue
+    return [index for index in range(next_allocation) if index not in used]
+
+
 class CounterbalancedSessionAllocator:
     """Allocate exactly one persisted Williams row to each participant."""
 
@@ -117,6 +131,7 @@ class CounterbalancedSessionAllocator:
         participant_prefix: str,
         participant_width: int,
         randomization_config: dict[str, Any],
+        worlds: list[dict[str, Any]] | None = None,
     ) -> tuple[str, Path, list[dict[str, Any]], dict[str, Any]]:
         """Allocate, persist and create one participant/session safely.
 
@@ -139,6 +154,7 @@ class CounterbalancedSessionAllocator:
             base_seed=base_seed,
             repetitions=repetitions,
             randomize_sequence_assignment_order=randomize_order,
+            worlds=worlds,
         )
         validate_williams_design(design)
 
@@ -169,7 +185,7 @@ class CounterbalancedSessionAllocator:
                 if registry.get('design_hash') != design['design_hash']:
                     raise CounterbalancingError(
                         'Counterbalancing design mismatch. The condition set, '
-                        'design ID, seed, repetitions, or assignment policy '
+                        'design ID, seed, repetitions, worlds, or assignment policy '
                         'changed after the study began. Restore the original '
                         'configuration or create a new versioned study dataset.'
                     )
@@ -181,7 +197,12 @@ class CounterbalancedSessionAllocator:
             participant_id = self.metadata.next_matriculus(
                 participant_prefix, participant_width
             )
-            allocation_zero_based = int(registry.get('next_allocation_index', 0))
+            next_allocation = int(registry.get('next_allocation_index', 0))
+            released = _released_allocations(registry, next_allocation)
+            # A released slot (its participant removed from the ledger) is
+            # refilled before a new slot is opened, so its Williams row is not
+            # lost and the cohort stays balanced.
+            allocation_zero_based = released[0] if released else next_allocation
             sequence_count = len(design['sequence_assignment_order'])
             slot_zero_based = allocation_zero_based % sequence_count
             cohort_cycle = allocation_zero_based // sequence_count + 1
@@ -198,6 +219,8 @@ class CounterbalancedSessionAllocator:
                 'assigned_at': now_iso(),
                 'status': 'allocated',
             }
+            if released:
+                assignment['refilled_released_slot'] = True
             schedule = build_counterbalanced_schedule(
                 conditions,
                 design=design,
@@ -222,6 +245,9 @@ class CounterbalancedSessionAllocator:
                     ),
                     'condition_labels': list(design['condition_labels']),
                     'repetitions': int(design['repetitions']),
+                    'worlds': [
+                        dict(world) for world in design.get('worlds') or []
+                    ],
                 },
             })
 
@@ -231,7 +257,9 @@ class CounterbalancedSessionAllocator:
                     participant, session, schedule
                 )
                 registry['assignments'][participant_id] = dict(assignment)
-                registry['next_allocation_index'] = allocation_zero_based + 1
+                registry['next_allocation_index'] = max(
+                    next_allocation, allocation_zero_based + 1
+                )
                 registry['updated_at'] = now_iso()
                 MetadataManager.write_yaml(self.registry_path, registry)
                 write_sequence_grid(self.metadata.study_dir, registry)

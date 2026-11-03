@@ -1,0 +1,158 @@
+/**:
+  ros__parameters:
+    virtuose:
+      # ========================================
+      # Connection Parameters
+      # ========================================
+      # Not yet known for this device -- fill in before launching against it.
+      ip_address: ""
+      # Match the force manager/router. The Desktop supports up to 1000 Hz.
+      frequency_hz: 250  # Control loop frequency (Hz)
+      
+      # ========================================
+      # Device Control Mode
+      # ========================================
+      # Options: COMMAND_TYPE_IMPEDANCE (3) - Force control
+      #          COMMAND_TYPE_VIRTMECH (5) - Virtual mechanics with position control
+      command_type: "COMMAND_TYPE_IMPEDANCE"
+      
+      # ========================================
+      # Indexing Configuration
+      # ========================================
+      # Options: INDEXING_ALL (0) - Translation & rotation indexing allowed
+      #          INDEXING_TRANS (1) - Translation only
+      #          INDEXING_NONE (2) - No indexing (deadman button required)
+      #          INDEXING_ALL_FORCE_FEEDBACK_INHIBITION (3)
+      #          INDEXING_TRANS_FORCE_FEEDBACK_INHIBITION (4)
+      #          INDEXING_ROT_FORCE_FEEDBACK_INHIBITION (6)
+      #          INDEXING_ROT (7) - Rotation only
+      indexing_mode: 2  # INDEXING_NONE
+      
+      # ========================================
+      # Force and Speed Scaling
+      # ========================================
+      # Safety contract: the bridge rejects values above 1.0, because SDK-side
+      # amplification would occur after the software's 10 N norm clamp.
+      force_factor: 1.0
+      # Reverted to 1.0: raising this to 2.0 to compensate for the smaller
+      # device made force glitching worse (see CONTEXT.md/README.md -- a live
+      # capture showed it correlated with sharp Virtuose-measured velocity
+      # spikes, not a clean scaling effect). Prefer
+      # haption.linear_scale/angular_scale in
+      # triago_teleop_arms/config/teleop_*.yaml for motion-range tuning
+      # instead of this parameter until the underlying glitch is understood.
+      speed_factor: 1.0  # Scales all velocity outputs (0.1 - 2.0 recommended)
+      # Last-line hardware safeguards, applied immediately before virtSetForce.
+      # The watchdog prevents a crashed/stalled router from holding its last
+      # transient command indefinitely.
+      # Placeholder values carried over from before this device's config was
+      # split out (haption_interface CONTEXT.md/README.md) -- this Virtuose 6D
+      # unit's own continuous force/torque rating is not yet in this repo.
+      # Replace with the real figures from its datasheet before use (see
+      # virtuose_config_desktop.yaml for the reasoning: use the CONTINUOUS
+      # rating here, not the maximum-before-damage one, since this clamp
+      # applies on every control tick during normal teleoperation).
+      max_force_n: 10.0
+      max_torque_nm: 0.20
+      # Own budget of the vibration cues out of max_force_n (see
+      # virtuose_config_desktop.yaml); >= router.cue.max_force_n.
+      cue_budget_n: 2.0
+      force_command_timeout_s: 0.025
+
+      # ========================================
+      # Same-Tick Damping and Command Slew Limit
+      # ========================================
+      # Live here (not in haption_force_manager, a separate process): a
+      # damper is only passive if applied in the same tick its velocity was
+      # measured, which a separate process cannot guarantee -- see the
+      # reference haption_teleoperation/virtuose_server_node.cpp, which uses
+      # the identical pattern. Both are live-tunable with `ros2 param set`.
+      # damping_ang scaled down from the reference's 0.025 Nms/rad by the
+      # ratio of our max_torque_nm (0.20) to theirs (0.5 Nm); retune live if
+      # it feels wrong once tested.
+      #
+      # 2026-09-22: damping_lin_ns_per_m raised from 0.35 to 2.0. 0.35 was
+      # never checked against W_sync's own stiffness -- it has no derivation
+      # comment (unlike damping_ang above), so it was likely just copied from
+      # the reference implementation as-is. Against feedback.clutch_shared_
+      # autonomy.sync.linear_stiffness_n_per_m (30 N/m here) and this
+      # device's own stated "350 g apparent inertia" (README's Desktop
+      # envelope), 0.35 Ns/m gives a damping ratio of only ~0.054 (5%) at a
+      # natural frequency of ~1.5 Hz -- a resonance that takes ~8 s to
+      # visibly settle (4/(zeta*omega_n)). That matches a reported symptom
+      # directly: virtuose/velocity clean at first, then a transient (clutch
+      # release / fast motion) kicks it, then several seconds of what looks
+      # like continuous vibration but is really a slow ring, not noise and
+      # not a bug elsewhere -- it explains why the commanded force looked
+      # smooth (same oscillation, much smaller at the plot's N-scale) while
+      # velocity looked buzzy (v = omega*x amplifies the same motion).
+      # 2.0 Ns/m targets zeta ~= 0.31 (c = zeta * 2*sqrt(k*m)); NOT yet
+      # confirmed on the device -- may feel heavier/more sluggish than
+      # before, retune from here. If angular buzz (also reported, smaller
+      # amplitude) doesn't improve with this, damping_ang_nms_per_rad likely
+      # needs the same treatment, but this device's angular apparent inertia
+      # isn't documented anywhere in this repo, so it isn't guessed here.
+      damping_lin_ns_per_m: 2.0
+      damping_ang_nms_per_rad: 0.01
+      # Filters ONLY the velocity fed into the two damping terms above (not
+      # the published virtuose/velocity topic), independent of the damping
+      # value itself. y[k] = alpha*x[k] + (1-alpha)*y[k-1]; 1.0 = no
+      # filtering (default, unchanged behavior). Kept as a secondary knob --
+      # the resonance analysis above is now the primary hypothesis, not raw
+      # sensor noise (that would be present uniformly, not only after a
+      # transient, which is what was actually observed).
+      damping_velocity_lpf_alpha: 1.0
+      # Bounds how fast the commanded wrench can change per second, so the
+      # actuator never sees a step regardless of what produced a sudden jump
+      # upstream (mode switch, arm switch, a spring discharging). 0 disables
+      # an axis's limit. slew_ang scaled down by the same max_torque_nm ratio.
+      slew_lin_n_per_s: 10.0
+      slew_ang_nm_per_s: 2.4
+
+
+      # ========================================
+      # Frame Definitions (7D: [x, y, z, qx, qy, qz, qw])
+      # ========================================
+      
+      # Base Frame: Device mounting reference
+      # Default: Identity (device at origin)
+      base_frame:
+        position: [0.0, 0.0, 0.0]
+        quaternion: [0.0, 0.0, 0.0, 1.0]  # w is last
+      
+      # Observation Frame: Coordinate frame for published pose/velocity
+      observation_frame:
+        # Identity frame (Haption native)
+        position: [0.0, 0.0, 0.0]
+        quaternion: [0.0, 0.0, 0.0, 1.0]
+      
+      # Observation Frame Speed: Velocity reference frame
+      # Usually same as observation frame for consistency
+      observation_frame_speed:
+        position: [0.0, 0.0, 0.0]
+        quaternion: [0.0, 0.0, 0.0, 1.0]  # Identity quaternion (same as observation)
+      
+      # ========================================
+      # Startup Configuration
+      # ========================================
+      motors_enabled: true  # Enable force feedback at startup
+      startup_delay_seconds: 3  # Time for motor relays to engage
+      
+      # ========================================
+      # Debug and Diagnostics
+      # ========================================
+      debug_mode: true  # Enable verbose console logging
+      
+      # Publish diagnostics (future enhancement)
+      publish_diagnostics: false
+      publish_hardware_status: false
+      
+      # ========================================
+      # ROS 2 QoS Configuration
+      # ========================================
+      # Queue depth for subscribers/publishers
+      subscription_queue_depth: 10
+      publisher_queue_depth: 10
+      
+      # Use best-effort delivery for lower latency (optional)
+      # reliable: true  # false = best-effort (experimental)

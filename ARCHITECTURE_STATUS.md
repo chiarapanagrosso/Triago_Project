@@ -161,6 +161,12 @@ This is the single backlog for the architecture. It is a **living document**:
 
 **Status values:** `open` · `in progress` · `blocked` · `fixed` · `accepted`.
 
+Sections 1-5 below track one specific piece of this architecture: the ProDMP model's own
+mathematical correctness (corridor, orientation, covariance). **§6 tracks a separate track —
+which Gazebo simulation worlds this architecture is wired into, and how** — start there if the
+task at hand is about a world/environment, obstacles, RViz replication, or handover object
+selection rather than the learned model's numbers.
+
 ---
 
 ## 1. Current state at a glance
@@ -832,3 +838,469 @@ Definitions used throughout:
 After any extraction change, on the robot: the arbitrator's install line must still report a sane
 `n_traj` / `n_active` split (today `3178 / 3032` right, `4459 / 4276` left), and the `[C_R range]`
 log must bracket the model's real range (today 4.19 / 5.68 / 11.33 on the right arm).
+
+---
+
+## 6. Simulation world integration: shield_world, rack_world (sessions of 2026-09-29/30)
+
+**Objective.** Wire a second Gazebo world, `shield_world` (a glass-shielded twin-conveyor cell),
+into the architecture with the same behavior tutorial.world already has: objects auto-classified
+as CBF obstacles or graspable targets, the scene replicated to RViz, and shared-autonomy handover
+support (right arm picks, left arm receives) available for it. `factory.world` was removed from
+the repo in the same session (explicit, unrelated request). Nothing below required changing the
+ProDMP model, the arbitrator, or the CBF constructor's own math — everything here is
+world-file/launch/grasp-geometry wiring plus two real bugs the wiring exposed.
+
+**Read this first if you are continuing this work**, before re-deriving any of it from source:
+
+### What was done, in order
+
+1. **Removed `factory.world`.** Deleted `triago_qp_controller/worlds/factory.world`; removed its
+   `BASE_TARGET_POSE_BY_WORLD['factory']` entry from `triago_qp_controller/launch/simulation.launch.py`
+   (the dict mechanism itself stays, now empty, for any future world that needs a non-origin
+   operating pose). No other file referenced `factory` as a world name.
+
+2. **Added `shield_world.world`.** Copied into `triago_qp_controller/worlds/shield_world.world`
+   (originally hand-authored outside the repo). Corrected several stale comments in the file that
+   described a `config/worlds/shield_world.yaml` obstacle/collision file and sibling worlds
+   (`no_obstacle.world`, `rack_world.world`) — **none of these exist**; the real mechanism is
+   `triago_perception/scripts/gazebo_groundtruth_obstacles.py`'s `parse_world_sdf()`, which reads
+   the world file directly (`world_sdf_path` parameter, set per-world by
+   `simulation.launch.py`'s `_create_groundtruth_node`) and classifies every model with a
+   `<collision>` element automatically: `static=true` → CBF obstacle, `static=false` → graspable.
+   Models with no `<collision>` (decorative scenery, placement-area disks) are correctly invisible
+   to this classification by construction, not by any separate config. Verified classification for
+   shield_world: `work_table`, `safety_shield_assembly`, `conveyor_right`, `conveyor_left` →
+   obstacles; `red_cylinder`, `blue_cylinder` → graspable; 13 other decorative models excluded.
+   Advertised the new world in `triago_qp_controller/config/qp_controller_sim.yaml`'s
+   "Valid values" comment and `simulation.launch.py`'s `world_name` argument description.
+   **Stays opt-in** (`world_name:=shield_world`) — `tutorial` is still the default, matching how
+   `factory.world` worked before removal.
+
+3. **Bug found and fixed — missing `/model_states` publisher.** shield_world.world had no
+   `<plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so"/>` (tutorial.world has one).
+   Without it, Gazebo never publishes `/model_states` at all, so
+   `gazebo_groundtruth_obstacles.py`'s `_world_to_base_pose` (which needs the robot's own live pose
+   to express everything relative to it) always failed, `PerceivedScene.objects` stayed empty every
+   cycle, and the node's `if not scene.objects: return` guard meant it silently published nothing —
+   empty `/perception/tracked_scene`, no RViz markers, Gazebo itself rendered fine regardless (it
+   doesn't need this plugin to draw the world, only to report it to ROS). **Fixed** by adding the
+   plugin line, matching tutorial.world. Caution for future sessions: a copy of this world file was
+   also left in `~/Downloads` by whoever originally authored it — that copy is **not** the one any
+   launch file reads; only `triago_qp_controller/worlds/shield_world.world` is live.
+
+4. **Bug found and fixed — conveyors resolved to the robot's spawn point.** `conveyor_right`/
+   `conveyor_left` had their entire real-world position encoded in the `<collision>` element's own
+   local `<pose>`, while the `<model>` element's own pose was left at `0 0 0 0 0 0` (world origin).
+   `/model_states` only ever reports a model's own pose, never a nested collision-local offset, so
+   both conveyors resolved to the origin — on top of each other, on top of the robot. Per Chiara's
+   explicit choice of fix (world-file-only, no code change): moved each conveyor's real position
+   onto the `<model>` pose and zeroed the `<collision>` pose, recomputing all ~20 visual sub-poses
+   per conveyor (belt, drums, rollers, frame, legs, motor, e-stop, stripe) into the new model-local
+   frame with a script, verified by a numeric round-trip check that every single one still resolves
+   to its original absolute world position (i.e. nothing moved visually) — see the conversation
+   transcript for the exact verification script if this needs redoing elsewhere.
+   **`safety_shield_assembly` has the identical kind of bug** (a 5 cm local z-offset on its
+   `<collision>` pose, so its CBF obstacle currently registers 5 cm too low) and was **deliberately
+   left unfixed** — Chiara scoped the fix to "both conveyor" only. Same fix technique would apply.
+
+5. **Wired shield_world into the handover pipeline.** Added
+   `HANDOVER_OBJECT_ID_BY_WORLD = {'tutorial': 'black_box', 'shield_world': 'red_cylinder'}` to
+   `triago_teleop_arms/launch/teleop_arms_sim.launch.py`, replacing two literals that were
+   hardcoded to `'black_box'` (the right arm's ProDMP `pick_object_id` and the coordinator's
+   `target_object_id`, inside `_assistance_actions`, now parameterized by `world_name`).
+   `giver_arm`/`receiver_arm` stay `right`/`left`. This **reuses the tutorial-trained ProDMP model
+   as-is** (no retraining) — the model generalizes toward `red_cylinder`'s live pose at
+   shield_world's very different table geometry. Chiara's explicit decision: ship this now, treat
+   guidance quality as unvalidated, record new demonstrations and train a shield_world-specific
+   model in a later session.
+
+6. **Bug found and fixed — the right arm's pick-goal resolver was box-only.** Testing step 5
+   surfaced a real architecture gap: `prodmp_processing/prodmp_processing/
+   prodmp_reference_generator_with_arbitrator_phase.py`'s `_scene_for_goal_callback`/
+   `_resolve_grasp_goal_pose` only ever considered `PerceivedObject.SHAPE_BOX` objects and only
+   ever computed top-down candidates via `DiscreteBoxGraspSolver` — `red_cylinder`
+   (`SHAPE_CYLINDER`) was filtered out before its object_id was even checked, so the ProDMP never
+   initialized and no RViz marker ever appeared. **Fixed** by accepting a `SHAPE_CYLINDER` object,
+   but only when specifically requested via `grasp_goal.selection_mode == 'object_id'` — the
+   generic `single_box` mode (tutorial.world's default path) stays box-only, byte-for-byte
+   unchanged, so nothing about tutorial.world's behavior moved. The cylinder path uses
+   `TopDownGraspSolver` — an existing class in `triago_teleop_arms/grasp_module_manager.py`
+   (already used by the *general* teleop grasp state machine for cylinders, via its
+   `'top_down_only'` generator) that was simply never wired into this ProDMP-specific shortcut
+   before. Needs the live end-effector pose (a cylinder's top-down wrist angle continuously tracks
+   the arm's current orientation, since a cylinder looks the same from every angle), extracted in
+   `ee_callback` and threaded through. Updated/extended
+   `prodmp_processing/test/test_scene_box_goal.py` (2 new tests: a lone cylinder is still ignored
+   in `single_box` mode; a requested cylinder is selected correctly in `object_id` mode; the 2
+   pre-existing box tests updated for the tuple's new `shape_type` field). **Not yet confirmed
+   live** — implemented and unit-test-covered, awaiting a live Gazebo/RViz check (see below).
+
+### What is verified working today (Chiara-confirmed, live)
+
+- `ros2 launch triago_qp_controller simulation.launch.py world_name:=shield_world` — Gazebo loads
+  the world, tuck completes, obstacle/graspable classification confirmed correct on
+  `/perception/tracked_scene` and in RViz.
+- `ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=joypad
+  feedback_mode:=none blending:=true world_name:=shield_world` — the full handover node set
+  starts (this required rebuilding `triago_qp_msgs` from a stale, uncommitted local state; see
+  note below), and `grasp_goal.object_id`/`target_object_id` both correctly resolve to
+  `red_cylinder`.
+
+### What is still open
+
+| Item | Severity | Status | Notes |
+|---|---|---|---|
+| Reused ProDMP model unvalidated for shield_world's geometry | important | open | Guidance quality unknown until new demonstrations are recorded and a shield_world-specific model is trained; accepted as a deliberate placeholder, not a defect. |
+| Right-arm cylinder pick-goal fix (item 6 above) | — | in progress | Code-complete, unit-tested; needs a live confirmation that the "ProDMP right" RViz marker now generalizes toward `red_cylinder`. |
+| `safety_shield_assembly` 5 cm local collision z-offset | minor | fixed 2026-09-30 | Fixed together with lowering the shield (see "Handover safety" below). |
+| ~~`handover_task_coordinator.py`'s left-arm receive candidate is still box-only~~ | — | fixed 2026-09-30 for cylinders (see "Handover safety" below) | Original note: | Line ~225/578, hardcodes `DiscreteBoxGraspSolver` to lock the lateral grasp the left hand uses to take the object from the right hand mid-air. Will fail as soon as testing reaches this phase for `red_cylinder`. The right tool is `ContinuousGraspManifold` (already in `grasp_module_manager.py`, already does a cylinder's continuous lateral/side grasp) — **not** `TopDownGraspSolver`, since the object is being received mid-air, not picked off a table. Not yet started. |
+| `triago_perception.sdf_world_parser` module does not exist | important, pre-existing | open, not this session's scope | `grasp_module_manager.py`'s `_build_registry_from_sdf`/`_build_scene_from_sdf` (SDF auto-discovery for the *general* teleop grasp registry, separate from everything above) import this module and silently fail (broad `except Exception`, empty registry) because it doesn't exist anywhere in the repo. Appears world-independent — would affect tutorial.world too. Discovered incidentally; not investigated further. |
+
+**Build-environment note, not an architecture defect:** mid-session, every handover node crashed
+on startup (`undefined symbol ...workspace_boundary_event...`) because the installed
+`triago_qp_msgs` typesupport library was stale relative to an uncommitted local deletion of
+`triago_qp_msgs/msg/WorkspaceBoundaryEvent.msg` (unrelated to this session's changes, already
+present in the working tree beforehand). Resolved with a clean rebuild of `triago_qp_msgs` and its
+dependents; no code changed for this.
+
+### rack_world (added 2026-09-30, same recipe as shield_world)
+
+Source was `ros2-ws/src/triago_control/config/worlds/rack_world.world` (a different workspace, with a
+sibling `rack_world.yaml` CBF file that this workspace does not use). Copied to
+`triago_qp_controller/worlds/rack_world.world` and given the same treatment:
+
+- Added the missing `gazebo_ros_state` plugin (same silent-empty-scene bug as shield_world, item 3).
+- **`conveyor`**: same bug as item 4 — model pose at origin, real position only in the collision pose.
+  Model pose moved to the collision centre `1.15 -0.85 0.35`, collision pose zeroed, all 23 visual
+  sub-poses re-expressed model-locally (round-trip check: every absolute position identical).
+- **`storage_rack`**: a *new* variant of the bug. Besides the origin model pose, it had four
+  `<collision>`s in one link, and `parse_world_sdf` reads only the **first** one, so only the shelf
+  would ever have become an obstacle and the three legs would have been invisible to the CBF. Split
+  into four single-collision models (`storage_rack_shelf`, `_leg_bl`, `_leg_br`, `_leg_fc`), each
+  positioned by its own model pose (absolute positions verified identical). **General rule for any
+  future world: one `<collision>` per model, and the model's own `<pose>` carries the position.**
+- Verified with the real `parse_world_sdf` (ROS imports stubbed, no live run): obstacles `work_table`,
+  4 rack parts, `conveyor`; graspable `red_cylinder`, `blue_cylinder`. `battery_chest`, placement disks
+  and room scenery have no collision and stay invisible by construction.
+- Corrected stale comments pointing at `rack_world.yaml` / `no_obstacle.world` (not part of this repo's
+  mechanism). Advertised the world in `qp_controller_sim.yaml` and `simulation.launch.py`.
+- `HANDOVER_OBJECT_ID_BY_WORLD['rack_world'] = 'red_cylinder'` (right arm picks red off the table, as in
+  the world's own task description). Right-arm cylinder pick resolver (item 6) applies unchanged. The
+  world's *intended* task (blue via left arm to a handover disk, right arm relays to the conveyor)
+  differs from this pipeline's right-picks/left-receives handover; not modelled here.
+- **Not run live.** Same open items as shield_world apply: left-arm receive candidate is box-only, the
+  reused tutorial ProDMP model is unvalidated for this geometry. `rack_world` requires the shelf
+  (z 1.10) to be respected by top-down cylinder grasps: the rack's whole point is to force SIDE grasps,
+  and `TopDownGraspSolver` (item 6) does not know about the shelf — expect the right-arm pick goal to
+  be a top-down pose *under the shelf* until checked live.
+
+### Operating distance (added 2026-09-30)
+
+The robot still spawns at the world origin and tucks there; `base_stabilizer` (launched only after
+`tuck_arm` exits) then drives it to `BASE_TARGET_POSE_BY_WORLD` in `simulation.launch.py`:
+`shield_world` (0.20, 0, 0), `rack_world` (0.02, 0, 0; backed off 0.12 m from the rule to leave room for the shelf). Rule: target x = table front edge − 0.50, which
+reproduces tutorial.world's 0.14 m base-to-table clearance and puts each table 0.50 m ahead of the base.
+Not yet run live; values are first guesses to tune. Watch in rack_world that the shelf (front x=0.61,
+underside z=1.10, i.e. 0.47 m ahead of the new base pose) does not touch the torso/arms.
+
+### Handover safety: giver/receiver grasp compatibility (added 2026-09-30)
+
+Problem: during a handover the CBF pairs between the two hands and the object are relaxed, so nothing
+stopped the receiver being commanded *through* the giver's hand; when the QP then could not reach the
+target the grasp module released the arm and the CBF came back on while already in collision
+(infeasible QP). Rule now enforced at candidate-lock time, for cylinders
+(`triago_teleop_arms/handover_grasp_band.py`, unit-tested in `test_handover_grasp_band.py`):
+- the receiver grasps only in the half of the cylinder *opposite* the giver's hand (top-down giver =>
+  lower half), never around mid-height, at the free end (`cylinder_end_margin_fraction` 0.20);
+- if the resulting axial gap to the giver's hand is under `receiver_min_grip_separation_m` (0.05) the
+  coordinator refuses to lock a candidate (logs why) instead of sending an unsafe one;
+- only the yaw around the axis (and wrist Z sign) is then chosen, by closeness to the learned terminal
+  orientation, as for boxes.
+Wiring: `handover_task_coordinator` now tracks the giver's EE pose (`ee_pose_<giver>` from QpState);
+`LearnedOrientationHandoverTaskCoordinator._select_cylinder_candidate` does the lock;
+`SceneGraspModuleManager._compose_handover_candidate` now composes cylinder locks (contact point on the
+axis at the pregrasp's own height) instead of returning None for anything but boxes. The receiving arm's
+grasp height is therefore fixed by the lock, not re-projected from the operator's hand. Boxes unchanged.
+**Also in pure teleoperation (added 2026-09-30):** the same rule now lives in the grasp module's own
+tracker (`GraspModuleManager._receiver_height_range`, `ContinuousGraspManifold.solve(height_range=...)`),
+so it needs no coordinator/ProDMP/arbitrator: when the tracked cylinder is attached to the *other*
+arm, the receiver's pregrasp height is pinned to the free end (yaw still follows the operator's hand),
+no safe spot => no candidate (GRASP READY never fires), and the receiver's top-down candidate is
+suppressed. Height limitation only: the operator's hand is not blocked, the target is corrected.
+Params `grasp_module.handover_end_margin_fraction` (0.20), `handover_min_grip_separation_m` (0.05) in
+target_manager defaults and both teleop YAMLs. Boxes unchanged. 125/126 tests pass (the 1 failure is
+`test_real_handover_launch`, from your uncommitted launch edits).
+Not done: (a) the point-5 issue itself (what happens when the QP is infeasible / arm released while in
+collision), deliberately postponed; (b) no live run.
+
+shield_world changes for this: shield lowered to top z=0.78 (from 0.90; model pose z 0.69, collision
+pose zeroed, which also fixes the old 5 cm offset), batteries swapped (red y=+0.20, blue y=-0.20) so each
+must cross to the other arm's conveyor, and `HANDOVER_OBJECT_ID_BY_WORLD['shield_world']` is now
+`blue_cylinder` (right arm picks it, left arm receives and would place on Final_L).
+
+**rack_world role reversal (left picks blue, right receives and places) is NOT wired.** The coordinator
+and grasp manager are arm-agnostic, but: `prodmp_reference.launch.py` hardcodes the handover generator
+to `left`; the arbitrator expects an object-frame trajectory only for `left` (`left_trajectory_frame`);
+the learned terminal orientation topic is per receiver arm and only the left model exists; the trained
+right model is a table-pick model, the left one an object-frame receive model. Reversing needs a
+right-arm object-frame receiving model plus a left-arm table-pick model (new demonstrations) and
+parametrizing those three places.
+
+### Grasp-module failure handling (added 2026-09-30, after a run where both arms ended stuck to the battery)
+
+The failing run's console output was not saved (`~/.ros/log/*/launch.log` are empty), so the exact trigger
+is **unconfirmed**. Code review of the handover path found three ways to end with both arms wedged
+on the same object; all three are fixed in `grasp_module_manager.py`
+(tests: `triago_teleop_arms/test/test_grasp_failure_handling.py`):
+1. **Unanswered link-attacher call.** ATTACH/DETACH are parked states that `tick()` skips and the service
+   calls had no timeout, so one lost answer froze the receiver (ATTACH) and the giver (DETACH) forever,
+   and `_request_open` also refuses in those states. Now `LINK_SERVICE_TIMEOUT_S` (3 s) per call; on expiry
+   `_recover_link_timeout` asks the attacher to drop the object from *both* end-effectors, clears the
+   grasp module's bookkeeping, and runs the normal release discipline (open fingers, back out, then
+   RELEASED). A late answer to the abandoned call is ignored (per-arm epoch).
+2. **Receiver fingers left closed** after a failure in CLOSE/ATTACH (`_initiate_retreat` assumed the fingers
+   never closed). They are now opened first; approach-phase failures are unchanged.
+3. **Failed re-attach to the giver** left it parked in HOLD with nothing attached, so the CBF never got
+   RELEASED. It now goes through the normal release-retreat.
+**Point 5 (added later 2026-09-30): no more RELEASED into a violated barrier.** Every give-up path
+(retreat timeout in `_tick_abort_retreat` / `_tick_handover_departure`, departure fallbacks, no pose feedback,
+and the watchdog recovery above) used to publish RELEASED and hand the arm back even with the gripper still
+around the object, so the CBF came back on already violated -> QP infeasible -> both arms frozen. Now
+`_release_pairs_when_clear`: a *measured-complete* retreat still restores at once; otherwise the arm is
+**still handed back to the operator (nothing aborts)** but RELEASED is deferred, keeping that arm's
+gripper<->object (and, after a handover, EE<->EE) pairs relaxed until the gripper is at least
+`release_retreat_distance - retreat_position_tolerance` (0.08 m) from the object centre; `tick()` then
+publishes it by itself (`_process_pending_releases`). A pending restore is skipped while the arm is in a new
+transaction and dropped when any RELEASED for that (arm, object) goes out. Unknown object pose counts as
+clear (never keeps pairs relaxed forever). Test-mode `retreat_skip_motion` paths unchanged. Trade-off: while
+pending, the relaxed pairs allow contact between that gripper and the object (and between the hands after a
+stalled handover departure) — accepted vs a frozen QP. Tests: `test_deferred_release.py`.
+125 -> 137 tests pass (same 1 unrelated failure). If it happens again, save the console: the
+`[GRASP]`/`[HANDOVER]`/`[LINK]` lines say which of these it was.
+
+### shield_world simplified to a single battery (2026-09-30)
+
+Only `blue_cylinder` remains (y=-0.20): the right arm picks it top-down, the left arm receives it
+laterally and places it on Final_L. Removed from `shield_world.world`: `red_cylinder`, `conveyor_right`,
+`placement_area_final_right`, `battery_chest_right` and the right-hand ceiling light/fixture. Parsed
+classification is now: obstacles `work_table`, `safety_shield_assembly`, `conveyor_left`; graspable
+`blue_cylinder`. `HANDOVER_OBJECT_ID_BY_WORLD['shield_world']` was already `blue_cylinder`. rack_world
+unchanged.
+
+### rack_world task change (2026-09-30)
+
+Only the red battery moves: the LEFT arm picks it (now at y=+0.17), passes it to the RIGHT arm on the
+Handover disk, and the right arm places it on the right conveyor's Final disk. `blue_cylinder` is now
+`<static>true</static>` (so the groundtruth parser registers it as a CBF **obstacle**, not graspable),
+moved to the table's rear-left (x=1.12, y=0.14), 0.35 m behind the red battery and 0.26 m behind the
+Handover disk, off both trajectories. The conveyor's crate now holds red batteries only. Parsed:
+obstacles `work_table`, `blue_cylinder`, four `storage_rack_*`, `conveyor`; graspable `red_cylinder`.
+The arm roles (left giver / right receiver) are still the unwired ProDMP/arbitrator reversal described
+above; `HANDOVER_OBJECT_ID_BY_WORLD['rack_world']` is already `red_cylinder`.
+
+### Orientation rotation-vector wrap (found 2026-09-30 on the 10 shield_world demos)
+
+The recorded quaternions are continuous (no sign flips, largest step 1.4 deg/sample). The discontinuity is
+in the *representation*: the top-down grasp turns the hand by ~175-190 deg from where it starts, and a
+rotation vector measured from the start wraps to the opposite axis at 180 deg (a 2*pi jump, all three
+components flip). Both packages carry orientation as a rotation vector and both docstrings assume the
+angle stays "well below pi". Effect: prodmp_processing's orientation tube on this data is +-1000..4000 deg
+wide (`validation/prodmp_processing/*_tube_ori_phase.png`). **Fixed in prodmp_learning:**
+`reference_orientation` now measures from the mean *mid-path* orientation (arc-length halfway, so the side
+of a 180 deg turn is decided by the demonstrated path) instead of the mean start; max angle from the
+reference on these demos 180 (wrapped) -> ~124 deg, all rotation vectors continuous, reconstruction of the
+mean path tight in all 6 channels; nothing downstream assumed the reference is the start (`y0_d` carries
+the start explicitly). 78/78 tests, 3 new. **Not fixed in prodmp_processing:** it measures from `q0_nom`
+(start) and 6+ runtime sites recompute a goal rotation vector with the principal-branch `_quat_to_rotvec`
+(prodmp_reference_generator*.py, arbitrator_node.py, policy_field.py), so a real fix has to change all of
+them together.
+
+### DBA time-map regularization (prodmp_learning, 2026-09-30)
+
+DBA's per-demo warp was a staircase (vertical jumps, flat runs at the variable-length pre-grasp hover), so
+aligned demos were 18x sharper (peak/mean speed) than duration-normalized ones (3.8) and 25 basis functions
+could not follow them. `alignment.py`: matched times are now averaged per barycenter sample (was first
+visit), the map is regularized (`regularize_time_map`: increasing, local rate within 0.25x-4x of average,
+Gaussian-smoothed over 3% of the timeline, end points exact) and orientation is slerped. On the 10
+shield_world demos: sharpness 18.2 -> 4.5, DBA reconstruction gap 1.4-5.2 -> 1.4-3.3 cm, corridor mean std
+1.54 -> 2.48 cm (normalization 3.73), held-out coverage at nearest phase 86.6 -> 90.0% (= normalization's
+90.0%). The earlier "DBA coverage 70.9%" compared held-out demos at equal % progress, which counts their
+different pacing as error against a band whose timing variance was removed on purpose; the validation
+plotter now reports both that and nearest-phase matching (what the arbitrator does at run time). 83/83
+prodmp_learning tests (5 new). Tunables: `WARP_MIN_RATE/WARP_MAX_RATE/WARP_SMOOTH_FRACTION`.
+
+### Stage 9: prodmp_learning wired into the arbitrator and the reference generator (2026-09-30)
+
+Opt-in per arm and per world; nothing changes for arms/worlds without a learning model. Verified offline
+only (unit tests + an offline install of the real shield model into the arbitrator); **not run live**.
+- `prodmp_learning/online/tables.py` `build_reference_tables(model, start, goal, tau, dt, goal_ori)`: the
+  arbitrator's inputs (mean path, per-sample 3x3 position and 3x3 orientation covariance, `n_active`) from the
+  model's *joint 6-DoF* distribution and `core/generalization.py`, without ever forming the (6n x 6n)
+  covariance (~1.7 GB at 24 s / 100 Hz); equals the full computation (tested), 0.09 s.
+- Arbitrator: parameters `learning_model_arms` (default none), `learning_model_dir`, `learning_model_filename`;
+  an arm listed there loads `<dir>/<arm>/prodmp_learning_model_<arm>.npz` (`_load_learning_model_for_arm`) and
+  `_reconstruct_generalized_tables` delegates to the tables above. `q0_nom` := the model's *reference*
+  rotation, so `q_target = q0_nom * exp(rotvec)` is unchanged; the orientation path starts at the model's
+  demonstrated start, not at 0. Everything after the tables (install, C_R calibration, j*, blending) is the
+  existing code. Real shield model, offline: 2418 samples, C_R linear [4.73, 11.33] median 5.74 (old right
+  model: 4.19 / 5.68 / 11.33), angular [1.37, 5.61].
+- Generator (`prodmp_reference_generator*.py`): `model_backend` / `learning_model_dir` /
+  `learning_model_filename`; loads the learning model, publishes the same `ProDMPGeneralization` (tau =
+  mean duration), RViz plan/tube/arrows come from the same tables; the clock-driven rollout (ARCH-02: feeds
+  nothing) is skipped.
+- Launch: `teleop_arms_sim.launch.py` uses the learning model for the right arm iff
+  `prodmp_processing/data/<world>/right/prodmp_learning_model_right.npz` is installed (setup.py installs
+  `data/*/*/prodmp_learning_model_*.npz`); otherwise unchanged. `data/shield_world/right/
+  prodmp_learning_model_right.npz` is the DBA x position model of the 10 shield demos (regenerate it with
+  `extract_model` and copy it when the demos change). Left arm and tutorial/rack worlds unchanged.
+- Rebuild needed: `colcon build --packages-select prodmp_learning prodmp_processing
+  shared_autonomy_arbitrator triago_teleop_arms`. To go back: delete the model file (and rebuild).
+- Not done / known: the message still has no live start orientation (ARCH-42; the path starts at the
+  demonstrated start rotation); position-orientation cross-covariance is dropped when reducing to the
+  arbitrator's separate 3x3 blocks; the left (receiving) arm still uses the old model; C_R and gains were
+  calibrated on the old model, so expect to retune by feel; needs the live check listed in section 6.
+
+### Goal orientation with a prodmp_learning model (2026-09-30)
+
+The top-down solver copies the EE's current wrist yaw (home pose), which differs by ~146 deg from where the
+shield demos ended, so the generalized orientation path rotated the other way (155 deg about another axis vs
+176 deg). With a prodmp_learning model the generator now takes only the goal *position* from the solver and
+keeps the model's demonstrated goal orientation (`_use_resolved_goal_orientation`); the grasp module tracks
+the real wrist yaw at grasp time anyway. Also fixed: the clock-timer early return for learning models had
+stopped the periodic RViz marker publication.
+
+### ProDMP goal = the pose where GRASP READY is declared (2026-09-30)
+
+The generator's top-down goal was the solver's pre-grasp (object centre + 0.07 m) but the grasp module
+raises every top-down pre-grasp by `grasp_module.pregrasp_height_offset_m` (0.05) before it evaluates GRASP
+READY, so the path ended 5 cm below the pose where the grasp module takes over. New parameter
+`grasp_goal.pregrasp_height_offset_m` (default 0.0 in the generator; `teleop_arms_sim.launch.py` passes 0.05,
+keep it in sync with teleop_sim.yaml) lifts the goal for both the cylinder and the box top-down candidates,
+so it also changes the tutorial world's goal by the same 5 cm.
+
+### rack_world: assistance for the first part of the task (2026-10-01)
+
+Left-arm approach to the red battery, DBA x position model (10 demos, stopped at GRASP READY; extracted to
+`data/rack_world/left/`, deployed as `prodmp_learning_model_left.npz`). `PICK_ASSISTANCE_ARM_BY_WORLD
+['rack_world'] = 'left'` in `teleop_arms_sim.launch.py` selects a pick-only profile instead of the
+right-pick/left-handover flow: generator `arm:=left`, learning backend, `pick_goal_enabled:=true` with
+`pick_selection_mode:=object_id` / `pick_object_id:=red_cylinder` / `cylinder_grasp:=lateral` (updated 2026-10-05:
+the goal is the LATERAL pre-grasp that reaches the cylinder with the model's learned final orientation
+q0_nom*Exp(g_ori_nom): among `cylinder_receiver_candidates` (every yaw, both wrist signs) at the demonstrated
+height along the axis, the one nearest that orientation (error 0.055 rad on the rack_world model; refused above
+0.8 rad), so the learned path follows the cylinder wherever the world puts it; the learning model keeps its own
+demonstrated goal ORIENTATION and takes only the position), arbitrator `learning_model_arms=[left]`,
+`left_trajectory_frame=base`, `initial_assistance_arm=left`. No handover coordinator / held-object tracker /
+object-frame left generator. New node `pick_assistance_gate` (triago_teleop_arms) owns
+`/handover/assistance_arm`: left at start, 'none' from the grasp module's APPROACHING/ATTACHED/HOLDING,
+back to left if the grasp is abandoned before the object was held, 'none' for good once it was.
+Not covered: the handover itself and the right arm's receive/place stay unassisted (no right demos);
+the goal is resolved ONCE at startup from the frozen scene (a cylinder moved after the generator has
+initialized is not followed until it restarts); the generalization message's skill_name still says "right_pick_top_down" (cosmetic).
+
+### Receiver band instead of a single height (2026-10-01)
+
+The receiver used to be pinned to the extreme free end (|axial| = 0.80 x half length), which an object not
+lifted high leaves too close to the table. `receiver_axial_range` now gives the whole free half: from the
+free end (end margin 20% of the length) up to `handover_mid_guard_m` (0.02) short of mid-height, never
+closer than `handover_min_grip_separation_m` (0.05) to the giver's hand. For a 0.15 m cylinder with a
+top-down giver that is axial in [-0.06, -0.02]. Pure teleop: the tracker's height range IS the band, so the
+grasp point follows the operator's hand inside it. With assistance: the coordinator locks the point of the
+band nearest the receiver's current hand (`clamp_to_range`). New parameters
+`grasp_module.handover_mid_guard_m` (target_manager + both teleop YAMLs) and the coordinator's
+`cylinder_mid_guard_m`. To use even more of the half, lower `*_end_margin_fraction` / the guard.
+
+### How to continue from here
+
+1. Confirm live (Gazebo + RViz) that the right arm's ProDMP marker now generalizes toward
+   `red_cylinder` with `teleop_device:=joypad feedback_mode:=none blending:=true
+   world_name:=shield_world` — closes item 6 above.
+2. Drive an actual pick → lift → handover through the joypad to reach the left arm's receive step;
+   expect it to fail at `handover_task_coordinator.py`'s box-only candidate lock. Extend it with
+   `ContinuousGraspManifold`, the same way this session extended the right arm's resolver with
+   `TopDownGraspSolver`.
+3. Decide whether to fix `safety_shield_assembly`'s 5 cm offset (same technique as the conveyor
+   fix, smaller in scope).
+4. Record real teleoperated demonstrations for shield_world's geometry (right-pick of
+   `red_cylinder`, left-handover-receive) and train a shield_world-specific ProDMP model — the
+   reused tutorial-trained model is a placeholder only, per Chiara's explicit decision in step 5.
+5. Optional, not required: investigate the missing `triago_perception.sdf_world_parser` module if
+   the general (non-ProDMP) grasp registry's SDF auto-discovery turns out to matter for shield_world.
+
+### shield_world: left (receiving) arm uses its own prodmp_learning model (2026-10-05)
+
+Offline: `data/shield_world/left/prodmp_learning_model_left.npz`, extracted from the 10 left demos in
+`data/shield_world/left_demos/` with the same choice as the deployed right model (DBA x position, 25 basis,
+alpha 25 / alpha_x 3, ridge 1e-8, shrinkage 1e-6; `extract_model` re-run on the right demos reproduces the
+shipped right file, `mu` to 1e-9). Numbers and figures: `data/shield_world/validation/README.md`.
+
+Online (handover flow, `teleop_arms_sim.launch.py`): `_left_learning_model_dir(world)` is looked up exactly like
+the right one. When `data/<world>/left/prodmp_learning_model_left.npz` is installed the launch passes
+`receiver_model_backend:=prodmp_learning` / `receiver_learning_model_dir` to `prodmp_reference.launch.py` (new
+arguments, applied to the receiver instance, `prodmp_reference_generator_<receiver_arm>`) and sets the arbitrator's
+`learning_model_arms` to `[right,left]`. Nothing else changes: the left generator still waits for
+`HandoverSkillActivation`, generalizes ONCE with `trajectory_frame=OBJECT`, and the arbitrator still rigidly
+converts and caches the tables in the held-object frame (`_install_object_frame_tables`, `left_trajectory_frame`
+default `object`), so object motion carries path, tube and guidance with it. Worlds without a left model (and
+`rack_world`'s pick-only profile) keep their previous behaviour.
+
+- Tests: `shared_autonomy_arbitrator/test/test_learning_model_backend.py::test_a_learning_left_arm_is_held_in_the_object_frame`
+  (learning-model left arm installed in the object frame, C_R calibrated, rigid under a moved/rotated object),
+  `triago_teleop_arms/test/test_handover_learning_launch.py` (3 tests). Offline install of the real models through
+  the arbitrator: left C_R linear [5.35, 11.33] median 5.88, angular [2.31, 5.61].
+- Not run live (no Gazebo on this machine; `gazebo_msgs` is missing, so `prodmp_processing/test/test_learning_backend.py`
+  could not be run either). Rebuild: `colcon build --packages-select prodmp_processing triago_teleop_arms
+  shared_autonomy_arbitrator`. To go back to the old left model: delete the left `.npz` and rebuild.
+- Training assumption unchanged: the demos record only the left end-effector pose, so object drift during the 10
+  takes (CBF still active) is inside the learned spread, not removed. Only runtime motion is compensated. Making
+  the model object-relative at TRAINING time needs the held-object pose logged next to the EE pose.
+- Known: the held_object goal takes the coordinator-locked candidate's orientation (not the model's demonstrated
+  goal orientation, unlike the scene_box pick goal), so the left grasp orientation stays a feasible candidate; the
+  candidate is already chosen within 0.8 rad of the model's learned terminal orientation (left max angle from the
+  reference is 75 deg, so no rotation-vector wrap).
+
+### rack_world: left picks, right receives, both assisted (2026-10-05)
+
+Supersedes the "rack_world role reversal is NOT wired" note above and the pick-only profile of 2026-10-01
+(kept as the fallback when the right model is missing).
+
+Offline: `data/rack_world/right/prodmp_learning_model_right.npz` from the 10 right demos in
+`data/rack_world/right_demos/` (right arm receiving the red cylinder from the left hand), same recipe as the
+left rack model and the shield models (DBA x position, 25 basis, alpha 25 / alpha_x 3, ridge 1e-8, shrinkage
+1e-6). Numbers and figures: `data/rack_world/validation/README.md`. The stale "not deployed" line there about the
+left model is fixed.
+
+Online: the handover flow is now parametrized by roles instead of hardcoding right-gives / left-receives.
+- `teleop_arms_sim.launch.py`: `HANDOVER_ROLES_BY_WORLD = {'rack_world': ('left', 'right')}` (giver, receiver;
+  default `('right', 'left')`), `LATERAL_GIVER_WORLDS = ('rack_world',)` (the giver generator takes the
+  cylinder from the side with `cylinder_grasp:=lateral`, no top-down height offset). `_assistance_actions` gives
+  the giver and the receiver their world's learned model, passes `receiver_arm` to the generators, sets the
+  arbitrator's `<giver>_trajectory_frame:=base` and `<receiver>_trajectory_frame:=object`, `initial_assistance_arm`
+  = giver, and the coordinator's `giver_arm` / `receiver_arm`. If the RECEIVER has no learned model, rack_world
+  falls back to the old pick-only profile (a table-pick model is not an object-frame receiving model).
+- `prodmp_reference.launch.py`: new `receiver_arm` (default left) and `receiver_*` arguments replace the
+  hardcoded left second instance (node `prodmp_reference_generator_<receiver_arm>`, `generalization.trajectory_frame`
+  set to `object`). `arbitrator.launch.py`: new `right_trajectory_frame` argument next to `left_trajectory_frame`.
+- Unchanged because already arm-agnostic (read, not run): `handover_task_coordinator` (giver/receiver parameters,
+  receiver readiness filter), the learned-orientation candidate selection (cylinder receiver band from the giver's
+  hand, yaw by closeness to `/prodmp/learned_terminal_orientation/<receiver>`, which the arbitrator publishes for
+  every learned arm), the generator's `HandoverSkillActivation.receiver_arm` filter, `held_object_tracker`, and
+  `_install_object_frame_tables` / `_run_object_frame_arbitration` in the arbitrator. The skill topics are still
+  named `handover/left_skill_*`; they carry the arm in the message, so the name is cosmetic.
+- Tests: `test_learning_model_backend.py::test_a_learning_receiver_arm_is_held_in_the_object_frame` (now for left
+  and right), `triago_teleop_arms/test/test_handover_learning_launch.py`, `test_pick_assistance_launch.py`
+  (183 tests pass across the arbitrator, launch and prodmp_learning suites).
+- Not run live. In particular unchecked: (a) the receiver cylinder band (`handover_grasp_band.py`) is giver-agnostic
+  (it only uses the giver hand's axial coordinate, and its docstring covers a lateral giver), but it treats the hand
+  as a point on the axis. `red_cylinder` is 0.16 m long and 0.04 m wide, so the usable half is 0.064 m (20% end
+  margin) and, with `handover_min_grip_separation_m` 0.05 and `handover_mid_guard_m` 0.02, a left hand lifted to
+  about mid-height leaves a free band of only ~1.4 cm (a hand in the upper or lower third leaves several cm); the
+  yaw side the giver's fingers occupy is not considered, only the axial separation; (b) the coordinator's RECEIVER
+  activation timing after a left lateral lift; (c) the object-frame anchor jump limits with a left hand that moves
+  the object while the right approaches. Same training caveat as shield_world: the right demos only record
+  the right end-effector pose, so object drift during those 10 takes is inside the learned spread; only motion at
+  run time is compensated.
+- Rebuild: `colcon build --packages-select prodmp_processing triago_teleop_arms shared_autonomy_arbitrator`
+  (the installed share must contain `data/rack_world/right/`; `setup.py` already globs it).
+

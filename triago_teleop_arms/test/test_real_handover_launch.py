@@ -31,7 +31,6 @@ def test_prodmp_launch_installs_and_routes_both_trained_models() -> None:
 
     assert '"data_dir": model_data_dir' in launch
     assert '"data_dir": prodmp_data_dir' in arbitrator_launch
-    assert '"arbitrator_phase_topic": "/arbitrator/left/j_star"' in launch
     assert "glob('data/right/*.npz')" in setup
     assert "glob('data/left/*.npz')" in setup
     assert (

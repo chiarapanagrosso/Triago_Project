@@ -6,6 +6,7 @@
 #include <string>
 #include <cstdint>
 #include <set>
+#include <limits>
 #include <map>
 #include <memory>       // std::shared_ptr, std::unique_ptr
 #include <mutex>        // std::mutex (Required for thread safety)
@@ -142,6 +143,30 @@ private:
     // handover of ``object_id`` once the giver has physically retreated clear
     // of the receiver. No-op if no handover relaxation is on record.
     void restoreHandoverContactPairs(const std::string& object_id);
+
+    // --- Deferred restore of released collision pairs. ----------------------
+    // Re-enabling a pair whose geometries are already closer than the safety
+    // margin hands the QP a barrier that is violated from the first sample (it
+    // goes infeasible and freezes both arms). RELEASED therefore queues the
+    // restore here; it runs as soon as EVERY pair it would re-enable
+    // (gripper/arm<->object and the relaxed end-effector<->end-effector pairs)
+    // is at least ``restore_clearance_`` apart. Control is never withheld from
+    // the operator: only the pairs stay relaxed in the meantime.
+    struct PendingRelease {
+        std::string arm;
+        std::string object_id;
+    };
+    std::vector<PendingRelease> pending_releases_;
+    // Distance every pair must have before it is re-enabled [m]:
+    // safety_margin_ + cbf_release_extra_clearance.
+    double release_extra_clearance_ = 0.01;
+    // Smallest geometry distance among the pairs a release of ``object_id`` by
+    // ``arm`` would re-enable (+inf if none), with the names of the closest
+    // pair. Needs geom_mutex_ held and geom_data_ placements current.
+    double minDistanceOfPairsToRestore(const std::string& arm, const std::string& object_id,
+                                       std::string& closest_a, std::string& closest_b) const;
+    // Restores every queued release whose pairs are clear at configuration ``q``.
+    void processPendingReleases(const Eigen::VectorXd& q);
 
     // Helper: Identifies which geometry indices belong to a given arm's gripper.
     std::vector<size_t> getGripperGeomIndices(const std::string& arm) const;

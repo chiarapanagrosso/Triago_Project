@@ -17,7 +17,7 @@ processes.
 ```mermaid
 flowchart LR
     P[Participant phone / tablet] --> GI[Intake Google Form]
-    P --> GQ[Post-trial Google Form]
+    P --> GQ[Condition Google Form]
     P --> GR[Final ranking Google Form]
 
     H[Haption device] --> U[Raw human target]
@@ -29,10 +29,7 @@ flowchart LR
     F --> H
 
     L[counterbalancing.yaml] --> E[Experiment manager GUI]
-    GI --> API[Google Forms API]
-    GQ --> API
-    GR --> API
-    API --> E
+    E -- QR with pre-filled Participant ID --> P
 
     E --> S[Assigned Williams sequence]
     E --> B[ros2 bag record]
@@ -49,36 +46,44 @@ flowchart LR
     H --> B
 ```
 
-The local dataset is authoritative. Google Forms are an asynchronous response
-channel: a response must match a random token, pass validation, and be copied
-to local YAML/CSV before the experiment state advances.
+The manager never reads Google Forms back. It only renders a QR code whose link
+pre-fills the Participant ID (and optionally the condition), so the responses
+that stay in Google Forms can be joined to the local dataset offline.
 
 ## 2. Experimental modalities
 
 | Modality | Haptic guidance F | Robot blending B | Renderer |
 | --- | ---: | ---: | --- |
 | `C` | off | off | none |
-| `CF-impedance` | on | off | impedance |
-| `CF-vector_field` | on | off | vector field |
+| `CFI` | on | off | impedance |
+| `CFV` | on | off | vector field |
 | `CB` | off | on | none |
-| `CFB-impedance` | on | on | impedance |
-| `CFB-vector_field` | on | on | vector field |
+| `CFBI` | on | on | impedance |
+| `CFBV` | on | on | vector field |
 
 Renderer exists only when F is enabled and should be modeled as nested inside
 F-enabled conditions.
 
 ## 3. Williams Latin-square counterbalancing
 
+Each modality is a condition block of two consecutive trials, `shield_world`
+then `rack_world` (one trial per world, fixed world order), so a participant
+runs 12 recorded trials. The square below permutes the six blocks; the world
+order inside a block is not counterbalanced. The questionnaire is administered
+once per block, after the rack trial, and mirrored into both trials of the
+block (`questionnaire_scope: condition_block`). The tutorial practice run
+(condition `C`) is outside the design and is not recorded.
+
 For six modalities, the manager generates six Williams rows:
 
 | Sequence | Order |
 | --- | --- |
-| `LS01` | `C -> CF-impedance -> CFB-vector_field -> CF-vector_field -> CFB-impedance -> CB` |
-| `LS02` | `CF-impedance -> CF-vector_field -> C -> CB -> CFB-vector_field -> CFB-impedance` |
-| `LS03` | `CF-vector_field -> CB -> CF-impedance -> CFB-impedance -> C -> CFB-vector_field` |
-| `LS04` | `CB -> CFB-impedance -> CF-vector_field -> CFB-vector_field -> CF-impedance -> C` |
-| `LS05` | `CFB-impedance -> CFB-vector_field -> CB -> C -> CF-vector_field -> CF-impedance` |
-| `LS06` | `CFB-vector_field -> C -> CFB-impedance -> CF-impedance -> CB -> CF-vector_field` |
+| `LS01` | `C -> CFI -> CFBV -> CFV -> CFBI -> CB` |
+| `LS02` | `CFI -> CFV -> C -> CB -> CFBV -> CFBI` |
+| `LS03` | `CFV -> CB -> CFI -> CFBI -> C -> CFBV` |
+| `LS04` | `CB -> CFBI -> CFV -> CFBV -> CFI -> C` |
+| `LS05` | `CFBI -> CFBV -> CB -> C -> CFV -> CFI` |
+| `LS06` | `CFBV -> C -> CFBI -> CFI -> CB -> CFV` |
 
 Across each complete six-participant cohort:
 
@@ -87,63 +92,52 @@ Across each complete six-participant cohort:
 - every sequence is assigned once.
 
 Allocation is persisted in `counterbalancing.yaml` under an exclusive lock.
+A slot whose participant was removed from the ledger (folder and assignment
+deleted) is released: the next participant refills the lowest released slot,
+with `refilled_released_slot: true`, before a new slot is opened, so its
+Williams row is not lost.
 The design hash covers modality order, design ID, seed, assignment policy and
 repetition count.
 
-## 4. Online form and GUI state machine
+## 4. QR questionnaires and GUI state machine
+
+The operator decides when to show each form (`config/qr_forms.yaml`); a line
+above the buttons only suggests the next one and never blocks anything.
 
 ### 4.1 Participant intake
 
-1. The manager issues an intake token and QR code.
-2. The form collects age, teleoperation arm, experience fields and notes.
-3. The manager polls the Forms API for the matching token.
-4. Values are checked against `study_config.yaml`.
-5. Only after import can a Latin-square participant/session be created.
+The intake QR is shown before the session, pre-filled with the next Participant
+ID. Age, arm and experience live in the form, not in the manager
+(`participant.yaml` records that they were collected in the intake form). The
+form should not collect name, email or another direct identity field.
 
-The form should not collect name, email or another direct identity field.
+### 4.2 Condition questionnaire
 
-### 4.2 Post-trial questionnaire
-
-After every Success or Failure:
-
-1. rosbag and trial metadata are closed;
-2. a token specific to the physical attempt is generated;
-3. the QR URL may be prefilled with participant/session/trial/condition data;
-4. the participant completes the form while the operator prepares the next
-   condition;
-5. background polling retrieves responses submitted after token issue;
-6. the token and seven values are validated;
-7. the accepted response is copied to `trial.yaml` and `trials.csv`;
-8. the next trial and provisional ranking are unlocked.
-
-An invalid or mismatching response is rejected without advancing the state. The
-participant may submit a corrected response through the same QR. The direct GUI
-questionnaire remains an explicit offline fallback.
+After the last trial of a condition block (the rack trial), the participant
+places the condition in the ranking while the **Condition questionnaire** QR,
+pre-filled with the condition label, is shown.
 
 ### 4.3 Iterative ranking
 
-After every accepted questionnaire, the participant may move modalities up or
-down in the GUI. Each change is persisted in `session.yaml` as
-`provisional_modality_ranking` and emits `PROVISIONAL_RANKING_UPDATED`.
+The ranking starts empty. A finished condition is appended at the bottom, the
+participant moves it to its place with Move Up / Move Down (earlier entries can
+be adjusted too) and the operator presses **Confirm placement**; the next trial
+unlocks only then. Each confirmation is written to `session_ranking.yaml` and
+appended to `ranking_history.jsonl`.
 
-No Google ranking form is required between trials.
+### 4.4 Final ranking form
 
-### 4.4 Final ranking confirmation
+Once every condition is placed, the **Final ranking** QR shows the ranking to
+copy and can pre-fill the six rank fields (`{rank_1}` ... `{rank_6}`). The
+submitted form is not read back.
 
-After the final questionnaire:
+### 4.5 Resuming
 
-1. the participant completes the GUI best-to-worst order;
-2. **Save Session Ranking** freezes that order and shows a QR;
-3. the QR window displays the order as a manual copying reference;
-4. the participant fills six required rank dropdowns;
-5. the manager requires a complete permutation of the exact modality labels;
-6. the submitted order must exactly match the frozen GUI order;
-7. `session_ranking.yaml` is finalized only after confirmation.
+A participant can be resumed from the latest session: completed trials, ranking,
+forms already shown and the next trial are restored, and an interrupted
+recording is kept as an aborted attempt whose slot is repeated.
 
-This deliberately avoids attempting to reconstruct an evolving ranking from
-multiple external form submissions.
-
-## 5. Post-trial questionnaire
+## 5. Condition questionnaire (Google Form)
 
 The protocol retains NASA-TLX Section A items 1, 2 and 4, plus every Section B
 item, on the original adapted 1–7 scales.
@@ -152,62 +146,34 @@ item, on the original adapted 1–7 scales.
 | --- | --- | --- | --- | --- |
 | `mental_demand_1_7` | How mentally demanding was the task? | Very Low | Very High | lower demand |
 | `physical_demand_1_7` | How physically demanding was the task? | Very Low | Very High | lower demand |
-| `performance_1_7` | How successful were you? | Perfect | Failure | **lower is better** |
+| `performance_1_7` | How successful were you? | Failure | Perfect | higher is better |
 | `control_1_7` | I felt in control of the robot's motion. | Strongly Disagree | Strongly Agree | higher is better |
 | `trust_1_7` | I trusted the robot to do what I intended. | Strongly Disagree | Strongly Agree | higher is better |
 | `smoothness_comfort_1_7` | The motion felt smooth and comfortable. | Strongly Disagree | Strongly Agree | higher is better |
 | `safety_1_7` | I felt safe during this trial. | Strongly Disagree | Strongly Agree | higher is better |
 
-Trust is N/A for `C`, where neither F nor B assistance is active. It is required
-for every other modality.
+Trust was answered for every modality, including `C` (trust in the robot under
+plain teleoperation); the analysis keeps it.
 
-Do not collapse these items into an unvalidated total. Performance has the
-opposite coding direction and Trust is structurally missing in `C`.
+The published form anchors Performance as 1 = Failure, 7 = Perfect, the reverse
+of the original NASA-TLX item; responses are used as recorded.
 
-## 6. Google Forms join and audit data
+Do not collapse these items into an unvalidated total: Mental and Physical
+Demand are lower-is-better, every other item is higher-is-better.
 
-The random response token is the authoritative join key. Visible prefilled
-participant/trial fields are convenience fields only.
+## 6. Join and audit data
 
-Local metadata stores:
-
-```text
-form_id
-response_id
-token_sha256
-issued_at
-submitted_at
-imported_at
-source
-status
-```
-
-`trials.csv` additionally includes:
-
-```text
-questionnaire_source
-google_form_id
-google_response_id
-google_submitted_at
-questionnaire_imported_at
-questionnaire_token_sha256
-```
-
-Accepted events include:
-
-```text
-POST_TRIAL_QUESTIONNAIRE_IMPORTED
-PROVISIONAL_RANKING_UPDATED
-FINAL_RANKING_GOOGLE_FORM_CONFIRMED
-```
-
-OAuth credentials and refresh tokens remain outside Git and outside the
-participant dataset.
+The **Participant ID** is the join key between the Google Forms responses and the
+local dataset; the condition label, block ID and session ID can be pre-filled as
+convenience fields. Every QR shown is logged to `form_events.jsonl`
+(`FORM_QR_SHOWN`: form, participant, URL, condition/block, wall time) in the
+session folder. Because responses are not imported, `trials.csv` carries no
+questionnaire values; the participant report shows those columns empty.
 
 ## 7. Dataset structure
 
 ```text
-<output_root>/triago_shared_autonomy_latin_square_v1/
+<output_root>/triago_shared_autonomy_latin_square_v3/
   counterbalancing.yaml
   .counterbalancing.lock
   P0001/
@@ -218,7 +184,7 @@ participant dataset.
       trial_schedule.yaml
       session_ranking.yaml
       trials.csv
-      trial_003_attempt_01_CF-vector_field/
+      trial_003_attempt_01_CFV/
         trial.yaml
         recorded_topics.txt
         events.jsonl
@@ -254,7 +220,9 @@ modality.
 - synchronization wrench;
 - guidance wrench;
 - composed wrench;
-- external, joystick and final force commands.
+- external, joystick and final force commands;
+- the vibration channel (`/virtuose/cue_force_cmd`), its triggers
+  (`/virtuose/haptic_cue`) and the ownership flag (`/virtuose/autonomous_motion`).
 
 ### Robot execution and safety
 
@@ -268,6 +236,12 @@ modality.
 
 - tracked/frozen scene and diagnostics;
 - grasp states and errors;
+- the grasp pose shown to the operator, its type, READY flag and errors
+  (`/grasp_module/solution/<arm>`, layout in `triago_teleop_arms/grasp_solution_layout.py`)
+  and the label of its candidate on change (`/grasp_module/solution_key/<arm>`),
+  from which pose switches can be counted;
+- gripper commands and controller state, Gazebo object poses (`/model_states`,
+  simulation only);
 - held-object state and ownership;
 - handover assistance/skill handshakes;
 - workspace-boundary events.
@@ -287,7 +261,7 @@ modality.
 | efficiency | trial duration | CSV/YAML |
 | counterbalancing | sequence, position, previous modality, cohort | CSV/schedule |
 | workload | Mental Demand, Physical Demand | questionnaire |
-| perceived performance | Performance, lower is better | questionnaire |
+| perceived performance | Performance, higher is better | questionnaire |
 | HRI experience | Control, Trust, Smoothness/Comfort, Safety | questionnaire |
 | preference | provisional and final rank | session/ranking files |
 | online data quality | source, token hash, Google response ID/status | YAML/CSV |
@@ -383,11 +357,8 @@ models.
 
 - segment with `TRIAL_START` and `TRIAL_END`;
 - analyze aborted attempts separately;
-- include only questionnaire rows with complete status;
-- distinguish `google_form`, `gui_fallback` and `gui`;
-- de-duplicate by Google `response_id`;
-- treat Trust N/A in `C` as structural missingness;
-- preserve Performance's original 1=Perfect, 7=Failure coding;
+- join the Google Forms responses on Participant ID and condition label;
+- keep Performance as recorded (1 = Failure, 7 = Perfect);
 - retain sequence, position, previous modality and attempt number;
 - use per-arm arbitration topics;
 - compute orientation error geodesically;
@@ -395,8 +366,8 @@ models.
 
 ## 14. Current limitations and next priorities
 
-The manager now covers counterbalancing, recording, online/local questionnaire
-administration, iterative ranking and final external confirmation. It does not
+The manager now covers counterbalancing, recording, QR-based questionnaire
+administration, iterative ranking and the participant report. It does not
 yet automatically provide:
 
 1. objective rosbag metric extraction;
@@ -404,7 +375,8 @@ yet automatically provide:
 3. automated task-phase segmentation;
 4. study-level reports across participants;
 5. mixed-effects analyses and publication-ready figures;
-6. automated creation/publication of the three Google Forms.
+6. automated creation/publication of the three Google Forms;
+7. importing the form responses back into the dataset.
 
 The forms themselves must be created and published by the study owner, then
-mapped in `config/google_forms.yaml`.
+linked in `config/qr_forms.yaml`.

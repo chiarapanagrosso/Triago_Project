@@ -35,9 +35,11 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ros2bag</exec_depend>
 
-  <!-- Used only by the opt-in test/diagnostic/ tooling (BUILD_QP_DIAGNOSTIC_TOOLS):
-       rcl_interfaces by qp_cbf_diagnostic_plotter.py; the other three by the
-       archived direct-velocity ros2_control diagnostic launch/config. -->
+  <!-- rcl_interfaces: scripts/robot_model_filter.py (fetches the live URDF via
+       robot_state_publisher's get_parameters service) and, opt-in only
+       (BUILD_QP_DIAGNOSTIC_TOOLS), qp_cbf_diagnostic_plotter.py. The other
+       three below are opt-in only, used by the archived direct-velocity
+       ros2_control diagnostic launch/config. -->
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>controller_manager</exec_depend>
   <exec_depend>forward_command_controller</exec_depend>

@@ -26,8 +26,6 @@
     topics.qp_target_right: qp/target_state/right
     topics.teleop_target_left: teleop/target_state/left
     topics.teleop_target_right: teleop/target_state/right
-    topics.marker_left: visualization_marker/left_array
-    topics.marker_right: visualization_marker/right_array
 
     grippers.left.command_topic: gripper_left_controller/joint_trajectory
     grippers.right.command_topic: gripper_right_controller/joint_trajectory
@@ -63,50 +61,95 @@
     grasp_module.right.ee_link: gripper_right_base_link
     grasp_module.scene_topic: /perception/tracked_scene
     grasp_module.snapshot_topic: /perception/world_snapshot
-    grasp_module.pregrasp_distance_m: 0.15
+    # These are now only a FLOOR -- see teleop_sim.yaml for the full
+    # rationale. The effective standoff used at runtime is max(this value,
+    # a per-object minimum computed from the object's own radius/half-extent
+    # + gripper_capsule_reach_m + cbf_safety_margin_m + slack).
+    grasp_module.pregrasp_distance_m: 0.10
     grasp_module.release_retreat_distance_m: 0.10
-    grasp_module.top_down_pregrasp_distance_m: 0.1
+    grasp_module.top_down_pregrasp_distance_m: 0.07
+    # NOTE: verify gripper_capsule_reach_m against the REAL robot's CBF chain
+    # config -- this robot config uses ee_link=gripper_left/right_base_link
+    # (teleop_sim.yaml uses arm_left/right_7_link instead), so there may be an
+    # additional fixed offset between the CBF's actual capsule attachment
+    # frame and the EE frame grasp_module tracks. 0.20 was empirically
+    # calibrated on the SIM build from a stalled pos_error -- see
+    # teleop_sim.yaml for the measurement; re-verify against real hardware.
+    grasp_module.gripper_capsule_reach_m: 0.20
+    grasp_module.cbf_safety_margin_m: 0.03
+    grasp_module.pregrasp_height_offset_m: 0.05
+    grasp_module.pregrasp_clearance_slack_m: 0.02
     grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
-    grasp_module.position_tolerance_m: 0.015
+    # See teleop_sim.yaml for the rationale: 0.015 made FINAL_APPROACH time
+    # out every time; 0.025 is the tightest value above the observed plateau.
+    grasp_module.position_tolerance_m: 0.025
     grasp_module.orientation_tolerance_rad: 0.05
-    grasp_module.approach_duration_s: 2.0
-    grasp_module.final_approach_duration_s: 5.0
-    grasp_module.align_duration_s: 2.5
-    grasp_module.lift_duration_s: 1.5
-    grasp_module.retreat_duration_s: 2.0
-    grasp_module.retreat_timeout_s: 8.0
+    grasp_module.align_speed_mps: 0.15
+    grasp_module.final_approach_speed_mps: 0.06
+    # GRASP_ALIGN/FINAL_APPROACH: continuously-recomputed error-based velocity
+    # law, not a fixed duration -- see teleop_sim.yaml for the full rationale.
+    grasp_module.track_kp_lin: 1.5
+    grasp_module.track_kp_ang: 1.5
+    grasp_module.track_w_max_radps: 0.6
+    # Max lead of the TRACK target over the real pose (the QP needs some
+    # position error to start moving; the cap stops a CBF-blocked arm from
+    # being outrun by a runaway target).
+    grasp_module.track_max_lead_m: 0.05
+    grasp_module.track_max_lead_rad: 0.15
+    grasp_module.lift_speed_mps: 0.08
+    # Speed cap of the release/abort/handover retreat (TRACK mode).
+    grasp_module.retreat_speed_mps: 0.10
+    # Hard cap: past this without measured clearance, the retreat gives up
+    # and restores the CBF pairs / hands back to teleop anyway. See
+    # target_manager.py's grasp_module.retreat_timeout_s comment.
+    grasp_module.retreat_timeout_s: 5.0
     grasp_module.retreat_position_tolerance_m: 0.02
     grasp_module.retreat_debug_period_s: 0.25
+    # TEST MODE: set true to skip the backing-out motion on release/handover
+    # departure entirely -- CBF pairs restored and control handed back right
+    # where the arm is, so the QP/CBF is the only thing separating the arms.
+    # See target_manager.py's grasp_module.retreat_skip_motion comment.
+    grasp_module.retreat_skip_motion: false
+    grasp_module.log_period_s: 0.5
     grasp_module.timeout_scale: 1.0
     grasp_module.min_timeout_margin_s: 1.0
-    grasp_module.pregrasp_timeout_s: 30.0
-    grasp_module.final_approach_timeout_s: 30.0
-    grasp_module.close_timeout_s: 5.0
-    grasp_module.lift_timeout_s: 5.0
+    grasp_module.final_approach_timeout_s: 10.0
+    grasp_module.close_timeout_s: 3.0
+    grasp_module.lift_timeout_s: 3.0
     grasp_module.reference_frame: base_footprint
     grasp_module.visualization_topic: /grasp_module/markers
     grasp_module.grasp_state_topic: /grasp_module/grasp_state
     grasp_module.manifold_activation_radius_m: 0.35
-    grasp_module.grasp_position_threshold_m: 0.04
-    grasp_module.grasp_orientation_threshold_rad: 0.15
-    grasp_module.grasp_position_threshold_stay_m: 0.06
-    grasp_module.grasp_orientation_threshold_stay_rad: 0.22
-    grasp_module.axis_alignment_threshold_rad: 0.12
-    grasp_module.axis_alignment_threshold_stay_rad: 0.20
-    grasp_module.plane_perpendicularity_threshold_rad: 0.12
-    grasp_module.plane_perpendicularity_threshold_stay_rad: 0.20
-    grasp_module.centering_threshold_m: 0.015
-    grasp_module.centering_threshold_stay_m: 0.025
+    grasp_module.grasp_position_threshold_m: 0.06
+    grasp_module.grasp_orientation_threshold_rad: 0.22
+    grasp_module.grasp_position_threshold_stay_m: 0.08
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.30
+    grasp_module.axis_alignment_threshold_rad: 0.20
+    grasp_module.axis_alignment_threshold_stay_rad: 0.28
+    grasp_module.plane_perpendicularity_threshold_rad: 0.20
+    grasp_module.plane_perpendicularity_threshold_stay_rad: 0.28
+    grasp_module.centering_threshold_m: 0.025
+    grasp_module.centering_threshold_stay_m: 0.035
     grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
-    grasp_module.handover_trigger_radius_m: 0.30
+    # Receiver grasp band on a cylinder held by the other arm (see teleop_sim.yaml).
+    grasp_module.handover_end_margin_fraction: 0.20
+    grasp_module.handover_min_grip_separation_m: 0.05
+    grasp_module.handover_mid_guard_m: 0.02
+    # CBF gripper capsule radius (cbf_optimizer.cpp): sizes the LIFT so the other
+    # hand can grasp low without the table blocking the QP (lift_clearance.py).
+    grasp_module.gripper_capsule_radius_m: 0.065
+    grasp_module.candidate_leash_m: 0.04
+    grasp_module.candidate_switch_margin: 0.03
+    grasp_module.candidate_leash_release_position_m: 0.12
+    grasp_module.candidate_leash_release_orientation_rad: 0.6
     grasp_module.align_centering_tol_m: 0.02
     grasp_module.align_orientation_tol_rad: 0.15
     grasp_module.align_standoff_m: 0.03
-    grasp_module.align_timeout_s: 8.0
+    grasp_module.align_timeout_s: 5.0
     grasp_module.world_sdf_path: ""
     grasp_module.grasp_strategies_yaml: |
       grasp_strategies:
@@ -134,48 +177,6 @@
     visualization.enabled: true
     visualization.frame_id: base_footprint
 
-    # --- Teleop workspace limiting (Requirement 2) ---------------------------
-    # Keeps the integrated teleop reference inside each arm's reachable region
-    # (shoulder-centred spherical shell INTERSECT axis-aligned box). Disabled by
-    # default so behaviour is unchanged until explicitly enabled.
-    #
-    # !! ESTIMATES for the TIAGo dual-arm !! These values are safe starting
-    # points derived from the nominal dual-arm geometry and MUST be calibrated
-    # before trusting them on hardware:
-    #   * shoulder_xyz: one-off TF lookup of arm_left_1_link / arm_right_1_link
-    #     relative to base_footprint (same arm_left_/arm_right_ link prefixes the
-    #     CBF constructor uses) gives the exact shell centres.
-    #   * box_min/box_max and reach_max_m: run
-    #     haption_interface/scripts/haption_workspace_mapper.py, which records the
-    #     reachable point cloud and prints the X/Y/Z limits (-> box_min/box_max)
-    #     and the traced outer sphere (-> reach_max_m).
-    workspace.enabled: false
-    # MUST equal the QpTarget publication frame (visualization.frame_id);
-    # validated at startup.
-    workspace.frame: base_footprint
-    # Shoulder (arm_*_1_link) centres -- ESTIMATED; calibrate via TF lookup.
-    workspace.left.shoulder_xyz: [0.05, 0.20, 1.10]
-    workspace.right.shoulder_xyz: [0.05, -0.20, 1.10]
-    # Reachable spherical shell per arm (m). reach_max kept below the ~0.87 m
-    # full extension to avoid the near-singular shell; reach_min keeps the
-    # end-effector off the torso.
-    workspace.left.reach_min_m: 0.20
-    workspace.left.reach_max_m: 0.80
-    workspace.right.reach_min_m: 0.20
-    workspace.right.reach_max_m: 0.80
-    # Generous trimming box per arm (front/side half-space, floor and overhead
-    # margins), expressed in workspace.frame.
-    workspace.left.box_min: [-0.10, -0.10, 0.40]
-    workspace.left.box_max: [0.85, 0.85, 1.70]
-    workspace.right.box_min: [-0.10, -0.85, 0.40]
-    workspace.right.box_max: [0.85, 0.10, 1.70]
-    # Rising-edge boundary-hit event emission.
-    workspace.event.enabled: true
-    workspace.event.topic: teleop/workspace_boundary_event
-    workspace.event.min_interval_s: 0.30               # debounce (s) per arm
-    workspace.event.enter_speed_threshold_mps: 0.005   # min outward speed for a hit
-    workspace.event.hysteresis_m: 0.01                 # exit margin (m) to re-arm
-
     # Device topics are relative: the same configuration supports namespaces.
     haption.velocity_topic: virtuose/velocity
     haption.pose_topic: virtuose/pose
@@ -189,15 +190,27 @@
     haption.joystick.force_topic: virtuose/joystick_force_cmd
     haption.initial_active_arm: right
     haption.double_click_timeout_s: 0.30
+    # See teleop_sim.yaml for why: filters contact bounce/message noise on
+    # the shared gripper/arm-switch button so it isn't misread as a second
+    # click.
+    haption.button_debounce_s: 0.03
+    # See teleop_sim.yaml for why: ramps v_cmd/w_cmd from 0 over this many
+    # seconds after clutch release instead of applying the device's raw
+    # (possibly still-in-motion-from-repositioning) velocity as a step input.
+    haption.clutch.release_ramp_duration_s: 0.2
     haption.linear_scale: 1.0
     haption.angular_scale: 1.0
     # 180 degree rotation around Z: Haption X/Y becomes TRIAGo -X/-Y.
     haption.master_to_robot_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
-    haption.max_linear_speed_mps: 0.0       # 0 disables limiting
-    haption.max_angular_speed_radps: 0.0    # 0 disables limiting
-    haption.buttons.clutch: 0
-    haption.buttons.gripper: 1
-    haption.buttons.arm_switch: 1
+    # Was 0 (disabled). See teleop_sim.yaml for why: an unbounded reference
+    # can run away from the robot's actual tracking speed and excite device
+    # oscillation via the W_sync spring. Validate this cap in sim first --
+    # these are the same starting values, not yet hardware-commissioned.
+    haption.max_linear_speed_mps: 0.3
+    haption.max_angular_speed_radps: 1.5
+    haption.buttons.clutch: 1
+    haption.buttons.gripper: 0
+    haption.buttons.arm_switch: 0
 
     # Used only with strategy:=haption_joystick.
     haption.joystick.neutral_position_m: [0.5, -0.03, -0.03]

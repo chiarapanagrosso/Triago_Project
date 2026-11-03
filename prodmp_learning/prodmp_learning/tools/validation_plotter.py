@@ -427,8 +427,12 @@ def fig_warp_functions(out, cleaned, aligned, barycenter):
     fig, ax = plt.subplots(figsize=(5.5, 5.5))
     ax.plot([0, bary_t[-1]], [0, bary_t[-1]], "--", color="#B0B8BF", linewidth=1, label="no warp")
     for k, demo in enumerate(cleaned):
+        raw_map = time_map_to_barycenter(demo, barycenter, bary_t, dtw_points=len(bary_t), regularize=False)
         time_map = time_map_to_barycenter(demo, barycenter, bary_t, dtw_points=len(bary_t))
-        ax.plot(bary_t, time_map, linewidth=1.2, label=f"demo {k}")
+        line, = ax.plot(bary_t, time_map, linewidth=1.4, label=f"demo {k}")
+        ax.plot(bary_t, raw_map, linewidth=0.7, linestyle=":", color=line.get_color())
+    ax.plot([], [], color="black", linewidth=1.4, label="used (regularized)")
+    ax.plot([], [], color="black", linewidth=0.7, linestyle=":", label="raw DTW")
     ax.set(title="Warp onto the barycenter's clock", xlabel="barycenter time (s)", ylabel="demo time (s)")
     ax.set_aspect("equal")
     ax.legend(fontsize=7)
@@ -548,6 +552,20 @@ def fig_barycenter_corpus(out, cleaned, dba_aligned, barycenter):
     plt.close(fig)
 
 
+def _sharpness(demos, n=400):
+    """Peak / mean speed along each demonstration's path, on a progress grid --
+    how abrupt the re-timed signal is (a plateau followed by a jump scores
+    high). Position only."""
+    out = []
+    grid = np.linspace(0.0, 1.0, n)
+    for d in demos:
+        progress = (d.t - d.t[0]) / (d.t[-1] - d.t[0])
+        x = np.stack([np.interp(grid, progress, d.position[:, k]) for k in range(3)], axis=1)
+        step = np.linalg.norm(np.diff(x, axis=0), axis=1)
+        out.append(step.max() / max(step.mean(), 1e-12))
+    return float(np.mean(out))
+
+
 def run_stage4(out_dir, demos_dir=REAL_LEFT_DEMOS):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -561,6 +579,12 @@ def run_stage4(out_dir, demos_dir=REAL_LEFT_DEMOS):
     smoothing_diff = np.linalg.norm(barycenter - raw_barycenter, axis=1)
     print(f"Post-convergence smoothing moved the barycenter by {smoothing_diff.mean() * 100:.2f} cm on "
           f"average, {smoothing_diff.max() * 100:.2f} cm at most")
+
+    raw_aligned, _, _, _ = align_with_dba(cleaned, regularize=False)
+    print("Sharpness of the aligned demonstrations (peak / mean speed along the path, mean over demos; "
+          "lower = smoother):")
+    print(f"  normalisation {_sharpness(normalize_duration(cleaned)):.1f}   "
+          f"DBA raw DTW warp {_sharpness(raw_aligned):.1f}   DBA regularized warp {_sharpness(aligned):.1f}")
 
     fig_dba_barycenter_smoothing(out, barycenter, raw_barycenter, aligned[0].t, shifts)
     fig_dba_warp_effect(out, cleaned, aligned, barycenter, shifts)
@@ -779,14 +803,25 @@ def fig_stage5_comparison(out, results):
     """Leave-one-out coverage under the *actual fitted model* (not the
     fitting-free position-spread proxy from Stage 4) -- the comparison the
     alignment decision was deferred to."""
-    fig, ax = plt.subplots(figsize=(7, 4.5))
+    fig, ax = plt.subplots(figsize=(10, 5))
     labels = [f"{a}\n{f}" for a, f in STAGE5_COMBINATIONS]
     coverage = [results[k]["coverage"] * 100 for k in STAGE5_COMBINATIONS]
+    nearest = [results[k]["coverage_nearest"] * 100 for k in STAGE5_COMBINATIONS]
+    in_sample = [results[k]["in_sample"] * 100 for k in STAGE5_COMBINATIONS]
     colors = ["#0B6FA4", "#3FA7D6", "#B06A12", "#E0A458"]
-    ax.bar(labels, coverage, color=colors)
+    xs = np.arange(len(labels))
+    ax.bar(xs - 0.27, in_sample, 0.26, color=colors, hatch="..", edgecolor="white",
+           label="training demos as aligned, equal progress (in-sample)")
+    ax.bar(xs, coverage, 0.26, color=colors,
+           label="held-out demo NOT aligned, equal progress")
+    ax.bar(xs + 0.27, nearest, 0.26, color=colors, hatch="//", edgecolor="white",
+           label="held-out demo at nearest phase (as the arbitrator does)")
+    ax.set_xticks(xs)
+    ax.set_xticklabels(labels)
     ax.axhline(95.4, color="black", linestyle="--", linewidth=1, label="95.4% (ideal for a +-2 std band)")
-    ax.set(title="Leave-one-out coverage under the fitted model", ylabel="% of samples inside the +-2 std band")
-    ax.legend(fontsize=8)
+    ax.set(title="Coverage under the fitted model", ylabel="% of samples inside the +-2 std band")
+    ax.set_ylim(0, 128)
+    ax.legend(fontsize=8, loc="upper center", ncol=2)
     fig.tight_layout()
     fig.savefig(out / "20_stage5_comparison.png", dpi=130)
     plt.close(fig)
@@ -807,7 +842,16 @@ def run_stage5(out_dir, demos_dir=REAL_LEFT_DEMOS, n_points=200):
             shrinkage=1e-6, n_points=n_points, fit_kwargs=fit_kwargs)
         band = _propagate_band(mean_demo, mu, sigma, reference)
 
+        # The training demonstrations exactly as the model saw them (aligned), at equal
+        # progress: by construction of the alignment these should sit inside the band.
+        s_full, mean_full, std_full = band
+        in_sample_inside = sum(
+            int((np.abs(_resample_signal(d, s_full, reference) - mean_full) / np.maximum(std_full, 1e-9) <= 2).sum())
+            for d in trajectories)
+        in_sample = in_sample_inside / (len(trajectories) * mean_full.size)
+
         inside, total = 0, 0
+        inside_n, total_n = 0, 0
         for i in range(len(cleaned)):
             train = cleaned[:i] + cleaned[i + 1:]
             mu_i, sigma_i, mean_demo_i, _, _ = learn(train, FIT_BASIS, align_method=align_method,
@@ -818,13 +862,26 @@ def run_stage5(out_dir, demos_dir=REAL_LEFT_DEMOS, n_points=200):
             z = np.abs(left_out - mean_i) / np.maximum(std_i, 1e-9)
             inside += int((z <= 2).sum())
             total += z.size
+            # Matched the way the arbitrator does at run time: each sample of the
+            # held-out demo is compared at the mean-path point NEAREST to it in
+            # position (its phase j*), not at the same percentage of progress --
+            # which would count a demonstration's different pacing as error
+            # against a band whose timing variance was removed on purpose.
+            signals_i = _dof_signal(cleaned[i], reference).T
+            j_star = np.argmin(((signals_i[:3, :, None] - mean_i[:3, None, :]) ** 2).sum(0), axis=1)
+            z_n = np.abs(signals_i - mean_i[:, j_star]) / np.maximum(std_i[:, j_star], 1e-9)
+            inside_n += int((z_n <= 2).sum())
+            total_n += z_n.size
         coverage = inside / total
+        coverage_nearest = inside_n / total_n
 
         results[(align_method, fit_method)] = dict(
             mu=mu, sigma=sigma, mean_demo=mean_demo, per_demo=per_demo,
-            trajectories=trajectories, band=band, coverage=coverage)
-        print(f"{align_method:12s} x {fit_method:8s}: leave-one-out coverage {coverage * 100:.1f}% "
-              f"under the fitted +-2 std band")
+            trajectories=trajectories, band=band, coverage=coverage, coverage_nearest=coverage_nearest,
+            in_sample=in_sample)
+        print(f"{align_method:12s} x {fit_method:8s}: within the +-2 std band -- training demos as aligned, equal "
+              f"progress {in_sample * 100:.1f}%;  held-out demo NOT aligned, equal progress {coverage * 100:.1f}%;  "
+              f"held-out demo at nearest phase (run-time matching) {coverage_nearest * 100:.1f}%")
 
     fig_reconstruction_gap(out, cleaned, reference, results)
     fig_mean_band(out, cleaned, reference, results, "position")

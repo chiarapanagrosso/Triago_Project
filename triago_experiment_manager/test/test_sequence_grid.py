@@ -15,27 +15,11 @@ from triago_experiment_manager.sequence_grid import (
 
 SPECS = [
     {"label": "C", "condition": "C"},
-    {
-        "label": "CF-impedance",
-        "condition": "CF",
-        "renderer": "impedance",
-    },
-    {
-        "label": "CF-vector_field",
-        "condition": "CF",
-        "renderer": "vector_field",
-    },
+    {"label": "CFI", "condition": "CFI"},
+    {"label": "CFV", "condition": "CFV"},
     {"label": "CB", "condition": "CB"},
-    {
-        "label": "CFB-impedance",
-        "condition": "CFB",
-        "renderer": "impedance",
-    },
-    {
-        "label": "CFB-vector_field",
-        "condition": "CFB",
-        "renderer": "vector_field",
-    },
+    {"label": "CFBI", "condition": "CFBI"},
+    {"label": "CFBV", "condition": "CFBV"},
 ]
 
 RANDOMIZATION = {
@@ -114,7 +98,7 @@ def test_first_allocation_creates_complete_current_cycle_grid(tmp_path):
     assert "# TRIAGo Williams sequence grid" in markdown
     assert "P0001" in markdown
     assert "Position 1" in markdown
-    assert "CFB-vector_field" in markdown
+    assert "CFBV" in markdown
 
 
 def test_grid_refreshes_after_each_participant_allocation(tmp_path):
@@ -152,3 +136,40 @@ def test_grid_expands_repetition_blocks(tmp_path):
     first_slot = [row for row in rows if row["assignment_index"] == "1"]
     assert [row["repetition_block"] for row in first_slot] == ["1", "2"]
     assert first_slot[0]["block_sequence_id"] != first_slot[1]["block_sequence_id"]
+
+
+def test_released_slots_are_refilled_before_new_slots(tmp_path):
+    # Reproduces a mid-cycle manual removal: slots 3 and 4 were allocated, then
+    # their participants were deleted from the ledger and the filesystem.
+    for index in range(4):
+        _allocate(tmp_path, index)
+    study_dir = tmp_path / "study"
+    ledger_path = study_dir / "counterbalancing.yaml"
+    ledger = yaml.safe_load(ledger_path.read_text(encoding="utf-8"))
+    released = {
+        ledger["assignments"].pop(pid)["assignment_index"]: pid
+        for pid in ("P0003", "P0004")
+    }
+    ledger_path.write_text(yaml.safe_dump(ledger), encoding="utf-8")
+    for pid in released.values():
+        for path in sorted((study_dir / pid).rglob("*"), reverse=True):
+            path.unlink() if path.is_file() else path.rmdir()
+        (study_dir / pid).rmdir()
+    order = ledger["sequence_assignment_order"]
+
+    _, _, _, refill_a = _allocate(tmp_path, 4)
+    _, _, _, refill_b = _allocate(tmp_path, 5)
+    _, _, _, fresh = _allocate(tmp_path, 6)
+
+    assert [refill_a["assignment_index"], refill_b["assignment_index"]] == [3, 4]
+    assert refill_a["assigned_sequence_id"] == order[2]
+    assert refill_b["assigned_sequence_id"] == order[3]
+    assert refill_a["refilled_released_slot"] is True
+    assert fresh["assignment_index"] == 5
+    assert "refilled_released_slot" not in fresh
+
+    ledger = yaml.safe_load(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["next_allocation_index"] == 5
+    assert len(ledger["assignments"]) == 5
+    markdown = (study_dir / SEQUENCE_GRID_MARKDOWN).read_text(encoding="utf-8")
+    assert "Allocated participants: `5`" in markdown

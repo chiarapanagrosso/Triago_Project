@@ -1,10 +1,28 @@
 study:
-  name: triago_shared_autonomy_latin_square_v1
+  name: triago_shared_autonomy_latin_square_v3
   default_output_root: ~/exchange/user_experiment_data
   default_environment: simulation
   default_world: tutorial
   default_task: right_arm_handover
   default_recording_profile: full
+
+# Every condition is tested exactly once in each world below, always in this
+# order (shield first, then rack), as two consecutive trials. The Williams
+# square permutes the condition blocks; the world order inside a block is fixed.
+# The post-trial questionnaire is administered once per condition block, after
+# the last world of the block.
+worlds:
+  - name: shield_world
+    task: right_arm_handover
+  - name: rack_world
+    task: left_arm_pick
+
+# Familiarisation with the Haption device and the on-screen information. It
+# runs before the first scheduled trial, is neither recorded nor rated and is
+# outside the Latin square.
+practice:
+  world: tutorial
+  condition: C
 
 participant:
   matriculus_prefix: P
@@ -22,27 +40,24 @@ participant:
     - "6 - Expert"
     - "7 - Professional / researcher"
 
+# The six conditions of the B (blending) x F (explicit haptic guidance) design,
+# with F split by renderer. The condition name alone fixes blending, guidance and
+# renderer (see triago_teleop_arms/condition_mapping.py); it is also the label
+# used for sequences, trial folders, questionnaires and rankings.
+#   C     no blending, no guidance        CB     blending, no guidance
+#   CFI   guidance, impedance renderer    CFBI   blending + guidance, impedance
+#   CFV   guidance, tube/vector field     CFBV   blending + guidance, tube/vector field
 conditions:
-  - label: C
-    condition: C
-  - label: CF-impedance
-    condition: CF
-    renderer: impedance
-  - label: CF-vector_field
-    condition: CF
-    renderer: vector_field
-  - label: CB
-    condition: CB
-  - label: CFB-impedance
-    condition: CFB
-    renderer: impedance
-  - label: CFB-vector_field
-    condition: CFB
-    renderer: vector_field
+  - condition: C
+  - condition: CFI
+  - condition: CFV
+  - condition: CB
+  - condition: CFBI
+  - condition: CFBV
 
 randomization:
   mode: balanced_latin_square
-  design_id: triago-six-modality-williams-v1
+  design_id: triago-six-condition-two-world-williams-v3
   base_seed: 20260805
   randomize_sequence_assignment_order: true
   default_repetitions: 1
@@ -121,6 +136,15 @@ snapshot:
     - /haption_force_router
     - /target_manager
     - /qp_controller_node
+    - /cbf_constructor_node
+    # Device limits actually applied (force/cue budgets, damping, slew).
+    - /virtuose_server
+    - /handover_task_coordinator
+    - /held_object_tracker
+    - /pick_assistance_gate
+    - /prodmp_reference_generator
+    - /prodmp_reference_generator_left
+    - /prodmp_reference_generator_right
   package_names:
     - triago_experiment_manager
     - triago_teleop_arms
@@ -129,3 +153,6 @@ snapshot:
     - shared_autonomy_arbitrator
     - prodmp_processing
     - triago_qp_controller
+    - triago_cbf_constructor
+    - triago_perception
+    - prodmp_learning

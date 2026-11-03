@@ -44,8 +44,14 @@ Per tick, at rate_hz, for the currently blending arm ONLY:
      mean of the learned ProDMP trajectory distribution, generalized to the
      live start/goal, see the generalization dependency below).
 
-  3. assistive_twist -- a spring toward a look-ahead sample on the desired
-     path. In the terminal grasp basin that command sample is latched to the
+  3. assistive_twist -- linear channel (BOTH frames): a path follower paced
+     by the operator's own speed (path_following_assist.py, the holonomic
+     analogue of the paper's Eq. 7): |v_auto| <= |user|, direction = path
+     tangent tilted toward the path by the normal error, along-path drive
+     faded out at the path ends. The OBJECT-FRAME arm adds the bounded
+     velocity of the target point, so the reference keeps up with a moving
+     object. Both angular channels: a spring toward a look-ahead sample on
+     the desired path. In the terminal grasp basin that command sample is latched to the
      exact final ProDMP position/orientation, while the diagnostic nearest
      phase may remain bidirectional. Angular error uses the shortest
      quaternion path on SO(3), never principal-rotation-vector subtraction.
@@ -63,17 +69,26 @@ Per tick, at rate_hz, for the currently blending arm ONLY:
          C_Rs   = scale(C_R) in [-gain, +gain]   (gain = c_r_sigmoid_gain_*,
                   default 10 to match the paper's [-10, 10])
          C_Hs   = 0.5 * (1 - C_H)          (0 when on-path, 0.5 when off-path)
-         alpha  = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)
+         alpha  = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)   (alpha_max = 1.0 by
+                  default, i.e. no cap, as in the paper)
+
+     alpha is a function of the two confidences ONLY. It does not depend on
+     whether the operator is moving, so it stays continuous through pauses
+     and clutching; the assistance stops with the operator because the
+     automation is gated on the operator's motion instead (see step 5).
 
      Departure 1 -- scale() is MEDIAN-CENTRED (_scale_C_R_median), not
      centred on the geometric midpoint of [C_R_min, C_R_max] as a plain
      linear map would be. C_R is right-skewed along a trajectory, so a
      midpoint centre puts the sigmoid's 50% point at a tighter tube width
      than most of the path ever reaches, pinning the robot term near 0.
-     Departure 2 -- alpha_max caps robot authority so the operator always
-     retains (1 - alpha_max); the paper has no such cap.
+     Optional safety knob -- alpha_max < 1 caps robot authority so the
+     operator always retains (1 - alpha_max); the paper has no such cap and
+     the default no longer applies one.
 
-  5. Blend and integrate:
+  5. Blend and integrate (the assistive twist is zero while the operator is
+     idle, so an idle operator's reference stays put although alpha does not
+     drop to 0):
          v_blend = (1 - alpha) * user_twist + alpha * assistive_twist
          x_ref  += v_blend * dt
      The QP receives x_ref + v_blend.
@@ -193,21 +208,26 @@ _install_object_frame_tables explicitly clears it to None.
 HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager), PER ARM
 --------------------------------------------------------------------------
 This node also publishes the explicit-guidance contract that
-haption_force_manager's ClutchSharedAutonomyStrategy subscribes to for its
+haption_force_manager's SyncForceFeedback subscribes to for its
 optional W_guide term (F axis), for EACH arm context. This is NOT a second
-policy: it publishes the SAME j_target look-ahead point, mu_t[j_target] /
-assist_lin / assist_ang, that this node already computes for its own
+policy: for the impedance renderer it publishes the SAME j_target look-ahead
+point, mu_t[j_target], that this node already computes for its own
 blending above -- the haptic renderer and the blending logic are driven
 from one source of truth.
 
-  * /arbitrator/guidance_target/<arm>            (QpTarget)
-  * /arbitrator/<arm>/guidance_stiffness_scale_lin  (Vector3, per-axis, [0,1])
-  * /arbitrator/<arm>/guidance_stiffness_scale_ang  (Vector3, per-axis, [0,1])
-        Per-axis covariance-derived stiffness scale at j_target:
-            scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
-        (sigma_ref set by guidance_stiffness_sigma_ref_m/_rad parameters).
-        Small variance (demos agreed) -> scale near 1 (firm guidance);
-        large variance (demos varied) -> scale near 0 (compliant).
+  * /arbitrator/guidance_geometry/<arm>         (GuidanceGeometry)
+        ONE path sample plus its tangent and covariance, in base_footprint.
+        Which sample depends on the `guidance_renderer` parameter, the single
+        place where the haptic renderer is chosen (the message names it):
+        Both renderers take their sample from the SAME phase j*, the phase of
+        the reference x_ref sent to the QP (the operator's integrated twist
+        without blending, the blended reference with it):
+          impedance    -> the look-ahead sample j_target of j* (same one the
+                          angular assistance uses) + its covariance; the
+                          renderer derives the per-axis stiffness scale from
+                          the covariance.
+          vector_field -> the sample j* + tangent + covariance; the tube law
+                          itself runs in haption_force_manager.
   * /arbitrator/<arm>/alpha_lin, /arbitrator/<arm>/alpha_ang  (Float64)
   * /arbitrator/<arm>/j_star                                  (Float64)
         Per-arm diagnostics (single-arbitrator refactor, Section 6.7/10.6):
@@ -225,7 +245,7 @@ use the per-arm topics instead.
 
 Startup / invalid-state behaviour (per arm context, enforced by
 _run_arbitration_for_arm's early-returns, which occur BEFORE
-_publish_guidance_target is called):
+_publish_guidance_geometry_* is called):
   * Before that arm's trajectory tables are ready: nothing is published for
     that arm's guidance contract (pass-through still runs on the QP topic).
   * When this arm is not the effective assisted arm (task/active mismatch):
@@ -233,10 +253,9 @@ _publish_guidance_target is called):
   * During grasp autonomy on this arm: nothing is published (the guidance
     topic goes stale; haption_force_manager already treats stale guidance
     input safely by degrading to sync-only feedback).
-  * When no orientation model is loaded: the angular assist is explicitly
-    zero and the angular stiffness scale is explicitly zero (not simply
-    "whatever was last published"), so a haptic renderer with
-    enable_torque=true still receives a well-defined (zero) angular signal.
+  * When no orientation model is loaded: the message carries
+    has_orientation=false, so the renderer's angular guidance is explicitly
+    zero (not simply "whatever was last published").
 
 --------------------------------------------------------------------------
 TOPIC WIRING
@@ -254,8 +273,10 @@ TOPIC WIRING
         rebuilds that context's base-frame trajectory tables. For an
         OBJECT-FRAME arm (trajectory_frame == 'object'), the (typically
         single) generation_id per skill activation builds/caches that
-        context's object-relative trajectory tables EXACTLY ONCE; ordinary
-        held-object motion afterward does NOT republish a new generation_id.
+        context's object-relative trajectory tables once (plus the same
+        one-time rebuild from the EE on the first assisted tick as the
+        base-frame arm, _rebase_path_on_ee); ordinary held-object motion
+        afterward does NOT republish a new generation_id.
   * held_object_pose/twist/valid/id/owner_topic (/handover/held_object_*)
         -- subscribed once, update EVERY object-frame context's live anchor
         cache fields every tick (O(1); never rebuild a trajectory table).
@@ -274,21 +295,23 @@ TOPIC WIRING
 """
 from __future__ import annotations
 
+import copy
 import os
 from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 import rclpy
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 from rclpy.time import Time
 from scipy.spatial.transform import Rotation
 
-from geometry_msgs.msg import Point, Vector3
+from geometry_msgs.msg import Point
 from std_msgs.msg import Bool, ColorRGBA, Float64, Float64MultiArray, String
 from geometry_msgs.msg import PoseStamped, TwistStamped
-from triago_qp_msgs.msg import QpState, QpTarget
+from triago_qp_msgs.msg import GuidanceGeometry, QpState, QpTarget
 from triago_cbf_msgs.msg import GraspStateUpdate, HandoverSkillReady
 from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
@@ -298,8 +321,12 @@ from prodmp_processing.prodmp_extractor import (
     _quat_conjugate, _quat_multiply, _quat_to_rotvec,
     rotvec_to_quaternion)
 
-from shared_autonomy_arbitrator.policy_field import (
-    compute_tunnel_field, normal_error, trajectory_tangent_and_speed)
+from shared_autonomy_arbitrator import reference_debug_layout
+from shared_autonomy_arbitrator.path_following_assist import (
+    PathFollowingParams, path_following_velocity)
+from shared_autonomy_arbitrator.path_geometry import (
+    arc_length_lookahead_index, trajectory_angular_tangent_and_speed,
+    trajectory_tangent_and_speed)
 
 
 # Valid values for the guidance_mode parameter (see module docstring).
@@ -363,6 +390,12 @@ class ArmContext:
     sigma_w_ori: Optional[np.ndarray] = None
     q0_nom: Optional[np.ndarray] = None
     g_ori_nom: Optional[np.ndarray] = None
+    # A prodmp_learning model (learning.model_io.Model) when this arm loads one
+    # (see the learning_model_arms parameter); None for the prodmp_processing
+    # .npz format. When set, mu_w/sigma_w above hold its joint weights for
+    # information only and q0_nom is the model's REFERENCE rotation, so
+    # q_target = q0_nom * exp(rotvec) holds unchanged.
+    learning_model: Optional[object] = None
 
     # --- Trajectory-frame mode (Option A hybrid-frame brief, Section 2) --
     # "base": this context's trajectory tables (mu_t/sigma_t/...) are
@@ -464,34 +497,36 @@ class ArmContext:
     # but small final alignment corrections must not replay earlier position
     # and wrist-orientation samples.  Reset at skill lifecycle boundaries.
     terminal_target_locked: bool = False
+    # True until the first tick this arm arbitrates, and again after every
+    # tick it does not (pass-through, grasp, inactive arm...). While not
+    # arbitrating the QP follows the operator, so x_ref/the path start go
+    # stale; _reanchor_to_ee re-bases both on the real EE when arbitration
+    # (re)starts.
+    needs_reanchor: bool = True
+    # Last accepted base-frame ProDMPGeneralization, kept to rebuild the
+    # tables from a new start pose (goal, tau and orientation goal unchanged).
+    last_generalization: Optional[ProDMPGeneralization] = None
+    # True once the path has been anchored on the EE for the first time. From
+    # then on the path is NEVER rebuilt from the EE again -- a release (e.g. a
+    # single Haption press instead of the double press that switches hand),
+    # an abandoned grasp or any other pass-through period only reseeds x_ref,
+    # the learned path stays the one first identified. Cleared when a new
+    # generalization (new generation_id) installs a new path.
+    path_committed: bool = False
     M_Da_lin: float = 0.0
     M_Da_ang: float = 0.0
     alpha_lin: float = 0.0
     alpha_ang: float = 0.0
+    # Shadow reference: the operator's twist integrated ALONE from the same
+    # seed as x_ref (what plain teleoperation would have commanded). Purely
+    # diagnostic -- published on reference_debug, never used by the law.
+    x_user: Optional[np.ndarray] = None
 
-    # --- Haptic trajectory-flow policy-field phase state (TRIAGo Trajectory-
-    # Flow Policy-Field Guidance handoff, Section 5/6.2). Deliberately a
-    # SEPARATE phase from j_prev: j_prev tracks x_ref (which integrates
-    # v_blend under blending_only/haptic_and_blending, or the raw operator
-    # twist under haptic_only), so reusing it for the haptic policy would
-    # make the EXPLICIT haptic field depend on whether upstream reference
-    # blending (B) is enabled -- violating the handoff's required
-    # independence of the policy field from blending. policy_j_prev is
-    # driven EXCLUSIVELY by the raw operator target
-    # (ctx.human_target.pose.position) and the learned trajectory -- see
-    # _find_policy_nearest_point. Reset alongside j_prev at every site that
-    # invalidates/rebuilds this context's trajectory tables or restarts its
-    # skill (see _install_base_frame_tables, _install_object_frame_tables,
-    # _invalidate_object_relative_skill, and the grasp-release reseed in
-    # _grasp_state_callback) -- NOT merely because one timer tick happened
-    # to be pass-through.
-    policy_j_prev: Optional[int] = None
-    # Last-published policy field, in base_footprint, for diagnostics/tests.
-    # Not consumed by any arbitration math -- purely a cache of what was
-    # last sent on /arbitrator/policy_field/<arm>.
-    policy_field_linear_base: np.ndarray = field(default_factory=lambda: np.zeros(3))
-    policy_field_angular_base: np.ndarray = field(default_factory=lambda: np.zeros(3))
-
+    # Last geometry actually published for the haptic renderer and when (node
+    # clock, seconds): the speed limiter of _limit_geometry_speed interpolates
+    # from it. None until the first publication.
+    guidance_geometry_out: Optional[tuple] = None
+    guidance_geometry_out_time: float = 0.0
     # Per-arm calibrated C_R scaling bounds. Seeded from the shared
     # C_R_*_min/max parameters, then independently recalibrated per rebuild
     # if auto_calibrate_cr_bounds is set -- a left-arm rebuild must NEVER
@@ -509,6 +544,9 @@ class ArmContext:
 
     # Bookkeeping (per-arm throttling/dedupe, previously node-level statics).
     marker_tick: int = 0
+    # True while this arm's reference marker is on screen, so the other arm's
+    # marker is cleared exactly once when it stops being the operated one.
+    marker_shown: bool = False
     j_log_counter: int = 0
     warned_no_tables: bool = False
 
@@ -528,6 +566,10 @@ class SharedAutonomyArbitrator(Node):
         super().__init__('shared_autonomy_arbitrator')
 
         self._declare_and_read_parameters()
+
+        # q_lin / q_ang can be changed while running (ros2 param set), so the
+        # scale of C_H = exp(-M_Da / q) can be swept against the live plotter.
+        self.add_on_set_parameters_callback(self._on_set_parameters)
 
         self.core = ProDMP(ProDMPConfig(
             alpha_z=self.alpha_z,
@@ -557,14 +599,12 @@ class SharedAutonomyArbitrator(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
         self.pub_blended: dict[str, object] = {}
-        self.pub_guidance_target: dict[str, object] = {}
-        self.pub_policy_field: dict[str, object] = {}
-        self.pub_guidance_scale_lin: dict[str, object] = {}
-        self.pub_guidance_scale_ang: dict[str, object] = {}
+        self.pub_guidance_geometry: dict[str, object] = {}
         self.pub_alpha_lin_per_arm: dict[str, object] = {}
         self.pub_alpha_ang_per_arm: dict[str, object] = {}
         self.pub_j_star_per_arm: dict[str, object] = {}
         self.pub_markers: dict[str, object] = {}
+        self.pub_reference_debug: dict[str, object] = {}
 
         for arm in self.arms:
             self.create_subscription(
@@ -583,25 +623,11 @@ class SharedAutonomyArbitrator(Node):
 
             self.pub_blended[arm] = self.create_publisher(
                 QpTarget, f'/qp/target_state/{arm}', 10)
-            self.pub_guidance_target[arm] = self.create_publisher(
-                QpTarget, f'/arbitrator/guidance_target/{arm}', 10)
-            # Dedicated trajectory-flow haptic policy field (TRIAGo
-            # Trajectory-Flow Policy-Field Guidance handoff, Section 6.4):
-            # a SEPARATE topic/contract from guidance_target above -- see
-            # _publish_policy_field. TwistStamped is already imported/used
-            # elsewhere in this module (held-object twist subscriptions), so
-            # no new geometry-message dependency is introduced.
-            self.pub_policy_field[arm] = self.create_publisher(
-                TwistStamped, f'/arbitrator/policy_field/{arm}', 10)
-            # Per-arm stiffness-scale/alpha/j_star topics (handoff Section
-            # 6.7/10.6/11): each arm context owns its own topic exclusively,
-            # so two contexts inside this single process cannot clobber each
-            # other -- and neither can a future second arbitrator process if
-            # one is ever run again.
-            self.pub_guidance_scale_lin[arm] = self.create_publisher(
-                Vector3, f'/arbitrator/{arm}/guidance_stiffness_scale_lin', 10)
-            self.pub_guidance_scale_ang[arm] = self.create_publisher(
-                Vector3, f'/arbitrator/{arm}/guidance_stiffness_scale_ang', 10)
+            self.pub_guidance_geometry[arm] = self.create_publisher(
+                GuidanceGeometry, f'/arbitrator/guidance_geometry/{arm}', 10)
+            # Per-arm alpha/j_star topics (handoff Section 6.7/10.6/11): each
+            # arm context owns its own topic exclusively, so two contexts
+            # inside this single process cannot clobber each other.
             self.pub_alpha_lin_per_arm[arm] = self.create_publisher(
                 Float64, f'/arbitrator/{arm}/alpha_lin', 10)
             self.pub_alpha_ang_per_arm[arm] = self.create_publisher(
@@ -610,6 +636,8 @@ class SharedAutonomyArbitrator(Node):
                 Float64, f'/arbitrator/{arm}/j_star', 10)
             self.pub_markers[arm] = self.create_publisher(
                 MarkerArray, f'/rviz/arbitrator_{arm}', 1)
+            self.pub_reference_debug[arm] = self.create_publisher(
+                Float64MultiArray, reference_debug_layout.topic(arm), 10)
 
         # --- Shared (single) subscriptions ------------------------------------
         self.sub_ee = self.create_subscription(
@@ -664,6 +692,12 @@ class SharedAutonomyArbitrator(Node):
         # the activation it is currently waiting on.
         self.pub_skill_ready = self.create_publisher(
             HandoverSkillReady, self.left_skill_ready_topic, gen_qos)
+        # Tells each arm's reference generator that the path now starts at the
+        # EE pose arbitration began from (RViz plan follows the real start).
+        self.pub_reanchor = {
+            arm: self.create_publisher(
+                PoseStamped, f'/prodmp/reanchor/{arm}', gen_qos)
+            for arm in self.arms}
 
         # --- Legacy unqualified diagnostics (mirror whichever arm is
         # currently blending -- see module docstring "HAPTIC GUIDANCE
@@ -710,6 +744,10 @@ class SharedAutonomyArbitrator(Node):
         'arms' list and the two task/gating topics are new relative to the
         single-arm version of this node.
         """
+        # Path start further than this from the EE when arbitration (re)starts
+        # triggers a rebuild of the path from the EE (_reanchor_to_ee).
+        self.reanchor_tolerance_m = 1e-3
+
         # ProDMP model. alpha_z/alpha_s/num_basis/basis_width MUST match the
         # values used at extraction for EACH arm; arm-specific model FILES are
         # still per-arm via <data_dir>/<arm>/... .
@@ -727,6 +765,14 @@ class SharedAutonomyArbitrator(Node):
         # warns if they look inconsistent with dt.
         self.declare_parameter('data_dir', '/tmp/prodmp_data')
         self.declare_parameter('output_filename', 'prodmp_extracted_data')
+        # Arms whose model is a prodmp_learning model instead of a
+        # prodmp_processing .npz (Stage 9). Loaded from
+        # <learning_model_dir>/<arm>/<learning_model_filename>_<arm>.npz
+        # ('' learning_model_dir -> data_dir). Any arm not listed is loaded
+        # exactly as before.
+        self.declare_parameter('learning_model_arms', [''])
+        self.declare_parameter('learning_model_dir', '')
+        self.declare_parameter('learning_model_filename', 'prodmp_learning_model')
         self.declare_parameter('alpha_z', 30.0)
         self.declare_parameter('alpha_s', 4.0)
         self.declare_parameter('num_basis', 80)
@@ -948,10 +994,26 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('sigma_floor_m', 0.002)          # ~2 mm
         self.declare_parameter('sigma_floor_rad', 0.0349)       # ~2 deg
 
-        # Assistive spring gains [1/s]: assistive_twist = gain * (x_target - x_ref).
-        # Simplest choice: one constant gain per channel (alpha already
-        # modulates how much of it enters the blend).
-        self.declare_parameter('spring_gain_lin', 3.0)
+        # Path-following automation for the BASE-FRAME linear channel
+        # (path_following_assist.py; paper Eq. 7 analogue). The automation's
+        # speed is the operator's own; it only chooses the direction.
+        # Largest approach angle to the path tangent [deg]; the direction is
+        # tilted toward the path by psi_max * tanh(|e_normal| / lambda_m).
+        self.declare_parameter('path_following.psi_max_deg', 60.0)
+        # Normal error [m] at which the approach angle reaches ~76 % of
+        # psi_max. It is also the distance over which the along-path drive
+        # fades out before a path end.
+        self.declare_parameter('path_following.lambda_m', 0.05)
+        # |cos| between operator push and path tangent above which the sense
+        # of travel along the path is fully trusted.
+        self.declare_parameter('path_following.sense_cos0', 0.3)
+        # Half-window (trajectory samples) of the tangent finite difference.
+        self.declare_parameter('path_following.tangent_half_window', 20)  # 0.2 s at dt=0.01
+
+        # Assistive spring gain [1/s] of both angular channels:
+        # assistive_twist = gain * Log(R_target R_ref^T). Both linear channels
+        # use path_following.*. Constant gain (alpha already modulates how
+        # much of it enters the blend).
         self.declare_parameter('spring_gain_ang', 3.0)
         # Look-ahead, in trajectory samples (dt apart), added to the nearest
         # index j* to get the spring TARGET mu_t[j* + lookahead_steps]. > 0 gives
@@ -960,6 +1022,15 @@ class SharedAutonomyArbitrator(Node):
         # restores the pure nearest-point (cross-track-only) spring. Larger =
         # stronger/farther-ahead forward pull (more autonomy on progress).
         self.declare_parameter('lookahead_steps', 30)      # 0.3 s at dt=0.01
+        # Minimum look-ahead in METRES of path length. The spring/guidance
+        # target is mu_t[max(j* + lookahead_steps, first sample this far
+        # along the path)]. A pure sample look-ahead spans only ~4 mm at the
+        # median on the shipped right-arm model (the demonstrated motion
+        # starts at rest), so guidance had almost no forward component
+        # there. Also sets the steady forward pull of the haptic impedance
+        # renderer (stiffness * this distance, up to its error/force caps).
+        # 0 disables it (sample look-ahead only).
+        self.declare_parameter('lookahead_distance_m', 0.0)
         # Half-width (in trajectory samples) of the windowed nearest-point
         # search around the previous index. Restricting the search keeps j* from
         # teleporting to a far part of the path (notably the start), which would
@@ -990,94 +1061,68 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('terminal_target_unlock_radius_m', 0.10)
 
         # Maximum robot authority in [0, 1]. alpha is capped at this so the
-        # operator always keeps (1 - alpha_max) authority. Prevents the
-        # low-covariance start/goal regions from saturating alpha to 1 and
-        # locking the operator out. Set 1.0 to disable the cap -- note that
-        # 1.0 leaves the operator with NO guaranteed authority, so the
-        # DEFAULT is the shipped 0.8 rather than the disabled value.
-        self.declare_parameter('alpha_max', 0.8)
+        # operator always keeps (1 - alpha_max) authority. 1.0 = no cap (the
+        # paper's law); < 1 stops the low-covariance start/goal regions from
+        # saturating alpha to 1 and locking the operator out.
+        self.declare_parameter('alpha_max', 1.0)
 
         # Guidance mode (see module docstring). Set from the launch file.
         self.declare_parameter('guidance_mode', 'blending_only')
 
-        # --- Haptic tunnel policy field. Computed from the RAW operator
-        # target pose+twist (never ctx.x_ref) and published on
-        # /arbitrator/policy_field/<arm> for haption_force_manager's
-        # "vector_field" renderer -- see _publish_policy_field and
-        # policy_field.py's compute_tunnel_field. Independent of
-        # guidance_mode/blending: always computed from the raw operator
-        # input, so it satisfies W_guide^CF == W_guide^CFB by construction.
-        #
-        # Anisotropic tunnel feel: FREE along the trajectory's twist
-        # direction at j* (the current nearest point, NOT j*+lookahead),
-        # RESISTIVE perpendicular (lateral walls) and backward. The
-        # wall/damping/centering stiffness lives HERE (these gains); the
-        # renderer's linear_field_gain is now just a unitless master trim
-        # (default 1.0), and the renderer's max_force_n is the operative
-        # force cap.
+        # --- Haptic guidance geometry (consumed by haption_force_manager) ---
+        # Which renderer the geometry is prepared for -- the single place
+        # where the renderer is chosen (set by the launch argument
+        # guidance_renderer): 'impedance' (look-ahead sample j_target of j*)
+        # or 'vector_field' (sample j* + tangent). Both use the phase j* of
+        # x_ref, the reference sent to the QP.
+        self.declare_parameter('guidance_renderer', 'impedance')
+        # Speed limit of the PUBLISHED path sample [m/s, rad/s]. The sample
+        # (and its tangent/covariance) follows the phase j* of the reference,
+        # which jumps when the path folds back close to the reference (two
+        # branches at nearly the same distance). The jump is
+        # real geometry, so it is not removed from the estimate (j* is the
+        # paper's exact argmin and blending is untouched); the haptic geometry
+        # instead morphs toward the new sample at no more than this speed. Set
+        # above the sample's own speed in normal tracking (99.9th percentile
+        # 0.14 m/s / 0.62 rad/s on recorded runs), so it only acts on jumps.
+        # 0 disables a limit.
+        self.declare_parameter('guidance_point_max_speed_mps', 0.15)
+        self.declare_parameter('guidance_point_max_speed_radps', 0.8)
+        # vector_field: half-width (trajectory samples) of the window used to
+        # estimate the local tangent (the free direction along the path).
         self.declare_parameter('policy_field.tangent_half_window', 20)  # 0.2 s at dt=0.01
-        # Resist LATERAL operator velocity (the tunnel walls) [N per m/s,
-        # before the renderer's linear_field_gain trim]. This is the primary
-        # "tunnelized" knob -- raise it for firmer walls.
-        self.declare_parameter('policy_field.lateral_damping_gain', 40.0)
-        # Resist BACKWARD operator velocity (motion against the twist at j*)
-        # [N per m/s]. Forward motion is always free regardless of this gain.
-        self.declare_parameter('policy_field.backward_damping_gain', 40.0)
-        # The tunnel is PURE DAMPING now -- there is no centering position
-        # spring (a position spring rendered on the haptic device was the
-        # oscillation source). The walls resist ONLY outward/backward motion;
-        # returning is always free; at steady state the field is zero, so
-        # W_sync dominates by construction. See compute_tunnel_field.
-        #
-        # Confidence-scale the walls with a FLOOR: conf_factor =
-        # confidence_floor + (1 - confidence_floor) * robot_confidence. So a
-        # low-confidence region makes the walls SOFTER (down to
-        # confidence_floor of full strength) but never zero -- they stay
-        # feelable. Set confidence_floor = 1.0 to disable confidence scaling
-        # entirely (walls always full strength).
-        self.declare_parameter('policy_field.confidence_floor', 0.3)
-        # Safety cap on the field vector magnitude before the renderer [same
-        # units as the gains above]. Set generously above the renderer's
-        # max_force_n so the renderer's cap is the operative limit; this only
-        # guards against pathological extremes.
-        self.declare_parameter('policy_field.max_field_magnitude', 20.0)
-        # For object-frame trajectories (left arm): when true, resist the
-        # operator's motion RELATIVE TO THE HELD OBJECT (subtract the
-        # object's tracked linear velocity before decomposing), so moving
-        # along with a translating object feels free. Off by default. The
-        # autonomous blending path's object-motion feedforward
-        # (object_feedforward_enabled) is a separate mechanism, unaffected
-        # either way.
-        self.declare_parameter('policy_field.include_anchor_feedforward', False)
-        # Initial implementation is linear only: the angular policy field is
-        # always zero for now (an angular tunnel would resist wrist rotation
-        # not concordant with the trajectory's angular twist at j* -- a
-        # follow-up).
-        self.declare_parameter('policy_field.angular_enabled', False)
-        self.declare_parameter('policy_field.max_angular_speed_radps', 0.0)
+        # Minimum window-averaged speed the path TANGENT is trusted at (see
+        # trajectory_tangent_and_speed/trajectory_angular_tangent_and_
+        # speed's min_speed docstring): below it the tangent is treated as
+        # unknown (zero) rather than a noise-dominated unit vector. Rollouts
+        # start/settle at rest (see lookahead_distance_m's docstring), so
+        # near the start/goal a few microns of noise would otherwise define
+        # a meaningless direction. The tube is free where the tangent is
+        # unknown. First-guess thresholds, not validated on hardware:
+        # 5 mm/s translation, ~3 deg/s rotation.
+        self.declare_parameter('policy_field.tangent_min_speed_lin_mps', 0.005)
+        self.declare_parameter('policy_field.tangent_min_speed_ang_radps', 0.05)
 
         # RViz debug-marker publish rate [Hz] for x_ref / x_near / assist arrow.
         self.declare_parameter('rviz_marker_hz', 20.0)
-
-        # --- Haptic guidance covariance-to-stiffness mapping ---
-        # Per-axis stiffness scale published on
-        # /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang, consumed by
-        # haption_force_manager's GuidanceFeedbackComponent:
-        #   scale_i = clamp(sigma_ref_sq / (sigma_ref_sq + variance_i), 0, 1)
-        # Small variance_i (tight covariance, demos agreed) -> scale near 1
-        # (firm guidance); large variance_i (demos varied) -> scale near 0
-        # (compliant, let the operator roam). sigma_ref is the reference std
-        # [m or rad] at which the scale crosses 0.5 -- i.e. the "typical"
-        # spread you consider the boundary between firm and compliant
-        # guidance. This is the SAME mapping documented in
-        # haption_force_manager/CONTEXT.md; do not invent a second one.
-        self.declare_parameter('guidance_stiffness_sigma_ref_m', 0.02)
-        self.declare_parameter('guidance_stiffness_sigma_ref_rad', 0.2618)  # ~15 deg
+        # Opacity of the x_ref gripper (kept above the gold grasp-pose grippers,
+        # 0.7) and of the cyan look-ahead arrow (as faint as the learned line).
+        self.declare_parameter('rviz_gripper_alpha', 0.95)
+        self.declare_parameter('rviz_arrow_alpha', 0.3)
+        # False in pure teleoperation (condition C): no learned look-ahead
+        # arrow, only the x_ref gripper.
+        self.declare_parameter('rviz_guidance_arrow', True)
 
         gp = self.get_parameter
         self.data_dir = os.path.expanduser(
             gp('data_dir').get_parameter_value().string_value)
         self.output_filename = gp('output_filename').get_parameter_value().string_value
+        self.learning_model_arms = [
+            a for a in gp('learning_model_arms').get_parameter_value().string_array_value if a]
+        self.learning_model_dir = os.path.expanduser(
+            gp('learning_model_dir').get_parameter_value().string_value) or self.data_dir
+        self.learning_model_filename = gp(
+            'learning_model_filename').get_parameter_value().string_value
         self.alpha_z = gp('alpha_z').get_parameter_value().double_value
         self.alpha_s = gp('alpha_s').get_parameter_value().double_value
         self.num_basis = gp('num_basis').get_parameter_value().integer_value
@@ -1176,9 +1221,13 @@ class SharedAutonomyArbitrator(Node):
         self.sigma_floor_m = float(max(0.0, gp('sigma_floor_m').get_parameter_value().double_value))
         self.sigma_floor_rad = float(max(0.0, gp('sigma_floor_rad').get_parameter_value().double_value))
 
-        self.spring_gain_lin = float(gp('spring_gain_lin').get_parameter_value().double_value)
         self.spring_gain_ang = float(gp('spring_gain_ang').get_parameter_value().double_value)
         self.lookahead_steps = max(0, int(gp('lookahead_steps').get_parameter_value().integer_value))
+        self.lookahead_distance_m = max(
+            0.0, float(gp('lookahead_distance_m').get_parameter_value().double_value))
+        # Per-arm cache of (trajectory, cumulative arc length) so the arc
+        # table is rebuilt only when new tables are installed.
+        self._arc_length_cache: dict = {}
         self.nearest_search_window = max(1, int(
             gp('nearest_search_window').get_parameter_value().integer_value))
         self.settle_motion_tol_m = float(
@@ -1195,11 +1244,24 @@ class SharedAutonomyArbitrator(Node):
             gp('alpha_max').get_parameter_value().double_value)))
 
         self.rviz_marker_hz = gp('rviz_marker_hz').get_parameter_value().double_value
+        self.rviz_gripper_alpha = float(min(1.0, max(0.0,
+            gp('rviz_gripper_alpha').get_parameter_value().double_value)))
+        self.rviz_arrow_alpha = float(min(1.0, max(0.0,
+            gp('rviz_arrow_alpha').get_parameter_value().double_value)))
+        self.rviz_guidance_arrow = bool(
+            gp('rviz_guidance_arrow').get_parameter_value().bool_value)
 
-        self.guidance_stiffness_sigma_ref_m = float(max(1e-9, gp(
-            'guidance_stiffness_sigma_ref_m').get_parameter_value().double_value))
-        self.guidance_stiffness_sigma_ref_rad = float(max(1e-9, gp(
-            'guidance_stiffness_sigma_ref_rad').get_parameter_value().double_value))
+        self.guidance_renderer = str(
+            gp('guidance_renderer').get_parameter_value().string_value).strip().lower()
+        if self.guidance_renderer not in ('impedance', 'vector_field'):
+            raise ValueError(
+                "guidance_renderer must be 'impedance' or 'vector_field', "
+                f"got '{self.guidance_renderer}'")
+
+        self.guidance_point_max_speed_mps = max(0.0, float(
+            gp('guidance_point_max_speed_mps').get_parameter_value().double_value))
+        self.guidance_point_max_speed_radps = max(0.0, float(
+            gp('guidance_point_max_speed_radps').get_parameter_value().double_value))
 
         self.guidance_mode = str(
             gp('guidance_mode').get_parameter_value().string_value).strip().lower()
@@ -1209,6 +1271,17 @@ class SharedAutonomyArbitrator(Node):
                 f"{_ALL_MODES}. Falling back to 'blending_only'.")
             self.guidance_mode = 'blending_only'
 
+        # --- Path-following automation (base-frame linear channel) -----------
+        self.path_following_params = PathFollowingParams(
+            psi_max=float(np.radians(min(89.0, max(
+                0.0, gp('path_following.psi_max_deg').get_parameter_value().double_value)))),
+            lambda_m=max(1e-3, float(
+                gp('path_following.lambda_m').get_parameter_value().double_value)),
+            sense_cos0=max(1e-3, float(
+                gp('path_following.sense_cos0').get_parameter_value().double_value)))
+        self.path_tangent_half_window = max(1, int(
+            gp('path_following.tangent_half_window').get_parameter_value().integer_value))
+
         # --- Haptic trajectory-flow policy field ------------------------------
         self.policy_tangent_half_window = int(
             gp('policy_field.tangent_half_window').get_parameter_value().integer_value)
@@ -1217,22 +1290,27 @@ class SharedAutonomyArbitrator(Node):
                 f"policy_field.tangent_half_window={self.policy_tangent_half_window} "
                 "must be >= 1; clamping to 1.")
             self.policy_tangent_half_window = 1
-        self.policy_lateral_damping_gain = max(0.0, float(
-            gp('policy_field.lateral_damping_gain').get_parameter_value().double_value))
-        self.policy_backward_damping_gain = max(0.0, float(
-            gp('policy_field.backward_damping_gain').get_parameter_value().double_value))
-        self.policy_confidence_floor = float(max(0.0, min(1.0,
-            gp('policy_field.confidence_floor').get_parameter_value().double_value)))
-        self.policy_max_field_magnitude = max(0.0, float(
-            gp('policy_field.max_field_magnitude').get_parameter_value().double_value))
-        self.policy_include_anchor_feedforward = bool(
-            gp('policy_field.include_anchor_feedforward').get_parameter_value().bool_value)
-        self.policy_angular_enabled = bool(
-            gp('policy_field.angular_enabled').get_parameter_value().bool_value)
-        self.policy_max_angular_speed_radps = max(0.0, float(
-            gp('policy_field.max_angular_speed_radps').get_parameter_value().double_value))
+        self.policy_tangent_min_speed_lin = max(0.0, float(
+            gp('policy_field.tangent_min_speed_lin_mps').get_parameter_value().double_value))
+        self.policy_tangent_min_speed_ang = max(0.0, float(
+            gp('policy_field.tangent_min_speed_ang_radps').get_parameter_value().double_value))
 
         self._validate_dt_coupled_params()
+
+    def _on_set_parameters(self, params):
+        """Live-tunable parameters: q_lin, q_ang (must stay > 0)."""
+        updates = {}
+        for p in params:
+            if p.name in ('q_lin', 'q_ang'):
+                if not isinstance(p.value, (int, float)) or isinstance(p.value, bool) \
+                        or not p.value > 0.0:
+                    return SetParametersResult(
+                        successful=False, reason=f"{p.name} must be a number > 0")
+                updates[p.name] = float(p.value)
+        for name, value in updates.items():
+            setattr(self, name, value)
+            self.get_logger().info(f"{name} set to {value:g}")
+        return SetParametersResult(successful=True)
 
     def _validate_dt_coupled_params(self):
         """Warn when a parameter expressed in TRAJECTORY SAMPLES has not been
@@ -1248,6 +1326,7 @@ class SharedAutonomyArbitrator(Node):
             lookahead_steps              * dt = look-ahead horizon      [s]
             nearest_search_window        * dt = search half-width       [s]
             policy_field.tangent_half_window * dt = tangent window      [s]
+            path_following.tangent_half_window * dt = tangent window    [s]
             settle_motion_tol_m          / dt = settle speed threshold  [m/s]
 
         None of this is enforced by ROS parameter typing, and getting it
@@ -1274,6 +1353,8 @@ class SharedAutonomyArbitrator(Node):
              0.2, 10.0, "nearest_search_window"),
             ("policy_field.tangent_half_window", self.policy_tangent_half_window * dt,
              "s tangent window", 0.02, 1.0, "policy_field.tangent_half_window"),
+            ("path_following.tangent_half_window", self.path_tangent_half_window * dt,
+             "s tangent window", 0.02, 1.0, "path_following.tangent_half_window"),
             ("settle_motion_tol_m", self.settle_motion_tol_m / dt,
              "m/s settle speed threshold", 1e-5, 5e-3, "settle_motion_tol_m"),
         )
@@ -1295,7 +1376,11 @@ class SharedAutonomyArbitrator(Node):
     # ------------------------------------------------------------------
     def _load_model_for_arm(self, arm: str) -> ArmContext:
         """Load <data_dir>/<arm>/<output_filename>_<arm>.npz and return a
-        freshly populated ArmContext for it. Called once per arm at startup."""
+        freshly populated ArmContext for it. Called once per arm at startup.
+        Arms listed in learning_model_arms load a prodmp_learning model
+        instead (_load_learning_model_for_arm)."""
+        if arm in self.learning_model_arms:
+            return self._load_learning_model_for_arm(arm)
         npz_path = os.path.join(self.data_dir, arm, f"{self.output_filename}_{arm}.npz")
         if not os.path.exists(npz_path):
             self.get_logger().error(f"ProDMP model not found at {npz_path}.")
@@ -1343,6 +1428,56 @@ class SharedAutonomyArbitrator(Node):
             current_goal=np.array(g_nom, dtype=float),
             current_g_ori=(np.array(g_ori_nom, dtype=float) if has_orientation else np.zeros(3)),
             gen_tau=tau_avg,
+            c_r_lin_min=self._c_r_lin_min_default, c_r_lin_max=self._c_r_lin_max_default,
+            c_r_ang_min=self._c_r_ang_min_default, c_r_ang_max=self._c_r_ang_max_default,
+        )
+
+    def _load_learning_model_for_arm(self, arm: str) -> ArmContext:
+        """Load a prodmp_learning model (Stage 9) into an ArmContext.
+
+        The arbitrator's only dependence on the model is the table
+        reconstruction in _reconstruct_generalized_tables, plus the nominal
+        start/goal/orientation reference carried here. `q0_nom` is set to the
+        model's REFERENCE rotation: every orientation rotation vector in this
+        model is measured from it, and the arbitrator already forms the target
+        as q0_nom * exp(rotvec), so nothing else changes. Unlike the
+        prodmp_processing models, the orientation path does NOT start at
+        rotation-vector zero; its start is the model's demonstrated start.
+        """
+        try:
+            from prodmp_learning.learning.model_io import load_model
+            from prodmp_learning.online.tables import demonstrated_goal, demonstrated_start
+        except ImportError as error:
+            self.get_logger().error(
+                f"Arm '{arm}' is configured for a prodmp_learning model but the "
+                f"package cannot be imported: {error}")
+            raise
+        path = os.path.join(
+            self.learning_model_dir, arm, f"{self.learning_model_filename}_{arm}.npz")
+        if not os.path.exists(path):
+            self.get_logger().error(f"prodmp_learning model not found at {path}.")
+            raise FileNotFoundError(f"Missing prodmp_learning model file: {path}")
+        model = load_model(path)
+        start_position, _ = demonstrated_start(model)
+        goal_position, goal_rotvec = demonstrated_goal(model)
+        trajectory_frame = self.expected_trajectory_frame_by_arm.get(arm, 'base')
+        self.get_logger().info(
+            f"Loaded prodmp_learning model for arm '{arm}' from {path}: "
+            f"{model.align_method} x {model.fit_method}, tau={model.mean_duration:.2f}s, "
+            f"n_basis={model.n_basis}, trajectory_frame='{trajectory_frame}'")
+        return ArmContext(
+            arm=arm,
+            mu_w=model.mu, sigma_w=model.sigma, tau_avg=float(model.mean_duration),
+            y0_nom=np.array(start_position, dtype=float), g_nom=np.array(goal_position, dtype=float),
+            has_orientation=True,
+            q0_nom=np.array(model.reference.as_quat(), dtype=float),
+            g_ori_nom=np.array(goal_rotvec, dtype=float),
+            learning_model=model,
+            trajectory_frame=trajectory_frame,
+            gen_start=np.array(start_position, dtype=float),
+            current_goal=np.array(goal_position, dtype=float),
+            current_g_ori=np.array(goal_rotvec, dtype=float),
+            gen_tau=float(model.mean_duration),
             c_r_lin_min=self._c_r_lin_min_default, c_r_lin_max=self._c_r_lin_max_default,
             c_r_ang_min=self._c_r_ang_min_default, c_r_ang_max=self._c_r_ang_max_default,
         )
@@ -1735,6 +1870,10 @@ class SharedAutonomyArbitrator(Node):
         tau = float(msg.tau)
         has_orientation = bool(msg.has_orientation) and ctx.has_orientation
 
+        if ctx.learning_model is not None:
+            return self._reconstruct_learning_tables(ctx, start_pos, goal_pos, g_ori, tau,
+                                                     has_orientation)
+
         # No s_floor literal here: prodmp_core.required_settle_time owns the
         # canonical value. This used to hardcode 1e-4 alongside an independent
         # 1e-4 in prodmp_params.yaml, so editing the YAML would desynchronise
@@ -1798,6 +1937,30 @@ class SharedAutonomyArbitrator(Node):
             goal_orientation_rotvec=g_ori, tau=tau, has_orientation=has_orientation,
             n_active=n_active)
 
+    def _reconstruct_learning_tables(self, ctx: ArmContext, start_pos, goal_pos, g_ori, tau,
+                                     has_orientation):
+        """_reconstruct_generalized_tables for a prodmp_learning model: mean
+        and per-sample 3x3 covariances from the joint 6-DoF distribution
+        (prodmp_learning.online.tables), on this node's own dt grid. The final
+        samples are pinned to the goal exactly as for the other backend."""
+        from prodmp_learning.online.tables import build_reference_tables
+        built = build_reference_tables(
+            ctx.learning_model, start_pos, goal_pos, tau, self.dt,
+            goal_orientation_rotvec=g_ori if has_orientation else None,
+            settle_motion_tol_m=self.settle_motion_tol_m)
+        mu_pos = np.array(built.mu_position, dtype=float, copy=True)
+        mu_pos[-1] = goal_pos
+        mu_ori = sigma_ori = None
+        if has_orientation:
+            mu_ori = np.array(built.mu_orientation, dtype=float, copy=True)
+            mu_ori[-1] = g_ori
+            sigma_ori = built.sigma_orientation
+        return _ReconstructedTables(
+            mu_pos=mu_pos, sigma_pos=built.sigma_position, mu_ori=mu_ori, sigma_ori=sigma_ori,
+            start_position=start_pos, goal_position=goal_pos,
+            goal_orientation_rotvec=g_ori, tau=float(tau), has_orientation=has_orientation,
+            n_active=built.n_active)
+
     def _install_base_frame_tables(self, ctx: ArmContext, msg: ProDMPGeneralization,
                                    tables: "_ReconstructedTables") -> bool:
         """Install a BASE-FRAME reconstruction directly as ctx's authoritative
@@ -1807,6 +1970,8 @@ class SharedAutonomyArbitrator(Node):
         flip trajectory_frame at runtime, but never leave stale arrays
         readable if it somehow did). Never publishes HandoverSkillReady --
         that handshake is object-frame-specific."""
+        ctx.last_generalization = msg
+        ctx.path_committed = False
         ctx.mu_t = tables.mu_pos
         ctx.sigma_t = tables.sigma_pos
         ctx.mu_t_ori = tables.mu_ori
@@ -1834,8 +1999,6 @@ class SharedAutonomyArbitrator(Node):
         if preserve_state:
             if ctx.j_prev is not None:
                 ctx.j_prev = max(0, min(ctx.n_active - 1, ctx.j_prev))
-            if ctx.policy_j_prev is not None:
-                ctx.policy_j_prev = max(0, min(ctx.n_active - 1, ctx.policy_j_prev))
         else:
             ctx.M_Da_lin = 0.0
             ctx.M_Da_ang = 0.0
@@ -1845,11 +2008,6 @@ class SharedAutonomyArbitrator(Node):
             ctx.q_ref = None
             ctx.j_prev = None
             ctx.terminal_target_locked = False
-            # New ProDMP generalization installed (TRIAGo Trajectory-Flow
-            # Policy-Field Guidance handoff, Section 6.2): the haptic
-            # policy-field phase must restart from a global search too --
-            # the trajectory it was tracking no longer exists.
-            ctx.policy_j_prev = None
         ctx.tables_ready = True
 
         if self.auto_calibrate_cr_bounds:
@@ -1906,6 +2064,9 @@ class SharedAutonomyArbitrator(Node):
         R_mat_inv = R_anchor_inv.as_matrix()
         sigma_object = np.einsum('ij,njk,kl->nil', R_mat_inv, tables.sigma_pos, R_mat_inv.T)
 
+        ctx.last_generalization = msg
+        ctx.path_committed = False
+        ctx.gen_start = tables.start_position
         ctx.mu_t_object = mu_object
         ctx.sigma_t_object = sigma_object
 
@@ -1948,8 +2109,6 @@ class SharedAutonomyArbitrator(Node):
         if preserve_state:
             if ctx.j_prev is not None:
                 ctx.j_prev = max(0, min(ctx.n_active - 1, ctx.j_prev))
-            if ctx.policy_j_prev is not None:
-                ctx.policy_j_prev = max(0, min(ctx.n_active - 1, ctx.policy_j_prev))
         else:
             ctx.M_Da_lin = 0.0
             ctx.M_Da_ang = 0.0
@@ -1959,11 +2118,6 @@ class SharedAutonomyArbitrator(Node):
             ctx.q_ref = None
             ctx.j_prev = None
             ctx.terminal_target_locked = False
-            # New skill activation (TRIAGo Trajectory-Flow Policy-Field
-            # Guidance handoff, Section 6.2): the haptic policy-field phase
-            # must restart too -- see the symmetric reset in
-            # _install_base_frame_tables.
-            ctx.policy_j_prev = None
         ctx.tables_ready = True
 
         ctx.object_id = str(msg.anchor_id)
@@ -2013,10 +2167,6 @@ class SharedAutonomyArbitrator(Node):
         ctx.q_ref = None
         ctx.j_prev = None
         ctx.terminal_target_locked = False
-        # Skill invalidated (TRIAGo Trajectory-Flow Policy-Field Guidance
-        # handoff, Section 6.2): the haptic policy-field phase is meaningless
-        # once the trajectory it was tracking is gone.
-        ctx.policy_j_prev = None
         self._publish_skill_ready(ctx)
 
     def _publish_skill_ready(self, ctx: ArmContext) -> None:
@@ -2107,11 +2257,6 @@ class SharedAutonomyArbitrator(Node):
             ctx.q_ref = None
             ctx.j_prev = None
             ctx.terminal_target_locked = False
-            # New handover activation effectively replaces the previous
-            # skill's tracking context here too (TRIAGo Trajectory-Flow
-            # Policy-Field Guidance handoff, Section 6.2) -- the haptic
-            # policy-field phase must restart alongside the blending phase.
-            ctx.policy_j_prev = None
             self.get_logger().info(
                 '[ARBITRATOR_GATE] event=grasp_ownership_changed arm=%s '
                 'grasp_active=false phase=%d object=%s '
@@ -2282,6 +2427,14 @@ class SharedAutonomyArbitrator(Node):
         ctx.j_prev = j
         return j
 
+    def _cumulative_arc_length(self, arm: str, trajectory: np.ndarray) -> np.ndarray:
+        cached = self._arc_length_cache.get(arm)
+        if cached is None or cached[0] is not trajectory:
+            steps = np.linalg.norm(np.diff(np.asarray(trajectory, dtype=float), axis=0), axis=1)
+            cached = (trajectory, np.concatenate(([0.0], np.cumsum(steps))))
+            self._arc_length_cache[arm] = cached
+        return cached[1]
+
     def _select_command_target_index(self, ctx: ArmContext, j_star: int,
                                      query_position: np.ndarray,
                                      trajectory: np.ndarray) -> int:
@@ -2301,6 +2454,10 @@ class SharedAutonomyArbitrator(Node):
         """
         active_endpoint = ctx.n_active - 1
         ordinary_target = min(j_star + self.lookahead_steps, active_endpoint)
+        if self.lookahead_distance_m > 0.0:
+            ordinary_target = max(ordinary_target, arc_length_lookahead_index(
+                self._cumulative_arc_length(ctx.arm, trajectory), j_star,
+                self.lookahead_distance_m, active_endpoint))
         if not self.terminal_target_lock_enabled:
             ctx.terminal_target_locked = False
             return ordinary_target
@@ -2328,127 +2485,126 @@ class SharedAutonomyArbitrator(Node):
 
         return ordinary_target
 
-    def _find_policy_nearest_point(self, ctx: ArmContext, query_position: np.ndarray,
-                                   trajectory: np.ndarray) -> int:
-        """Windowed nearest-point search for the HAPTIC POLICY-FIELD phase
-        (TRIAGo Trajectory-Flow Policy-Field Guidance handoff, Section 6.5).
+    # ------------------------------------------------------------------
+    # Haptic guidance geometry (GuidanceGeometry, one message per arm)
+    # ------------------------------------------------------------------
+    # A gap longer than this between two publications restarts the limiter: the
+    # first geometry after a gap (inactive arm, grasp, ...) is published as is.
+    _GEOMETRY_LIMITER_RESET_S = 0.25
 
-        Deliberately a SEPARATE search from _find_nearest_point / ctx.j_prev:
-        this method uses and updates ONLY ctx.policy_j_prev, and NEVER reads
-        or writes ctx.j_prev -- the two phases must stay independent so the
-        explicit haptic policy field never depends on whether upstream
-        reference blending (B) is enabled (see ArmContext.policy_j_prev's
-        docstring). `query_position` must be the RAW operator target
-        (ctx.human_target's position, transformed into whichever frame
-        `trajectory` is expressed in for the object-frame case) -- never
-        ctx.x_ref.
+    def _limit_geometry_speed(self, ctx: ArmContext, now_s: float, position,
+                              quaternion, tangent, tangent_ang, cov_lin, cov_ang):
+        """Bound the speed of the published path sample (both renderers).
 
-        Position-only for this initial implementation (handoff: "initially
-        use position only") -- no orientation term, unlike
-        _find_nearest_point's optional orientation_weight blending. Still
-        respects nearest_search_window and phase_forward_only, and is
-        restricted to ctx.n_active, mirroring _find_nearest_point's
-        windowing/settle-tail-exclusion behavior exactly."""
-        if ctx.policy_j_prev is None:
-            lo, hi = 0, ctx.n_active
-        else:
-            w = self.nearest_search_window
-            lo = max(0, ctx.policy_j_prev - w)
-            hi = min(ctx.n_active, ctx.policy_j_prev + w + 1)
-        pos_dist_sq = np.sum((trajectory[lo:hi] - query_position[None, :]) ** 2, axis=1)
-        j = lo + int(np.argmin(pos_dist_sq))
-        if self.phase_forward_only and ctx.policy_j_prev is not None:
-            j = max(j, ctx.policy_j_prev)
-        ctx.policy_j_prev = j
-        return j
-
-    def _robot_confidence_scalar(self, sigma: np.ndarray, c_r_min: float,
-                                 c_r_max: float, c_r_med: float,
-                                 gain: float, sigma_floor: float) -> float:
-        """Scalar robot confidence in [0, 1] from a covariance matrix, for
-        scaling the haptic policy field's normal-recovery term (handoff
-        Section 6.6). Returns a single scalar sigmoid(C_Rs) in [0, 1] rather
-        than feeding alpha/M_Da/authority state -- this must NOT update
-        M_Da_lin/alpha_lin/M_Da_ang/alpha_ang or any other arbitration
-        state; it is a PURE function of `sigma` and the calibrated bounds.
-
-        THIS IS THE SAME LAW AS THE BLENDING C_Rs, deliberately unified: the
-        same C_R = -log(trace Sigma) on the same EIGENVALUE-FLOORED
-        covariance (_floored_trace), the same calibrated bounds, the same
-        MEDIAN-CENTRED mapping (_scale_C_R_median) and the same configured
-        gain. The only difference is what the result is used for -- this
-        returns sigmoid(C_Rs) as a bare [0, 1] scalar for the haptic wall,
-        where the blend uses 0.5*sigmoid(C_Rs) as one of alphas two terms.
-        Keep them unified: change the blending laws C_R definition, bounds,
-        centring or gain and this path follows automatically, as it should.
-
-        Two independent reasons forced the unification:
-
-        1. BASIS. _cr_calibration_bounds derives (c_r_min, c_r_max,
-           c_r_med) from FLOORED traces, so a raw trace here would be
-           scored against a scale calibrated on a different distribution.
-
-        2. CENTRING. This path used to call a separate _scale_C_R helper
-           (since REMOVED, as this was its only caller) which centred the
-           sigmoid on the geometric MIDPOINT of [min, max] with a hardcoded
-           +-10 span, ignoring c_r_sigmoid_gain_lin/_ang entirely. C_R is
-           right-skewed along a trajectory, so the midpoint sits at a
-           tighter tube width than most of the path ever reaches and the
-           walls stayed near their confidence_floor for the bulk of the
-           motion. Measured over the full right-arm traversal with the
-           calibrated triple (5.41, 7.70, 11.33): the midpoint version left
-           the walls at the 0.3 floor for 67.6% of the traversal, the
-           median-centred one for 57.0%, mean |change| 0.074 in
-           robot_confidence with a worst case of 0.47. Firmer walls now
-           arrive EARLIER, at a wider tube -- the intended reading of "the
-           demonstrations agree enough here to push back".
-
-        Using a single scalar (rather than elementwise scaling per axis, as
-        _covariance_to_stiffness_scale does for the impedance renderer)
-        avoids rotating the intended tangent-plus-normal field direction --
-        see the handoffs rationale for why elementwise scaling is
-        inappropriate here."""
-        c_r = -np.log(max(
-            float(SharedAutonomyArbitrator._floored_trace(sigma, sigma_floor)),
-            1e-20))
-        c_r_scaled = self._scale_C_R_median(c_r, c_r_min, c_r_max, c_r_med, gain)
-        return float(1.0 / (1.0 + np.exp(-c_r_scaled)))
+        The published sample moves toward the target sample at no more than
+        guidance_point_max_speed_mps (position) and _radps (orientation); the
+        tangents and covariances morph by the same fraction, so the geometry
+        stays self-consistent. While the target moves slower than the limit
+        (normal tracking) it is published unchanged. See the parameter's
+        comment for why this lives on the haptic side only."""
+        target = (np.asarray(position, dtype=float),
+                  np.asarray(quaternion, dtype=float),
+                  np.asarray(tangent, dtype=float),
+                  np.asarray(tangent_ang, dtype=float),
+                  np.asarray(cov_lin, dtype=float),
+                  None if cov_ang is None else np.asarray(cov_ang, dtype=float))
+        previous = ctx.guidance_geometry_out
+        dt = now_s - ctx.guidance_geometry_out_time
+        out = target
+        if (previous is not None and 0.0 < dt <= self._GEOMETRY_LIMITER_RESET_S
+                and (self.guidance_point_max_speed_mps > 0.0
+                     or self.guidance_point_max_speed_radps > 0.0)):
+            fraction = 1.0
+            distance = float(np.linalg.norm(target[0] - previous[0]))
+            step = self.guidance_point_max_speed_mps * dt
+            if step > 0.0 and distance > step:
+                fraction = min(fraction, step / distance)
+            q_prev = Rotation.from_quat(previous[1])
+            q_target = Rotation.from_quat(target[1])
+            angle = float((q_target * q_prev.inv()).magnitude())
+            step = self.guidance_point_max_speed_radps * dt
+            if step > 0.0 and angle > step:
+                fraction = min(fraction, step / angle)
+            if fraction < 1.0:
+                out = self._interpolate_geometry(previous, target, fraction,
+                                                 q_prev, q_target)
+        ctx.guidance_geometry_out = out
+        ctx.guidance_geometry_out_time = now_s
+        return out
 
     @staticmethod
-    def _covariance_to_stiffness_scale(sigma_j: np.ndarray, sigma_ref: float) -> np.ndarray:
-        """Per-axis covariance -> guidance stiffness scale in [0, 1]:
-            scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
-        variance_i is the i-th diagonal of sigma_j (per-axis variance, NOT
-        the full covariance -- the scale is applied element-wise downstream
-        by GuidanceFeedbackComponent, matching this per-axis convention).
-        Small variance -> scale near 1 (firm guidance); large variance ->
-        scale near 0 (compliant). See the guidance_stiffness_sigma_ref_m/_rad
-        parameter docs above for sigma_ref's meaning. This is the single
-        canonical mapping (see haption_force_manager/CONTEXT.md) -- do not
-        reimplement a different formula elsewhere."""
-        variance = np.clip(np.diag(sigma_j), 0.0, None)
-        sigma_ref_sq = sigma_ref * sigma_ref
-        scale = sigma_ref_sq / (sigma_ref_sq + variance)
-        return np.clip(scale, 0.0, 1.0)
+    def _interpolate_geometry(previous, target, fraction, q_prev, q_target):
+        """Geometry a fraction of the way from ``previous`` to ``target``."""
+        def lerp(a, b):
+            return a + fraction * (b - a)
 
-    def _publish_guidance_target(self, ctx: ArmContext, j_target, assist_lin, assist_ang,
-                                 target_position_base: Optional[np.ndarray] = None,
-                                 q_target_base: Optional[np.ndarray] = None,
-                                 sigma_lin_base: Optional[np.ndarray] = None,
-                                 sigma_ang_base: Optional[np.ndarray] = None):
-        """Publish the SAME look-ahead target and assistive twist this node
-        already uses internally for blending THIS arm, plus the per-axis
-        covariance stiffness scales, for haption_force_manager's explicit
-        W_guide term. See module docstring "HAPTIC GUIDANCE PUBLISHERS".
+        def unit_lerp(a, b):
+            # Directions are unit vectors; zero means "unknown" and is not
+            # blended with a direction.
+            if np.linalg.norm(a) < 0.5 or np.linalg.norm(b) < 0.5:
+                return b
+            blended = lerp(a, b)
+            norm = float(np.linalg.norm(blended))
+            return blended / norm if norm > 1e-9 else b
 
-        target_position_base/q_target_base/sigma_lin_base/sigma_ang_base let
-        the OBJECT-FRAME arbitration path (_run_object_frame_arbitration)
-        pass its already-base-frame-transformed target/covariance (Option A
-        brief, Section 8: "The left guidance target must be published in
-        base_footprint, even though the stored trajectory is
-        object-relative"). When omitted (the base-frame call sites,
-        unchanged), they default to ctx.mu_t/ctx.sigma_t indexed at
-        j_target, exactly as before this refactor."""
+        relative = (q_target * q_prev.inv()).as_rotvec()
+        quaternion = (Rotation.from_rotvec(fraction * relative) * q_prev).as_quat()
+        cov_ang = (target[5] if previous[5] is None or target[5] is None
+                   else lerp(previous[5], target[5]))
+        return (lerp(previous[0], target[0]), quaternion,
+                unit_lerp(previous[2], target[2]), unit_lerp(previous[3], target[3]),
+                lerp(previous[4], target[4]), cov_ang)
+
+    def _publish_guidance_geometry(
+            self, ctx: ArmContext, renderer: int, position, quaternion,
+            tangent, tangent_ang, cov_lin, cov_ang) -> None:
+        """Publish ONE path sample with its tangents and covariances on
+        /arbitrator/guidance_geometry/<arm>, in base_footprint. ``cov_ang``
+        None means "no orientation channel" (has_orientation=false). Reached
+        only once every _timer_callback early-return gate (task assistance,
+        active arm, tables ready, grasp autonomy) has passed, so the topic
+        goes stale under exactly those conditions and haption_force_manager
+        degrades to sync-only feedback."""
+        now = self.get_clock().now()
+        (position, quaternion, tangent, tangent_ang, cov_lin, cov_ang) = \
+            self._limit_geometry_speed(
+                ctx, now.nanoseconds * 1e-9, position, quaternion, tangent,
+                tangent_ang, cov_lin, cov_ang)
+        msg = GuidanceGeometry()
+        msg.header.stamp = now.to_msg()
+        msg.header.frame_id = 'base_footprint'
+        msg.renderer = int(renderer)
+        msg.has_orientation = cov_ang is not None
+        msg.point.position.x = float(position[0])
+        msg.point.position.y = float(position[1])
+        msg.point.position.z = float(position[2])
+        msg.point.orientation.x = float(quaternion[0])
+        msg.point.orientation.y = float(quaternion[1])
+        msg.point.orientation.z = float(quaternion[2])
+        msg.point.orientation.w = float(quaternion[3])
+        msg.tangent.x, msg.tangent.y, msg.tangent.z = (float(v) for v in tangent)
+        msg.tangent_ang.x, msg.tangent_ang.y, msg.tangent_ang.z = (
+            float(v) for v in tangent_ang)
+        msg.cov_lin = [float(v) for v in np.asarray(cov_lin, dtype=float).reshape(9)]
+        msg.cov_ang = [float(v) for v in (
+            np.zeros(9) if cov_ang is None else np.asarray(cov_ang, dtype=float).reshape(9))]
+        self.pub_guidance_geometry[ctx.arm].publish(msg)
+
+    def _publish_impedance_geometry(
+            self, ctx: ArmContext, j_target,
+            target_position_base: Optional[np.ndarray] = None,
+            q_target_base: Optional[np.ndarray] = None,
+            sigma_lin_base: Optional[np.ndarray] = None,
+            sigma_ang_base: Optional[np.ndarray] = None) -> None:
+        """Impedance renderer: publish the SAME look-ahead sample this node
+        already uses internally for blending THIS arm (j_target), with its
+        covariance, for haption_force_manager's explicit W_guide term.
+
+        The *_base arguments let the OBJECT-FRAME arbitration path pass its
+        already-base-frame-transformed target/covariance (the left guidance
+        target must be published in base_footprint even though the stored
+        trajectory is object-relative). When omitted (the base-frame call
+        site) they default to ctx.mu_t/ctx.sigma_t indexed at j_target."""
         if target_position_base is None:
             target_position_base = ctx.mu_t[j_target]
         if sigma_lin_base is None:
@@ -2461,77 +2617,90 @@ class SharedAutonomyArbitrator(Node):
         else:
             q_target = ctx.q_ref
 
-        msg = QpTarget()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = "base_footprint"
-        msg.pose.position.x = float(target_position_base[0])
-        msg.pose.position.y = float(target_position_base[1])
-        msg.pose.position.z = float(target_position_base[2])
-        msg.pose.orientation.x = float(q_target[0])
-        msg.pose.orientation.y = float(q_target[1])
-        msg.pose.orientation.z = float(q_target[2])
-        msg.pose.orientation.w = float(q_target[3])
-        msg.twist.linear.x = float(assist_lin[0])
-        msg.twist.linear.y = float(assist_lin[1])
-        msg.twist.linear.z = float(assist_lin[2])
-        msg.twist.angular.x = float(assist_ang[0])
-        msg.twist.angular.y = float(assist_ang[1])
-        msg.twist.angular.z = float(assist_ang[2])
-        msg.duration = ctx.gen_tau
-        self.pub_guidance_target[ctx.arm].publish(msg)
-
-        scale_lin = self._covariance_to_stiffness_scale(
-            sigma_lin_base, self.guidance_stiffness_sigma_ref_m)
-        self._publish_vector3(self.pub_guidance_scale_lin[ctx.arm], scale_lin)
-
         if sigma_ang_base is not None:
-            scale_ang = self._covariance_to_stiffness_scale(
-                sigma_ang_base, self.guidance_stiffness_sigma_ref_rad)
+            cov_ang = sigma_ang_base
         elif ctx.has_orientation and ctx.sigma_t_ori is not None:
-            scale_ang = self._covariance_to_stiffness_scale(
-                ctx.sigma_t_ori[j_target], self.guidance_stiffness_sigma_ref_rad)
+            cov_ang = ctx.sigma_t_ori[j_target]
         else:
-            scale_ang = np.zeros(3)
-        self._publish_vector3(self.pub_guidance_scale_ang[ctx.arm], scale_ang)
+            cov_ang = None
+        self._publish_guidance_geometry(
+            ctx, GuidanceGeometry.RENDERER_IMPEDANCE, target_position_base,
+            q_target, np.zeros(3), np.zeros(3), sigma_lin_base, cov_ang)
 
-    @staticmethod
-    def _publish_vector3(publisher, values):
-        msg = Vector3()
-        msg.x = float(values[0])
-        msg.y = float(values[1])
-        msg.z = float(values[2])
-        publisher.publish(msg)
+    def _publish_tube_geometry(
+            self, ctx: ArmContext, j_star: int, R_BO: Optional[Rotation] = None,
+            p_BO: Optional[np.ndarray] = None) -> None:
+        """Vector_field renderer: publish the path sample at the phase j* of
+        the reference sent to the QP (the same phase the impedance renderer
+        and the blending use) with the local tangents and covariances. The
+        tube law itself is evaluated in haption_force_manager.
 
-    def _publish_policy_field(self, ctx: ArmContext, linear_field_base: np.ndarray,
-                              angular_field_base: np.ndarray) -> None:
-        """Publish the dedicated haptic trajectory-flow policy field on
-        /arbitrator/policy_field/<ctx.arm> (TRIAGo Trajectory-Flow
-        Policy-Field Guidance handoff, Section 6.9). A SEPARATE contract
-        from _publish_guidance_target: this topic carries ONLY the
-        tangent-plus-normal policy field, in base_footprint, as a
-        TwistStamped -- it must never be conflated with or replace
-        guidance_target (which the impedance renderer still depends on for
-        its pose+assistive-velocity semantics).
+        Base-frame arm: ``R_BO``/``p_BO`` are None. Object-frame arm: the
+        tables and the tangents are in the object frame and the result is
+        rotated into base_footprint (position, tangents, covariances,
+        orientation)."""
+        object_frame = R_BO is not None
+        if object_frame:
+            mu, sigma = ctx.mu_t_object, ctx.sigma_t_object
+            mu_ori, sigma_ori, q0 = ctx.mu_t_ori_object, ctx.sigma_t_ori_object, ctx.q0_object
+        else:
+            mu, sigma = ctx.mu_t, ctx.sigma_t
+            mu_ori, sigma_ori, q0 = ctx.mu_t_ori, ctx.sigma_t_ori, ctx.q0_nom
 
-        Callers (_compute_and_publish_base_frame_policy_field /
-        the object-frame equivalent) are themselves only reached once every
-        _timer_callback early-return gate (task assistance, active arm,
-        tables ready, grasp autonomy) has passed for this tick, so this
-        topic simply goes stale under exactly the same conditions
-        guidance_target already goes stale under -- haption_force_manager
-        is expected to interpret a stale policy_field topic as sync-only
-        feedback, mirroring its existing guidance_target staleness
-        handling."""
-        msg = TwistStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'base_footprint'
-        msg.twist.linear.x = float(linear_field_base[0])
-        msg.twist.linear.y = float(linear_field_base[1])
-        msg.twist.linear.z = float(linear_field_base[2])
-        msg.twist.angular.x = float(angular_field_base[0])
-        msg.twist.angular.y = float(angular_field_base[1])
-        msg.twist.angular.z = float(angular_field_base[2])
-        self.pub_policy_field[ctx.arm].publish(msg)
+        j = int(j_star)
+        tangent, _ = trajectory_tangent_and_speed(
+            mu, j, self.dt, self.policy_tangent_half_window, ctx.n_active,
+            min_speed=self.policy_tangent_min_speed_lin)
+        position = mu[j]
+        cov_lin = sigma[j]
+
+        has_orientation = (
+            ctx.has_orientation and mu_ori is not None
+            and sigma_ori is not None and q0 is not None)
+        if has_orientation:
+            tangent_ang, _ = trajectory_angular_tangent_and_speed(
+                mu_ori, q0, j, self.dt, self.policy_tangent_half_window,
+                ctx.n_active, min_speed=self.policy_tangent_min_speed_ang)
+            quaternion = rotvec_to_quaternion(mu_ori[j], q0)
+            cov_ang = sigma_ori[j]
+        else:
+            tangent_ang = np.zeros(3)
+            quaternion = np.array([0.0, 0.0, 0.0, 1.0])
+            cov_ang = None
+
+        if object_frame:
+            R = R_BO.as_matrix()
+            position = R_BO.apply(position) + p_BO
+            tangent = R_BO.apply(tangent)
+            cov_lin = R @ cov_lin @ R.T
+            if has_orientation:
+                tangent_ang = R_BO.apply(tangent_ang)
+                quaternion = _quat_multiply(ctx.object_orientation, quaternion)
+                # cov_ang stays in the frame of its reference orientation,
+                # as for the base-frame arm.
+        self._publish_guidance_geometry(
+            ctx, GuidanceGeometry.RENDERER_VECTOR_FIELD, position, quaternion,
+            tangent, tangent_ang, cov_lin, cov_ang)
+
+    def _publish_guidance_geometry_base(self, ctx: ArmContext, j_star, j_target) -> None:
+        """Base-frame arm: publish the geometry the configured renderer needs,
+        from the phase j* (vector_field) or its look-ahead j_target (impedance)."""
+        if self.guidance_renderer == 'vector_field':
+            self._publish_tube_geometry(ctx, j_star)
+        else:
+            self._publish_impedance_geometry(ctx, j_target)
+
+    def _publish_guidance_geometry_object(
+            self, ctx: ArmContext, j_star, j_target, R_BO: Rotation, p_BO: np.ndarray,
+            target_base, q_target_base, sigma_lin_base, sigma_ang_base) -> None:
+        """Object-frame arm: same as the base-frame method, in base_footprint."""
+        if self.guidance_renderer == 'vector_field':
+            self._publish_tube_geometry(ctx, j_star, R_BO, p_BO)
+        else:
+            self._publish_impedance_geometry(
+                ctx, j_target, target_position_base=target_base,
+                q_target_base=q_target_base, sigma_lin_base=sigma_lin_base,
+                sigma_ang_base=sigma_ang_base)
 
     @staticmethod
     def _compute_robot_confidence(sigma_j: np.ndarray,
@@ -2686,7 +2855,7 @@ class SharedAutonomyArbitrator(Node):
         return _quat_to_rotvec(q_rel)
 
     def _run_channel(self, x_r, mu_j, sigma_j, C_R_min, C_R_max, C_R_med, gain, q,
-                     M_Da_prev, human_active, sigma_floor):
+                     M_Da_prev, sigma_floor):
         """Run one arbitration channel: robot/human confidence -> alpha, plus a
         diagnostic decomposition. Returns
         (alpha, M_Da, C_R, C_H, C_Rs, C_Hs, diag), where C_Rs (scaled to
@@ -2713,30 +2882,29 @@ class SharedAutonomyArbitrator(Node):
         genuinely above the floor keeps its real (possibly anisotropic)
         shape.
 
-        M_D/M_Da are computed EVERY call, regardless of human_active: x_r,
-        mu_j, sigma_j are always valid by the time this runs (x_ref is
-        seeded and tables are ready before _run_channel is ever called), and
-        the geometric distance between the reference and the trajectory mean
-        doesn't stop being real just because the operator paused -- x_ref
-        itself is frozen while idle (v_ref_lin=0), so M_D computed against
-        it is exactly as meaningful as on the last active tick. This keeps
-        M_Da's running average continuous across idle gaps (resuming right
-        where it left off, instead of a fabricated "perfectly on-path"
-        restart) and keeps confidence_debug's C_H/C_Hs honest during idle
-        stretches instead of a misleading 0.0 sentinel. human_active still
-        gates alpha itself -- an idle operator gets zero extra authority
-        handed to the robot regardless of C_H/C_Hs, matching 'if the
-        operator stops, the assistance stops'."""
+        M_D/M_Da are computed EVERY call: x_r, mu_j, sigma_j are always valid
+        by the time this runs (x_ref is seeded and tables are ready before
+        _run_channel is ever called), and the geometric distance between the
+        reference and the trajectory mean doesn't stop being real just
+        because the operator paused -- x_ref itself is frozen while idle, so
+        M_D computed against it is exactly as meaningful as on the last
+        active tick.
+
+        alpha is likewise a pure function of the confidences and is NOT
+        zeroed while the operator is idle. It used to be, which made alpha
+        drop to 0 the moment the operator paused or clutched and jump back
+        on resuming. 'If the operator stops, the assistance stops' is
+        enforced where the assistance is applied instead: the callers zero
+        the automation's twist while the operator is idle (the base-frame
+        linear path follower is already paced by the operator's speed, so it
+        vanishes on its own)."""
         C_R = self._compute_robot_confidence(sigma_j, sigma_floor)
         C_Rs = self._scale_C_R_median(C_R, C_R_min, C_R_max, C_R_med, gain)
         M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j, sigma_floor)
         M_Da = (M_Da_prev * (self.T_f - 1) + M_D) / self.T_f
         C_H = float(np.exp(-M_Da / q))
         C_Hs = self._scale_C_H(C_H)
-        if human_active:
-            alpha = min(self._compute_alpha(C_Rs, C_Hs), self.alpha_max)
-        else:
-            alpha = 0.0
+        alpha = min(self._compute_alpha(C_Rs, C_Hs), self.alpha_max)
         diag = self._build_confidence_diag(x_r, mu_j, sigma_j, M_D, M_Da, C_H)
         return alpha, M_Da, C_R, C_H, C_Rs, C_Hs, diag
 
@@ -2828,8 +2996,90 @@ class SharedAutonomyArbitrator(Node):
                 continue
 
             self._set_gate_decision(ctx, 'arbitrating')
+            if ctx.needs_reanchor:
+                self._reanchor_to_ee(ctx)
+                ctx.needs_reanchor = False
             self._log_gate_snapshot(ctx)
             self._run_arbitration_for_arm(ctx)
+
+    def _reanchor_to_ee(self, ctx: ArmContext) -> None:
+        """Start (or restart) arbitration from where the arm really is.
+
+        Called on the first arbitrating tick after any period in which this
+        arm was not arbitrated. Over such a period the QP follows the
+        operator, so a retained x_ref (and the path start the reference
+        generator captured when it launched) no longer match the EE. Here
+        x_ref/q_ref are dropped (they reseed from the EE on this very tick).
+        For both frames the path is rebuilt from the current EE (SAME goal,
+        tau and orientation goal) only the FIRST time, so the assisted path
+        starts at the EE and not at an earlier pose. Afterwards it is
+        committed: restarts after a release or abandoned grasp keep the
+        previously identified path and never recompute it from the hand."""
+        ctx.x_ref = None
+        ctx.q_ref = None
+        ctx.j_prev = None
+        ctx.M_Da_lin = 0.0
+        ctx.M_Da_ang = 0.0
+        ctx.alpha_lin = 0.0
+        ctx.alpha_ang = 0.0
+        ctx.terminal_target_locked = False
+
+        if ctx.path_committed:
+            return
+        self._rebase_path_on_ee(ctx)
+        ctx.path_committed = True
+
+    def _rebase_path_on_ee(self, ctx: ArmContext) -> None:
+        """Rebuild the path from the current EE (same goal, tau and
+        orientation goal). Runs once per installed generalization.
+
+        Object-frame arm: the generalization message is written at the object
+        pose of its generation (the anchor), so the EE is first carried to that
+        pose -- expressed in the CURRENT object frame, then mapped back with the
+        anchor. The rebuilt path then starts at the EE relative to the object,
+        exactly as the base-frame arm's path starts at the EE."""
+        msg = ctx.last_generalization
+        if msg is None or ctx.gen_start is None or ctx.ee_position is None:
+            return
+        start = np.asarray(ctx.ee_position, dtype=float)
+        object_frame = ctx.trajectory_frame == 'object'
+        if object_frame:
+            if (ctx.object_position is None or ctx.object_orientation is None
+                    or ctx.anchor_object_position is None
+                    or ctx.anchor_object_orientation is None):
+                return
+            R_now = Rotation.from_quat(ctx.object_orientation)
+            R_anchor = Rotation.from_quat(ctx.anchor_object_orientation)
+            start = ctx.anchor_object_position + R_anchor.apply(
+                R_now.inv().apply(start - ctx.object_position))
+        offset = float(np.linalg.norm(start - ctx.gen_start))
+        if offset <= self.reanchor_tolerance_m:
+            return
+        rebased = copy.copy(msg)
+        rebased.start_position = [float(v) for v in start]
+        rebased.preserve_arbitration_state = False
+        tables = self._reconstruct_generalized_tables(ctx, rebased)
+        install = (self._install_object_frame_tables if object_frame
+                   else self._install_base_frame_tables)
+        if not install(ctx, rebased, tables):
+            return
+        self.get_logger().info(
+            f"[{ctx.arm}] Path re-anchored: it started {offset:.3f} m from the "
+            f"current EE; rebuilt from start={np.round(start, 3)}.")
+        pose = PoseStamped()
+        pose.header.stamp = self.get_clock().now().to_msg()
+        pose.header.frame_id = 'base_footprint'
+        pose.pose.position.x = float(start[0])
+        pose.pose.position.y = float(start[1])
+        pose.pose.position.z = float(start[2])
+        if ctx.ee_quaternion is not None:
+            pose.pose.orientation.x = float(ctx.ee_quaternion[0])
+            pose.pose.orientation.y = float(ctx.ee_quaternion[1])
+            pose.pose.orientation.z = float(ctx.ee_quaternion[2])
+            pose.pose.orientation.w = float(ctx.ee_quaternion[3])
+        else:
+            pose.pose.orientation.w = 1.0
+        self.pub_reanchor[ctx.arm].publish(pose)
 
     @staticmethod
     def _debug_vector(value) -> str:
@@ -2842,6 +3092,8 @@ class SharedAutonomyArbitrator(Node):
         """Log only routing changes; the 200 Hz timer stays readable."""
         previous = self._gate_decision.get(ctx.arm)
         self._gate_decision[ctx.arm] = decision
+        if decision != 'arbitrating':
+            ctx.needs_reanchor = True
         if not self.gating_debug_enabled or previous == decision:
             return
         self.get_logger().info(
@@ -2899,6 +3151,50 @@ class SharedAutonomyArbitrator(Node):
         if ctx.human_target is not None:
             self._log_gate_snapshot(ctx)
             self.pub_blended[ctx.arm].publish(ctx.human_target)
+            self._publish_pass_through_marker(ctx)
+
+    def _publish_pass_through_marker(self, ctx: ArmContext) -> None:
+        """Keep the reference marker on screen while the arm is NOT arbitrated.
+
+        The QP then follows the operator's target (or the grasp module's, which
+        reaches the QP through the same target), so that is the reference to
+        draw: a gripper at the target, fixed green because nothing is blended
+        (alpha = 0). Same namespace/ids as the blended marker, which it
+        replaces; the look-ahead arrow only exists while blending, so it is
+        removed. Only the operated arm is drawn -- the other arm's marker is
+        cleared once, as target_manager does in pure teleoperation."""
+        ctx.marker_tick += 1
+        if ctx.marker_tick % self._marker_decim != 0:
+            return
+        if self.active_arm != ctx.arm:
+            if ctx.marker_shown:
+                clear = Marker()
+                clear.action = Marker.DELETEALL
+                self.pub_markers[ctx.arm].publish(MarkerArray(markers=[clear]))
+                ctx.marker_shown = False
+            return
+        pose = ctx.human_target.pose
+        position = np.array([pose.position.x, pose.position.y, pose.position.z])
+        quaternion = np.array([pose.orientation.x, pose.orientation.y,
+                               pose.orientation.z, pose.orientation.w])
+        norm = float(np.linalg.norm(quaternion))
+        quaternion = quaternion / norm if norm > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0])
+        namespace = f"arbitrator_{ctx.arm}"
+        stamp = self.get_clock().now().to_msg()
+        r, g, b = self._authority_rgb(0.0)
+        markers = self._gripper_markers(
+            position, quaternion, id_offset=0,
+            rgba=(r, g, b, self.rviz_gripper_alpha),
+            frame_id="base_footprint", namespace=namespace, stamp=stamp)
+        arrow = Marker()
+        arrow.header.frame_id = "base_footprint"
+        arrow.header.stamp = stamp
+        arrow.ns = namespace
+        arrow.id = 20
+        arrow.action = Marker.DELETE
+        markers.append(arrow)
+        self.pub_markers[ctx.arm].publish(MarkerArray(markers=markers))
+        ctx.marker_shown = True
 
     def _run_base_frame_arbitration(self, ctx: ArmContext):
         """Run the full confidence-weighted blending law for a BASE-FRAME
@@ -2910,6 +3206,7 @@ class SharedAutonomyArbitrator(Node):
         # Seed x_ref from the current EE on the first valid tick for this arm.
         if ctx.x_ref is None:
             ctx.x_ref = ctx.ee_position.copy()
+            ctx.x_user = ctx.x_ref.copy()
             ctx.q_ref = (ctx.ee_quaternion.copy()
                         if ctx.ee_quaternion is not None
                         else np.array([0.0, 0.0, 0.0, 1.0]))
@@ -2945,9 +3242,18 @@ class SharedAutonomyArbitrator(Node):
             ctx.x_ref, ctx.mu_t[j_star], ctx.sigma_t[j_star],
             ctx.c_r_lin_min, ctx.c_r_lin_max, ctx.c_r_lin_med,
             self.c_r_sigmoid_gain_lin, self.q_lin,
-            ctx.M_Da_lin, human_active, self.sigma_floor_m)
+            ctx.M_Da_lin, self.sigma_floor_m)
         ctx.alpha_lin = alpha_lin
-        assist_lin = self.spring_gain_lin * (ctx.mu_t[j_target] - ctx.x_ref)
+        # Automation = path follower paced by the operator's own speed (paper
+        # Eq. 7 analogue); the look-ahead target below only feeds the haptic
+        # guidance pose, it no longer drives the blend.
+        tangent, _ = trajectory_tangent_and_speed(
+            ctx.mu_t, j_star, self.dt, self.path_tangent_half_window, ctx.n_active)
+        arc = self._cumulative_arc_length(ctx.arm, ctx.mu_t)
+        assist_lin = path_following_velocity(
+            user_lin, ctx.x_ref, ctx.mu_t[j_star], tangent, self.path_following_params,
+            arc_at_nearest=float(arc[j_star]),
+            path_length=float(arc[ctx.n_active - 1]))
         v_blend_lin = (1.0 - alpha_lin) * user_lin + alpha_lin * assist_lin
 
         # ---- ANGULAR channel ------------------------------------------------
@@ -2957,11 +3263,13 @@ class SharedAutonomyArbitrator(Node):
                 rv_ref, ctx.mu_t_ori[j_star], ctx.sigma_t_ori[j_star],
                 ctx.c_r_ang_min, ctx.c_r_ang_max, ctx.c_r_ang_med,
                 self.c_r_sigmoid_gain_ang, self.q_ang,
-                ctx.M_Da_ang, human_active, self.sigma_floor_rad)
+                ctx.M_Da_ang, self.sigma_floor_rad)
             ctx.alpha_ang = alpha_ang
             q_target = rotvec_to_quaternion(ctx.mu_t_ori[j_target], ctx.q0_nom)
             assist_ang = self.spring_gain_ang * self._shortest_spatial_rotation_error(
                 q_target, ctx.q_ref)
+            if not human_active:        # the spring is not paced by the operator
+                assist_ang = np.zeros(3)
             v_blend_ang = (1.0 - alpha_ang) * user_ang + alpha_ang * assist_ang
         else:
             ctx.alpha_ang = 0.0
@@ -2983,9 +3291,11 @@ class SharedAutonomyArbitrator(Node):
         ctx.x_ref = ctx.x_ref + v_ref_lin * self._dt_loop
         ctx.q_ref = self._integrate_quaternion(ctx.q_ref, v_ref_ang, self._dt_loop)
         self._publish_reference(ctx, v_ref_lin, v_ref_ang)
+        self._publish_reference_debug(
+            ctx, ctx.mu_t[j_star], ctx.sigma_t[j_star], user_lin, v_ref_lin,
+            assist_lin, human_active)
 
-        self._publish_guidance_target(ctx, j_target, assist_lin, assist_ang)
-        self._compute_and_publish_base_frame_policy_field(ctx)
+        self._publish_guidance_geometry_base(ctx, j_star, j_target)
 
         # ---- diagnostics: per-arm topics ALWAYS, legacy unqualified topics
         # mirror whichever arm is CURRENTLY BLENDING (there is at most one,
@@ -3011,70 +3321,7 @@ class SharedAutonomyArbitrator(Node):
         # RViz debug markers (throttled per arm).
         ctx.marker_tick += 1
         if ctx.marker_tick % self._marker_decim == 0:
-            if ctx.has_orientation and ctx.mu_t_ori is not None:
-                q_target = rotvec_to_quaternion(ctx.mu_t_ori[j_target], ctx.q0_nom)
-            else:
-                q_target = ctx.q_ref
-            self._publish_debug_markers(ctx, ctx.mu_t[j_star], ctx.mu_t[j_target], q_target)
-
-    def _compute_and_publish_base_frame_policy_field(self, ctx: ArmContext) -> None:
-        """Compute and publish the haptic TUNNEL policy field for a
-        BASE-FRAME context. Called from _run_base_frame_arbitration ONLY,
-        i.e. only once every early-return gate in _timer_callback (task
-        assistance, active arm, tables ready, grasp autonomy) has already
-        passed for this tick -- matching _publish_guidance_target's existing
-        startup/invalid-state behavior: nothing is published for this arm on
-        any tick where this method is not reached.
-
-        Computed EXCLUSIVELY from ctx.human_target (the raw operator target
-        pose+twist), never ctx.x_ref -- see policy_field.py's module
-        docstring for why this independence from the blending phase matters.
-        The tunnel is FREE along the trajectory's twist direction at the
-        CURRENT nearest point j* (NOT j*+lookahead), and resistive
-        perpendicular/backward (see compute_tunnel_field)."""
-        if ctx.human_target is None:
-            return
-        operator_position_base = np.array([
-            ctx.human_target.pose.position.x,
-            ctx.human_target.pose.position.y,
-            ctx.human_target.pose.position.z])
-        operator_velocity_base = np.array([
-            ctx.human_target.twist.linear.x,
-            ctx.human_target.twist.linear.y,
-            ctx.human_target.twist.linear.z])
-
-        j_policy = self._find_policy_nearest_point(ctx, operator_position_base, ctx.mu_t)
-        # Tangent at the CURRENT nearest point j* (the direction of the
-        # trajectory's own twist here) -- deliberately NOT j*+lookahead: the
-        # tunnel's "free" direction is where the trajectory is going right
-        # now, not where the assistive spring pulls x_ref.
-        tangent, _progress_speed = trajectory_tangent_and_speed(
-            ctx.mu_t, j_policy, self.dt, self.policy_tangent_half_window, ctx.n_active)
-        near_position = ctx.mu_t[j_policy]
-        normal_displacement = normal_error(operator_position_base, near_position, tangent)
-
-        # Confidence scales the wall strength (with a floor -- see
-        # compute_tunnel_field); always computed now that the walls
-        # themselves are confidence-modulated.
-        robot_confidence = self._robot_confidence_scalar(
-            ctx.sigma_t[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max,
-            ctx.c_r_lin_med, self.c_r_sigmoid_gain_lin, self.sigma_floor_m)
-
-        policy_linear_base = compute_tunnel_field(
-            tangent=tangent,
-            operator_velocity=operator_velocity_base,
-            normal_displacement=normal_displacement,
-            lateral_damping_gain=self.policy_lateral_damping_gain,
-            backward_damping_gain=self.policy_backward_damping_gain,
-            robot_confidence=robot_confidence,
-            confidence_floor=self.policy_confidence_floor,
-            max_field_magnitude=self.policy_max_field_magnitude)
-
-        policy_angular_base = np.zeros(3)  # linear only for now
-
-        ctx.policy_field_linear_base = policy_linear_base
-        ctx.policy_field_angular_base = policy_angular_base
-        self._publish_policy_field(ctx, policy_linear_base, policy_angular_base)
+            self._publish_debug_markers(ctx, ctx.mu_t[j_target])
 
     # ------------------------------------------------------------------
     # Option A hybrid-frame: OBJECT-FRAME arbitration (brief Section 7)
@@ -3093,11 +3340,14 @@ class SharedAutonomyArbitrator(Node):
           3. Compute phase (j*) and confidence THERE, against the cached
              object-relative tables (7.3).
           4. Transform the selected look-ahead target back to base (7.4).
-          5. Compute the spring + bounded anchor-motion feedforward, in the
-             base frame (7.5).
+          5. Compute the assistance in the base frame (7.5): the same path
+             follower as the base-frame arm plus the bounded anchor-motion
+             feedforward (linear), the look-ahead spring plus the anchor
+             angular feedforward (angular).
           6. Blend and integrate exactly like the base-frame path (7.6)."""
         if ctx.x_ref is None:
             ctx.x_ref = ctx.ee_position.copy()
+            ctx.x_user = ctx.x_ref.copy()
             ctx.q_ref = (ctx.ee_quaternion.copy()
                         if ctx.ee_quaternion is not None
                         else np.array([0.0, 0.0, 0.0, 1.0]))
@@ -3171,13 +3421,27 @@ class SharedAutonomyArbitrator(Node):
             x_ref_object, near_object, sigma_lin_object,
             ctx.c_r_lin_min, ctx.c_r_lin_max, ctx.c_r_lin_med,
             self.c_r_sigmoid_gain_lin, self.q_lin,
-            ctx.M_Da_lin, human_active, self.sigma_floor_m)
+            ctx.M_Da_lin, self.sigma_floor_m)
         alpha_lin = self._scale_alpha_for_tracking_speed(alpha_lin, ctx, linear=True)
         ctx.alpha_lin = alpha_lin
 
-        spring_linear_base = self.spring_gain_lin * (target_base - ctx.x_ref)
+        # Same path follower as the base-frame arm, on the object-frame
+        # tables: a rigid change of frame preserves distances, arc length and
+        # angles, so the tangent is simply rotated to base. The bounded
+        # velocity of the target point lets the reference keep up with a
+        # moving object.
+        tangent_object, _ = trajectory_tangent_and_speed(
+            ctx.mu_t_object, j_star, self.dt, self.path_tangent_half_window, ctx.n_active)
+        arc = self._cumulative_arc_length(ctx.arm, ctx.mu_t_object)
+        path_follow_base = path_following_velocity(
+            user_lin, ctx.x_ref, near_base, R_BO.apply(tangent_object),
+            self.path_following_params,
+            arc_at_nearest=float(arc[j_star]),
+            path_length=float(arc[ctx.n_active - 1]))
         anchor_feedforward_linear = self._object_feedforward_linear(ctx, target_base, p_BO)
-        assist_lin = spring_linear_base + anchor_feedforward_linear
+        assist_lin = path_follow_base + anchor_feedforward_linear
+        if not human_active:            # the spring is not paced by the operator
+            assist_lin = np.zeros(3)
         v_blend_lin = (1.0 - alpha_lin) * user_lin + alpha_lin * assist_lin
 
         if ctx.has_orientation and rv_ref_object is not None and ctx.mu_t_ori_object is not None:
@@ -3188,7 +3452,7 @@ class SharedAutonomyArbitrator(Node):
                 rv_ref_object, ctx.mu_t_ori_object[j_star], sigma_ang_object,
                 ctx.c_r_ang_min, ctx.c_r_ang_max, ctx.c_r_ang_med,
                 self.c_r_sigmoid_gain_ang, self.q_ang,
-                ctx.M_Da_ang, human_active, self.sigma_floor_rad)
+                ctx.M_Da_ang, self.sigma_floor_rad)
             alpha_ang = self._scale_alpha_for_tracking_speed(alpha_ang, ctx, linear=False)
             ctx.alpha_ang = alpha_ang
 
@@ -3200,6 +3464,8 @@ class SharedAutonomyArbitrator(Node):
                 * self._shortest_spatial_rotation_error(q_target_base, ctx.q_ref))
             anchor_feedforward_angular = self._object_feedforward_angular(ctx)
             assist_ang = relative_omega_base + anchor_feedforward_angular
+            if not human_active:        # the spring is not paced by the operator
+                assist_ang = np.zeros(3)
             v_blend_ang = (1.0 - alpha_ang) * user_ang + alpha_ang * assist_ang
         else:
             ctx.alpha_ang = 0.0
@@ -3220,14 +3486,23 @@ class SharedAutonomyArbitrator(Node):
         ctx.x_ref = ctx.x_ref + v_ref_lin * self._dt_loop
         ctx.q_ref = self._integrate_quaternion(ctx.q_ref, v_ref_ang, self._dt_loop)
         self._publish_reference(ctx, v_ref_lin, v_ref_ang)
+        self._publish_reference_debug(
+            ctx, near_base, sigma_lin_base, user_lin, v_ref_lin, assist_lin,
+            human_active)
 
         # ---- Section 8: guidance target / covariance / RViz, all published
         # in base_footprint even though the stored trajectory is object-relative.
-        self._publish_guidance_target(
-            ctx, j_target, assist_lin, assist_ang,
-            target_position_base=target_base, q_target_base=q_target_base,
-            sigma_lin_base=sigma_lin_base, sigma_ang_base=sigma_ang_base)
-        self._compute_and_publish_object_frame_policy_field(ctx, R_BO, p_BO)
+        # As for the base-frame arm, the impedance covariance is the one of the
+        # look-ahead sample j_target; the position covariance is rotated into
+        # base, the rotation-vector covariance is used as it is (it is
+        # expressed in the frame of its reference orientation for both arms).
+        R_mat = R_BO.as_matrix()
+        sigma_lin_target_base = R_mat @ ctx.sigma_t_object[j_target] @ R_mat.T
+        sigma_ang_target = (ctx.sigma_t_ori_object[j_target]
+                            if sigma_ang_base is not None else None)
+        self._publish_guidance_geometry_object(
+            ctx, j_star, j_target, R_BO, p_BO, target_base, q_target_base,
+            sigma_lin_target_base, sigma_ang_target)
 
         self._publish_float(self.pub_alpha_lin_per_arm[ctx.arm], ctx.alpha_lin)
         self._publish_float(self.pub_alpha_ang_per_arm[ctx.arm], ctx.alpha_ang)
@@ -3252,81 +3527,7 @@ class SharedAutonomyArbitrator(Node):
         # they are built directly in base frame by the base-frame path).
         ctx.marker_tick += 1
         if ctx.marker_tick % self._marker_decim == 0:
-            self._publish_debug_markers(ctx, near_base, target_base, q_target_base)
-
-    def _compute_and_publish_object_frame_policy_field(
-            self, ctx: ArmContext, R_BO: Rotation, p_BO: np.ndarray) -> None:
-        """Compute and publish the dedicated haptic trajectory-flow policy
-        field for an OBJECT-FRAME context (TRIAGo Trajectory-Flow
-        Policy-Field Guidance handoff, Section 6.8). Called from
-        _run_object_frame_arbitration ONLY, AFTER the live-anchor validation
-        early-return, so this method (and therefore
-        /arbitrator/policy_field/<arm>) is never reached while the anchor is
-        invalid -- matching _publish_guidance_target's existing behavior for
-        this context.
-
-        Mirrors _compute_and_publish_base_frame_policy_field's structure,
-        but transforms the raw operator target pose AND velocity from base
-        into the LIVE object frame first, computes the tunnel field entirely
-        in object coordinates against ctx.mu_t_object/sigma_t_object, then
-        rotates the resulting field vector back to base_footprint
-        (R_BO.apply(...)) -- rotation-only, no anchor-position offset, since
-        a field is a direction/velocity, not a point.
-
-        policy_field.include_anchor_feedforward (default false): when true,
-        the operator's tracked motion RELATIVE TO THE HELD OBJECT is used
-        (the object's own linear velocity is subtracted before transforming
-        into the object frame), so moving along with a translating object
-        feels free rather than being resisted as lateral drift. The
-        autonomous blending path's object-motion feedforward
-        (object_feedforward_enabled) is a separate mechanism, unaffected
-        either way. NOTE: the shipped position-and-orientation left model and
-        this object-frame path still require a supervised live-hardware
-        validation run."""
-        if ctx.human_target is None:
-            return
-        operator_position_base = np.array([
-            ctx.human_target.pose.position.x,
-            ctx.human_target.pose.position.y,
-            ctx.human_target.pose.position.z])
-        operator_velocity_base = np.array([
-            ctx.human_target.twist.linear.x,
-            ctx.human_target.twist.linear.y,
-            ctx.human_target.twist.linear.z])
-        if self.policy_include_anchor_feedforward:
-            operator_velocity_base = operator_velocity_base - ctx.object_linear_velocity
-
-        operator_position_object = R_BO.inv().apply(operator_position_base - p_BO)
-        operator_velocity_object = R_BO.inv().apply(operator_velocity_base)
-
-        j_policy = self._find_policy_nearest_point(
-            ctx, operator_position_object, ctx.mu_t_object)
-        tangent, _progress_speed = trajectory_tangent_and_speed(
-            ctx.mu_t_object, j_policy, self.dt, self.policy_tangent_half_window, ctx.n_active)
-        near_position_object = ctx.mu_t_object[j_policy]
-        normal_displacement_object = normal_error(
-            operator_position_object, near_position_object, tangent)
-
-        robot_confidence = self._robot_confidence_scalar(
-            ctx.sigma_t_object[j_policy], ctx.c_r_lin_min, ctx.c_r_lin_max,
-            ctx.c_r_lin_med, self.c_r_sigmoid_gain_lin, self.sigma_floor_m)
-
-        policy_relative_object = compute_tunnel_field(
-            tangent=tangent,
-            operator_velocity=operator_velocity_object,
-            normal_displacement=normal_displacement_object,
-            lateral_damping_gain=self.policy_lateral_damping_gain,
-            backward_damping_gain=self.policy_backward_damping_gain,
-            robot_confidence=robot_confidence,
-            confidence_floor=self.policy_confidence_floor,
-            max_field_magnitude=self.policy_max_field_magnitude)
-
-        policy_linear_base = R_BO.apply(policy_relative_object)
-        policy_angular_base = np.zeros(3)  # linear only for now
-
-        ctx.policy_field_linear_base = policy_linear_base
-        ctx.policy_field_angular_base = policy_angular_base
-        self._publish_policy_field(ctx, policy_linear_base, policy_angular_base)
+            self._publish_debug_markers(ctx, target_base)
 
     def _object_feedforward_linear(self, ctx: ArmContext, target_base: np.ndarray,
                                    p_BO: np.ndarray) -> np.ndarray:
@@ -3393,12 +3594,25 @@ class SharedAutonomyArbitrator(Node):
         ((-0.003, -0.04, 0.0), (0.06, 0.01, 0.02)),
     )
 
-    def _publish_debug_markers(self, ctx: ArmContext, x_near, x_target, q_target):
+    @staticmethod
+    def _authority_rgb(alpha: float):
+        """Traffic-light colour of the authority weight: green (alpha = 0, full
+        teleoperation) -> yellow (0.5) -> red (alpha = 1, full autonomy).
+        Interpolating green->red directly in RGB passes through a muddy olive;
+        going through yellow keeps every intermediate value legible."""
+        a = min(1.0, max(0.0, float(alpha)))
+        return (min(1.0, 2.0 * a), min(1.0, 2.0 * (1.0 - a)), 0.0)
+
+    def _publish_debug_markers(self, ctx: ArmContext, x_target):
         """Publish RViz markers for ctx's arbitration state:
-          * Yellow translucent gripper at x_ref (the reference the QP tracks).
-          * Blue translucent gripper at x_target (the look-ahead attractor on the
-            learned trajectory that the assistive spring pulls toward).
-          * Cyan arrow from x_ref to x_target (assist direction + magnitude).
+          * Gripper at x_ref (the reference the QP tracks), the only marker
+            that follows x_ref, coloured by the authority weight: green =
+            alpha 0 (teleoperation), red = alpha 1 (full autonomy).  The weight
+            shown is the larger of the linear and angular alphas.  When the
+            reference is NOT blended (guidance_mode 'haptic_only') it stays
+            green: the authority is then computed but does not move the robot.
+          * Cyan arrow from x_ref to x_target (the look-ahead guidance target
+            that the haptic renderer pulls toward).
         Published on /rviz/arbitrator_<arm>."""
         stamp = self.get_clock().now().to_msg()
         frame_id = "base_footprint"
@@ -3407,16 +3621,12 @@ class SharedAutonomyArbitrator(Node):
 
         q_ref = np.asarray(ctx.q_ref, dtype=float)
         q_ref /= max(float(np.linalg.norm(q_ref)), 1e-12)
+        authority = (max(ctx.alpha_lin, ctx.alpha_ang)
+                     if self.guidance_mode in _BLENDING_MODES else 0.0)
+        r, g, b = self._authority_rgb(authority)
         markers += self._gripper_markers(
             ctx.x_ref, q_ref, id_offset=0,
-            rgba=(0.0, 1.0, 0.0, 0.65),
-            frame_id=frame_id, namespace=namespace, stamp=stamp)
-
-        q_tgt = np.asarray(q_target, dtype=float)
-        q_tgt /= max(float(np.linalg.norm(q_tgt)), 1e-12)
-        markers += self._gripper_markers(
-            x_target, q_tgt, id_offset=10,
-            rgba=(0.2, 0.4, 1.0, 0.65),
+            rgba=(r, g, b, self.rviz_gripper_alpha),
             frame_id=frame_id, namespace=namespace, stamp=stamp)
 
         arrow = Marker()
@@ -3425,7 +3635,7 @@ class SharedAutonomyArbitrator(Node):
         arrow.ns = namespace
         arrow.id = 20
         arrow.type = Marker.ARROW
-        arrow.action = Marker.ADD
+        arrow.action = Marker.ADD if self.rviz_guidance_arrow else Marker.DELETE
         arrow.pose.orientation.w = 1.0
         arrow.points = [
             Point(x=float(ctx.x_ref[0]), y=float(ctx.x_ref[1]), z=float(ctx.x_ref[2])),
@@ -3434,10 +3644,11 @@ class SharedAutonomyArbitrator(Node):
         arrow.scale.x = 0.008
         arrow.scale.y = 0.02
         arrow.scale.z = 0.03
-        arrow.color = ColorRGBA(r=0.0, g=0.9, b=1.0, a=0.9)
+        arrow.color = ColorRGBA(r=0.0, g=0.9, b=1.0, a=self.rviz_arrow_alpha)
         markers.append(arrow)
 
         self.pub_markers[ctx.arm].publish(MarkerArray(markers=markers))
+        ctx.marker_shown = True
 
     def _gripper_markers(self, position, quaternion_xyzw, id_offset, rgba,
                          frame_id, namespace, stamp):
@@ -3494,6 +3705,23 @@ class SharedAutonomyArbitrator(Node):
         msg.twist.angular.z = float(v_ang[2])
         msg.duration = ctx.gen_tau
         self.pub_blended[ctx.arm].publish(msg)
+
+    def _publish_reference_debug(self, ctx: ArmContext, x_near, sigma_near, v_user,
+                                 v_blend, v_assist, human_active: bool):
+        """Publish the blended-vs-plain-teleoperation comparison for the live
+        plotter (layout in reference_debug_layout.py). Call AFTER x_ref has
+        been advanced for this tick; advances the shadow reference x_user with
+        the operator's twist alone."""
+        if ctx.x_user is None:      # x_ref has already advanced by v_blend this tick
+            ctx.x_user = ctx.x_ref - np.asarray(v_blend, dtype=float) * self._dt_loop
+        ctx.x_user = ctx.x_user + np.asarray(v_user, dtype=float) * self._dt_loop
+        self._publish_float_array(
+            self.pub_reference_debug[ctx.arm],
+            reference_debug_layout.pack(
+                x_ref=ctx.x_ref, x_user=ctx.x_user, x_near=x_near,
+                sigma_near=np.sqrt(np.clip(np.diag(sigma_near), 0.0, None)),
+                v_user=v_user, v_blend=v_blend, v_assist=v_assist,
+                human_active=float(bool(human_active))))
 
     @staticmethod
     def _publish_float(publisher, value: float):

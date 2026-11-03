@@ -11,6 +11,7 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 
 #include <geometry_msgs/msg/wrench.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 
 #include <triago_cbf_msgs/msg/cbf_params.hpp>
 #include <triago_qp_msgs/msg/qp_target.hpp> 
@@ -168,10 +169,29 @@ private:
     // Camera intrinsics (cached for bearing→pixel conversion in debug topics)
     double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
 
-    // Persisted "up" reference for the active hand-tracking gaze computation
-    // (see lookAtOpticalRotation() in qp_controller.cpp). Kept across control
-    // cycles so the up-vector only changes when truly forced by geometry,
-    // instead of being re-decided from scratch every cycle.
+    // Canonical world-vertical reference for the active hand-tracking gaze
+    // computation. Seeded from the 'hand_tracking_world_up' parameter
+    // (default [0,0,1]) at construction, then re-read live every control
+    // cycle in the self-tracking branch so it can be recalibrated with
+    // `ros2 param set` against the running sim -- no relaunch needed if the
+    // URDF root frame's vertical axis differs from the naive Z guess.
+    // head_gaze_up_ recovers back to whatever this currently holds
+    // opportunistically -- see the comment there.
+    Eigen::Vector3d hand_tracking_world_up_ = Eigen::Vector3d(0.0, 0.0, 1.0);
+
+    // "up" reference actually passed to lookAtOpticalRotation() in
+    // qp_controller.cpp. This PERSISTS across control cycles on purpose:
+    // lookAtOpticalRotation()'s hysteresis (only swapping to a fallback axis
+    // once gaze gets within ~11 deg of the CURRENT up) is what prevents a
+    // ~90 deg discontinuous image jump every tick the gaze direction hovers
+    // near that threshold. Reseeding it from hand_tracking_world_up_ every
+    // cycle was tried and reintroduced exactly that jiggle.
+    //
+    // The self-tracking branch instead recovers this back to
+    // hand_tracking_world_up_ with a second, looser threshold, purely to
+    // undo a stale fallback (e.g. from looking straight down during tuck at
+    // startup) once gaze is comfortably away from vertical again, without
+    // fighting lookAtOpticalRotation's own switch-away threshold.
     Eigen::Vector3d head_gaze_up_ = Eigen::Vector3d(0.0, 0.0, 1.0);
 
     // The Haption desktop device teleoperates one arm at a time, so the vision
@@ -217,7 +237,19 @@ private:
     // a visual discontinuity and a haptic force spike in pose_error feedback.
     Eigen::Quaterniond q_left_prev_{Eigen::Quaterniond::Identity()};
     Eigen::Quaterniond q_right_prev_{Eigen::Quaterniond::Identity()};
+    Eigen::Quaterniond q_head_prev_{Eigen::Quaterniond::Identity()};
     bool q_prev_initialized_{false};
+
+    // Autonomous hand-gaze target (head looking at the actively teleoperated
+    // hand), cached from the CLF-tracking block and republished for
+    // visualization on /qp/head_tracking_hand/target. Only meaningful when
+    // hand_gaze_target_valid_ is true (i.e. no explorer-driven target is active).
+    Eigen::Vector3d hand_gaze_target_position_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d hand_gaze_target_rotation_ = Eigen::Matrix3d::Identity();
+    bool hand_gaze_target_valid_ = false;
+    Eigen::Quaterniond q_hand_gaze_target_prev_{Eigen::Quaterniond::Identity()};
+    bool q_hand_gaze_target_prev_initialized_{false};
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr hand_gaze_target_pub_;
 
     // ============================================================================
     // CACHED CONTROL ERRORS (computed once per control loop)
@@ -275,7 +307,7 @@ private:
     pinocchio::FrameIndex ee_opt_id_, ee_left_id_, ee_right_id_;
     int left_col_offset_ = 0, right_col_offset_ = 0;
     
-    Eigen::MatrixXd J_left_full_, J_right_full_, J_tot_;
+    Eigen::MatrixXd J_left_full_, J_right_full_, J_head_full_, J_tot_;
     Eigen::MatrixXd J_head_optical_local_, J_head_optical_local_red_;
     Eigen::MatrixXd J_left_red_, J_right_red_;
     Eigen::MatrixXd R_block_base_to_opt_;

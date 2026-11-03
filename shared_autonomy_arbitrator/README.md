@@ -2,7 +2,7 @@
 
 Confidence-based shared-autonomy arbitration for the TRIAGo teleoperation
 stack. This node sits between the operator's teleoperation input and the QP
-controller: it blends the human's twist with an assistive spring toward a
+controller: it blends the human's twist with an assistive velocity that follows a
 learned ProDMP trajectory, weighted by how confident the robot and the human
 each are at the current point on the path.
 
@@ -255,12 +255,40 @@ gating above, the node maintains that context's reference `x_ref`
 2. **`x_near`** — the nearest point on the learned path (`mu_t`) to `x_ref`,
    found by a windowed nearest-point search (see "Why the search is
    windowed" below).
-3. **`assistive_twist`** — a spring toward a point a little *ahead* of
-   `x_near` on the path (`x_target = mu_t[j* + lookahead_steps]`), so the
-   assistance has a forward component instead of being purely a cross-track
-   correction:
+3. **`assistive_twist`**.
+   *Base-frame linear channel (right arm)* — a path follower paced by the
+   operator's own speed (`path_following_assist.py`, the holonomic analogue
+   of the paper's Eq. 7). The operator owns the speed; the automation only
+   chooses the direction:
    ```
-   assistive_twist = spring_gain * (x_target - x_ref)
+   e_n    = normal component of (x_near - x_ref)     n_hat = e_n / |e_n|
+   psi    = psi_max * tanh(|e_n| / lambda_m)
+   sigma  = clip(u . t_hat / (|u| * sense_cos0), -1, 1)
+   v_auto = |u| * (sigma * cos(psi) * t_hat + sin(psi) * n_hat)
+   ```
+   so `|v_auto| <= |u|`, `v_auto = 0` when the operator stops, and
+   `v_auto = u` when the operator is already on the path pushing along it
+   (the blend is then transparent). The path is finite: the along-path
+   drive fades to zero over `lambda_m` before the goal, and past either end
+   the residual to that endpoint joins the pull, so a reference that ran
+   past the goal is called back. The operator always keeps `1 - alpha` of
+   their input, so they can still leave through an end. The look-ahead
+   point `x_target = mu_t[j* + lookahead_steps]` no longer drives this
+   channel; it only places the haptic guidance target.
+
+   *Object-frame linear channel (receiving arm)* — the same path follower,
+   evaluated on the object-frame tables (tangent rotated to base), plus the
+   bounded velocity of the target point so the reference keeps up with a
+   moving object:
+   ```
+   v_auto = path_follower(u, x_ref, x_near, R_BO t_hat_object) + sat(v_O + w_O x (x_target - p_O))
+   ```
+
+   *Both angular channels* — a spring toward the orientation of the
+   look-ahead point (plus the bounded object angular velocity for the
+   object-frame arm):
+   ```
+   assistive_twist = spring_gain_ang * Log(R_target R_ref^T)
    ```
 4. **`alpha`** — the authority weight, from the paper's adaptive
    authority-allocation law, evaluated at the nearest point `j*`:
@@ -269,7 +297,7 @@ gating above, the node maintains that context's reference `x_ref`
    C_H  = exp(-M_Da / q)                  # human confidence (on-path -> high)
    C_Rs = scale_median(C_R) in [-gain, +gain]
    C_Hs = 0.5 * (1 - C_H)                 # in [0, 0.5]
-   alpha = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)
+   alpha = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)   # alpha_max = 1.0: no cap
    ```
    `Sigma*` is `Sigma` with its eigenvalues clamped at
    `sigma_floor_m`/`sigma_floor_rad`. **Both** confidence terms read the
@@ -307,14 +335,18 @@ blend. If the loaded model has no orientation data, the angular channel is a
 pass-through of the operator's angular command (`alpha_ang = 0`).
 
 When the operator is idle (device speed below `human_velocity_deadband`, or
-no message within `human_input_timeout_s`), `alpha = 0` and `user_twist = 0`:
-the reference freezes exactly where it is. The assistance never moves the
-arm on its own.
+no message within `human_input_timeout_s`), `user_twist = 0` and the
+automation's twist is zeroed: the reference freezes exactly where it is. The
+assistance never moves the arm on its own. `alpha` itself is *not* reset: it
+is a function of the confidences only, so it stays continuous through pauses
+and clutching (the linear path follower vanishes on its own
+because it is paced by the operator's speed; the angular springs and the
+object feedforward are zeroed explicitly).
 
 ### `guidance_mode`
 
 Set from the launch file (or automatically by `triago_teleop_arms`'s
-`condition:=C|CF|CB|CFB` selector), this selects what `x_ref` integrates and
+`condition:=C|CFI|CFV|CB|CFBI|CFBV` selector), this selects what `x_ref` integrates and
 whether it reaches the QP:
 
 | Mode | `x_ref` integrates | Sent to QP |
@@ -324,166 +356,67 @@ whether it reaches the QP:
 | `haptic_and_blending` | `v_blend` | yes |
 
 `guidance_mode` controls whether the QP's *executed reference* is human-only
-or blended (the "B" axis of `haption_force_manager`'s C/CF/CB/CFB
+or blended (the "B" axis of `haption_force_manager`'s C/CFI/CFV/CB/CFBI/CFBV
 experiment). It is independent of whether the operator *feels* explicit
 haptic guidance (the "F" axis) -- see "Haptic guidance publishers" below.
 
-## Haptic guidance publishers (for `haption_force_manager`)
+## Haptic guidance geometry (for `haption_force_manager`)
 
-Regardless of `guidance_mode`, this node ALSO publishes TWO explicit haptic
-guidance contracts for `haption_force_manager`'s `ClutchSharedAutonomyStrategy`
-to render (W_guide), depending on which renderer is selected
-(`feedback.clutch_shared_autonomy.guidance.renderer:
-impedance|vector_field`) -- both derived from the SAME source of truth
-(this node's own generalized trajectory tables and arbitration state); no
-second ProDMP policy is computed anywhere:
+Regardless of `guidance_mode`, this node publishes ONE haptic guidance
+contract per arm for `haption_force_manager`'s `SyncForceFeedback` to render
+(W_guide): the local geometry of the learned path.
 
-| Topic | Type | Contents | Consumed by renderer |
-| --- | --- | --- | --- |
-| `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | `pose` = the look-ahead attractor `mu_t[j_target]` (position) + look-ahead orientation; `twist` = `assist_lin`/`assist_ang`, the SAME assistive velocity used for `v_blend`; `duration` = the current generalized trajectory's `tau`. | `impedance` |
-| `/arbitrator/policy_field/<arm>` | `geometry_msgs/TwistStamped` | A DEDICATED anisotropic haptic TUNNEL field -- FREE along the trajectory's twist direction at the current nearest point `j*`, RESISTIVE perpendicular (lateral walls) and backward -- computed from the RAW operator target pose+twist (never `x_ref`). See "Haptic tunnel policy field" below for the full equation. `header.frame_id = "base_footprint"`; `twist.angular` is currently always zero (linear-only initial implementation). | `vector_field` |
-| `/arbitrator/<arm>/guidance_stiffness_scale_lin` | `geometry_msgs/Vector3` | Per-axis linear stiffness scale in `[0, 1]`, from the covariance at `j_target`. Namespaced per arm so two simultaneous instances (left + right) cannot clobber each other's value (see `haption_force_manager`'s `ClutchSharedAutonomyStrategy::ArmData`, which now subscribes to both arms' topics separately). Consumed by `impedance` ONLY -- `vector_field` no longer accepts a separate covariance-scaling input; see below. |
-| `/arbitrator/<arm>/guidance_stiffness_scale_ang` | `geometry_msgs/Vector3` | Per-axis angular stiffness scale in `[0, 1]`. Zero when no orientation model is loaded. Same per-arm namespacing and `impedance`-only consumption as above. |
+| Topic | Type | Contents |
+| --- | --- | --- |
+| `/arbitrator/guidance_geometry/<arm>` | `triago_qp_msgs/GuidanceGeometry` | `renderer` (which law the geometry is prepared for), `point` (path sample, position + orientation), `tangent` / `tangent_ang` (unit, zero = unknown), `cov_lin` / `cov_ang` (3x3 covariance at the sample), `has_orientation`. Always in `base_footprint`. |
 
-**`guidance_target` and `policy_field` are separate contracts, not
-interchangeable.** `guidance_target` retains its pre-existing
-pose-plus-assistive-velocity semantics (used only by `impedance`);
-`policy_field` carries the dedicated anisotropic tunnel cue described below
-(used only by `vector_field`). Neither renderer reads the other's topic.
+Which sample `point` is depends on `guidance_renderer` (parameter; launch
+argument `guidance_renderer:=impedance|vector_field`), the **single place
+where the renderer is chosen** -- the message names it and the force manager
+follows:
 
-### Haptic tunnel policy field
+* **`impedance`**: the look-ahead sample `mu_t[j_target]` (the same one the
+  blending law uses, searched on `x_ref`) with its covariance. The force
+  manager derives the per-axis stiffness scale from the covariance
+  (`scale_i = sigma_ref^2 / (sigma_ref^2 + variance_i)`, `sigma_ref` in the
+  force manager's `impedance.sigma_ref_m/_rad`).
+* **`vector_field`**: the sample at the phase `j*` of `x_ref` (the same
+  phase the impedance renderer and the blending use; `x_ref` is the
+  reference sent to the QP, i.e. the operator's integrated twist without
+  blending and the blended reference with it), plus the tangent (window `policy_field.tangent_half_window`,
+  unknown below `policy_field.tangent_min_speed_*`) and the covariance. The
+  tube law (free inside, a ratchet spring opposing leaving, a wall outside,
+  nothing along the path) is NOT computed here: it lives in
+  `haption_force_manager`'s `GuidanceVecFieldFeedback`, evaluated at 250 Hz
+  against the operator's own pose and velocity. This node only describes the
+  path (`path_geometry.py`: tangents, arc-length look-ahead).
 
-The `vector_field` renderer's field is built from `shared_autonomy_arbitrator/
-policy_field.py` (a pure, ROS-independent module -- no publishers,
-subscriptions, or node state; see `compute_tunnel_field`'s docstring for the
-full derivation), evaluated at a phase index found by a DEDICATED
-nearest-point search (`_find_policy_nearest_point`, using
-`ctx.policy_j_prev`) against the RAW operator target position
-(`ctx.human_target`'s pose, NEVER `ctx.x_ref`). This independence from
-`x_ref`/`ctx.j_prev` (the blending phase) is deliberate: `ctx.x_ref`
-integrates different things depending on `guidance_mode` (the human command
-in `haptic_only`, the blended command in `haptic_and_blending`), so using it
-for the haptic policy would make the explicit haptic field depend on
-whether upstream blending is enabled -- violating the requirement that
-`W_guide^CF == W_guide^CFB`.
+**Speed limit on the published sample.** The nearest-point projection jumps
+where the path folds back close to the operator (two branches at nearly the same
+distance: a recorded 3.6 cm / 126-sample jump). That is real geometry, so j\*
+(the paper's exact argmin) and blending are left untouched; instead the
+published geometry (sample, orientation, tangents, covariances) morphs toward
+the new sample at no more than `guidance_point_max_speed_mps` /
+`guidance_point_max_speed_radps` (0.15 m/s, 0.8 rad/s: above the 99.9th
+percentile of the sample's normal speed, so it only acts on jumps; the 3.6 cm
+jump becomes a 0.3 s ramp). It applies to both renderers and restarts after a
+publication gap above 0.25 s.
 
-The field is an **anisotropic tunnel / virtual fixture**: free along the
-trajectory's own twist direction at `j*`, resistive perpendicular and
-backward. Given the raw operator position `x_h` and commanded linear
-velocity `v_h`, the nearest trajectory-mean point `x_j`, and the local unit
-tangent `t_j` at `j*` (the direction of the trajectory's twist at the
-**current nearest point**, NOT `j*+lookahead` -- the tunnel's "free"
-direction is where the trajectory is going right here, not where the
-assistive blending spring pulls `x_ref`):
+For an object-frame arm (left, by default) the search and the tangents run in
+the object frame and the sample, tangents, covariances and orientation are
+rotated into `base_footprint` before publishing.
 
-The field is **PURE DISSIPATIVE DAMPING -- there is NO position/centering
-spring.** A position spring rendered against a haptic device is a virtual
-wall that stores energy and oscillates (buzzes) under the discrete-time +
-filter + device-dynamics loop; it was the source of the reported
-oscillation. A velocity damper can only remove energy, so it is far more
-stable. The two wall terms are each scaled by
-`conf_factor = confidence_floor + (1 - confidence_floor) * robot_confidence`:
-
-```
-v_par  = v_h . t_j                     # signed speed ALONG the trajectory
-v_perp = v_h - v_par * t_j             # lateral operator velocity
-e_normal = (x_j - x_h) - t_j (t_j . (x_j - x_h))   # normal_error(), toward centerline
-outward  = -e_normal / ||e_normal||    # away from centerline (undefined at center)
-leaving_speed = v_perp . outward       # > 0 == moving away from the path
-
-# LATERAL WALL -- resist ONLY outward (leaving) lateral motion:
-lateral  = -lateral_damping_gain  * conf_factor * max(0, leaving_speed) * outward
-           (or, exactly on the centerline, -lateral_damping_gain * conf_factor * v_perp)
-# BACKWARD WALL -- resist ONLY backward motion:
-backward = -backward_damping_gain * conf_factor * min(0, v_par) * t_j
-
-field = lateral + backward
-```
-
-Resulting feel:
-- **Forward, returning, or at rest**: the field is exactly zero -> **free**.
-  Because the field is zero whenever the operator is not actively leaving,
-  **W_sync is the only external force at steady state** (W_sync dominant by
-  construction).
-- **Pushing laterally OUTWARD** (away from the path): resisted -> you feel
-  the **walls**. Softer where robot confidence is low, but never below
-  `confidence_floor` of full strength, so the walls stay feelable
-  (`robot_confidence` is a SCALAR sigmoid of the calibrated `C_R`,
-  `_robot_confidence_scalar` -- a single scalar, never per-axis, so it never
-  rotates the field direction). This is **the same law as the blending
-  `C_Rs`**: same `-log(trace Sigma*)` on the same eigenvalue-floored
-  covariance, same calibrated bounds, same median centring, same
-  `c_r_sigmoid_gain_lin`. It differs only in use — the wall takes
-  `sigmoid(C_Rs)` as a bare `[0, 1]` scalar, the blend takes
-  `0.5 * sigmoid(C_Rs)` as one of `alpha`'s two terms — so the walls stiffen
-  exactly where the robot takes authority. It was previously centred on the
-  midpoint of `[C_R_min, C_R_max]` with a hardcoded `±10`, ignoring the
-  configured gain; over the full right-arm traversal that left the walls at
-  the `confidence_floor` for 67.6% of the motion, now 57.0%.
-- **Moving laterally INWARD** (returning toward the path): **free** -- never
-  resisted (the lateral damper is gated to outward motion only, and there is
-  no spring to fight the return).
-- **Pushing backward** (against the twist): resisted; forward is untouched
-  (`min(0, v_par) = 0` when `v_par >= 0`).
-
-The combined field is clipped to `max_field_magnitude` as a safety cap; the
-operative force limit is the renderer's `max_force_n`. The wall damping
-stiffness lives in the arbitrator's `policy_field.*` gains, which output the
-field already in force-shaped units; the renderer's `linear_field_gain` is
-now just a unitless master trim (default `1.0`).
-
-For an object-frame context (left arm), the field is computed entirely in
-the LIVE object frame (operator position AND velocity transformed via
-`R_BO.inv().apply(...)`, against `ctx.mu_t_object`/`ctx.sigma_t_object`) and
-the resulting vector is rotated (not translated) back to `base_footprint`
-before publishing -- so the tunnel is rotation-equivariant with the object's
-live orientation, without ever rebuilding the cached trajectory tables. When
-`policy_field.include_anchor_feedforward` is `true`, the object's own tracked
-linear velocity is subtracted from the operator velocity first, so the
-tunnel resists motion **relative to the held object** (moving along with a
-translating object feels free). This flag is independent of
-`object_feedforward_enabled` (which only affects the autonomous BLENDING
-path's assistive twist). The object-frame path is not yet validated on
-hardware.
-
-`ctx.policy_j_prev` (the haptic policy's phase state) is reset alongside
-`ctx.j_prev` at every trajectory-invalidating event: a new ProDMP
-generalization install (either frame), an object-relative skill
-invalidation (large anchor jump / object-id change), and the grasp-release
-reseed -- but NOT merely because one timer tick happened to be
-pass-through.
-
-The covariance-to-stiffness mapping is:
-
-```
-scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1)
-```
-
-where `variance_i` is the per-axis variance at `j_target` and `sigma_ref`
-(`guidance_stiffness_sigma_ref_m` / `_rad`) is the reference std at which the
-scale crosses 0.5. Small variance (demos agreed tightly) -> scale near 1
-(firm guidance); large variance (demos varied) -> scale near 0 (compliant).
-
-**Startup / invalid-state behavior:** nothing is published on any of the
-above topics -- including `/arbitrator/policy_field/<arm>` -- until the
+**Startup / invalid-state behavior:** nothing is published until the
 trajectory tables are built (first goal-generalization broadcast received);
-nothing is published while this arm is inactive (dual-arm switching) or
-while a grasp is `APPROACHING`/`ATTACHED` on this arm (the same
-pass-through conditions that also skip the blended-reference publish -- see
-"Pausing arbitration for full autonomy" below). For an object-frame arm
-(left, by default), `/arbitrator/policy_field/<arm>` additionally goes
-stale whenever the live held-object anchor fails validation
-(`_validate_live_anchor`) -- the SAME condition under which
-`/arbitrator/guidance_target/<arm>` already goes stale for that context.
-This means the guidance topics simply go stale in those states, which
-`haption_force_manager` already handles safely by degrading to sync-only
-feedback for whichever renderer is active (see that package's
-README/CONTEXT.md). When no orientation model is loaded, the angular assist
-and angular stiffness scale (for `impedance`) are explicitly published as
-zero (not merely left stale); the policy field's angular component (for
-`vector_field`) is always explicitly zero regardless of orientation-model
-availability (linear-only initial implementation -- see "Haptic tunnel
-policy field" above).
+nothing is published while this arm is inactive (dual-arm switching) or while
+a grasp is `APPROACHING`/`ATTACHED` on this arm (the same pass-through
+conditions that also skip the blended-reference publish -- see "Pausing
+arbitration for full autonomy" below). For an object-frame arm the topic
+additionally goes stale whenever the live held-object anchor fails validation
+(`_validate_live_anchor`). The topic simply goes stale in those states, which
+`haption_force_manager` handles by degrading to sync-only feedback. When no
+orientation model is loaded the message carries `has_orientation=false` and
+the angular guidance is explicitly zero.
 
 ### Why the search is windowed, and why orientation is excluded from it
 
@@ -559,29 +492,30 @@ ownership and gating" above).
 | `assistance_arm_topic` (`/handover/assistance_arm`) | `std_msgs/String`, latched | in | Task-lifecycle assistance selector (`right`/`left`/`none`) -- see "Single process, two arm contexts" above. |
 | `active_arm_topic` (`/teleop/active_arm`) | `std_msgs/String` | in | Device-independent runtime gate; pass-through when an arm is not the active arm. |
 | `/grasp_module/grasp_state` | `triago_cbf_msgs/GraspStateUpdate` | in | Routed by `msg.arm` to the matching context; pauses arbitration for that arm during `APPROACHING`/`ATTACHED`. |
-| `/prodmp/generalization/right`, `/prodmp/generalization/left` | `triago_shared_autonomy_msgs/ProDMPGeneralization` | in | ONE subscription per arm, unconditionally (same message type/topic pattern for every arm). `trajectory_frame` (`TRAJECTORY_FRAME_BASE`/`_OBJECT`) selects `_install_base_frame_tables` (right, by default -- rebuilt on every message) or `_install_object_frame_tables` (left, by default -- built/cached EXACTLY ONCE per skill activation, using the message's `anchor_id`/`candidate_id`/`anchor_pose`). Rejected if it doesn't match that arm's `expected_trajectory_frame_by_arm`. |
+| `/prodmp/generalization/right`, `/prodmp/generalization/left` | `triago_shared_autonomy_msgs/ProDMPGeneralization` | in | ONE subscription per arm, unconditionally (same message type/topic pattern for every arm). `trajectory_frame` (`TRAJECTORY_FRAME_BASE`/`_OBJECT`) selects `_install_base_frame_tables` (right, by default -- rebuilt on every message) or `_install_object_frame_tables` (left, by default -- built/cached once per skill activation, and rebuilt once from the EE on the first assisted tick exactly like the base-frame arm (`_rebase_path_on_ee`), using the message's `anchor_id`/`candidate_id`/`anchor_pose`). Rejected if it doesn't match that arm's `expected_trajectory_frame_by_arm`. |
 | `held_object_pose/twist/valid/id/owner_topic` (`/handover/held_object_*`) | `PoseStamped`/`TwistStamped`/`Bool`/`String`/`String` | in | Subscribed once; updates EVERY object-frame context's live anchor cache every tick (O(1); never rebuilds a trajectory table). |
 | `left_skill_ready_topic` (`/handover/left_skill_ready`) | `triago_cbf_msgs/HandoverSkillReady`, TRANSIENT_LOCAL | out | Published once an object-frame context's tables are built/invalidated -- the readiness handshake consumed by `handover_task_coordinator`. |
 | `/qp/target_state/right`, `/qp/target_state/left` | `triago_qp_msgs/QpTarget` | out | The sole publisher on BOTH topics while `teleop.mode='shared'` is active, at all times, for both arms. |
-| `/arbitrator/guidance_target/<arm>` | `triago_qp_msgs/QpTarget` | out | Explicit haptic guidance contract for `haption_force_manager`'s `impedance` renderer, per arm -- see "Haptic guidance publishers" below. |
-| `/arbitrator/policy_field/<arm>` | `geometry_msgs/TwistStamped` | out | Dedicated anisotropic haptic TUNNEL field for `haption_force_manager`'s `vector_field` renderer, per arm -- a SEPARATE contract from `guidance_target` above -- see "Haptic tunnel policy field" below. |
-| `/arbitrator/<arm>/guidance_stiffness_scale_{lin,ang}` | `geometry_msgs/Vector3` | out | Per-axis covariance-derived guidance stiffness scale in `[0,1]`, namespaced per arm. |
+| `/arbitrator/guidance_geometry/<arm>` | `triago_qp_msgs/GuidanceGeometry` | out | Local path geometry (sample, tangents, covariances) for `haption_force_manager`'s guidance renderers; which sample depends on `guidance_renderer`. See "Haptic guidance geometry" above. |
 | `/arbitrator/<arm>/alpha_{lin,ang}`, `/arbitrator/<arm>/j_star` | `std_msgs/Float64` | out | Per-arm authority/phase diagnostics -- the authoritative source for dual-arm-aware tooling. |
+| `/arbitrator/<arm>/reference_debug` | `std_msgs/Float64MultiArray` | out | Blended reference vs the operator's command integrated alone, plus velocities; layout in `reference_debug_layout.py`. Feeds `live_plotter_arbitration`. |
 | `/rviz/arbitrator_<arm>` | `visualization_msgs/MarkerArray` | out | Debug view, per arm — see below. |
-| `/arbitrator/alpha_{lin,ang}`, `/arbitrator/C_{R,H}{,s}_{lin,ang}`, `/arbitrator/j_star`, `/arbitrator/confidence_debug_{lin,ang}` | `std_msgs/Float64`, `Float64MultiArray` | out | LEGACY unqualified diagnostics, kept for existing single-arm `live_plotter_*.py` tooling: mirror whichever arm is CURRENTLY BLENDING this tick (there is at most one, by the gating above). New dual-arm-aware code must use the per-arm topics instead. |
+| `/arbitrator/alpha_{lin,ang}`, `/arbitrator/C_{R,H}{,s}_{lin,ang}`, `/arbitrator/j_star`, `/arbitrator/confidence_debug_{lin,ang}` | `std_msgs/Float64`, `Float64MultiArray` | out | LEGACY unqualified diagnostics, read by `live_plotter_arbitration` for the `C_R`/`C_H` rows: mirror whichever arm is CURRENTLY BLENDING this tick (there is at most one, by the gating above). New dual-arm-aware code must use the per-arm topics instead. |
 
 ## RViz debug view (`/rviz/arbitrator_<arm>`)
 
 Add a `MarkerArray` display on this topic to see the arbitration state
 directly:
 
-- A **yellow** translucent gripper at `x_ref` — the reference actually sent
-  to the QP.
-- A **blue/green** translucent gripper at `x_target` — the look-ahead
-  attractor the assistive spring pulls toward.
-- A **cyan arrow** from `x_ref` to `x_target` — the assist direction and, by
-  its length, magnitude. It is short/zero whenever `x_ref` is already on
-  the path; it lengthens as the operator deviates.
+- A translucent gripper at `x_ref` — the reference actually sent to the QP.
+  Its colour shows the authority weight (the larger of `alpha_lin` and
+  `alpha_ang`): **green** at `alpha = 0` (full teleoperation), through
+  yellow at `0.5`, to **red** at `alpha = 1` (full autonomy). With the
+  default `alpha_max = 1.0` (no cap) it reaches full red.
+- A **cyan arrow** from `x_ref` to the look-ahead guidance target
+  `x_target` — where the haptic renderer pulls toward. It is short/zero
+  whenever `x_ref` is already on the path; it lengthens as the operator
+  deviates.
 
 ## Running it
 
@@ -632,30 +566,30 @@ ROS parameter -- see the launch file's inline comment).
 | `dt` | `0.01` | ProDMP **rollout sampling period** — NOT an extraction parameter. Basis centres depend only on `num_basis`/`alpha_s`, and `mu_w`/`sigma_w` are `dt`-independent, so a model can be resampled at any density without re-extracting. `dt` sets how finely the tube tables are discretised (`n_steps = int((tau+settle)/dt)+1`) and hence how many `rate_hz` ticks hold each tube sample. Lowered `0.1 → 0.01` to remove a visible staircase in `C_R`/`C_Rs`: at `0.1` each tube sample was held for ~24 ticks (~130 ms), giving `C_Rs` steps of 0.07–0.13; at `0.01` dwell is 2.0 ticks (12 ms) and the step is 0.016. **Every parameter expressed in trajectory samples scales inversely with `dt`** — see the warning below the table. |
 | `human_velocity_deadband` | `0.001` | Below this speed [m/s or rad/s] the operator counts as idle. Only needs to filter genuine device noise while the handle IS held -- "not touching" publishes an exact hardcoded zero twist (see `haption_strategy_*.py`), not noise. |
 | `human_input_timeout_s` | `0.2` | Stale teleop input is treated as idle. |
-| `spring_gain_lin`, `spring_gain_ang` | `3.0` | Assistive spring gain [1/s]. |
-| `lookahead_steps` | `30` | How far ahead of the nearest point the spring targets, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
+| `path_following.psi_max_deg` | `60.0` | Largest angle between the base-frame automation's direction and the path tangent [deg]. |
+| `path_following.lambda_m` | `0.05` | Normal error [m] at which the approach angle reaches ~76 % of `psi_max_deg`; also the distance over which the along-path drive fades before a path end. |
+| `path_following.sense_cos0` | `0.3` | `|cos|` between operator push and tangent at which the sense of travel is fully trusted. |
+| `path_following.tangent_half_window` | `20` | Half-window of the tangent finite difference, in trajectory samples (scales inversely with `dt`). |
+| `spring_gain_ang` | `3.0` | Assistive spring gain [1/s] of both angular channels. Both linear channels use `path_following.*`; the object-frame arm adds the bounded object feedforward. |
+| `lookahead_steps` | `30` | How far ahead of the nearest point the spring / haptic guidance target sits, in trajectory samples. `0` = pure cross-track spring with no forward pull. |
 | `nearest_search_window` | `200` | Half-width of the windowed nearest-point search, in samples. |
 | `settle_motion_tol_m` | `0.00001` | Per-sample motion below this marks the trajectory as converged; the settle tail beyond it is excluded from the search. |
 | `phase_forward_only` | `false` | Clamp `j*` monotone non-decreasing. |
 | `terminal_target_lock_enabled` | `true` | Hold the command at the exact final ProDMP position/orientation during local terminal grasp corrections while leaving geometric phase bidirectional elsewhere. |
 | `terminal_target_lock_radius_m`, `terminal_target_unlock_radius_m` | `0.05`, `0.10` | Hysteretic distances for entering/leaving the terminal command lock. |
 | `orientation_weight` | `0.0` | Weight of the orientation term in the nearest-point search. Keep at `0.0` (see above). |
-| `q_lin`, `q_ang` | `3.0` | Mahalanobis-distance scale in `C_H = exp(-M_Da/q)`. Since `M_D` is unitless (error normalised by the local tube width), `q` is in units of **standard deviations** — the number of sigma of deviation at which `C_Hs` reaches 0.316. Lowered from `15.0` after measurement: recorded `M_Da` spans roughly 0.03–2.5, which `q=15` compressed into the bottom ~15% of the `[0, 0.5]` band (`C_Hs` never exceeded 0.076). One value serves both channels because the linear and angular `M_Da` distributions were measured to be near-identical. |
-| `T_f` | `200` | Running-average window (**ticks**, not seconds) for `M_Da`. At `rate_hz = 200` this is a 1.0 s memory; it was `20`, i.e. 0.1 s, which is far shorter than the method intends and made `M_Da` track `M_D` almost instantaneously. `M_Da` now updates every tick regardless of `human_active` (idle just freezes `x_ref`, so the average resumes where it left off rather than resetting); `alpha` alone is still gated on `human_active`. |
+| `q_lin`, `q_ang` | `1.0` (under test; was `3.0`) | Mahalanobis-distance scale in `C_H = exp(-M_Da/q)`. Since `M_D` is unitless (error normalised by the local tube width), `q` is in units of **standard deviations** — the number of sigma of deviation at which `C_Hs` reaches 0.316. Lowered from `15.0` after measurement: recorded `M_Da` spans roughly 0.03–2.5, which `q=15` compressed into the bottom ~15% of the `[0, 0.5]` band (`C_Hs` never exceeded 0.076). One value serves both channels because the linear and angular `M_Da` distributions were measured to be near-identical. Both can be changed while running with `ros2 param set /shared_autonomy_arbitrator q_lin <value>` (must be > 0). |
+| `T_f` | `200` | Running-average window (**ticks**, not seconds) for `M_Da`. At `rate_hz = 200` this is a 1.0 s memory; it was `20`, i.e. 0.1 s, which is far shorter than the method intends and made `M_Da` track `M_D` almost instantaneously. `M_Da` updates every tick, also while the operator is idle (idle just freezes `x_ref`, so the average resumes where it left off rather than resetting); `alpha` is not gated on operator activity either. |
 | `c_r_sigmoid_gain_lin`, `c_r_sigmoid_gain_ang` | `10.0` | Steepness of the `C_Rs` sigmoid (`C_Rs` is scaled onto `[-gain, +gain]` before `sigmoid(C_Rs)`, centered on `C_R_med`). Lower for a more graded, less binary robot-confidence response across the trajectory. |
 | `sigma_floor_m`, `sigma_floor_rad` | `0.002`, `0.0349` | Minimum trusted covariance **eigenvalue** (per-axis, along the demonstrations' own principal directions — not an isotropic add-everywhere floor), applied via eigenvalue clamping to **both** confidence terms — before the Mahalanobis distance (`_regularize_covariance`, feeding `C_H`) and before the trace (`_floored_trace`, feeding `C_R`) — so axes above the floor keep their real anisotropic shape. Both terms must read the same covariance, and `C_R = -log(trace Sigma)` diverges outright at the trajectory start where all demonstrations coincide and `trace(Sigma)` is exactly 0. Pure numerical/noise floor now, not "smallest acceptable tracking error" — keep well below any deviation you want the confidence law to register. |
 | `auto_calibrate_cr_bounds` | `true` | Rebuild `C_R_{lin,ang}_{min,max}` from the actual per-trajectory range of `C_R` on every generalization; disable to use the manual `C_R_*_min/max` values instead. Calibration (and the matching `[C_R range:<arm>]` diagnostic) resolves its covariance arrays through `_confidence_covariances(ctx)`, which selects `sigma_t`/`sigma_t_ori` for a `"base"` context or `sigma_t_object`/`sigma_t_ori_object` for an `"object"` context -- required so the FIRST left object-frame activation calibrates successfully instead of reading the (intentionally cleared to `None`) base-frame arrays. |
 | `cr_calibration_percentile` | `0.0` | Percentile used to clip the auto-calibration bounds instead of the strict min/max (`0.0` = strict min/max). Was `5.0`, to stop the divergent `C_R` head near the trajectory start from setting the ceiling for the whole path. That is now handled at its source by `sigma_floor_*` (see above), which removes the degenerate samples **by cause** rather than by rank — on the trained right-arm model the head is 4.15% of samples and flooring caps `C_R` at 11.33 where the raw value reached 46.05, within 0.08 of where the 5th percentile landed. Keeping both is the configuration to avoid: rank clipping also clamped the bottom 5%, manufacturing a hard floor on `C_Rs` exactly where the tube is widest. Measured over a full traversal, dropping it took `C_Rs` pinned at the `-10` rail from 17.6% of the run to 1.5%. Must be in `[0, 49]`. |
-| `alpha_max` | `0.8` | Hard cap on robot authority; the operator always keeps at least `1 - alpha_max`. |
+| `alpha_max` | `1.0` | Cap on robot authority (`1.0` = none, the paper's law); below 1 the operator always keeps at least `1 - alpha_max`. Was `0.8`. |
 | `guidance_mode` | `blending_only` | See table above. |
-| `guidance_stiffness_sigma_ref_m`, `_rad` | `0.02`, `0.2618` | Reference std [m/rad] at which the guidance stiffness scale crosses 0.5 -- see "Haptic guidance publishers" above. Consumed by `impedance` only. |
-| `policy_field.tangent_half_window` | `20` | Half-width (trajectory samples) of the window used to estimate the local tangent (the tunnel's "free" direction) at `j*`. Must be `>= 1`. |
-| `policy_field.lateral_damping_gain` | `40.0` | Resist LATERAL operator velocity (the tunnel walls) [N per m/s, before the renderer's `linear_field_gain` trim]. Primary "tunnelized" knob -- raise for firmer walls. NOT confidence-scaled. |
-| `policy_field.backward_damping_gain` | `40.0` | Resist BACKWARD operator velocity (motion against the twist at `j*`) [N per m/s]. Forward motion is always free regardless. |
-| `policy_field.confidence_floor` | `0.3` | The tunnel is pure damping (no centering spring). Wall strength = `confidence_floor + (1 - confidence_floor) * robot_confidence`, so low-confidence regions make the walls softer but never below this fraction of full strength (still feelable). Set `1.0` to disable confidence scaling entirely. Range `[0, 1]`. |
-| `policy_field.max_field_magnitude` | `20.0` | Safety cap on the field vector magnitude before the renderer. Set generously above the renderer's `max_force_n` so the renderer's cap is the operative limit. |
-| `policy_field.include_anchor_feedforward` | `false` | For object-frame trajectories (left arm): when `true`, resist the operator's motion RELATIVE TO THE HELD OBJECT (subtract the object's tracked linear velocity first). Off by default. Independent of `object_feedforward_enabled` (autonomous blending only). |
-| `policy_field.angular_enabled`, `max_angular_speed_radps` | `false`, `0.0` | Initial implementation is linear only -- the angular policy field is always zero for now (an angular tunnel resisting wrist rotation not concordant with the trajectory's angular twist at `j*` is a follow-up). |
+| `guidance_point_max_speed_mps`, `guidance_point_max_speed_radps` | `0.15`, `0.8` | Speed limit of the published haptic geometry (sample, tangents, covariances); `0` disables a limit. See "Haptic guidance geometry". |
+| `guidance_renderer` | `impedance` | Which renderer the published geometry is prepared for (`impedance` / `vector_field`); launch argument of the same name. The only place the renderer is chosen. |
+| `policy_field.tangent_half_window` | `20` | Half-width (trajectory samples) of the window used to estimate the local tangent (the free direction along the path) at `j*`. Must be `>= 1`. |
+| `policy_field.tangent_min_speed_lin_mps`, `tangent_min_speed_ang_radps` | `0.005`, `0.05` | Below this window-averaged speed the tangent is treated as unknown (zero); the tube is free there. |
 | `right_trajectory_frame`, `left_trajectory_frame` | `"base"`, `"object"` | Per-arm `expected_trajectory_frame_by_arm` entry -- the frame each arm's `/prodmp/generalization/<arm>` messages are expected to declare (validated, not selected) -- see "Hybrid trajectory frames" above. |
 | `left_skill_ready_topic` | `"/handover/left_skill_ready"` | Readiness handshake publisher (object-frame arms only). |
 | `held_object_pose/twist/valid/id/owner_topic` | `/handover/held_object_*` | Live held-object anchor topics (object-frame arms only). |
@@ -695,27 +629,47 @@ startup and warns (never blocks) when one falls outside a plausible band:
 
 If you change `dt`, scale all four and check that line.
 
-## Live plotters
+## Live plotter
 
-Several diagnostic plotters are installed as executables (built on top of
-the topics above):
+One plotter, `live_plotter_arbitration`, shows the arbitration of one arm
+online (`window_s` seconds of history; shaded = operator commanding motion):
 
 ```bash
-ros2 run shared_autonomy_arbitrator live_plotter_shared_autonomy --arm right --data-dir ~/prodmp_data
-ros2 run shared_autonomy_arbitrator live_plotter_confidence_stiffness
-ros2 run shared_autonomy_arbitrator live_plotter_canonical_phase
-ros2 run shared_autonomy_arbitrator live_plotter_torque_diagnostic
-ros2 run shared_autonomy_arbitrator live_plotter_blending_validation
-ros2 run shared_autonomy_arbitrator live_plotter_confidence_debug
+ros2 run shared_autonomy_arbitrator live_plotter_arbitration
+ros2 run shared_autonomy_arbitrator live_plotter_arbitration --ros-args \
+    -p arm:=left -p channel:=ang -p window_s:=60.0 -p alpha_max:=1.0
 ```
 
-`live_plotter_shared_autonomy` reconstructs the goal-generalized trajectory
-distribution and shows, side by side: the mean position/orientation
-trajectory with its ±2σ envelope and the live `x_ref`/EE/phase markers on
-it; the scaled robot confidence `C_Rs` (position + orientation) on its
-`[-gain, +gain]` scale (`gain` = `c_r_sigmoid_gain_lin`/`_ang`, default `10`);
-the scaled human confidence `C_Hs` on its `[0, 0.5]`
-scale; and the `alpha_lin`/`alpha_ang` authority bars.
+| Panel | Shows |
+|---|---|
+| bars (left) | live `alpha_lin` and `alpha_ang`: height = current alpha, colour on the RViz green-to-red scale, dotted `alpha_max`, tick = peak in the window |
+| alpha terms | robot term `0.5*sigmoid(C_Rs)` + human term `C_Hs` |
+| `C_R` | robot confidence |
+| `C_H` | human confidence with `M_D` / `M_Da` (the row to watch while tuning `q`) |
+| X, Y, Z (right) | learned mean at the phase `j*` of `x_ref` (black, +-2 sigma shaded) vs `x_ref` (coloured by alpha) vs the operator's command integrated alone (blue dashed); the title gives the distance to the mean now and its rms over the window |
+
+If the blending helps, `x_ref` hugs the mean more closely than the dashed
+line. The dashed line is compared with the mean at `x_ref`'s phase, so a
+difference in progress along the path also shows up in it.
+
+`x_user` exists only inside the arbitrator (the QP follows `x_ref`, and
+`target_manager` re-anchors the operator's twist on it), so the node integrates
+the operator's twist alone from the same seed and publishes both on
+`/arbitrator/<arm>/reference_debug` (`Float64MultiArray`, layout in
+`reference_debug_layout.py`: `x_ref`, `x_user`, `x_near`, `sigma_near`, `v_user`, `v_blend`,
+`v_assist`, `human_active`). It is diagnostic only; the law never reads it.
+The `C_R` and `C_H` panels read the unqualified `/arbitrator/C_*_<channel>` topics, which mirror
+whichever arm is currently blending.
+
+Sweep `q` with the plot open:
+
+```bash
+ros2 param set /shared_autonomy_arbitrator q_lin 1.5
+ros2 param set /shared_autonomy_arbitrator q_ang 1.5
+```
+
+`scripts/static_plot_shared_autonomy.py` remains as the offline counterpart
+(CSV from `scripts/bag_dump_confidence.py`).
 
 ## Design notes / boundaries
 

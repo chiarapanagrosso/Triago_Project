@@ -171,8 +171,14 @@ shared_autonomy_arbitrator:
     # under alpha_max. One q serves both channels because M_D is unitless and
     # the linear and angular M_Da distributions were measured to be
     # near-identical (engaged medians 0.76 vs 0.88).
-    q_lin: 3.0
-    q_ang: 3.0
+    #
+    # UNDER TEST (2026-09-25): 1.0 for both channels. Mid-path the demonstrated
+    # tube is wide (std 6-10 cm), so at q=3 even a sustained 10 cm deviation
+    # only gave alpha ~0.2 (C_R term ~0 there, alpha is C_Hs alone); at q=1 the
+    # same deviation gives ~0.4. Live-tunable while running:
+    #   ros2 param set /shared_autonomy_arbitrator q_lin 1.5
+    q_lin: 1.0
+    q_ang: 1.0
     # T_f: running-average window length (in arbitration ticks) for M_Da.
     # M_Da is now updated EVERY tick regardless of whether the operator is
     # currently active (see arbitrator_node.py's _run_channel) -- x_ref is
@@ -281,12 +287,37 @@ shared_autonomy_arbitrator:
     sigma_floor_m: 0.002
     sigma_floor_rad: 0.0349
 
+    # --- Path-following automation (BASE-FRAME linear channel) ---
+    # Rahal et al. Eq. 7 analogue (path_following_assist.py): the automation
+    # moves at the OPERATOR'S speed and only chooses the direction, a tangent
+    # plus a lateral pull toward the path. It does nothing when the operator
+    # is on the path pushing along it, and stops when the operator stops.
+    # Direction = cos(psi) * tangent + sin(psi) * toward-path, with
+    # psi = psi_max * tanh(|e_normal| / lambda_m).
+    path_following:
+      # Largest angle between the automation's direction and the path tangent
+      # [deg]. Below 90 so the automation never pulls purely sideways while
+      # the operator is making progress.
+      psi_max_deg: 60.0
+      # Normal error [m] at which psi reaches ~76 % of psi_max. Smaller ->
+      # steeper merge onto the path. Also the distance over which the
+      # along-path drive fades to zero before the goal (and start) of the
+      # path; past an end the automation pulls back toward that endpoint.
+      lambda_m: 0.05
+      # |cos(angle between the operator's push and the tangent)| at which the
+      # sense of travel is fully trusted; below it the along-path part fades
+      # so a sideways push never invents forward progress.
+      sense_cos0: 0.3
+      # Half-window (trajectory samples) of the tangent finite difference.
+      tangent_half_window: 20 # 0.2 s at dt=0.01
+
     # --- Assistive spring ---
-    # assistive_twist = spring_gain * (x_target - x_ref), a spring that pulls the
-    # reference toward the look-ahead point on the demonstrated path (see
-    # lookahead_steps). CONSTANT gain (alpha already modulates how much of it
-    # enters the blend). [1/s]
-    spring_gain_lin: 3.0
+    # assistive_twist = spring_gain_ang * Log(R_target R_ref^T), a spring that
+    # turns the reference toward the orientation of the look-ahead point on the
+    # demonstrated path (see lookahead_steps). Drives both angular channels;
+    # both linear channels use path_following above, and there lookahead_*
+    # only place the haptic guidance target. CONSTANT gain (alpha already
+    # modulates how much of it enters the blend). [1/s]
     spring_gain_ang: 3.0
     # Look-ahead, in trajectory samples (dt apart), added to the nearest index
     # j* to get the spring TARGET mu_t[j* + lookahead_steps]. > 0 gives the
@@ -296,6 +327,14 @@ shared_autonomy_arbitrator:
     # forward pull (more autonomy on progress). At dt=0.1 s, 5 steps ~ 0.5 s
     # ahead along the demonstrated motion.
     lookahead_steps: 30 #was 3 at dt=0.1; scaled x10 to keep ~0.3 s look-ahead
+    # Minimum look-ahead in metres of path length (target = the later of
+    # j*+lookahead_steps and the first sample this far ahead). 30 samples span
+    # only ~4 mm at the median on the shipped model, which left the haptic
+    # impedance target on the nearest point (no pull along the path). Forward
+    # pull at rest ~= impedance stiffness * this distance (55 N/m * 0.02 m
+    # ~= 1.1 N).
+    # 0 disables (sample look-ahead only).
+    lookahead_distance_m: 0.02
     # Half-width (trajectory samples) of the WINDOWED nearest-point search
     # around the previous index. Restricting the search keeps j* from
     # teleporting to a far part of the path (notably the start), which would
@@ -333,17 +372,19 @@ shared_autonomy_arbitrator:
     terminal_target_lock_radius_m: 0.05
     terminal_target_unlock_radius_m: 0.10
 
-    # Maximum robot authority in [0, 1]. alpha is capped here so the operator
-    # ALWAYS keeps (1 - alpha_max) authority to move and override. Without this
-    # cap the low-covariance start/goal regions (where all demos agree) drive
-    # alpha -> 1 (C_R high AND the tight covariance makes the Mahalanobis
-    # distance explode on any small deviation), locking the operator out and
-    # pinning x_ref in place. Set 1.0 to disable the cap.
-    alpha_max: 0.8
+    # Maximum robot authority in [0, 1]. 1.0 = NO cap (the paper's law; under
+    # test since 2026-09-25). A value below 1 caps alpha so the operator
+    # ALWAYS keeps (1 - alpha_max) authority to move and override; it was 0.8
+    # to stop the low-covariance start/goal regions (where all demos agree)
+    # from driving alpha -> 1 and locking the operator out. With the
+    # path-following law alpha -> 1 no longer pins x_ref while the operator
+    # moves along the path, but at alpha = 1 a sideways push, and any fine
+    # correction at the goal, is fully overridden.
+    alpha_max: 1.0
 
     # --- Guidance / arbitration mode ---
     # How the architecture runs (set from the launch file, or automatically by
-    # triago_teleop_arms' condition:=C|CF|CB|CFB selector). Applied identically
+    # triago_teleop_arms' condition:=C|CFI|CFV|CB|CFBI|CFBV selector). Applied identically
     # to both arm contexts. Only the two blending modes forward the blend to
     # the QP:
     #   'blending_only'       : the QP follows the BLENDED reference (x_ref
@@ -352,87 +393,49 @@ shared_autonomy_arbitrator:
     #                           teleop reference); the QP follows that. Haptic
     #                           guidance (haption_force_manager's W_guide) can
     #                           still be felt on the handle in this mode -- see
-    #                           /arbitrator/guidance_target/<arm> below.
+    #                           /arbitrator/guidance_geometry/<arm> below.
     #   'haptic_and_blending' : the QP follows the blended reference AND the
     #                           operator feels the guidance.
     # See arbitrator_node.py's module docstring, "HAPTIC GUIDANCE PUBLISHERS",
-    # for the /arbitrator/guidance_target/<arm> +
-    # /arbitrator/<arm>/guidance_stiffness_scale_lin/_ang contract published
+    # for the /arbitrator/guidance_geometry/<arm> contract published
     # on every valid tick regardless of guidance_mode (haption_force_manager
     # decides whether to consume it via its own guidance_enabled parameter).
     guidance_mode: "blending_only"
 
-    # --- Haptic trajectory-flow policy field (TRIAGo Trajectory-Flow
-    # Policy-Field Guidance handoff, Section 6.3) -------------------------
-    # Computed EXCLUSIVELY from the raw operator target pose+twist (never
-    # ctx.x_ref) and the learned trajectory, and published on
-    # /arbitrator/policy_field/<arm> for haption_force_manager's
-    # "vector_field" guidance renderer to render as a bounded force. This is
-    # a SEPARATE contract from /arbitrator/guidance_target/<arm> (used by
-    # the "impedance" renderer): guidance_target retains its existing
-    # pose+assistive-velocity semantics; policy_field carries the dedicated
-    # anisotropic TUNNEL cue. See shared_autonomy_arbitrator's README.md for
-    # the full field equation.
-    #
-    # Tunnel feel: FREE along the trajectory's twist direction at the
-    # current nearest point j* (NOT j*+lookahead), RESISTIVE perpendicular
-    # (lateral walls) and backward. The wall/damping/centering stiffness
-    # lives in the gains below; the renderer's linear_field_gain is now just
-    # a unitless master trim (see haption_feedback.yaml), and the renderer's
-    # max_force_n is the operative force cap.
+    # --- Haptic guidance geometry (consumed by haption_force_manager) --------
+    # Published on /arbitrator/guidance_geometry/<arm> (GuidanceGeometry): one
+    # path sample with its tangent and covariance. WHICH sample depends on the
+    # renderer, which is chosen HERE and nowhere else (launch argument
+    # guidance_renderer overrides it):
+    # Both take their sample from the phase j* of x_ref, the reference sent
+    # to the QP (operator twist only without blending, blended with it):
+    #   impedance    : the look-ahead sample j_target of j*.
+    #   vector_field : the sample j*. The tube law
+    #                  itself (stiffnesses, width m0, intent cue) runs in
+    #                  haption_force_manager -- see haption_feedback*.yaml.
+    guidance_renderer: "impedance"
+    # Speed limit of the published path sample [m/s, rad/s]; the sample jumps
+    # where the path folds back near the operator (the jump is real geometry,
+    # so j* and blending are left exact), the haptic geometry morphs to the new
+    # sample at this speed instead. Above the sample's normal speed (99.9th
+    # percentile 0.14 m/s / 0.62 rad/s on recorded runs). 0 = no limit.
+    guidance_point_max_speed_mps: 0.15
+    guidance_point_max_speed_radps: 0.8
     policy_field:
       # Half-width (trajectory samples) of the window used to estimate the
-      # local tangent (the tunnel's "free" direction) at j*. >= 1.
+      # local tangent (the free direction along the path). >= 1.
       tangent_half_window: 20 #was 2 at dt=0.1; scaled x10 (trajectory samples)
-      # Resist LATERAL operator velocity (the tunnel walls) [N per m/s,
-      # before the renderer's linear_field_gain trim]. Primary "tunnelized"
-      # knob -- raise for firmer walls. NOT scaled by robot confidence, so
-      # the walls are felt regardless of covariance.
-      lateral_damping_gain: 40.0
-      # Resist BACKWARD operator velocity (motion against the twist at j*)
-      # [N per m/s]. Forward motion is always free regardless of this gain.
-      backward_damping_gain: 40.0
-      # The tunnel is PURE DAMPING -- there is NO centering position spring
-      # (a position spring rendered on the haptic device was the oscillation
-      # source the operator reported). The walls resist ONLY outward/backward
-      # motion; returning is always free; at steady state the field is zero,
-      # so W_sync dominates by construction. See compute_tunnel_field.
-      #
-      # Confidence-scale the walls with a FLOOR: conf_factor =
-      # confidence_floor + (1 - confidence_floor) * robot_confidence. A
-      # low-confidence region makes the walls SOFTER (down to this fraction
-      # of full strength) but never zero, so they stay feelable. Set 1.0 to
-      # disable confidence scaling (walls always full strength). Range [0,1].
-      confidence_floor: 0.3
-      # Safety cap on the field vector magnitude before the renderer [same
-      # units as the gains above]. Set generously above the renderer's
-      # max_force_n so the renderer's cap is the operative limit.
-      max_field_magnitude: 20.0
-      # For object-frame trajectories (left arm): when true, resist the
-      # operator's motion RELATIVE TO THE HELD OBJECT (subtract the object's
-      # tracked linear velocity before the object-frame transform), so
-      # moving along with a translating object feels free. Off by default.
-      # Independent of object_feedforward_enabled above (autonomous blending
-      # only), which never affects the haptic policy field.
-      include_anchor_feedforward: false
-      # Initial implementation is linear only: the angular policy field is
-      # always zero for now. A later extension may add an angular tunnel
-      # (resist wrist rotation not concordant with the trajectory's angular
-      # twist at j*).
-      angular_enabled: false
-      max_angular_speed_radps: 0.0
-
-    # --- Haptic guidance covariance-to-stiffness mapping (shared) ---
-    # Reference std [m/rad] at which the per-axis guidance stiffness scale
-    # (published on /arbitrator/<arm>/guidance_stiffness_scale_lin / _ang)
-    # crosses 0.5: scale_i = clamp(sigma_ref^2 / (sigma_ref^2 + variance_i), 0, 1).
-    # Tune to the covariance range of the loaded model. Smaller sigma_ref ->
-    # guidance stiffness falls off faster as covariance grows (more
-    # conservative, guidance only firm where demos agreed very tightly).
-    guidance_stiffness_sigma_ref_m: 0.02
-    guidance_stiffness_sigma_ref_rad: 0.2618  # ~15 deg
+      # Minimum window-averaged speed the path TANGENT is trusted at, below
+      # which it is treated as unknown (zero) rather than a noise-dominated
+      # unit vector -- see trajectory_tangent_and_speed's min_speed docstring
+      # in path_geometry.py. The tube is free where the tangent is unknown.
+      # Rollouts start/settle at rest (see lookahead_distance_m), so near
+      # start/goal noise would otherwise define a meaningless direction.
+      # First guess, not validated on hardware: 5 mm/s, ~3 deg/s.
+      tangent_min_speed_lin_mps: 0.005
+      tangent_min_speed_ang_radps: 0.05
 
     # Optional future extension: support per-arm tuning blocks (e.g.
-    # right.q_lin, left.spring_gain_lin) for q, spring gains, alpha_max,
+    # right.q_lin, left.spring_gain_ang) for q, spring gains, alpha_max,
     # lookahead, and covariance floors. Do NOT add this unless the two
     # learned skills demonstrably need different tuning (Section 6.3).

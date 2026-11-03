@@ -92,7 +92,7 @@ class HaptionStrategyJoystick(HaptionStrategyBase):
             "\n🕹️ HAPTION ABSOLUTE JOYSTICK ACTIVE\n"
             "  Behavior: Device is being pulled to its neutral position.\n"
             "  Teleoperation will start once homing is complete.\n"
-            "  Button 0: Stop/Resume force feedback (Emergency Release)\n"
+            f"  Button {self.clutch_button}: Stop/Resume force feedback (Emergency Release)\n"
         )
 
     # ------------------------------------------------------------------

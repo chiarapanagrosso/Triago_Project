@@ -122,3 +122,14 @@ qp_controller_node:
     # the currently active arm (/teleop/active_arm) centered in the image at
     # this standoff distance from the camera, in meters.
     hand_tracking_distance_m: 0.5
+
+    # World-vertical reference used to keep the self-tracking camera image
+    # level with the environment (instead of rolling with the gripper's
+    # approach axis). Expressed in the Pinocchio root/URDF frame. Left at
+    # the naive [0,0,1] here -- NOT yet recalibrated against the real robot.
+    # In qp_controller_sim.yaml the same URDF's root link turned out to have
+    # true gravity-vertical along local +X instead, confirmed empirically
+    # via `ros2 param set /qp_controller_node hand_tracking_world_up
+    # "[x,y,z]"` against the live camera feed; re-verify on hardware before
+    # trusting this default -- it likely needs the same [1,0,0] fix.
+    hand_tracking_world_up: [0.0, 0.0, 1.0]

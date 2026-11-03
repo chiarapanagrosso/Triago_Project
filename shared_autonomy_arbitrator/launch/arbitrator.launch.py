@@ -15,6 +15,7 @@ loads.
 """
 
 import os
+from typing import List
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -45,16 +46,17 @@ def generate_launch_description() -> LaunchDescription:
     # value there is loaded correctly) if you need to override the default
     # ['right', 'left'] -- e.g. to run a single-arm-only deployment.
     #
-    # NOTE: the per-arm expected trajectory_frame selection
-    # (right_trajectory_frame/left_trajectory_frame -- the frame each arm's
-    # ProDMPGeneralization messages are expected to declare on
-    # /prodmp/generalization/<arm>), the HandoverSkillReady readiness topic,
-    # and the object-tracking safety parameters (object_pose_timeout_s,
-    # max_object_pose_jump_m, etc. -- see arbitrator_node.py's module
-    # docstring "GENERALIZATION DEPENDENCY" section and arbitrator_params.yaml's
-    # trajectory-frame section) are likewise YAML-only for the same reason:
-    # they are either non-scalar or intentionally not meant to be casually
-    # overridden per-launch. Edit params_file's YAML to change them.
+    # NOTE: the per-arm expected trajectory_frame IS a launch argument
+    # (left_trajectory_frame/right_trajectory_frame below -- the frame each
+    # arm's ProDMPGeneralization messages are expected to declare on
+    # /prodmp/generalization/<arm>): the receiver is the left arm in most
+    # worlds and the right arm in rack_world. The HandoverSkillReady
+    # readiness topic and the object-tracking safety parameters
+    # (object_pose_timeout_s, max_object_pose_jump_m, etc. -- see
+    # arbitrator_node.py's module docstring "GENERALIZATION DEPENDENCY"
+    # section and arbitrator_params.yaml's trajectory-frame section) are
+    # YAML-only: they are either non-scalar or intentionally not meant to be
+    # casually overridden per-launch. Edit params_file's YAML to change them.
 
     initial_assistance_arm_arg = DeclareLaunchArgument(
         "initial_assistance_arm",
@@ -94,13 +96,64 @@ def generate_launch_description() -> LaunchDescription:
         ),
     )
 
-    angular_tunnel_enabled_arg = DeclareLaunchArgument(
-        "angular_tunnel_enabled",
-        default_value="true",
+    guidance_renderer_arg = DeclareLaunchArgument(
+        "guidance_renderer",
+        default_value="impedance",
+        choices=["impedance", "vector_field"],
         description=(
-            "Enable the pure-damping angular policy tunnel. Rotation along the "
-            "learned angular twist at the policy j* is free; backward and "
-            "outward off-axis rotation are resisted."
+            "Haptic guidance renderer. Chooses which path sample the arbitrator "
+            "publishes on /arbitrator/guidance_geometry/<arm> and, through the "
+            "message, which law haption_force_manager renders: 'impedance' "
+            "(spring toward the look-ahead pose) or 'vector_field' (tube around "
+            "the path, nearest to the raw operator)."
+        ),
+    )
+
+    learning_model_arms_arg = DeclareLaunchArgument(
+        "learning_model_arms",
+        default_value="['']",
+        description=(
+            "YAML list of arms whose model is a prodmp_learning model, e.g. "
+            "'[right]'. Every other arm loads the prodmp_processing .npz as before."
+        ),
+    )
+    learning_model_dir_arg = DeclareLaunchArgument(
+        "learning_model_dir",
+        default_value="",
+        description=(
+            "Directory holding <arm>/prodmp_learning_model_<arm>.npz for the arms "
+            "in learning_model_arms. Empty -> data_dir."
+        ),
+    )
+
+    left_trajectory_frame_arg = DeclareLaunchArgument(
+        "left_trajectory_frame",
+        default_value="object",
+        choices=["base", "object"],
+        description=(
+            "Trajectory frame expected for the LEFT arm: 'object' (the handover "
+            "receiver, default) or 'base' (a pick from the table, e.g. the giver "
+            "in rack_world)."
+        ),
+    )
+    right_trajectory_frame_arg = DeclareLaunchArgument(
+        "right_trajectory_frame",
+        default_value="base",
+        choices=["base", "object"],
+        description=(
+            "Trajectory frame expected for the RIGHT arm: 'base' (a pick from "
+            "the table, default) or 'object' (the handover receiver, e.g. "
+            "rack_world)."
+        ),
+    )
+
+    rviz_guidance_arrow_arg = DeclareLaunchArgument(
+        "rviz_guidance_arrow",
+        default_value="true",
+        choices=["true", "false"],
+        description=(
+            "Draw the cyan look-ahead arrow from x_ref toward the learned "
+            "trajectory. false in pure teleoperation (condition C)."
         ),
     )
 
@@ -125,8 +178,14 @@ def generate_launch_description() -> LaunchDescription:
              "initial_assistance_arm": LaunchConfiguration("initial_assistance_arm"),
              "assistance_arm_topic": LaunchConfiguration("assistance_arm_topic"),
              "guidance_mode": LaunchConfiguration("guidance_mode"),
-             "policy_field.angular_enabled": ParameterValue(
-                 LaunchConfiguration("angular_tunnel_enabled"), value_type=bool),
+             "learning_model_arms": ParameterValue(
+                 LaunchConfiguration("learning_model_arms"), value_type=List[str]),
+             "learning_model_dir": LaunchConfiguration("learning_model_dir"),
+             "left_trajectory_frame": LaunchConfiguration("left_trajectory_frame"),
+             "right_trajectory_frame": LaunchConfiguration("right_trajectory_frame"),
+             "guidance_renderer": LaunchConfiguration("guidance_renderer"),
+             "rviz_guidance_arrow": ParameterValue(
+                 LaunchConfiguration("rviz_guidance_arrow"), value_type=bool),
              "use_sim_time": ParameterValue(
                  LaunchConfiguration("use_sim_time"), value_type=bool)},
         ],
@@ -135,5 +194,7 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription([
         params_file_arg, initial_assistance_arm_arg,
         assistance_arm_topic_arg, guidance_mode_arg,
-        angular_tunnel_enabled_arg, use_sim_time_arg,
+        guidance_renderer_arg, learning_model_arms_arg, learning_model_dir_arg,
+        left_trajectory_frame_arg, right_trajectory_frame_arg,
+        rviz_guidance_arrow_arg, use_sim_time_arg,
         arbitrator_node])

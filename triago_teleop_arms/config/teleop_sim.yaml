@@ -29,8 +29,6 @@
     topics.qp_target_right: qp/target_state/right
     topics.teleop_target_left: teleop/target_state/left
     topics.teleop_target_right: teleop/target_state/right
-    topics.marker_left: visualization_marker/left_array
-    topics.marker_right: visualization_marker/right_array
 
     grippers.left.command_topic: gripper_left_controller/joint_trajectory
     grippers.right.command_topic: gripper_right_controller/joint_trajectory
@@ -59,31 +57,10 @@
     safety.max_position_error_m: 0.5
     safety.max_orientation_error_rad: 0.5
 
-    visualization.enabled: true
     visualization.frame_id: base_footprint
-    visualization.gripper_alpha: 0.8
     visualization.gripper_parts: [-0.05, 0.0, 0.0, 0.04, 0.09, 0.04,
                                   -0.003, 0.04, 0.0, 0.06, 0.01, 0.02,
                                   -0.003, -0.04, 0.0, 0.06, 0.01, 0.02]
-
-    # --- Teleop workspace limiting ---
-    workspace.enabled: false
-    workspace.frame: base_footprint
-    workspace.left.shoulder_xyz: [0.05, 0.20, 1.10]
-    workspace.right.shoulder_xyz: [0.05, -0.20, 1.10]
-    workspace.left.reach_min_m: 0.20
-    workspace.left.reach_max_m: 0.80
-    workspace.right.reach_min_m: 0.20
-    workspace.right.reach_max_m: 0.80
-    workspace.left.box_min: [-0.10, -0.10, 0.40]
-    workspace.left.box_max: [0.85, 0.85, 1.70]
-    workspace.right.box_min: [-0.10, -0.85, 0.40]
-    workspace.right.box_max: [0.85, 0.10, 1.70]
-    workspace.event.enabled: true
-    workspace.event.topic: teleop/workspace_boundary_event
-    workspace.event.min_interval_s: 0.30
-    workspace.event.enter_speed_threshold_mps: 0.005
-    workspace.event.hysteresis_m: 0.01
 
     # --- Haption strategy settings ---
     haption.velocity_topic: virtuose/velocity
@@ -98,14 +75,36 @@
     haption.joystick.force_topic: virtuose/joystick_force_cmd
     haption.initial_active_arm: right
     haption.double_click_timeout_s: 0.30
+    # Refractory window after each accepted button transition: filters
+    # contact bounce/message noise on the shared gripper/arm-switch button
+    # (both mapped to button 0) that could otherwise be misread as a second
+    # click. Kept well below double_click_timeout_s so genuine double-clicks
+    # are unaffected. See haption_strategy_base.py's _button_callback.
+    haption.button_debounce_s: 0.03
+    # Ramps v_cmd/w_cmd linearly from 0 over this many seconds after clutch
+    # release, instead of instantly applying whatever velocity the device
+    # happens to report at that exact tick (often still moving from the
+    # reposition gesture) -- that step input was exciting a spring-damper
+    # ring in W_sync, felt as a sharp force/vibration burst right after
+    # releasing the clutch. See haption_strategy_clutch.py.
+    haption.clutch.release_ramp_duration_s: 0.2
     haption.linear_scale: 1.0
     haption.angular_scale: 1.0
     haption.master_to_robot_rotation: [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
-    haption.max_linear_speed_mps: 0.0
-    haption.max_angular_speed_radps: 0.0
-    haption.buttons.clutch: 0
-    haption.buttons.gripper: 1
-    haption.buttons.arm_switch: 1
+    # 0 disables limiting (was the case here). Unbounded, the reference that
+    # target_manager integrates from raw device velocity can run arbitrarily
+    # far ahead of what the robot can actually track, growing a large
+    # W_sync spring force that pushes back on the operator's hand -- which
+    # can excite/sustain device oscillation instead of damping it (observed
+    # via haption_force_diagnostics.py: position_error swinging 10+ cm while
+    # the robot's actual EE velocity stayed near zero). Capping the
+    # reference's speed keeps that error, and thus the force, bounded no
+    # matter how fast/noisy the raw device input gets. Tune from here.
+    haption.max_linear_speed_mps: 0.3
+    haption.max_angular_speed_radps: 1.5
+    haption.buttons.clutch: 1
+    haption.buttons.gripper: 0
+    haption.buttons.arm_switch: 0
 
     haption.joystick.neutral_position_m: [0.5, -0.03, -0.03]
     haption.joystick.neutral_orientation_xyzw: [0.0, 0.7071068, 0.0, 0.7071068]
@@ -151,36 +150,87 @@
     grasp_module.scene_topic: /perception/tracked_scene
     grasp_module.snapshot_topic: /perception/world_snapshot
 
-    grasp_module.pregrasp_distance_m: 0.15
+    # These are now only a FLOOR: the effective pregrasp/top-down standoff
+    # used at runtime is max(this value, a per-object minimum computed from
+    # the object's own radius/half-extent + the CBF's gripper capsule reach +
+    # safety margin -- see gripper_capsule_reach_m/cbf_safety_margin_m/
+    # pregrasp_clearance_slack_m below and GraspModuleManager.
+    # _min_pregrasp_standoff). For this scene's small cylinders (radius
+    # ~0.025-0.03m) that per-object minimum is the binding value, not this
+    # floor -- keep it low so it never OVER-rides the computed minimum for a
+    # small object.
+    grasp_module.pregrasp_distance_m: 0.10
     grasp_module.release_retreat_distance_m: 0.10
-    grasp_module.top_down_pregrasp_distance_m: 0.1
+    grasp_module.top_down_pregrasp_distance_m: 0.07
+    # gripper_capsule_reach_m: forward reach of the gripper collision capsule
+    # from the EE frame. Empirically calibrated: at 0.14, /grasp_module/
+    # error/<arm> showed pos_error STALL at 0.057m short of the pregrasp
+    # pose (ori_error kept decreasing -- a real CBF barrier, not slow
+    # convergence). Required = 0.14 + 0.057 = 0.197, matching the raw
+    # capsule geometry (0.11 T_offset + 0.035 half_length + 0.065 radius =
+    # 0.21, see cbf_optimizer.cpp CASE B) almost exactly. cbf_safety_margin_m
+    # must match cbf_optimizer.hpp's safety_margin_ (0.03m).
+    grasp_module.gripper_capsule_reach_m: 0.20
+    grasp_module.cbf_safety_margin_m: 0.03
+    # Lift of the TOP-DOWN pregrasp / GRASP-READY pose straight up (table normal);
+    # lateral grasps are not lifted.
+    grasp_module.pregrasp_height_offset_m: 0.05
+    grasp_module.pregrasp_clearance_slack_m: 0.02
     grasp_module.lift_distance_m: 0.05
     grasp_module.table_normal: [0.0, 0.0, 1.0]
     grasp_module.model_to_base_translation: [0.0, 0.0, 0.0]
     grasp_module.model_to_base_rpy: [0.0, 0.0, 0.0]
 
     # Closure precision: how precisely the EE must sit on the grasp pose before
-    # the fingers close.
-    grasp_module.position_tolerance_m: 0.015
+    # the fingers close. 0.015 made FINAL_APPROACH unable to succeed (error
+    # plateaued at ~0.022m until timeout, another CBF pair such as the table
+    # holding it back), so 0.025 is the tightest value above that plateau.
+    # See target_manager.py's declared default for the full rationale.
+    grasp_module.position_tolerance_m: 0.025
     grasp_module.orientation_tolerance_rad: 0.05
 
-    # --- Approach trajectory (linear, constant velocity) ---
-    grasp_module.approach_duration_s: 2.0
-    grasp_module.final_approach_duration_s: 5.0
-    grasp_module.align_duration_s: 2.5
-    grasp_module.lift_duration_s: 1.5
-    grasp_module.retreat_duration_s: 2.0
-    grasp_module.retreat_timeout_s: 8.0
+    # --- Motion speeds (every autonomous phase runs in TRACK mode) ---
+    grasp_module.align_speed_mps: 0.15
+    # Kept well below the align speed since this is the precision straight-line
+    # insertion onto the object -- going faster risks knocking it before the
+    # fingers close.
+    grasp_module.final_approach_speed_mps: 0.06
+    # GRASP_ALIGN, FINAL_APPROACH, LIFT and the retreats are driven by a continuously-recomputed
+    # error-based velocity law (v = v_max*tanh(kp*dist/v_max), evaluated
+    # against the REAL measured pose every tick), not a fixed-duration
+    # trajectory -- see TargetManager.compute_track_velocity. kp shapes how
+    # quickly it ramps toward v_max_lin (align_speed_mps /
+    # final_approach_speed_mps above); w_max caps the angular rate.
+    grasp_module.track_kp_lin: 1.5
+    grasp_module.track_kp_ang: 1.5
+    grasp_module.track_w_max_radps: 0.6
+    # Max lead of the TRACK target over the real pose (the QP needs some
+    # position error to start moving; the cap stops a CBF-blocked arm from
+    # being outrun by a runaway target).
+    grasp_module.track_max_lead_m: 0.05
+    grasp_module.track_max_lead_rad: 0.15
+    grasp_module.lift_speed_mps: 0.08
+    # Speed cap of the release/abort/handover retreat (TRACK mode).
+    grasp_module.retreat_speed_mps: 0.10
+    # Hard cap: past this without measured clearance, the retreat gives up
+    # and restores the CBF pairs / hands back to teleop anyway. See
+    # target_manager.py's grasp_module.retreat_timeout_s comment.
+    grasp_module.retreat_timeout_s: 5.0
     grasp_module.retreat_position_tolerance_m: 0.02
     grasp_module.retreat_debug_period_s: 0.25
+    # TEST MODE: set true to skip the backing-out motion on release/handover
+    # departure entirely -- CBF pairs restored and control handed back right
+    # where the arm is, so the QP/CBF is the only thing separating the arms.
+    # See target_manager.py's grasp_module.retreat_skip_motion comment.
+    grasp_module.retreat_skip_motion: false
+    grasp_module.log_period_s: 0.5
 
     # --- Phase timeouts ---
     grasp_module.timeout_scale: 1.0
     grasp_module.min_timeout_margin_s: 1.0
-    grasp_module.pregrasp_timeout_s: 30.0
-    grasp_module.final_approach_timeout_s: 30.0
-    grasp_module.close_timeout_s: 5.0
-    grasp_module.lift_timeout_s: 5.0
+    grasp_module.final_approach_timeout_s: 10.0
+    grasp_module.close_timeout_s: 3.0
+    grasp_module.lift_timeout_s: 3.0
 
     grasp_module.reference_frame: base_footprint
     grasp_module.visualization_topic: /grasp_module/markers
@@ -191,31 +241,46 @@
 
     # --- GRASP READY hysteresis thresholds (tight) ---
     # ENTER = must cross to become feasible
-    grasp_module.grasp_position_threshold_m: 0.04
-    grasp_module.grasp_orientation_threshold_rad: 0.15
+    grasp_module.grasp_position_threshold_m: 0.06
+    grasp_module.grasp_orientation_threshold_rad: 0.22
     # STAY = once feasible, remains until these are exceeded
-    grasp_module.grasp_position_threshold_stay_m: 0.06
-    grasp_module.grasp_orientation_threshold_stay_rad: 0.22
+    grasp_module.grasp_position_threshold_stay_m: 0.08
+    grasp_module.grasp_orientation_threshold_stay_rad: 0.30
 
     # --- Decomposed alignment thresholds for GRASP READY ---
     # Axis alignment: EE Z || object vertical (lateral), EE X || object vertical (top-down).
-    grasp_module.axis_alignment_threshold_rad: 0.12
-    grasp_module.axis_alignment_threshold_stay_rad: 0.20
+    grasp_module.axis_alignment_threshold_rad: 0.20
+    grasp_module.axis_alignment_threshold_stay_rad: 0.28
     # Plane coincidence: EE XY plane matches candidate XY (lateral) or EE YZ
     # matches candidate YZ (top-down).
-    grasp_module.plane_perpendicularity_threshold_rad: 0.12
-    grasp_module.plane_perpendicularity_threshold_stay_rad: 0.20
+    grasp_module.plane_perpendicularity_threshold_rad: 0.20
+    grasp_module.plane_perpendicularity_threshold_stay_rad: 0.28
     # Centering: lateral distance from EE to the object's vertical axis.
     # Applies to BOTH lateral and top-down candidates.
-    grasp_module.centering_threshold_m: 0.015
-    grasp_module.centering_threshold_stay_m: 0.025
+    grasp_module.centering_threshold_m: 0.02
+    grasp_module.centering_threshold_stay_m: 0.03
 
     # Manifold update rate: every tick for responsive tracking.
     grasp_module.manifold_update_every_n_ticks: 1
     grasp_module.manifold_height_margin_m: 0.02
-
-    # Handover arming radius.
-    grasp_module.handover_trigger_radius_m: 0.30
+    # Receiver grasp band on a cylinder held by the other arm: fraction of
+    # its length kept clear at each end, and minimum axial gap between hands.
+    grasp_module.handover_end_margin_fraction: 0.20
+    grasp_module.handover_min_grip_separation_m: 0.05
+    # Half-width of the band around mid-height the receiver never grasps in.
+    grasp_module.handover_mid_guard_m: 0.02
+    # CBF gripper capsule radius (cbf_optimizer.cpp): sizes the LIFT so the other
+    # hand can grasp low without the table blocking the QP (lift_clearance.py).
+    grasp_module.gripper_capsule_radius_m: 0.065
+    # Pre-grasp steadiness: the pose only follows the EE beyond this leash,
+    # and a different candidate must be better by the switch margin.
+    grasp_module.candidate_leash_m: 0.04
+    grasp_module.candidate_switch_margin: 0.03
+    # ...but the leash shrinks as the EE gets misplaced with respect to the
+    # shown pose: from the GRASP READY stay thresholds (above) to these errors,
+    # where the pose follows the raw EE.
+    grasp_module.candidate_leash_release_position_m: 0.12
+    grasp_module.candidate_leash_release_orientation_rad: 0.6
 
     # Contact-stall detection during final approach.
 
@@ -223,7 +288,7 @@
     grasp_module.align_centering_tol_m: 0.02
     grasp_module.align_orientation_tol_rad: 0.15
     grasp_module.align_standoff_m: 0.03
-    grasp_module.align_timeout_s: 8.0
+    grasp_module.align_timeout_s: 5.0
 
     # --- World SDF path (set by launch file) ---
     grasp_module.world_sdf_path: ""

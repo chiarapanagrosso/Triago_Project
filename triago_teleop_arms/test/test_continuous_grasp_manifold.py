@@ -576,12 +576,12 @@ class TestRequestGripperPreference:
         gm.continuous_feasible = {'left': False, 'right': False}
         gm.continuous_tracking = {'left': None, 'right': None}
         gm.pregrasp_distance = 0.08
-        gm.approach_duration = 2.0
-        gm.pregrasp_timeout = 5.0
         gm.timeout_scale = 1.0
         gm.min_timeout_margin = 1.0
         gm.registry = {}
         gm.model_states = {}
+        gm._publish_grasp_state = MagicMock()
+        gm._enter_grasp_align = MagicMock()
         return gm
 
     def test_uses_continuous_pose_when_feasible(self):
@@ -653,7 +653,7 @@ class TestRequestGripperPreference:
         manager = self._build_mock_manager()
         gm = self._build_grasp_module(manager)
 
-        gm.state['left'] = GraspModuleManager.PREGRASP
+        gm.state['left'] = GraspModuleManager.FINAL_APPROACH
         gm.continuous_feasible['left'] = True
         gm.continuous_tracking['left'] = {
             'object_id': 'test_object',
@@ -667,5 +667,5 @@ class TestRequestGripperPreference:
 
         result = GraspModuleManager.request_gripper(gm, 'left', 'close', source='test')
 
-        # Should be rejected because state is PREGRASP.
+        # Should be rejected because state is FINAL_APPROACH.
         assert result is False

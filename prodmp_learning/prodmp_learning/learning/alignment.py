@@ -29,6 +29,8 @@ an exec_depend; see the package README.
 import numpy as np
 from dtaidistance import dtw_ndim
 from dtaidistance.dtw_barycenter import dba
+from scipy.ndimage import gaussian_filter1d
+from scipy.spatial.transform import Slerp
 
 from .demos import Demonstration
 from .preprocess import smooth_position
@@ -131,35 +133,91 @@ def compute_barycenter(demonstrations, dtw_points=400, max_iter=100, tol=1e-6, s
     return smoothed_barycenter, shifts, raw_barycenter
 
 
-def time_map_to_barycenter(demo, barycenter, barycenter_t, dtw_points):
+# How far a demonstration's pace may differ from the barycenter's, locally, in
+# the regularized warp: it may be traversed between 0.25x and 4x as fast as
+# the average pace, and the pace changes smoothly (Gaussian of 3% of the
+# timeline). [Addition]
+WARP_MIN_RATE = 0.25
+WARP_MAX_RATE = 4.0
+WARP_SMOOTH_FRACTION = 0.03
+
+
+def regularize_time_map(barycenter_t, demo_time, min_rate=WARP_MIN_RATE, max_rate=WARP_MAX_RATE,
+                        smooth_fraction=WARP_SMOOTH_FRACTION, iterations=8):
+    """Turn the staircase DTW produces into a well-behaved time map.
+
+    `demo_time[k]` is the demonstration's own time matched to barycenter
+    instant `barycenter_t[k]`. Raw DTW output has vertical jumps (a stretch
+    of the demonstration skipped in an instant) and flat runs (the
+    demonstration frozen while the barycenter advances) -- exactly where the
+    demonstrations disagree about pacing, e.g. a hover of different length
+    before the grasp. Signals re-timed through such a map are full of
+    plateaus and sudden jumps that a smooth basis cannot follow.
+
+    The map is made strictly increasing, its local rate (demo seconds per
+    barycenter second) is smoothed and kept within [min_rate, max_rate]
+    times the demonstration's average rate, and its two end points are kept
+    exactly. Where a demonstration truly paces differently by more than the
+    bound, the residual mismatch is left as spatial variance instead of
+    being hidden behind a jump. [Addition]
+    """
+    barycenter_t = np.asarray(barycenter_t, dtype=float)
+    demo_time = np.maximum.accumulate(np.asarray(demo_time, dtype=float))
+    t0, t1 = demo_time[0], demo_time[-1]
+    span = t1 - t0
+    db = np.diff(barycenter_t)
+    mean_rate = span / (barycenter_t[-1] - barycenter_t[0])
+    lo, hi = mean_rate * min_rate, mean_rate * max_rate
+    rate = np.diff(demo_time) / db
+    sigma = max(1.0, smooth_fraction * len(rate))
+    for _ in range(iterations):
+        rate = np.clip(gaussian_filter1d(rate, sigma, mode="nearest"), lo, hi)
+        rate *= span / np.sum(rate * db)  # keep both end points exactly
+    return t0 + np.concatenate([[0.0], np.cumsum(rate * db)])
+
+
+def time_map_to_barycenter(demo, barycenter, barycenter_t, dtw_points, regularize=True):
     """One warp for a single demonstration onto `barycenter_t`, the
     barycenter's own timeline: for every instant of that timeline, which
     instant of `demo`'s own timeline shows the same point of the movement.
     [Addition]. Exposed as its own function so validation code can show the
     warp directly, not just its effect.
+
+    A DTW path pairs barycenter samples with demonstration samples many-to-
+    one in both directions. Where several demonstration samples match one
+    barycenter sample, their MEAN time is used (as the old package's
+    averaging of matches did), instead of only the first -- which silently
+    dropped the rest and made the result jumpy. The map is then regularized
+    (`regularize_time_map`); pass regularize=False for the raw DTW map.
     """
     t_demo_ds = np.linspace(demo.t[0], demo.t[-1], dtw_points)
     sequence = _downsample_position(demo, dtw_points)
     path = dtw_ndim.warping_path(barycenter, sequence, use_c=True)
     bary_idx, demo_idx = (np.array(x) for x in zip(*path))
     # a DTW path advances each index by at most 1 per step, so it visits
-    # every barycenter index at least once; taking the first visit gives
-    # one demo-time per barycenter-time, in order
-    bary_unique, first = np.unique(bary_idx, return_index=True)
-    return np.interp(barycenter_t, barycenter_t[bary_unique], t_demo_ds[demo_idx[first]])
+    # every barycenter index at least once
+    n = len(barycenter_t)
+    matched = np.bincount(bary_idx, weights=t_demo_ds[demo_idx], minlength=n)
+    counts = np.bincount(bary_idx, minlength=n)
+    raw = matched / np.maximum(counts, 1)
+    if not regularize:
+        return np.maximum.accumulate(raw)
+    return regularize_time_map(barycenter_t, raw)
 
 
-def warp_to_barycenter(demo, barycenter, barycenter_t, dtw_points):
+def warp_to_barycenter(demo, barycenter, barycenter_t, dtw_points, regularize=True):
     """Re-time one demonstration onto the barycenter's timeline: the same
     warp applied to position and to orientation, so both keep describing
-    the same instant of the movement. [Addition]."""
-    time_map = time_map_to_barycenter(demo, barycenter, barycenter_t, dtw_points)
+    the same instant of the movement. Orientation is interpolated along the
+    shortest rotation (slerp) at the warped times, as position is
+    interpolated linearly, instead of taking the nearest sample. [Addition]."""
+    time_map = time_map_to_barycenter(demo, barycenter, barycenter_t, dtw_points, regularize)
     position = np.stack([np.interp(time_map, demo.t, demo.position[:, k]) for k in range(3)], axis=1)
-    orientation = demo.orientation[np.searchsorted(demo.t, time_map).clip(0, len(demo.t) - 1)]
+    orientation = Slerp(demo.t, demo.orientation)(np.clip(time_map, demo.t[0], demo.t[-1]))
     return Demonstration(t=barycenter_t.copy(), position=position, orientation=orientation, source=demo.source)
 
 
-def align_with_dba(demonstrations, dtw_points=400, max_iter=100, tol=1e-6):
+def align_with_dba(demonstrations, dtw_points=400, max_iter=100, tol=1e-6, regularize=True):
     """Re-time every demonstration onto one shared clock built from a DBA
     barycenter. One warp per demonstration, computed from position and
     reused for orientation -- the same "one warp for every degree of
@@ -181,7 +239,7 @@ def align_with_dba(demonstrations, dtw_points=400, max_iter=100, tol=1e-6):
     barycenter, shifts, raw_barycenter = compute_barycenter(demonstrations, dtw_points, max_iter, tol)
     mean_duration = float(np.mean([d.t[-1] for d in demonstrations]))
     barycenter_t = np.linspace(0.0, mean_duration, dtw_points)
-    aligned = [warp_to_barycenter(d, barycenter, barycenter_t, dtw_points) for d in demonstrations]
+    aligned = [warp_to_barycenter(d, barycenter, barycenter_t, dtw_points, regularize) for d in demonstrations]
     return aligned, barycenter, shifts, raw_barycenter
 
 

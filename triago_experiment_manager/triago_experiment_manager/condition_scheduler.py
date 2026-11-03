@@ -25,20 +25,27 @@ class TrialCondition:
 
 
 def parse_condition_specs(raw_specs: Iterable[dict]) -> list[TrialCondition]:
-    """Validate configured condition specifications."""
+    """Validate configured condition specifications.
+
+    ``condition`` is one of the canonical names (C, CFI, CFV, CB, CFBI, CFBV)
+    and fixes the renderer, so a spec needs nothing else; ``label`` defaults to
+    the condition name. A ``renderer`` that contradicts an F-on condition is
+    rejected; for F-off conditions (C, CB) there is no renderer and any value
+    is ignored.
+    """
     parsed: list[TrialCondition] = []
     labels: set[str] = set()
     for item in raw_specs:
-        label = str(item['label']).strip()
         condition = str(item['condition']).strip().upper()
+        label = str(item.get('label') or condition).strip()
+        renderer = resolve_condition(condition)['renderer']
         renderer_raw = item.get('renderer')
-        renderer = None if renderer_raw in (None, '', 'none', 'null') else str(renderer_raw)
-        resolve_condition(condition)
-        if condition in ('C', 'CB'):
-            renderer = None
-        elif renderer not in ('impedance', 'vector_field'):
+        requested = (
+            None if renderer_raw in (None, '', 'none', 'null') else str(renderer_raw))
+        if renderer is not None and requested not in (None, renderer):
             raise ValueError(
-                f"Condition {label!r} requires renderer 'impedance' or 'vector_field'.")
+                f"Condition {label!r} ({condition}) renders with {renderer!r}, "
+                f'not {requested!r}; the renderer is part of the condition name.')
         if not label or label in labels:
             raise ValueError(f'Duplicate or empty condition label: {label!r}')
         labels.add(label)
