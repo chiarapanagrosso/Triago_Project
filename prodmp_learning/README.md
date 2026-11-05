@@ -195,4 +195,4 @@ from `extract_model`, so nothing needed migrating.
 mean path and per-sample 3x3 covariances the arbitrator consumes. Configure an arm with
 `learning_model_arms` / `learning_model_dir` (arbitrator) and `model_backend:=prodmp_learning` (reference
 generator); `teleop_arms_sim.launch.py` does it automatically for a world that ships
-`data/<world>/right/prodmp_learning_model_right.npz`. See ARCHITECTURE_STATUS.md, "Stage 9".
+`data/<world>/right/prodmp_learning_model_right.npz`.

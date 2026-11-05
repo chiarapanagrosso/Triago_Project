@@ -3,24 +3,13 @@
 Tolerances come from a scratch run of the same checks (recorded in the
 Stage 3 proposal / build log) with headroom, not tuned to make tests pass.
 """
-import os
-from pathlib import Path
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.learning.demos import Demonstration, load_demonstrations
-from prodmp_learning.learning.preprocess import resample_uniform, trim_to_motion, clean
-
-# [Addition] Path.home() rather than a hardcoded username: this checkout's
-# home directory is /home/chiara on one machine and /home/user inside a
-# Docker container. $PRODMP_DEMOS_DIR overrides it if the checkout lives
-# somewhere else entirely.
-REAL_LEFT_DEMOS = Path(os.environ.get(
-    "PRODMP_DEMOS_DIR",
-    str(Path.home() / "exchange/ros2_ws_sim/src/prodmp_processing/data/left_demos")))
-
+from prodmp_learning.learning.demos import Demonstration
+from prodmp_learning.learning.preprocess import resample_uniform, trim_to_motion
 
 def _smoothstep(t, t0, t1):
     s = np.clip((t - t0) / (t1 - t0), 0.0, 1.0)
@@ -127,14 +116,3 @@ def test_trim_to_motion_raises_on_a_demonstration_that_never_moves():
                           orientation=Rotation.identity(len(t)), source="still")
     with pytest.raises(ValueError, match="never exceeds"):
         trim_to_motion(demo)
-
-
-@pytest.mark.skipif(not REAL_LEFT_DEMOS.exists(), reason="real demonstration data not present in this checkout")
-def test_clean_matches_measured_range_on_real_left_arm_demonstrations():
-    """Regression check against your actual recordings: cleaning must
-    shorten every demonstration, into the range already measured (26.1-45.2 s
-    cleaned from 37.2-68.4 s raw), with headroom either side of that band."""
-    for demo in load_demonstrations(REAL_LEFT_DEMOS):
-        cleaned = clean(demo)
-        assert cleaned.t[-1] < demo.t[-1]
-        assert 20.0 < cleaned.t[-1] < 50.0

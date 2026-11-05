@@ -12,8 +12,6 @@ or, without a ROS environment sourced:
         --demos <directory> --out model.npz
 """
 import argparse
-import os
-from pathlib import Path
 
 import numpy as np
 
@@ -24,10 +22,6 @@ from prodmp_learning.learning.orientation import reference_orientation
 from prodmp_learning.learning.distribution import learn
 from prodmp_learning.learning.orientation import to_rotation_vectors
 from prodmp_learning.learning import model_io, fit_position
-
-REAL_LEFT_DEMOS = os.environ.get(
-    "PRODMP_DEMOS_DIR",
-    str(Path.home() / "exchange/ros2_ws_sim/src/prodmp_processing/data/left_demos"))
 
 ALPHA, ALPHA_X, N_BASIS = 25.0, 3.0, 25
 
@@ -62,7 +56,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--align", choices=["normalization", "dba"], required=True)
     parser.add_argument("--fit", choices=["position", "forcing"], required=True)
-    parser.add_argument("--demos", type=str, default=REAL_LEFT_DEMOS)
+    parser.add_argument("--demos", type=str, required=True)
     parser.add_argument("--out", type=str, required=True)
     parser.add_argument("--ridge", type=float, default=fit_position.DEFAULT_RIDGE, help="position route only")
     parser.add_argument("--shrinkage", type=float, default=1e-6)

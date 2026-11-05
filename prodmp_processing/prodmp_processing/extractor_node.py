@@ -8,7 +8,7 @@ import yaml
 
 # Import your custom module
 from prodmp_processing.prodmp_extractor import (
-    ProDMPExtractor, generate_human_like_dataset, load_demonstrations_from_csv,
+    ProDMPExtractor, load_demonstrations_from_csv,
     trim_leading_dwell, ensure_quaternion_continuity, quaternions_to_relative_rotvec,
     _quat_conjugate, _quat_multiply, _quat_to_rotvec)
 from ament_index_python.packages import get_package_share_directory
@@ -68,17 +68,7 @@ class OfflineExtractorNode(Node):
                                float(default_params.get('dwell_speed_threshold', 0.005)))
         self.declare_parameter('dwell_min_hold',
                                float(default_params.get('dwell_min_hold', 0.15)))
-        # Silent synthetic-data fallback control (handoff Section 8.5 "Disable
-        # silent synthetic fallback"). When allow_synthetic_fallback is false
-        # (the recommended production setting for a real left-handover
-        # dataset), fewer than minimum_real_demonstrations recorded demos
-        # raises RuntimeError and no .npz is written, instead of silently
-        # training and saving a fake, non-recorded trajectory. Defaults to
-        # true (allow_synthetic_fallback) to preserve prior behavior for
-        # existing single-arm / bring-up workflows that relied on the
-        # synthetic fallback.
-        self.declare_parameter('allow_synthetic_fallback',
-                               bool(default_params.get('allow_synthetic_fallback', True)))
+        # Fewer recorded demos than this aborts the extraction; no .npz is written.
         self.declare_parameter('minimum_real_demonstrations',
                                int(default_params.get('minimum_real_demonstrations', 3)))
         
@@ -107,8 +97,6 @@ class OfflineExtractorNode(Node):
         self.trim_dwell = self.get_parameter('trim_dwell').get_parameter_value().bool_value
         self.dwell_speed_threshold = self.get_parameter('dwell_speed_threshold').get_parameter_value().double_value
         self.dwell_min_hold = self.get_parameter('dwell_min_hold').get_parameter_value().double_value
-        self.allow_synthetic_fallback = self.get_parameter(
-            'allow_synthetic_fallback').get_parameter_value().bool_value
         self.minimum_real_demonstrations = self.get_parameter(
             'minimum_real_demonstrations').get_parameter_value().integer_value
 
@@ -132,35 +120,22 @@ class OfflineExtractorNode(Node):
 
     def execute_extraction_pipeline(self):
         try:
-            demo_dir = self.demo_dir if self.demo_dir else os.path.join(self.data_dir, 'bimanual_demos')
-            result = load_demonstrations_from_csv(demo_dir, arm=self.arm, load_orientation=True)
-            dataset, taus, ori_dataset = result
-            if len(dataset) >= self.minimum_real_demonstrations:
-                self.get_logger().info(
-                    f"Loaded {len(dataset)} recorded '{self.arm}' demonstrations from {demo_dir}.")
-            elif not self.allow_synthetic_fallback:
-                # Handoff Section 8.5: fail loudly instead of silently training
-                # and saving a fake, non-recorded trajectory. No .npz is
-                # written; the extraction pipeline raises and the caller
-                # (execute_extraction_pipeline's exception handler below) logs
-                # and re-raises so this is visible in any calling script/CI.
+            demo_dir = self.demo_dir
+            if not demo_dir:
+                raise RuntimeError(
+                    "demo_dir is required: pass -p demo_dir:=<folder with "
+                    f"demo_{self.arm}_*.csv>, e.g. <data_dir>/rack_world/{self.arm}_demos.")
+            if not os.path.isdir(demo_dir):
+                raise RuntimeError(f"demo_dir '{demo_dir}' is not a directory.")
+            dataset, taus, ori_dataset = load_demonstrations_from_csv(
+                demo_dir, arm=self.arm, load_orientation=True)
+            if len(dataset) < self.minimum_real_demonstrations:
                 raise RuntimeError(
                     f"Found only {len(dataset)} recorded '{self.arm}' demonstrations in "
                     f"{demo_dir}, below minimum_real_demonstrations="
-                    f"{self.minimum_real_demonstrations} and allow_synthetic_fallback is "
-                    "false. Refusing to train/save a production model from synthetic "
-                    "data. Record more real demonstrations (see "
-                    "prodmp_processing/data_recorder_node.py) or set "
-                    "allow_synthetic_fallback:=true explicitly for bring-up/testing.")
-            else:
-                self.get_logger().warn(
-                    f"Found only {len(dataset)} recorded demos in {demo_dir} "
-                    f"(minimum_real_demonstrations={self.minimum_real_demonstrations}); "
-                    "falling back to the synthetic generator "
-                    "(allow_synthetic_fallback=true).")
-                dataset, taus = generate_human_like_dataset(
-                    num_demos=6, start_pt=np.array([0., 0., 0.]), goal_pt=np.array([1.0, 1.0, 1.0]))
-                ori_dataset = None
+                    f"{self.minimum_real_demonstrations}. No model was written.")
+            self.get_logger().info(
+                f"Loaded {len(dataset)} recorded '{self.arm}' demonstrations from {demo_dir}.")
 
             # Check if orientation data is available for all demos
             has_orientation = (ori_dataset is not None and

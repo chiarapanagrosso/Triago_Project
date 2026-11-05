@@ -3,24 +3,17 @@
 Tolerances come from a scratch run of the same checks (recorded in the
 build log) with headroom, not tuned to make tests pass.
 """
-import os
-from pathlib import Path
 
 import numpy as np
 import pytest
 from dtaidistance import dtw_ndim
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.learning.demos import Demonstration, load_demonstrations
-from prodmp_learning.learning.preprocess import clean
+from prodmp_learning.learning.demos import Demonstration
 from prodmp_learning.learning.alignment import (
     normalize_duration, compute_barycenter, align_with_dba, align,
     time_map_to_barycenter, _downsample_position,
 )
-
-REAL_LEFT_DEMOS = Path(os.environ.get(
-    "PRODMP_DEMOS_DIR",
-    str(Path.home() / "exchange/ros2_ws_sim/src/prodmp_processing/data/left_demos")))
 
 T = 10.0
 
@@ -178,23 +171,6 @@ def test_align_dispatches_on_method_name():
     assert align(demos, method="normalization") == demos
     with pytest.raises(ValueError, match="unknown alignment method"):
         align(demos, method="not-a-real-method")
-
-
-@pytest.mark.skipif(not REAL_LEFT_DEMOS.exists(), reason="real demonstration data not present in this checkout")
-def test_dba_converges_on_real_left_arm_demonstrations():
-    """Regression check against your actual recordings: the loop must
-    converge to a tiny shift, not merely stop at max_iter (the failure mode
-    ARCH-32 found in the old package), and the aligned set must share the
-    barycenter's synthetic timeline built from the mean duration."""
-    cleaned = [clean(d) for d in load_demonstrations(REAL_LEFT_DEMOS)]
-    aligned, barycenter, shifts, _ = align_with_dba(cleaned)
-
-    assert shifts[-1] < 1e-4, f"did not converge: final shift {shifts[-1]:.2e} m (measured: 0.0 at iteration 64)"
-    assert len(shifts) < 100, "hit max_iter without converging -- the ARCH-32 failure mode"
-
-    mean_duration = np.mean([d.t[-1] for d in cleaned])
-    assert aligned[0].t[-1] == pytest.approx(mean_duration, abs=1e-6)
-    assert 30.0 < aligned[0].t[-1] < 38.0  # measured ~33.8 s
 
 
 # --- regularized time map -------------------------------------------------

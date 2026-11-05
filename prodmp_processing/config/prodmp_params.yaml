@@ -85,27 +85,15 @@ shared_prodmp_params: &shared_params
   # anchor motion at deployment is handled by the object-frame arbitrator,
   # not by retraining or online trajectory regeneration.
   arm: "right"
-  # Silent synthetic-data fallback control (handoff Section 8.5). Set false
-  # for ANY production left-handover extraction run so a missing/incomplete
-  # left demo set fails loudly (RuntimeError, no .npz written) instead of
-  # silently deploying a fake, non-recorded trajectory. Kept true here (the
-  # shared default) only for backward compatibility with existing bring-up/
-  # testing workflows that relied on the synthetic fallback; override to
-  # false explicitly when extracting the left-handover model, e.g.:
-  #   ros2 run prodmp_processing extractor_node --ros-args \
-  #       -p arm:=left -p allow_synthetic_fallback:=false \
-  #       -p demo_dir:=/path/to/left_handover_demos
-  allow_synthetic_fallback: true
+  # Extraction aborts (no .npz written) with fewer recorded demos than this.
   minimum_real_demonstrations: 3
 
 prodmp_offline_extractor:
   ros__parameters:
     <<: *shared_params
     num_mc_samples: 100
-    # Folder with the recorded demonstrations for the configured arm (demo_right_*.csv).
-    # If demo_dir is empty, "<data_dir>/bimanual_demos" is used; rename/point this at
-    # your actual right-arm-only demo folder (e.g. right_demos) instead of relying on
-    # that default, since bimanual_demos historically implied both arms are present.
+    # Required: folder with the recorded demo_<arm>_*.csv, passed on the command
+    # line, e.g. -p demo_dir:=<data_dir>/rack_world/right_demos.
     demo_dir: ""
     # DBA acceleration (both optional, graceful fallback if the libs are absent):
     #   n_jobs: parallel workers for the per-demo DTW (needs joblib; -1 = all cores)
@@ -231,27 +219,20 @@ prodmp_reference_generator:
 # right-pick and left-handover model configuration separate") even though it
 # is not mechanically loaded by node-name matching.
 #   ros2 run prodmp_processing extractor_node --ros-args \
-#       -p arm:=left -p allow_synthetic_fallback:=false \
-#       -p demo_dir:=/path/to/left_handover_demos
+#       -p arm:=left -p demo_dir:=/path/to/left_handover_demos
 prodmp_offline_extractor_left:
   ros__parameters:
     <<: *shared_params
     arm: "left"
     num_mc_samples: 100
-    # Point this at the recorded left-handover demonstrations (standard
-    # data_recorder_node.py schema, -p arm:=left; the held object should be
-    # stationary during each demonstrated approach), NOT the right-arm-only
-    # default of "<data_dir>/bimanual_demos".
+    # Required: the recorded left-handover demonstrations (the held object
+    # should be stationary during each demonstrated approach).
     demo_dir: ""
     n_jobs: 1
     dtw_window: 0
     trim_dwell: true
     dwell_speed_threshold: 0.005
     dwell_min_hold: 0.15
-    # Fail loudly rather than silently deploying a synthetic left-handover
-    # model (handoff Section 8.5). Override to true only for bring-up/testing
-    # where a fake model is explicitly acceptable.
-    allow_synthetic_fallback: false
     minimum_real_demonstrations: 3
 
 prodmp_reference_generator_left:

@@ -11,7 +11,6 @@ or, without a ROS environment sourced:
     python3 -m prodmp_learning.tools.validation_plotter --stage 1 --out <directory>
 """
 import argparse
-import os
 from pathlib import Path
 
 import matplotlib
@@ -33,16 +32,6 @@ from prodmp_learning.learning.orientation import reference_orientation, to_rotat
 from prodmp_learning.learning.alignment import normalize_duration, align_with_dba, time_map_to_barycenter
 from prodmp_learning.learning.distribution import learn
 from prodmp_learning.learning import fit_position
-
-# [Addition] The workspace layout (exchange/ros2_ws_sim/src/...) is fixed by
-# convention, but the home directory is not: this ran as /home/chiara on one
-# machine and /home/user inside a Docker container, which a hardcoded
-# username silently breaks for anyone else. Path.home() resolves to whoever
-# is actually running the process. Override with --demos or $PRODMP_DEMOS_DIR
-# if your checkout lives somewhere else entirely.
-REAL_LEFT_DEMOS = os.environ.get(
-    "PRODMP_DEMOS_DIR",
-    str(Path.home() / "exchange/ros2_ws_sim/src/prodmp_processing/data/left_demos"))
 
 ALPHA, ALPHA_X, N_BASIS = 25.0, 3.0, 25
 
@@ -566,7 +555,7 @@ def _sharpness(demos, n=400):
     return float(np.mean(out))
 
 
-def run_stage4(out_dir, demos_dir=REAL_LEFT_DEMOS):
+def run_stage4(out_dir, demos_dir):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     raw = load_demonstrations(demos_dir)
@@ -827,7 +816,7 @@ def fig_stage5_comparison(out, results):
     plt.close(fig)
 
 
-def run_stage5(out_dir, demos_dir=REAL_LEFT_DEMOS, n_points=200):
+def run_stage5(out_dir, demos_dir, n_points=200):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     raw = load_demonstrations(demos_dir)
@@ -1037,7 +1026,7 @@ def fig_generalization(out, reference, mu, mean_demo, trajectories):
     plt.close(fig)
 
 
-def run_stage6(out_dir, demos_dir=REAL_LEFT_DEMOS, n_points=200):
+def run_stage6(out_dir, demos_dir, n_points=200):
     import tempfile
     from prodmp_learning.learning import model_io
     from prodmp_learning.learning.mean_path import mean_path
@@ -1134,7 +1123,7 @@ def fig_generalized_band(out, reference, mu, sigma, mean_demo, trajectories):
     plt.close(fig)
 
 
-def run_stage8(out_dir, demos_dir=REAL_LEFT_DEMOS, n_points=200):
+def run_stage8(out_dir, demos_dir, n_points=200):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     raw = load_demonstrations(demos_dir)
@@ -1149,7 +1138,7 @@ def run_stage8(out_dir, demos_dir=REAL_LEFT_DEMOS, n_points=200):
     print("Wrote 1 figure to", out)
 
 
-def run_stage3(out_dir, demos_dir=REAL_LEFT_DEMOS):
+def run_stage3(out_dir, demos_dir):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     raw = fig_raw_vs_cleaned(out, demos_dir)
@@ -1192,9 +1181,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", type=int, default=1, choices=[1, 2, 3, 4, 5, 6, 8])
     parser.add_argument("--out", type=str, required=True)
-    parser.add_argument("--demos", type=str, default=REAL_LEFT_DEMOS,
-                         help="demonstration directory for stages 3-6 (default: your left-arm demos)")
+    parser.add_argument("--demos", type=str,
+                        help="demonstration directory, required for stages 3-8")
     args = parser.parse_args()
+    if args.stage >= 3 and not args.demos:
+        parser.error("--demos is required for stages 3-8")
     if args.stage == 1:
         run_stage1(args.out)
     elif args.stage == 2:

@@ -71,11 +71,8 @@
          the RIGHT arm picks up blue_cylinder (top-down) and lifts it, then the LEFT
          arm's shared-autonomy skill activates to receive it. See
          triago_teleop_arms/launch/teleop_arms_sim.launch.py's
-         HANDOVER_OBJECT_ID_BY_WORLD mapping. The learned ProDMP model this
-         reuses was trained on tutorial.world's table geometry, not this
-         one, so guidance quality here is unvalidated until new
-         demonstrations are recorded for this world (see
-         ARCHITECTURE_STATUS.md).
+         HANDOVER_OBJECT_ID_BY_WORLD mapping. The ProDMP models for this world
+         are trained on its own demonstrations (prodmp_processing/data/shield_world).
 
          LOAD-BEARING GEOMETRY:
            work table       pose [1.000,0.0,0.35]  size [0.60,0.50,0.70]

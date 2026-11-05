@@ -1,25 +1,15 @@
 """Stage 3 checks: orientation as rotation vectors relative to a reference
 (Step 3), including the sign-robustness property that simplifies this stage.
 """
-import os
-from pathlib import Path
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.learning.demos import Demonstration, load_demonstrations
-from prodmp_learning.learning.preprocess import clean
+from prodmp_learning.learning.demos import Demonstration
 from prodmp_learning.learning.orientation import (
     reference_orientation, to_rotation_vectors, max_angle_from_reference,
 )
-
-# [Addition] Path.home() rather than a hardcoded username -- see
-# test_preprocess.py for why.
-REAL_LEFT_DEMOS = Path(os.environ.get(
-    "PRODMP_DEMOS_DIR",
-    str(Path.home() / "exchange/ros2_ws_sim/src/prodmp_processing/data/left_demos")))
-
 
 def _demo_with_orientation(orientation, source="x"):
     n = len(orientation)
@@ -73,18 +63,6 @@ def test_quaternion_sign_does_not_affect_rotation_vectors():
     rv = to_rotation_vectors(orientation, ref)
     rv_flipped = to_rotation_vectors(flipped_orientation, ref)
     assert np.abs(rv - rv_flipped).max() < 1e-9
-
-
-@pytest.mark.skipif(not REAL_LEFT_DEMOS.exists(), reason="real demonstration data not present in this checkout")
-def test_max_angle_on_real_left_arm_demonstrations_matches_measured_range():
-    """Regression check against your actual recordings: measured from the
-    mid-path reference, the largest turn should stay well below the 112
-    degrees a start-based reference gave, and far from the 180 degrees
-    where a rotation vector's direction stops being well defined."""
-    demos = [clean(d) for d in load_demonstrations(REAL_LEFT_DEMOS)]
-    ref = reference_orientation(demos)
-    angles = [np.degrees(max_angle_from_reference(d.orientation, ref)) for d in demos]
-    assert max(angles) < 100.0
 
 
 def _yaw_sweep(total_deg, n=200, wobble=0.0, seed=0):

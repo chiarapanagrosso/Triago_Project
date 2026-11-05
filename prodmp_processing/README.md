@@ -33,7 +33,7 @@ launched.
 | Node (executable) | Source | Purpose |
 | --- | --- | --- |
 | `data_recorder_node` | `data_recorder_node.py` | Records one arm's end-effector demonstrations to timestamped CSVs. Starts on the first `QpTarget` for the selected arm; stops automatically when the grasp module accepts a GRASP READY action (`GraspStateUpdate.APPROACHING`), or manually via the `~/start_recording` / `~/stop_recording` services. |
-| `extractor_node` | `extractor_node.py` | Offline: loads `demo_<arm>_*.csv`, DTW-aligns and barycenter-averages them, fits a ProDMP weight distribution (`mu_w`, `sigma_w`, and the orientation equivalents), and writes the `.npz` model. Falls back to a synthetic dataset if fewer than 3 demo files are found — this is deliberate for the (currently un-recorded) left arm; do not extract for an arm you have not actually recorded. |
+| `extractor_node` | `extractor_node.py` | Offline: loads `demo_<arm>_*.csv`, DTW-aligns and barycenter-averages them, fits a ProDMP weight distribution (`mu_w`, `sigma_w`, and the orientation equivalents), and writes the `.npz` model. Requires `demo_dir`; aborts without writing a model if it holds fewer than `minimum_real_demonstrations` (3) demos. |
 | `prodmp_reference_generator` | `prodmp_reference_generator_with_arbitrator_phase.py` (registered under this name; see "Which class actually runs" below) | Online: integrates the learned ProDMP in real time, anchored to the live end-effector pose, and publishes the position/velocity reference, the goal-generalization broadcast, and the RViz view. |
 | `validate_bimanual_prodmp.py` | `scripts/validate_bimanual_prodmp.py` | The single validation entry point. Retrains from demonstrations (`--demo-dir`) to judge settings, or checks an already-saved model (`--model`) to judge the file you are about to deploy. `--arm left\|right\|both`; `--core-plots-only` for the routine six figures. Reports reconstruction error vs the DBA barycenter, retained demonstrated detour, terminal speed, tube calibration and coverage. |
 
@@ -328,7 +328,7 @@ between extraction and rollout.
 | `covariance_center` | `"dba"` | See "Two covariance modes" above. |
 | `data_dir`, `output_filename`, `arm` | — | Model file location, `<data_dir>/<arm>/<output_filename>_<arm>.npz`. |
 | `solver` (extractor only) | `"lwr"` | `"lwr"` (paper-exact) or `"ridge"`. |
-| `demo_dir` (extractor only) | `""` | Demonstration CSV folder; empty defaults to `<data_dir>/bimanual_demos`. |
+| `demo_dir` (extractor only) | `""` | Demonstration CSV folder. Required: the extractor refuses to run without it. |
 | `trim_dwell`, `dwell_speed_threshold`, `dwell_min_hold` (extractor only) | `true`, `0.005`, `0.15` | Trims the variable-length leading static segment before DTW/DBA. |
 | `use_nominal_goal` (reference generator only) | `false` | `false` + `goal_position`/`goal_orientation` generalizes to a new pose; `true` reproduces the trained nominal. Overridden by `grasp_goal.*` when the grasp-derived goal is enabled. |
 | `temporal_scaling_with_gamma` (reference generator only) | `false` | Scale `tau` by the spatial scaling factor `gamma`. |
@@ -343,7 +343,7 @@ between extraction and rollout.
     <output_filename>_<arm>.npz    # mu_w, sigma_w, y0_nom, g_nom, tau_avg,
                                     # mu_w_ori, sigma_w_ori, q0_nom, g_ori_nom
                                     # (orientation keys optional)
-  bimanual_demos/                  # default demo_dir if not overridden
+  <world>/<arm>_demos/             # recorded demos, passed as demo_dir
     demo_<arm>_<timestamp>.csv
 ```
 
@@ -366,7 +366,5 @@ between extraction and rollout.
   timeouts) belong to `triago_teleop_arms`'s grasp module; this package only
   ever *reads* the pregrasp distance it needs for goal selection, forwarded
   through the launch chain — see "Grasp-derived goal" above.
-- Only the right arm has recorded demonstrations today. The extractor's
-  synthetic-dataset fallback exists to keep the launch graph runnable for
-  the left arm during development; it must never be relied on for anything
-  that needs a real, trained trajectory.
+- Models are only ever extracted from recorded demonstrations; there is no
+  synthetic-data fallback.
