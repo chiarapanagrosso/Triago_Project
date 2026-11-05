@@ -143,7 +143,7 @@ guidance renderer (**I**mpedance, tube / **V**ector field).
 and CFV and CFBV (vector field), use *exactly* the same `W_guide` law for
 identical operator/guidance inputs
 (`W_guide^CFI == W_guide^CFBI`, `W_guide^CFV == W_guide^CFBV`, enforced by
-`test/test_sync_force_feedback_pbt.cpp`).
+`test/test_guidance_renderer_invariants.cpp`).
 The only difference between them is that `W_sync`'s reference input differs
 (human-only vs. blended) -- **B is controlled entirely upstream, by whatever
 `shared_autonomy_arbitrator` publishes on `/qp/target_state/<arm>`, not by a
@@ -529,7 +529,7 @@ which places it earlier in the topological build order.
 
 ## Testing
 
-Two kinds of tests live in `test/`:
+The tests in `test/`:
 
 - **`test/test_<component>.cpp`** -- real `ament_cmake_gtest` tests that
   `#include` and instantiate the actual production headers (e.g.
@@ -541,22 +541,6 @@ Two kinds of tests live in `test/`:
   colcon test --packages-select haption_force_manager --event-handlers console_direct+
   colcon test-result --verbose
   ```
-- **`test/test_*_pbt.cpp`** -- standalone, ROS/Eigen-independent
-  property-based tests that mirror the same force-computation math in plain
-  C++ and can be compiled and run directly with any C++17 compiler (no
-  `colcon`/ROS 2 required):
-  ```bash
-  g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic test/test_sync_force_feedback_pbt.cpp -o /tmp/t && /tmp/t
-  ```
-  These are supplementary regression checks and remain useful even though
-  the production-header tests now also exist -- they protect the math
-  independently of whether the real headers happen to compile.
 
-Neither replaces a real `colcon build` + integration test on a ROS 2
+These do not replace a real `colcon build` + integration test on a ROS 2
 workstation/robot before deploying changes.
-
-## For agents and maintainers
-
-See `CONTEXT.md` in this directory for the full architecture rationale,
-non-negotiable invariants, anti-patterns to avoid, and known gaps. Read it
-before making further changes to this package.

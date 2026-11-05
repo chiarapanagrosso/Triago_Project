@@ -37,10 +37,6 @@ target: the production build (`qp_controller` library, `qp_controller_node`,
   (`-DBUILD_QP_DIAGNOSTIC_TOOLS=ON -DBUILD_CBF_DIAGNOSTIC_TOOLS=ON`); its
   `simulation_diagnostic.launch.py` invocations are likewise archived, not
   runnable.
-- `legacy/` -- superseded implementations kept for reference
-  (`qp_controller_vec.cpp`, `qp_controller_beforehyperlplanes.hpp`,
-  `qp_controller_before_vision.hpp`). Not referenced by any build target and
-  not guaranteed to compile against the current header.
 - `test/` -- pytest characterization tests for the files above, registered
   with `ament_add_pytest_test` only under `-DBUILD_QP_DIAGNOSTIC_TOOLS=ON`.
   Some assertions describe the pre-consolidation multi-velocity-source
