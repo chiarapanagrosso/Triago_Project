@@ -1,9 +1,0 @@
-Motion exectued from tuck pose to --ros-args -p left_pos:=[0.5,0.5,0.8] -p left_rpy:=[0.0,1.57,0.0] -p right_pos:=[0.5,-0.5,0.8] -p right_rpy:=[0.0,1.57,0.0]. 
-It needs to be pointed out that trajectories start with a non null zero error (It shouldn't be possible) and they show slight larger chatterng  on the kinematic inputs with respect to Simulation 1.                                                       
-The trajectory following performance also shows better results.
-The weights in the QP are set as follows:
-- w_vel_cost = 10.0 
-- w_slack = w_base_slack*w_vel_cost                             
-- w_smooth = 0.1 
-- w_posture = 0.1
-

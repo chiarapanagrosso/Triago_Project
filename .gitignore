@@ -2,3 +2,9 @@
 .DS_Store
 graphify-out/
 status.txt
+.pytest_cache/
+.~lock.*#
+Documentation_API_EN.pdf
+triago_dashboard/plot_results*/
+triago_dashboard/plot_metrics/
+prodmp_processing/scripts/prodmp_validation/
