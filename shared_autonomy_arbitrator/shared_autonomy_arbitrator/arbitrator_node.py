@@ -3,295 +3,188 @@
 """
 arbitrator_node.py
 
-ROS 2 node implementing the shared-autonomy arbitration (adaptive authority
-allocation) for the TRIAGo teleoperation stack.
+Shared-autonomy arbitration (adaptive authority allocation) for the TRIAGo
+teleoperation stack.
 
 --------------------------------------------------------------------------
-SINGLE-ARBITRATOR, DUAL-ARM-CONTEXT ARCHITECTURE
+ONE NODE, TWO ARM CONTEXTS
 --------------------------------------------------------------------------
-This node owns BOTH the left and right final QP command outputs. It
-maintains independent state and ProDMP data for each arm in an ArmContext
-(see below), but the confidence-weighted shared-autonomy blending law runs
-for AT MOST ONE arm per tick, selected by two independent signals:
+This node owns both arms' final QP command outputs. Each arm has its own
+ArmContext (model, generalized trajectory tables, arbitration state), but the
+blending law runs for AT MOST ONE arm per tick, selected by two signals:
 
-  * task_assistance_arm  (owned by triago_teleop_arms/handover_task_
-    coordinator.py, received on assistance_arm_topic, default
-    '/handover/assistance_arm'): which arm the CURRENT TASK PHASE allows to
-    receive assistance -- right, left, or none. This is the task-lifecycle
-    source of truth (e.g. right during pick approach, left only after the
-    right arm's LIFT has completed and the held-object tracker is valid).
-  * active_arm (teleoperation input strategy, active_arm_topic, default
-    '/teleop/active_arm'): which arm the OPERATOR is currently controlling.
+  * task_assistance_arm (assistance_arm_topic, default
+    '/handover/assistance_arm', owned by handover_task_coordinator): which arm
+    the current task phase allows to receive assistance -- right, left or
+    none.
+  * active_arm (active_arm_topic, default '/teleop/active_arm'): which arm
+    the operator is currently controlling.
 
-Blending for arm X only runs when task_assistance_arm == active_arm == X.
-Every other combination (including "the operator switched to the
-task-selected arm before the skill is ready", or "the task has not yet
-selected this arm") degrades to PASS-THROUGH: the operator's teleop target
-is republished on /qp/target_state/<arm> unchanged. This is a hard safety
-property: never leave an arm silent, and never blend without BOTH signals
-agreeing.
+Blending for arm X runs only when task_assistance_arm == active_arm == X.
+Every other combination is PASS-THROUGH: the operator's teleop target is
+republished unchanged on /qp/target_state/<arm>. An arm is never left silent,
+and never blended without both signals agreeing.
 
-Per tick, at rate_hz, for the currently blending arm ONLY:
+Per tick, at rate_hz, for the blending arm only:
 
-  1. user_twist -- the operator, through the teleoperation device, imposes a
-     desired pose ON TOP OF the current reference; target_manager (running in
-     teleop.mode='shared' with reanchor) re-anchors that integration on the
-     command this node publishes, so the twist it publishes on
-     /teleop/target_state/<arm> IS the operator's velocity evaluated on the
-     CURRENT reference. We read it directly as user_twist.
+  1. user_twist -- target_manager (teleop.mode='shared', with reanchor)
+     integrates the operator's twist on top of the command this node
+     publishes, so the twist on /teleop/target_state/<arm> is the operator's
+     velocity evaluated on the CURRENT reference.
 
-  2. x_near -- from x_ref we find the nearest pose on the desired path (the
-     mean of the learned ProDMP trajectory distribution, generalized to the
-     live start/goal, see the generalization dependency below).
+  2. x_near -- the pose on the desired path (the mean of the learned ProDMP
+     distribution, generalized to the live start/goal) nearest to x_ref.
 
-  3. assistive_twist -- linear channel (BOTH frames): a path follower paced
-     by the operator's own speed (path_following_assist.py, the holonomic
-     analogue of the paper's Eq. 7): |v_auto| <= |user|, direction = path
-     tangent tilted toward the path by the normal error, along-path drive
-     faded out at the path ends. The OBJECT-FRAME arm adds the bounded
-     velocity of the target point, so the reference keeps up with a moving
-     object. Both angular channels: a spring toward a look-ahead sample on
-     the desired path. In the terminal grasp basin that command sample is latched to the
-     exact final ProDMP position/orientation, while the diagnostic nearest
-     phase may remain bidirectional. Angular error uses the shortest
-     quaternion path on SO(3), never principal-rotation-vector subtraction.
+  3. assistive_twist -- linear channel: a path follower paced by the
+     operator's own speed (path_following_assist.py, holonomic analogue of
+     the paper's Eq. 7): |v_auto| <= |user|, direction = path tangent tilted
+     toward the path by the normal error, along-path drive faded out at the
+     path ends. An object-frame arm adds the bounded velocity of the target
+     point so the reference keeps up with a moving object. Angular channel: a
+     spring toward a look-ahead sample on the path. In the terminal grasp
+     basin the command sample is latched to the final ProDMP pose. Angular
+     error uses the shortest quaternion path on SO(3), never
+     rotation-vector subtraction.
 
-  4. alpha -- the arbitration weight, computed from the robot confidence
-     C_R = -log(trace(Sigma_j*)) and the human confidence
-     C_H = exp(-M_Da/q) evaluated at the SAME nearest point j* and with the
-     Mahalanobis distance of x_ref relative to N(mu_t[j*], Sigma_t[j*]).
-     BOTH confidences read the EIGENVALUE-FLOORED covariance (sigma_floor_m
-     / sigma_floor_rad): C_H via _regularize_covariance, C_R via
-     _floored_trace. Without that, the two terms describe different
-     covariances at the same point, and C_R diverges outright at the start,
-     where every demonstration coincides and trace(Sigma) is exactly 0.
-     Structurally as in the paper, with two deliberate departures:
-         C_Rs   = scale(C_R) in [-gain, +gain]   (gain = c_r_sigmoid_gain_*,
-                  default 10 to match the paper's [-10, 10])
-         C_Hs   = 0.5 * (1 - C_H)          (0 when on-path, 0.5 when off-path)
-         alpha  = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)   (alpha_max = 1.0 by
-                  default, i.e. no cap, as in the paper)
-
-     alpha is a function of the two confidences ONLY. It does not depend on
-     whether the operator is moving, so it stays continuous through pauses
-     and clutching; the assistance stops with the operator because the
-     automation is gated on the operator's motion instead (see step 5).
-
-     Departure 1 -- scale() is MEDIAN-CENTRED (_scale_C_R_median), not
-     centred on the geometric midpoint of [C_R_min, C_R_max] as a plain
-     linear map would be. C_R is right-skewed along a trajectory, so a
-     midpoint centre puts the sigmoid's 50% point at a tighter tube width
-     than most of the path ever reaches, pinning the robot term near 0.
-     Optional safety knob -- alpha_max < 1 caps robot authority so the
-     operator always retains (1 - alpha_max); the paper has no such cap and
-     the default no longer applies one.
+  4. alpha -- from the robot confidence C_R = -log(trace(Sigma_j*)) and the
+     human confidence C_H = exp(-M_Da/q), both at the same nearest point j*,
+     with M_Da the Mahalanobis distance of x_ref from N(mu_t[j*], Sigma_t[j*]).
+     Both read the eigenvalue-floored covariance (sigma_floor_m /
+     sigma_floor_rad; C_H via _regularize_covariance, C_R via _floored_trace):
+     otherwise the two terms describe different covariances, and C_R diverges
+     at the start, where every demonstration coincides and trace(Sigma) = 0.
+         C_Rs  = scale(C_R) in [-gain, +gain]   (gain = c_r_sigmoid_gain_*,
+                 default 10, the paper's [-10, 10])
+         C_Hs  = 0.5 * (1 - C_H)                (0 on-path, 0.5 off-path)
+         alpha = min(0.5 * sigmoid(C_Rs) + C_Hs, alpha_max)
+     alpha depends on the two confidences only, so it stays continuous through
+     pauses and clutching; the assistance stops with the operator because the
+     automation is gated on the operator's motion (step 5).
+     Departures from the paper:
+       * scale() is MEDIAN-centred (_scale_C_R_median), not centred on the
+         midpoint of [C_R_min, C_R_max]. C_R is right-skewed along a
+         trajectory, so a midpoint centre would pin the robot term near 0.
+       * alpha_max < 1 caps robot authority so the operator always keeps
+         (1 - alpha_max). Default 1.0 = no cap, as in the paper.
 
   5. Blend and integrate (the assistive twist is zero while the operator is
-     idle, so an idle operator's reference stays put although alpha does not
-     drop to 0):
+     idle, so an idle operator's reference stays put):
          v_blend = (1 - alpha) * user_twist + alpha * assistive_twist
          x_ref  += v_blend * dt
      The QP receives x_ref + v_blend.
 
-Two parallel channels run this law independently: a LINEAR (position/Cartesian
-velocity, meters) channel and an ANGULAR (orientation/rotation-vector,
-radians) channel. They share ONE nearest-point search (combined position +
-orientation metric) so both index the same phase-aligned point of the learned
-distribution, then compute their own confidences / alpha / spring / blend.
-If the model has no orientation data, the angular channel degrades to a pure
-pass-through of the operator's angular command (alpha_ang = 0).
-
-Confidence-tuning, spring, nearest-point-search and covariance-mapping
-PARAMETERS are shared across both arm contexts (see arbitrator_params.yaml);
-only the LEARNED MODEL, the live generalized trajectory tables, and the
-runtime arbitration state (x_ref, j_prev, M_Da, alpha, calibrated C_R
-bounds) are per-arm. Per-arm tuning blocks may be added later if the two
-learned skills demonstrably need different confidence/spring tuning -- do
-not add this speculatively.
+A LINEAR channel (position, m) and an ANGULAR channel (rotation vector, rad)
+run this law independently. They share one nearest-point search (combined
+position + orientation metric) so both index the same phase. Without an
+orientation model the angular channel passes the operator's command through
+(alpha_ang = 0). Tuning parameters are shared by both arms
+(arbitrator_params.yaml); the model, the trajectory tables and the runtime
+state (x_ref, j_prev, M_Da, alpha, C_R bounds) are per arm.
 
 --------------------------------------------------------------------------
 GUIDANCE MODE (parameter 'guidance_mode', set from the launch file)
 --------------------------------------------------------------------------
-Three ways to run the architecture:
-  * 'blending_only'       : the QP follows the BLENDED reference (x_ref
-        integrates v_blend). No haptic feedback to the operator. THIS IS THE
-        MODE THIS REFACTOR TARGETS AND VALIDATES.
-  * 'haptic_only'         : x_ref integrates the operator's twist ONLY (pure
-        teleoperation reference), the QP follows that. The arbitrator would be
-        used only to render feedback to the operator. (Haptic feedback layer
-        is intentionally NOT wired up yet in this refactor.)
-  * 'haptic_and_blending' : the QP follows the blended reference AND the
-        operator feels the guidance. (Haptic feedback layer to be added.)
-
+  * 'blending_only'       : the QP follows the blended reference.
+  * 'haptic_only'         : x_ref integrates the operator's twist only; the
+        arbitration feeds the haptic guidance, not the QP.
+  * 'haptic_and_blending' : the QP follows the blended reference and the
+        operator feels the guidance.
 Only 'blending_only' and 'haptic_and_blending' forward the blend to the QP.
-Applied identically to both arm contexts (shared parameter).
 
 --------------------------------------------------------------------------
-GENERALIZATION DEPENDENCY: HYBRID-FRAME PER ARM ("Option A"), UNIFIED
-INTERFACE (triago-unified-prodmp-generalization-migration-handoff)
+GENERALIZATION: TWO TRAJECTORY FRAMES, ONE INTERFACE
 --------------------------------------------------------------------------
-Both arms' reference generators publish the SAME typed message,
-triago_shared_autonomy_msgs/ProDMPGeneralization, on
-/prodmp/generalization/<arm> (one subscription type, one validated callback
-per arm: _generalization_callback). The message's trajectory_frame field
-(TRAJECTORY_FRAME_BASE / TRAJECTORY_FRAME_OBJECT) tells this node which
-ArmContext representation to build/install -- the ROS INTERFACE is uniform;
-only the internal STORAGE/EVALUATION representation differs per arm, per the
-"Option A hybrid-frame shared autonomy" implementation brief:
+Both arms' reference generators publish
+triago_shared_autonomy_msgs/ProDMPGeneralization on
+/prodmp/generalization/<arm> (callback: _generalization_callback). Its
+trajectory_frame field selects how this node stores and evaluates the path:
 
-  * RIGHT ("base"): unchanged behavior. The desired path (mu_t / Sigma_t) is
-    the trajectory GENERALIZED to the live start and the actual goal, and is
-    rebuilt EVERY TIME a new generation_id arrives on
-    /prodmp/generalization/right (see _generalization_callback ->
-    _reconstruct_generalized_tables -> _install_base_frame_tables). Every
-    such rebuild is a FRESH ProDMP generalization call.
-  * LEFT ("object"): the left ProDMP is generalized EXACTLY ONCE per skill
-    activation (one generation_id), against the held-object pose observed at
-    that moment (carried in the SAME message's anchor_pose/anchor_id/
-    candidate_id fields, only populated when trajectory_frame ==
-    TRAJECTORY_FRAME_OBJECT). This node reconstructs that ONE base-frame
-    trajectory with the SAME shared helper as the right arm
-    (_reconstruct_generalized_tables), then rigidly rotates it into the
-    held-object frame and caches it there
-    (_install_object_frame_tables -> mu_t_object / sigma_t_object /
-    mu_t_ori_object / sigma_t_ori_object). Ordinary held-object motion
-    afterward NEVER triggers another ProDMP generalization or
-    trajectory-table rebuild -- the arbitrator instead transforms its
-    CURRENT reference into the object frame every tick, searches
-    j*/confidence there, and transforms the selected target back into
-    base_footprint for blending and QP publication (see
-    _run_object_frame_arbitration). This is the central point of Option A:
-    normal object motion is O(1) per tick (a few 3x3 rotations), never
-    O(trajectory length) (a full generalized_trajectory_distribution call).
+  * BASE frame (the picking/giving arm): the path is the trajectory
+    generalized to the live start and goal, rebuilt for every new
+    generation_id (_reconstruct_generalized_tables ->
+    _install_base_frame_tables).
+  * OBJECT frame (the receiving arm): the ProDMP is generalized once per
+    skill activation, against the held-object pose carried in the message
+    (anchor_pose/anchor_id/candidate_id). The base-frame trajectory is
+    reconstructed with the same helper, rotated into the held-object frame
+    and cached there (_install_object_frame_tables). Object motion never
+    triggers a rebuild: each tick the current reference is transformed into
+    the object frame, j* and the confidences are evaluated there, and the
+    target is transformed back to base_footprint
+    (_run_object_frame_arbitration) -- a few 3x3 rotations per tick.
 
-Deduplication/staleness is keyed on (arm, generation_id, header.stamp)
-rather than a floating-point comparison over start/goal (see
-ArmContext.last_generation_id/last_generation_stamp_ns and
-_generalization_callback's duplicate-ignore / conflict-reject rules).
-generation_id itself is restart-safe: each generator process draws a random
-32-bit session prefix at startup and composites it with a 32-bit per-process
-counter (see prodmp_reference_generator.py's _next_generation_id), so a
-restarted generator's first fresh generalization is never mistaken for a
-conflicting redelivery of a pre-restart identity.
+Duplicates are detected on (arm, generation_id, header.stamp), not by
+comparing start/goal values. generation_id is restart-safe: each generator
+combines a random 32-bit session prefix with a 32-bit counter
+(prodmp_reference_generator.py, _next_generation_id).
 
-msg.trajectory_frame is a uint8 and is validated STRICTLY against the two
-declared message constants (TRAJECTORY_FRAME_BASE / TRAJECTORY_FRAME_OBJECT)
-BEFORE any other frame-related decision: any other numeric value (a
-malformed publisher, an interface-version mismatch, or a future enum
-extension this node doesn't know about) is rejected outright (logged as an
-error) rather than silently falling back to 'base' -- this rejection happens
-before reconstruction and before any state mutation, including the dedup
-fields above. Only once the value is one of the two known constants does
-self.expected_trajectory_frame_by_arm (see below) get consulted.
+trajectory_frame is checked against the two message constants before
+anything else; any other value is rejected (logged as an error) before
+reconstruction or any state change. A valid frame that does not match the
+deployment expectation (right_trajectory_frame / left_trajectory_frame) is
+rejected too. An update for one arm never touches the other arm's context.
 
-A generalization update for one arm NEVER touches the other arm's context,
-in either representation. This unified interface REPLACES the earlier
-asymmetric contracts: the untyped Float64MultiArray broadcast (used only by
-the right/base arm) and the left-only typed
-triago_cbf_msgs/ObjectRelativeProDMPInit message on a separate topic
-(/prodmp/object_relative_init/left) -- both removed from the active control
-graph. self.expected_trajectory_frame_by_arm (from
-right_trajectory_frame/left_trajectory_frame YAML parameters) is the
-DEPLOYMENT-level expectation of which frame each arm should use; a
-VALID (enum-wise) generalization message whose trajectory_frame does not
-match is likewise rejected (logged as an error, not installed) rather than
-silently reinterpreted.
-
-Confidence calibration/diagnostics (_calibrate_cr_bounds/
-_report_confidence_range) resolve their covariance arrays via
-_confidence_covariances(ctx), which selects sigma_t/sigma_t_ori for a
-"base" context or sigma_t_object/sigma_t_ori_object for an "object"
-context -- never assume ctx.sigma_t is populated, since
-_install_object_frame_tables explicitly clears it to None.
+Calibration and diagnostics get their covariances through
+_confidence_covariances(ctx): sigma_t/sigma_t_ori for a base-frame context,
+sigma_t_object/sigma_t_ori_object for an object-frame one (where
+_install_object_frame_tables sets ctx.sigma_t to None).
 
 --------------------------------------------------------------------------
-HAPTIC GUIDANCE PUBLISHERS (consumed by haption_force_manager), PER ARM
+HAPTIC GUIDANCE PUBLISHERS (read by haption_force_manager), PER ARM
 --------------------------------------------------------------------------
-This node also publishes the explicit-guidance contract that
-haption_force_manager's SyncForceFeedback subscribes to for its
-optional W_guide term (F axis), for EACH arm context. This is NOT a second
-policy: for the impedance renderer it publishes the SAME j_target look-ahead
-point, mu_t[j_target], that this node already computes for its own
-blending above -- the haptic renderer and the blending logic are driven
-from one source of truth.
+The guidance comes from the same computation as the blending above, not a
+second policy.
 
   * /arbitrator/guidance_geometry/<arm>         (GuidanceGeometry)
-        ONE path sample plus its tangent and covariance, in base_footprint.
-        Which sample depends on the `guidance_renderer` parameter, the single
-        place where the haptic renderer is chosen (the message names it):
-        Both renderers take their sample from the SAME phase j*, the phase of
-        the reference x_ref sent to the QP (the operator's integrated twist
-        without blending, the blended reference with it):
-          impedance    -> the look-ahead sample j_target of j* (same one the
-                          angular assistance uses) + its covariance; the
-                          renderer derives the per-axis stiffness scale from
-                          the covariance.
+        One path sample with its tangent and covariance, in base_footprint,
+        taken at the phase j* of the reference x_ref sent to the QP. The
+        `guidance_renderer` parameter chooses the sample (and the message
+        names the renderer):
+          impedance    -> the look-ahead sample j_target (the one the angular
+                          assistance uses) + its covariance, from which the
+                          renderer derives a per-axis stiffness scale.
           vector_field -> the sample j* + tangent + covariance; the tube law
-                          itself runs in haption_force_manager.
+                          runs in haption_force_manager.
   * /arbitrator/<arm>/alpha_lin, /arbitrator/<arm>/alpha_ang  (Float64)
   * /arbitrator/<arm>/j_star                                  (Float64)
-        Per-arm diagnostics (single-arbitrator refactor, Section 6.7/10.6):
-        each arm's phase/authority is published on its OWN topic so a
-        consumer never has to guess which arm a legacy global value came
-        from.
+        Per-arm diagnostics.
 
-Legacy UNQUALIFIED topics (/arbitrator/alpha_lin, /arbitrator/alpha_ang,
-/arbitrator/j_star, /arbitrator/C_R_lin, etc.) are retained for backward
-compatibility with existing live_plotter_*.py tooling: they mirror whichever
-arm is CURRENTLY BLENDING this tick (there is always at most one, by the
-task_assistance_arm/active_arm gating above), so they remain well-defined
-without needing to merge two arms' values. New dual-arm-aware tooling must
-use the per-arm topics instead.
+Unqualified topics (/arbitrator/alpha_lin, /arbitrator/j_star,
+/arbitrator/C_R_lin, ...) mirror whichever arm is blending this tick (at most
+one). The experiment bag recording and live_plotter_arbitration read them.
 
-Startup / invalid-state behaviour (per arm context, enforced by
-_run_arbitration_for_arm's early-returns, which occur BEFORE
-_publish_guidance_geometry_* is called):
-  * Before that arm's trajectory tables are ready: nothing is published for
-    that arm's guidance contract (pass-through still runs on the QP topic).
-  * When this arm is not the effective assisted arm (task/active mismatch):
-    nothing is published (no stale nonzero guidance for an inactive arm).
-  * During grasp autonomy on this arm: nothing is published (the guidance
-    topic goes stale; haption_force_manager already treats stale guidance
-    input safely by degrading to sync-only feedback).
-  * When no orientation model is loaded: the message carries
-    has_orientation=false, so the renderer's angular guidance is explicitly
-    zero (not simply "whatever was last published").
+Nothing is published on an arm's guidance topic (_run_arbitration_for_arm
+returns early) when:
+  * its trajectory tables are not ready (pass-through still runs);
+  * it is not the assisted arm (task/active mismatch);
+  * grasp autonomy is running on it (haption_force_manager treats the stale
+    topic as sync-only feedback).
+Without an orientation model the message carries has_orientation=false, so
+the angular guidance is explicitly zero.
 
 --------------------------------------------------------------------------
 TOPIC WIRING
 --------------------------------------------------------------------------
-  * ee_state_topic       (/qp_debug/ee_real, QpState)  -- ONE subscription,
-        shared by both contexts; updates ctx.ee_position/ee_quaternion for
-        BOTH arms from the corresponding message fields every callback.
-  * human_target_topic   (/teleop/target_state/<arm>, QpTarget) -- one
-        subscription PER ARM, routed to that arm's context.
-  * generalization_topic (/prodmp/generalization/<arm>,
-        triago_shared_autonomy_msgs/ProDMPGeneralization, TRANSIENT_LOCAL)
-        -- ONE subscription type/callback per arm, for EVERY arm regardless
-        of trajectory_frame (see _generalization_callback). For a
-        BASE-FRAME arm (trajectory_frame == 'base'), every new generation_id
-        rebuilds that context's base-frame trajectory tables. For an
-        OBJECT-FRAME arm (trajectory_frame == 'object'), the (typically
-        single) generation_id per skill activation builds/caches that
-        context's object-relative trajectory tables once (plus the same
-        one-time rebuild from the EE on the first assisted tick as the
-        base-frame arm, _rebase_path_on_ee); ordinary held-object motion
-        afterward does NOT republish a new generation_id.
+  * ee_state_topic       (/qp_debug/ee_real, QpState) -- one subscription;
+        updates both arms' ee_position/ee_quaternion.
+  * human_target_topic   (/teleop/target_state/<arm>, QpTarget) -- one per arm.
+  * generalization_topic (/prodmp/generalization/<arm>, ProDMPGeneralization,
+        TRANSIENT_LOCAL) -- one per arm, both frames. A base-frame arm
+        rebuilds its tables for every new generation_id; an object-frame arm
+        builds them once per skill activation (plus the one-time rebuild
+        from the EE on the first assisted tick, _rebase_path_on_ee).
   * held_object_pose/twist/valid/id/owner_topic (/handover/held_object_*)
-        -- subscribed once, update EVERY object-frame context's live anchor
-        cache fields every tick (O(1); never rebuild a trajectory table).
+        -- update every object-frame context's live anchor each tick (never
+        rebuild a table).
   * left_skill_ready_topic (/handover/left_skill_ready, HandoverSkillReady,
-        TRANSIENT_LOCAL) -- published once an object-frame context's tables
-        are built/invalidated, so handover_task_coordinator can gate
-        assistance_arm on actual readiness instead of assuming it.
-  * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- one publisher
-        per arm; this node is the SOLE publisher on both topics while
-        teleop.mode='shared' is active, for BOTH arms, at all times.
+        TRANSIENT_LOCAL) -- published when an object-frame context's tables
+        are built or invalidated, so handover_task_coordinator gates
+        assistance_arm on actual readiness.
+  * blended_target_topic (/qp/target_state/<arm>, QpTarget) -- one per arm;
+        this node is the only publisher on both while teleop.mode='shared'.
   * assistance_arm_topic (/handover/assistance_arm, String, TRANSIENT_LOCAL)
-        -- the task-lifecycle assistance selector (see module docstring).
-  * active_arm_topic     (/teleop/active_arm, String) -- the device-independent
-        runtime gate (see module docstring). Kept as a single subscription;
-        NOT the task-phase source of truth.
+        -- the task-phase assistance selector.
+  * active_arm_topic     (/teleop/active_arm, String) -- the operator's arm.
 """
 from __future__ import annotations
 
@@ -338,15 +231,13 @@ _VALID_ASSISTANCE_VALUES = ('right', 'left', 'none')
 
 @dataclass
 class _ReconstructedTables:
-    """Temporary result of reconstructing a ProDMP generalization in the
-    BASE frame (triago-unified-prodmp-generalization-migration-handoff,
-    Section 6.3). Returned by _reconstruct_generalized_tables; consumed by
-    EITHER _install_base_frame_tables (used as-is) or
-    _install_object_frame_tables (rotated into the held-object frame before
-    being cached on the ArmContext). Never stored directly on an ArmContext
-    itself -- it is intentionally ephemeral, so a bug can't accidentally let
-    a base-frame reconstruction leak into a context expecting object-frame
-    tables, or vice versa."""
+    """A ProDMP generalization reconstructed in the BASE frame.
+
+    Returned by _reconstruct_generalized_tables; consumed by either
+    _install_base_frame_tables (as-is) or _install_object_frame_tables
+    (rotated into the held-object frame first). Never stored on an
+    ArmContext, so a base-frame reconstruction cannot leak into a context
+    expecting object-frame tables, or vice versa."""
 
     mu_pos: np.ndarray
     sigma_pos: np.ndarray
@@ -357,18 +248,15 @@ class _ReconstructedTables:
     goal_orientation_rotvec: np.ndarray
     tau: float
     has_orientation: bool
-    # Settle-tail-excluded bound, computed ONCE in _reconstruct_generalized_tables from the
-    # integrated path before its final sample is pinned to the goal. Both
-    # installers copy it rather than recomputing: they used to derive it
-    # independently from mu_pos and from its rigid-transformed object-frame
-    # counterpart, which are mathematically identical (rotation and
-    # translation preserve segment lengths) but were never cross-checked.
+    # Length excluding the settle tail, computed once from the integrated path
+    # before its final sample is pinned to the goal. Both installers copy it
+    # (a rigid transform preserves segment lengths), never recompute it.
     n_active: int
 
 
 @dataclass
 class ArmContext:
-    """All per-arm state for the single-arbitrator dual-arm refactor.
+    """All per-arm state.
 
     Model fields are populated once at startup by _load_model_for_arm and
     never mutated afterward. Generalized-trajectory and arbitration fields
@@ -397,23 +285,15 @@ class ArmContext:
     # q_target = q0_nom * exp(rotvec) holds unchanged.
     learning_model: Optional[object] = None
 
-    # --- Trajectory-frame mode (Option A hybrid-frame brief, Section 2) --
-    # "base": this context's trajectory tables (mu_t/sigma_t/...) are
-    #         expressed in base_footprint, rebuilt on every generalization
-    #         broadcast on /prodmp/generalization/<arm> -- the right arm's
-    #         unchanged behavior.
-    # "object": this context's trajectory tables are expressed relative to
-    #         a held object's frame, built ONCE per skill activation from a
-    #         ProDMPGeneralization message (trajectory_frame ==
-    #         TRAJECTORY_FRAME_OBJECT) and cached; ordinary held-object
-    #         motion updates ONLY the live anchor pose fields below, never
-    #         mu_t_object/sigma_t_object themselves -- the left arm under
-    #         Option A.
+    # --- Trajectory frame -------------------------------------------------
+    # "base": tables (mu_t/sigma_t/...) in base_footprint, rebuilt on every
+    #         generalization on /prodmp/generalization/<arm>.
+    # "object": tables relative to the held object's frame, built once per
+    #         skill activation and cached; held-object motion updates only
+    #         the live anchor fields below, never mu_t_object/sigma_t_object.
     trajectory_frame: str = "base"
 
-    # --- Generalized trajectory, BASE FRAME (rebuilt on this arm's
-    # /prodmp/generalization/<arm> broadcast; trajectory_frame == "base"
-    # only -- right arm) -------------------------------------------------
+    # --- Generalized trajectory, BASE FRAME (trajectory_frame == "base") --
     mu_t: Optional[np.ndarray] = None
     sigma_t: Optional[np.ndarray] = None
     mu_t_ori: Optional[np.ndarray] = None
@@ -426,25 +306,18 @@ class ArmContext:
     n_traj: int = 0
     n_active: int = 0        # effective length excluding the settle tail
 
-    # --- Unified ProDMP generalization dedup/staleness identity (triago-
-    # unified-prodmp-generalization-migration-handoff, Section 6.6). Keyed
-    # on (arm, generation_id, header stamp) instead of a floating-point
-    # allclose comparison over start/goal: a redelivery of the SAME
-    # generation_id (e.g. a restarted arbitrator re-receiving the
-    # TRANSIENT_LOCAL latch) is ignored; the SAME generation_id arriving
-    # again with DIFFERENT content is a conflict (logged as an error, never
-    # silently accepted). Shared identity fields for EITHER trajectory_frame
-    # representation. ------------------------------------------------------
+    # --- Duplicate detection for incoming generalizations, keyed on
+    # (arm, generation_id, header stamp), for both frames: the same
+    # generation_id redelivered (e.g. the latched message after an
+    # arbitrator restart) is ignored; the same generation_id with different
+    # content is a conflict, logged as an error and never accepted. -------
     last_generation_id: Optional[int] = None
     last_generation_stamp_ns: Optional[int] = None
     last_skill_name: str = ""
 
-    # --- Generalized trajectory, OBJECT FRAME (built ONCE per activation
-    # from a ProDMPGeneralization message with trajectory_frame ==
-    # TRAJECTORY_FRAME_OBJECT; trajectory_frame == "object" only -- left arm
-    # under Option A). Never rebuilt in response to held-object pose/twist
-    # updates -- see _generalization_callback/_install_object_frame_tables
-    # vs. _held_object_pose_callback below. ------------------------------
+    # --- Generalized trajectory, OBJECT FRAME (trajectory_frame ==
+    # "object"; built once per activation, never rebuilt by held-object
+    # pose/twist updates) ------------------------------------------------
     mu_t_object: Optional[np.ndarray] = None
     sigma_t_object: Optional[np.ndarray] = None
     mu_t_ori_object: Optional[np.ndarray] = None
@@ -460,11 +333,9 @@ class ArmContext:
     anchor_object_orientation: Optional[np.ndarray] = None
     skill_ready: bool = False
 
-    # --- Live held-object tracking state (trajectory_frame == "object"
-    # only; updated by the held_object_pose/twist/valid/id/owner
-    # subscriptions EVERY tick -- see Section 5.1/11 of the brief. These
-    # updates are O(1) cache writes; they never trigger a trajectory
-    # rebuild.) ------------------------------------------------------------
+    # --- Live held-object state (trajectory_frame == "object"; written by
+    # the held_object_* subscriptions every tick, never triggers a
+    # trajectory rebuild) ------------------------------------------------
     object_position: Optional[np.ndarray] = None
     object_orientation: Optional[np.ndarray] = None
     object_linear_velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
@@ -474,8 +345,7 @@ class ArmContext:
     object_valid: bool = False
     object_owner: str = ""
     # Previous tick's live object pose, used only for the large-jump/
-    # excessive-speed safety checks in _validate_live_anchor (Section 11);
-    # never used for any trajectory or arbitration math.
+    # excessive-speed checks in _validate_live_anchor.
     _prev_object_position: Optional[np.ndarray] = None
     _prev_object_orientation: Optional[np.ndarray] = None
     _prev_object_stamp: Optional[Time] = None
@@ -492,10 +362,10 @@ class ArmContext:
     q_ref: Optional[np.ndarray] = None
     j_prev: Optional[int] = None
     # Once the blended reference enters the terminal grasp basin, keep the
-    # commanded look-ahead at the exact final ProDMP sample.  The geometric
-    # nearest phase may still move backward (when phase_forward_only=false),
-    # but small final alignment corrections must not replay earlier position
-    # and wrist-orientation samples.  Reset at skill lifecycle boundaries.
+    # commanded look-ahead at the exact final ProDMP sample. The nearest
+    # phase may still move backward (phase_forward_only=false), but small
+    # final alignment corrections must not replay earlier position and
+    # wrist-orientation samples. Reset at skill lifecycle boundaries.
     terminal_target_locked: bool = False
     # True until the first tick this arm arbitrates, and again after every
     # tick it does not (pass-through, grasp, inactive arm...). While not
@@ -528,10 +398,9 @@ class ArmContext:
     guidance_geometry_out: Optional[tuple] = None
     guidance_geometry_out_time: float = 0.0
     # Per-arm calibrated C_R scaling bounds. Seeded from the shared
-    # C_R_*_min/max parameters, then independently recalibrated per rebuild
-    # if auto_calibrate_cr_bounds is set -- a left-arm rebuild must NEVER
-    # overwrite the right arm's calibrated bounds (this was the risk the
-    # handoff's "state contamination" row calls out, generalized to bounds).
+    # C_R_*_min/max parameters, then recalibrated per rebuild if
+    # auto_calibrate_cr_bounds is set; one arm's rebuild never touches the
+    # other arm's bounds.
     c_r_lin_min: float = -10.0
     c_r_lin_max: float = 10.0
     c_r_ang_min: float = -10.0
@@ -542,7 +411,7 @@ class ArmContext:
     c_r_lin_med: float = 0.0
     c_r_ang_med: float = 0.0
 
-    # Bookkeeping (per-arm throttling/dedupe, previously node-level statics).
+    # Bookkeeping (per-arm throttling/dedupe).
     marker_tick: int = 0
     # True while this arm's reference marker is on screen, so the other arm's
     # marker is cleared exactly once when it stops being the operated one.
@@ -552,14 +421,11 @@ class ArmContext:
 
 
 class SharedAutonomyArbitrator(Node):
-    """Own both left and right QP command outputs from one process.
+    """Own both arms' QP command outputs from one process.
 
-    Maintains one ArmContext per configured arm (see module docstring). Runs
-    the confidence-weighted blending law for at most one arm per tick,
-    selected by task_assistance_arm (task lifecycle) AND active_arm
-    (teleoperation runtime gate) agreeing; every other arm/combination is
-    pass-through. See the module docstring for the full law and the three
-    guidance modes.
+    One ArmContext per configured arm; the blending law runs for at most one
+    arm per tick (task_assistance_arm and active_arm must agree), every
+    other arm is pass-through. See the module docstring.
     """
 
     def __init__(self):
@@ -611,12 +477,9 @@ class SharedAutonomyArbitrator(Node):
                 QpTarget, f'/teleop/target_state/{arm}',
                 (lambda msg, a=arm: self._human_callback(a, msg)), 10)
 
-            # Unified ProDMP generalization interface: ONE subscription type
-            # (ProDMPGeneralization) for EVERY arm, regardless of
-            # trajectory_frame. The message's own trajectory_frame field
-            # (validated against self.expected_trajectory_frame_by_arm in
-            # _generalization_callback) determines whether this arm's
-            # base-frame or object-frame tables get built/installed.
+            # One subscription per arm for both frames; the message's
+            # trajectory_frame (validated in _generalization_callback) selects
+            # base-frame or object-frame tables.
             self.create_subscription(
                 ProDMPGeneralization, f'/prodmp/generalization/{arm}',
                 (lambda msg, a=arm: self._generalization_callback(a, msg)), gen_qos)
@@ -625,9 +488,8 @@ class SharedAutonomyArbitrator(Node):
                 QpTarget, f'/qp/target_state/{arm}', 10)
             self.pub_guidance_geometry[arm] = self.create_publisher(
                 GuidanceGeometry, f'/arbitrator/guidance_geometry/{arm}', 10)
-            # Per-arm alpha/j_star topics (handoff Section 6.7/10.6/11): each
-            # arm context owns its own topic exclusively, so two contexts
-            # inside this single process cannot clobber each other.
+            # Per-arm alpha/j_star topics, so the two contexts never
+            # overwrite each other.
             self.pub_alpha_lin_per_arm[arm] = self.create_publisher(
                 Float64, f'/arbitrator/{arm}/alpha_lin', 10)
             self.pub_alpha_ang_per_arm[arm] = self.create_publisher(
@@ -663,16 +525,11 @@ class SharedAutonomyArbitrator(Node):
             GraspStateUpdate, '/grasp_module/grasp_state',
             self._grasp_state_callback, 10)
 
-        # --- Held-object tracking (Option A hybrid-frame, brief Section
-        # 5.1/11). Single set of subscriptions (there is one physical held
-        # object being tracked); every object-frame ArmContext's live
-        # anchor fields are updated from the SAME messages. These callbacks
-        # are O(1) cache writes ONLY -- they must never rebuild a trajectory
-        # table (that only happens once per activation, in
-        # _generalization_callback -> _install_object_frame_tables). If no
-        # arm is configured with trajectory_frame == 'object', these
-        # subscriptions are harmless no-ops (the callbacks simply have no
-        # context to update).
+        # --- Held-object tracking: one set of subscriptions (one physical
+        # object) updating every object-frame context's live anchor. The
+        # callbacks only write the cache; tables are built once per
+        # activation in _generalization_callback. No-ops when no arm uses
+        # the object frame.
         self.object_frame_arms = [
             arm for arm in self.arms if self.contexts[arm].trajectory_frame == 'object']
         self.sub_held_object_pose = self.create_subscription(
@@ -686,8 +543,7 @@ class SharedAutonomyArbitrator(Node):
         self.sub_held_object_owner = self.create_subscription(
             String, self.held_object_owner_topic, self._held_object_owner_callback, 10)
 
-        # Readiness handshake publisher (brief Section 9): one topic shared
-        # by every object-frame arm; each ready message identifies its own
+        # Readiness handshake: one topic shared by every object-frame arm; each ready message identifies its own
         # arm/object_id/candidate_id so the coordinator can match it against
         # the activation it is currently waiting on.
         self.pub_skill_ready = self.create_publisher(
@@ -699,10 +555,9 @@ class SharedAutonomyArbitrator(Node):
                 PoseStamped, f'/prodmp/reanchor/{arm}', gen_qos)
             for arm in self.arms}
 
-        # --- Legacy unqualified diagnostics (mirror whichever arm is
-        # currently blending -- see module docstring "HAPTIC GUIDANCE
-        # PUBLISHERS"). Kept for existing single-arm live_plotter_*.py
-        # tooling; new dual-arm-aware code must use the per-arm topics above.
+        # --- Unqualified diagnostics: mirror whichever arm is blending this
+        # tick. Read by the experiment bag recording and
+        # live_plotter_arbitration.
         self.pub_alpha_lin = self.create_publisher(Float64, '/arbitrator/alpha_lin', 10)
         self.pub_alpha_ang = self.create_publisher(Float64, '/arbitrator/alpha_ang', 10)
         self.pub_C_R_lin = self.create_publisher(Float64, '/arbitrator/C_R_lin', 10)
@@ -739,37 +594,29 @@ class SharedAutonomyArbitrator(Node):
         """Declare and read the ROS 2 parameters (see arbitrator_params.yaml).
 
         Model-loading and confidence/spring/covariance-mapping parameters
-        are SHARED across both arm contexts (Section 6.3: "remain shared
-        unless per-arm tuning is intentionally added later"). Only the
-        'arms' list and the two task/gating topics are new relative to the
-        single-arm version of this node.
+        are shared by both arm contexts.
         """
         # Path start further than this from the EE when arbitration (re)starts
         # triggers a rebuild of the path from the EE (_reanchor_to_ee).
         self.reanchor_tolerance_m = 1e-3
 
         # ProDMP model. alpha_z/alpha_s/num_basis/basis_width MUST match the
-        # values used at extraction for EACH arm; arm-specific model FILES are
-        # still per-arm via <data_dir>/<arm>/... .
-        # dt is the EXCEPTION and is NOT an extraction parameter: the basis
-        # centres depend only on num_basis/alpha_s, and mu_w/sigma_w are
-        # dt-independent, so the model can be resampled at any density without
-        # re-extracting. dt is purely the ROLLOUT SAMPLING PERIOD -- it sets
-        # how finely the tube tables are discretised (n_steps =
-        # int((tau+settle)/dt)+1) and therefore how long each tube sample is
-        # held by the rate_hz loop. See arbitrator_params.yaml's dt block.
-        # WARNING: every parameter expressed in TRAJECTORY SAMPLES scales
-        # INVERSELY with dt -- lookahead_steps, nearest_search_window,
-        # policy_field.tangent_half_window, and settle_motion_tol_m (a
-        # PER-SAMPLE motion threshold). _validate_dt_coupled_params() below
-        # warns if they look inconsistent with dt.
+        # values used at extraction for each arm (model files are per arm,
+        # <data_dir>/<arm>/...).
+        # dt is NOT an extraction parameter: the basis and mu_w/sigma_w do not
+        # depend on it. It is the rollout sampling period of the tube tables
+        # (n_steps = int((tau+settle)/dt)+1).
+        # Every parameter counted in TRAJECTORY SAMPLES scales inversely with
+        # dt -- lookahead_steps, nearest_search_window,
+        # policy_field.tangent_half_window and settle_motion_tol_m (a
+        # per-sample motion); _validate_dt_coupled_params() warns if they look
+        # inconsistent with dt.
         self.declare_parameter('data_dir', '/tmp/prodmp_data')
         self.declare_parameter('output_filename', 'prodmp_extracted_data')
         # Arms whose model is a prodmp_learning model instead of a
-        # prodmp_processing .npz (Stage 9). Loaded from
+        # prodmp_processing .npz. Loaded from
         # <learning_model_dir>/<arm>/<learning_model_filename>_<arm>.npz
-        # ('' learning_model_dir -> data_dir). Any arm not listed is loaded
-        # exactly as before.
+        # ('' learning_model_dir -> data_dir).
         self.declare_parameter('learning_model_arms', [''])
         self.declare_parameter('learning_model_dir', '')
         self.declare_parameter('learning_model_filename', 'prodmp_learning_model')
@@ -777,8 +624,7 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('alpha_s', 4.0)
         self.declare_parameter('num_basis', 80)
         self.declare_parameter('basis_width', 1.0)
-        # Defaults below track config/arbitrator_params.yaml so that running
-        # this node WITHOUT the params file behaves like the shipped config.
+        # Defaults track config/arbitrator_params.yaml.
         self.declare_parameter('dt', 0.01)
 
         # Which arms this single node owns a context for. Order does not
@@ -790,32 +636,19 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('initial_assistance_arm', 'right')
         self.declare_parameter('assistance_arm_topic', '/handover/assistance_arm')
 
-        # --- Option A hybrid-frame: per-arm trajectory-frame mode -------------
-        # Which representation each arm's context uses (see ArmContext.
-        # trajectory_frame and the module docstring's "GENERALIZATION
-        # DEPENDENCY" section). "base" rebuilds trajectory tables on every
-        # ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_BASE)
-        # received on /prodmp/generalization/<arm> (right, unchanged);
-        # "object" builds them ONCE per skill activation from a
-        # ProDMPGeneralization(trajectory_frame=TRAJECTORY_FRAME_OBJECT)
-        # message on the SAME topic and caches them in the held-object frame
-        # (left). Arms not present in either dict below default to "base"
-        # (safe fallback matching pre-Option-A behavior).
+        # --- Per-arm trajectory frame, "base" or "object" (see ArmContext.
+        # trajectory_frame and the module docstring). Arms not listed default
+        # to "base".
         self.declare_parameter('right_trajectory_frame', 'base')
         self.declare_parameter('left_trajectory_frame', 'object')
-        # NOTE: left_object_relative_init_topic REMOVED (unified ProDMP
-        # generalization migration): every arm's generalization -- base or
-        # object frame -- now arrives on the SAME /prodmp/generalization/
-        # <arm> topic with the SAME message type; there is no separate
-        # one-shot init topic any more.
-        # Readiness handshake (brief Section 9): published once this arm's
+        # Readiness handshake: published once this arm's
         # object-relative tables are built and cached, consumed by
         # handover_task_coordinator to gate the LEFT_HANDOVER_PREPARING ->
         # LEFT_HANDOVER_ASSISTED transition instead of assuming readiness
         # immediately after activation.
         self.declare_parameter('left_skill_ready_topic', '/handover/left_skill_ready')
 
-        # --- Object-tracking safety parameters (brief Section 11) -------------
+        # --- Object-tracking safety parameters ---------------------------------
         # Topics the object-frame arm context(s) subscribe to for the live
         # held-object anchor (held_object_tracker.py's publishers).
         self.declare_parameter('held_object_pose_topic', '/handover/held_object_pose')
@@ -837,10 +670,10 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('max_object_rotation_jump_rad', 0.7854)  # ~45 deg
         # Tracking-speed guard: above this speed the anchor is considered
         # too fast to track reliably; assistance is smoothly reduced
-        # (alpha scaled toward 0) rather than cut immediately, per Section 11.
+        # (alpha scaled toward 0) rather than cut immediately.
         self.declare_parameter('max_trackable_object_linear_speed_mps', 1.0)
         self.declare_parameter('max_trackable_object_angular_speed_radps', 3.0)
-        # Bounded anchor-motion feedforward (Section 7.5): the object's
+        # Bounded anchor-motion feedforward: the object's
         # tracked linear/angular velocity contributes a feedforward term to
         # the object-frame arm's assistive twist so the assist anticipates a
         # continuously-moving anchor instead of only chasing its current
@@ -861,23 +694,12 @@ class SharedAutonomyArbitrator(Node):
         # immediately; snapshots are rate bounded per arm.
         self.declare_parameter('debug.gating.enabled', True)
         self.declare_parameter('debug.gating.period_s', 0.5)
-        # Minimum device speed [m/s or rad/s] to be considered "active". Below
-        # it the operator is idle: alpha=0 and user_twist=0, so v_blend=0 and
-        # x_ref freezes -- if the operator stops, the assistance stops.
-        #
-        # "Not touching the device" publishes an EXACT hardcoded zero twist
-        # (every Haption strategy's on_deadman_inactive/clutch-engaged/homing
-        # path calls set_teleop_velocity(arm, 0,0,0[,0,0,0]) -- see
-        # haption_strategy_*.py), so this only needs to filter genuine
-        # hand-tremor/device noise while the operator IS holding the handle,
-        # not guard against a noisy "idle" signal. The OLD default (0.005)
-        # was tuned too high: holding the handle perfectly still logged twist
-        # norms of ~0.00047 m/s (linear) / ~0.0067 rad/s (angular) on real
-        # hardware, which the old threshold could still classify as "idle"
-        # (alpha forced to 0) even at a high-confidence, on-path point where
-        # the full C_R/C_H law would otherwise pull the reference toward the
-        # target as expected. Lowered to sit below that measured linear noise
-        # floor while staying well above the exact 0.0 "not touching" signal.
+        # Minimum device speed [m/s or rad/s, either channel] to count as
+        # active (_is_human_input_active). Below it the operator is idle and
+        # the automation is gated off, so the assistance stops when the
+        # operator stops. Releasing the device sends an exact zero twist
+        # (haption_strategy_*.py). Measured still-hand noise on the device:
+        # ~0.0005 m/s linear, ~0.007 rad/s angular.
         self.declare_parameter('human_velocity_deadband', 0.001)
 
         # Confidence / arbitration tuning (independent per channel, shared
@@ -886,111 +708,61 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('q_ang', 3.0)
         self.declare_parameter('T_f', 200)
         # Steepness of the C_Rs sigmoid: C_Rs is scaled onto [-gain, +gain]
-        # before sigmoid(C_Rs) (see _scale_C_R_median), so gain directly sets
-        # how quickly the robot-confidence term saturates as C_R moves away
-        # from the trajectory's median. DEFAULT 10.0 matches the original
-        # paper-derived steepness (saturates within roughly +-40% of the
-        # calibrated range around the median). Lower it (e.g. 3.0-5.0) for a
-        # more GRADED response across the full trajectory instead of a near-
-        # binary on/off transition -- the median-centering (C_R_med) still
-        # decides WHERE the 50% point sits; this decides how sharply it
-        # transitions on either side of that point.
+        # before sigmoid(C_Rs) (_scale_C_R_median). 10.0 = the paper's range.
+        # Lower (e.g. 3-5) gives a more graded response along the trajectory;
+        # the median C_R_med still sets where the 50% point sits.
         self.declare_parameter('c_r_sigmoid_gain_lin', 10.0)
         self.declare_parameter('c_r_sigmoid_gain_ang', 10.0)
         # Manual C_R bounds, used ONLY when auto_calibrate_cr_bounds is
-        # false. These are bounds on the RAW C_R = -log(trace Sigma), which
-        # for a real tube (trace far below 1 m^2 / rad^2) is strongly
-        # POSITIVE -- roughly 5..12 on the trained right-arm model. A
-        # symmetric-about-zero range like [-10, 10] therefore does NOT
-        # bracket the data sensibly, and the sigmoid centre C_R_med stays at
-        # its 0.0 initialiser because only _calibrate_cr_bounds ever assigns
-        # it. _warn_cr_bounds reports both failures at startup with the
-        # measured range to copy in. Prefer auto_calibrate_cr_bounds.
+        # false. They bound the RAW C_R = -log(trace Sigma), which for a real
+        # tube is strongly positive (about 5..12 on the right-arm model), so
+        # [-10, 10] does not bracket it, and C_R_med stays 0 (only
+        # _calibrate_cr_bounds sets it). _warn_cr_bounds reports the measured
+        # range at startup. Prefer auto_calibrate_cr_bounds.
         self.declare_parameter('C_R_lin_min', -10.0)
         self.declare_parameter('C_R_lin_max', 10.0)
         self.declare_parameter('C_R_ang_min', -10.0)
         self.declare_parameter('C_R_ang_max', 10.0)
-        # If true, IGNORE the C_R_*_min/max above and set them online, PER
-        # ARM CONTEXT, every time that context's trajectory tables are
-        # (re)built, to the actual per-trajectory min/max of
-        # C_R = -log(trace Sigma). See ArmContext.c_r_lin_min etc.
+        # If true, ignore C_R_*_min/max and set them per arm, every time that
+        # arm's tables are (re)built, to the trajectory's own min/max of
+        # C_R = -log(trace Sigma).
         self.declare_parameter('auto_calibrate_cr_bounds', True)
-        # Percentile used to clip the C_R auto-calibration bounds (see
-        # _cr_calibration_bounds), instead of the strict min/max, within the
-        # runtime-reachable range (ctx.n_active).
-        # DEFAULT 0.0 (strict min/max), because the problem this clipping
-        #   existed to solve is now solved at its source by flooring.
-        #   History: C_R is NOT monotonic along the trajectory -- it peaks
-        #   right after the start, where all demos agree so trace(Sigma)
-        #   collapses toward 0 and -log diverges (46.05 on the trained
-        #   right-arm model), dips through the middle of the motion, then
-        #   climbs again toward the goal without recovering that peak.
-        #   Under strict min/max that divergent head set c_r_lin_max for
-        #   the WHOLE trajectory, so even the goal region only reached
-        #   C_Rs~=4 instead of +10. percentile=5.0 was the workaround: drop
-        #   the top and bottom 5% of samples BY RANK.
-        #
-        #   _cr_raw_values now floors the covariance first (see
-        #   _floored_trace), which removes the same head BY CAUSE -- a tube
-        #   narrower than the physical noise floor is reported AS the noise
-        #   floor -- capping C_R at 11.33 where the raw value reached
-        #   46.05. Measured on that model: the degenerate head is 101 of
-        #   2432 active samples (4.15%), and percentile=5.0 happened to
-        #   land at 11.25, within 0.08 of the floored ceiling. The two
-        #   agreed only by coincidence of magnitude; a model whose
-        #   degenerate head exceeds 5% would leak singular values into the
-        #   bound and collapse the scale again.
-        #
-        #   Keeping BOTH is the configuration to avoid: the clipping also
-        #   clamped the bottom 5%, manufacturing a hard floor on C_Rs
-        #   exactly where the tube is widest and the operator should have
-        #   the most freedom. Measured over a full traversal, dropping it
-        #   took C_Rs pinned at the -10 rail from 17.6% of the run to 1.5%.
-        #   Set back to 5.0 only if the flooring is reverted.
-        #   p must be in [0, 49].
+        # Percentile used to clip the C_R auto-calibration bounds
+        # (_cr_calibration_bounds) within the reachable range (ctx.n_active);
+        # 0.0 = strict min/max. Clipping is not needed: C_R diverges right
+        # after the start, where all demos agree and trace(Sigma) -> 0, but
+        # _floored_trace already removes that peak at its cause. Clipping as
+        # well would also clamp the bottom of the range, pinning C_Rs at -10
+        # exactly where the tube is widest. Use 5.0 only without the
+        # flooring. p must be in [0, 49].
         self.declare_parameter('cr_calibration_percentile', 0.0)
         # Weight of the orientation term (radians^2) added to the position term
         # (meters^2) in the nearest-point search: dist = pos_dist_sq +
         # orientation_weight * ori_dist_sq.
-        # DEFAULT 0.0 (position-only). "Nearest point on the path" is a
-        # geometric position projection; the orientation at that index is then
-        # used for the orientation spring. A non-zero weight is DANGEROUS
-        # because position (m^2, ~1e-3) and orientation (rad^2, up to several)
-        # are on wildly different scales: with weight=1.0 the orientation term
-        # dominates by ~1000x, so the search minimises orientation distance and
-        # ignores position -- when the operator moves position toward the goal
-        # but keeps the wrist near the start orientation, the best orientation
-        # match is at a LOW index and j* races to the start (the reported jump).
-        # Only set >0 (small, e.g. 1e-3) if the position path self-intersects
-        # and you need orientation to disambiguate.
+        # 0.0 = position-only projection; the orientation at that index then
+        # drives the orientation spring. Position (m^2, ~1e-3) and orientation
+        # (rad^2, up to several) differ in scale by ~1000x, so a weight of 1.0
+        # lets orientation dominate and j* jumps back to the start when the
+        # wrist lags. Only set it > 0 (small, e.g. 1e-3) if the position path
+        # self-intersects and orientation must disambiguate.
         self.declare_parameter('orientation_weight', 0.0)
         # Covariance floor for the human-confidence Mahalanobis distance: the
         # minimum EIGENVALUE (per-axis variance, in the demonstrations' own
         # principal directions) the metric will trust. _regularize_covariance
         # eigen-decomposes Sigma_j and clamps each eigenvalue individually to
         # at least floor^2, i.e. Sigma_eff = V @ diag(max(lambda_i, floor^2))
-        # @ V^T -- NOT an additive Sigma + floor^2*I. This is deliberate: an
-        # additive floor shifts EVERY eigenvalue (even large, well-estimated
-        # ones) and washes the demonstrations' real anisotropic shape toward
-        # isotropic as floor dominates; eigenvalue clamping leaves any axis
-        # ABOVE the floor completely untouched, so a genuinely tight-in-X,
-        # wide-in-Y tube stays tight-in-X, wide-in-Y after regularization --
-        # only axes that are near-singular get floored.
+        # @ V^T -- NOT an additive Sigma + floor^2*I, which would shift every
+        # eigenvalue and wash the tube's anisotropic shape toward isotropic.
+        # Axes above the floor are untouched; only near-singular ones are
+        # floored.
         #
-        # This is now a PURE NUMERICAL/PHYSICAL NOISE FLOOR (guards Sigma^-1
-        # against exploding on an exactly- or near-zero eigenvalue, e.g. the
-        # t=0 artifact where position_basis() integrates from a zero initial
-        # condition), NOT a statement about "the smallest tracking error a
-        # human can reasonably hold" -- that was the OLD (~1cm/~10deg)
-        # rationale, and it backfired: a floor that big neglects any real
-        # tracking error up to its own size, in every direction, everywhere
-        # the true tube happens to be tighter than the floor. Keep this well
-        # below any deviation magnitude you actually want the confidence law
-        # to register. Defaults below are a first-pass guess at a genuine
-        # tremor/measurement-noise floor (an order of magnitude under the
-        # old values) -- validate against real noise-floor measurements the
-        # same way human_velocity_deadband's value was empirically re-tuned,
-        # rather than treating these as final.
+        # This is a numerical/physical noise floor (it keeps Sigma^-1 finite
+        # on near-zero eigenvalues, e.g. at t=0 where all demonstrations
+        # coincide), not "the smallest error a human can hold": a large floor
+        # ignores every real tracking error up to its own size. Keep it well
+        # below any deviation the confidence law should register. The
+        # defaults are a first guess at tremor/measurement noise, not yet
+        # validated on hardware.
         self.declare_parameter('sigma_floor_m', 0.002)          # ~2 mm
         self.declare_parameter('sigma_floor_rad', 0.0349)       # ~2 deg
 
@@ -1076,16 +848,13 @@ class SharedAutonomyArbitrator(Node):
         # or 'vector_field' (sample j* + tangent). Both use the phase j* of
         # x_ref, the reference sent to the QP.
         self.declare_parameter('guidance_renderer', 'impedance')
-        # Speed limit of the PUBLISHED path sample [m/s, rad/s]. The sample
-        # (and its tangent/covariance) follows the phase j* of the reference,
-        # which jumps when the path folds back close to the reference (two
-        # branches at nearly the same distance). The jump is
-        # real geometry, so it is not removed from the estimate (j* is the
-        # paper's exact argmin and blending is untouched); the haptic geometry
-        # instead morphs toward the new sample at no more than this speed. Set
-        # above the sample's own speed in normal tracking (99.9th percentile
-        # 0.14 m/s / 0.62 rad/s on recorded runs), so it only acts on jumps.
-        # 0 disables a limit.
+        # Speed limit of the PUBLISHED path sample [m/s, rad/s]. j* jumps when
+        # the path folds back close to the reference (two branches at nearly
+        # the same distance). The jump is real geometry, so j* (the paper's
+        # exact argmin) and the blending keep it; only the haptic geometry
+        # morphs toward the new sample at no more than this speed. Set above
+        # the sample's speed in normal tracking (99.9th percentile 0.14 m/s /
+        # 0.62 rad/s on recorded runs), so it only acts on jumps. 0 disables.
         self.declare_parameter('guidance_point_max_speed_mps', 0.15)
         self.declare_parameter('guidance_point_max_speed_radps', 0.8)
         # vector_field: half-width (trajectory samples) of the window used to
@@ -1094,12 +863,11 @@ class SharedAutonomyArbitrator(Node):
         # Minimum window-averaged speed the path TANGENT is trusted at (see
         # trajectory_tangent_and_speed/trajectory_angular_tangent_and_
         # speed's min_speed docstring): below it the tangent is treated as
-        # unknown (zero) rather than a noise-dominated unit vector. Rollouts
-        # start/settle at rest (see lookahead_distance_m's docstring), so
-        # near the start/goal a few microns of noise would otherwise define
-        # a meaningless direction. The tube is free where the tangent is
-        # unknown. First-guess thresholds, not validated on hardware:
-        # 5 mm/s translation, ~3 deg/s rotation.
+        # unknown (zero) rather than a noise-dominated unit vector: rollouts
+        # start and settle at rest, so near the start/goal a few microns of
+        # noise would define a meaningless direction. The tube is free where
+        # the tangent is unknown. First-guess thresholds, not validated on
+        # hardware: 5 mm/s translation, ~3 deg/s rotation.
         self.declare_parameter('policy_field.tangent_min_speed_lin_mps', 0.005)
         self.declare_parameter('policy_field.tangent_min_speed_ang_radps', 0.05)
 
@@ -1141,14 +909,10 @@ class SharedAutonomyArbitrator(Node):
         self.assistance_arm_topic = str(
             gp('assistance_arm_topic').get_parameter_value().string_value)
 
-        # --- Option A hybrid-frame: per-arm trajectory-frame mode -------------
-        # DEPLOYMENT-level expectation of which trajectory_frame each arm's
-        # generalization messages should carry (renamed from
-        # trajectory_frame_by_arm -- unified ProDMP generalization migration,
-        # Section 8.1): the message declares the REQUESTED frame; this YAML
-        # setting declares what THIS deployment permits. A mismatch is
-        # rejected (logged as an error, not installed) rather than silently
-        # reinterpreted -- see _generalization_callback.
+        # --- Per-arm trajectory frame: the message declares the REQUESTED
+        # frame, this setting what the deployment permits. A mismatch is
+        # rejected (logged as an error, not installed) -- see
+        # _generalization_callback.
         self.expected_trajectory_frame_by_arm = {
             'right': str(gp('right_trajectory_frame').get_parameter_value().string_value)
                      .strip().lower() or 'base',
@@ -1316,12 +1080,10 @@ class SharedAutonomyArbitrator(Node):
         """Warn when a parameter expressed in TRAJECTORY SAMPLES has not been
         rescaled to match dt.
 
-        dt is the rollout sampling period: the tube tables are built with
-        n_steps = int((tau + settle)/dt) + 1 samples, so HALVING dt doubles
-        the number of samples describing the same physical motion. Four
-        parameters are counts of (or per-) those samples, and every one of
-        them therefore has to move INVERSELY with dt to keep its physical
-        meaning fixed:
+        The tube tables have n_steps = int((tau + settle)/dt) + 1 samples, so
+        halving dt doubles the samples describing the same motion. These
+        parameters count (or are per-) samples and must scale inversely with
+        dt to keep their physical meaning:
 
             lookahead_steps              * dt = look-ahead horizon      [s]
             nearest_search_window        * dt = search half-width       [s]
@@ -1329,18 +1091,10 @@ class SharedAutonomyArbitrator(Node):
             path_following.tangent_half_window * dt = tangent window    [s]
             settle_motion_tol_m          / dt = settle speed threshold  [m/s]
 
-        None of this is enforced by ROS parameter typing, and getting it
-        wrong FAILS SILENTLY. The concrete case that motivated this check:
-        dt was lowered 0.1 -> 0.01 while settle_motion_tol_m was left at
-        1e-4. Per-sample motion shrinks tenfold with dt, so the unchanged
-        threshold now marked the trajectory "converged" ten times too early
-        and n_active collapsed from 2432 samples (33.2% of the rollout) to
-        1626 (22.2%) -- a third of the reference silently amputated, with no
-        error anywhere. Restoring 1e-5 restored n_active.
-
-        Bounds below are deliberately wide: this flags a MISSED RESCALE
-        (which is off by the dt ratio, typically 10x), not a tuning choice.
-        Warn-only -- never block startup on a heuristic."""
+        Getting this wrong fails silently (e.g. an unscaled
+        settle_motion_tol_m cuts the end off the active trajectory). The
+        bounds are deliberately wide: they flag a missed rescale (off by the
+        dt ratio, typically 10x), not a tuning choice. Warn-only."""
         dt = self.dt
         if not (dt > 0.0):
             self.get_logger().error(f"dt={dt} is not positive; tube tables cannot be built.")
@@ -1433,7 +1187,7 @@ class SharedAutonomyArbitrator(Node):
         )
 
     def _load_learning_model_for_arm(self, arm: str) -> ArmContext:
-        """Load a prodmp_learning model (Stage 9) into an ArmContext.
+        """Load a prodmp_learning model into an ArmContext.
 
         The arbitrator's only dependence on the model is the table
         reconstruction in _reconstruct_generalized_tables, plus the nominal
@@ -1484,39 +1238,19 @@ class SharedAutonomyArbitrator(Node):
 
     @staticmethod
     def _cr_active_range_indices(n_active, n_traj):
-        """Return (start, end) slicing sigma_t/cr down to the trajectory
-        portion that is representative of real robot confidence AND actually
-        reachable by the runtime j* search, for both calibration and
+        """Return (start, end) slicing sigma_t/cr to the part of the
+        trajectory the runtime j* search can reach, for calibration and
         diagnostics:
-          * end = ctx.n_active, i.e. THE SAME settle-tail-excluded bound the
-            runtime nearest-point search/lookahead are hard-capped at (see
-            _rebuild_tables/_build_object_relative_tables, which compute it
-            from where the trajectory's per-sample motion drops below
-            settle_motion_tol_m -- NOT from tau/dt). Calibrating from a
-            DIFFERENT, larger window (this method previously recomputed
-            end = int(tau/dt), independent of ctx.n_active) sets
-            c_r_lin/ang_max from C_R values at indices j* can NEVER reach at
-            runtime. Verified on the trained right-arm model: tau/dt gives
-            n_active=317 vs. the real runtime-reachable ctx.n_active=246;
-            C_R keeps climbing all the way to the tau boundary, so the
-            unreachable tail [246, 317) supplied the single highest C_R
-            used for c_r_lin_max. Even at j* = ctx.n_active - 1 (the best
-            case reachable at runtime) C_Rs then never gets anywhere near
-            +10 -- the reported "C_Rs never passes ~5" symptom. This is a
-            DIFFERENT defect from the settle-tail-vs-t=0 asymmetry described
-            below; both happened to push C_Rs in the same (deflated)
-            direction, which is why the first fix alone did not resolve it.
-          * start = 1 (skips sample index 0), when more than one active
-            sample exists. position_basis() integrates the forcing-response
-            basis P(t) from the exact zero initial condition (P[0] = 0 by
-            construction, for EVERY model), so Sigma_t[0] = P[0] @ Sigma_w @
-            P[0]^T is EXACTLY zero (floored to the 1e-20 clip), giving
-            C_R[0] = -log(1e-20) ~= 46 -- a numerical artifact of t=0, not a
-            genuinely "confident" point. Left in, it inflates the calibrated
-            range far beyond the trajectory's real C_R spread, which crushes
-            every real in-motion sample toward the bottom of [-10, 10] and
-            pins C_Rs near -10 for almost the entire trajectory -- the
-            originally reported "C_R always at -10" symptom."""
+          * end = ctx.n_active, the same settle-tail-excluded bound the
+            nearest-point search and look-ahead are capped at (computed in
+            _reconstruct_generalized_tables from where per-sample motion
+            drops below settle_motion_tol_m, not from tau/dt). A larger
+            window would set c_r_*_max from samples j* can never reach, so
+            C_Rs would never approach +10.
+          * start = 1 (skip sample 0) when more than one sample exists:
+            position_basis() starts from P[0] = 0, so Sigma_t[0] is exactly
+            zero and C_R[0] = -log(1e-20) ~= 46 is an artifact of t=0. Left
+            in, it stretches the range and pins C_Rs near -10."""
         end = max(1, min(int(n_active), int(n_traj)))
         start = 1 if end > 1 else 0
         return start, end
@@ -1526,15 +1260,11 @@ class SharedAutonomyArbitrator(Node):
         """trace() of the EIGENVALUE-FLOORED covariance, for one (3,3) or a
         batch (n,3,3).
 
-        C_R = -log(trace Sigma) previously used the RAW trace, while M_D used
-        the floored covariance (_regularize_covariance). That inconsistency
-        mattered: where every demonstration starts from the same point the
-        covariance is EXACTLY zero, so the raw -log(trace) diverges. On the
-        trained right-arm model that put C_R's maximum at 69.08 against a
-        median of 7.70, leaving the median at 3.6% of the min-max range and
-        pinning the scaled C_Rs near its floor for essentially the whole
-        trajectory. Flooring here (with the same sigma_floor M_D already
-        uses) bounds C_R at -log(3*floor^2) and restores a usable range.
+        C_R uses the same floored covariance as M_D (_regularize_covariance).
+        Where every demonstration starts from the same point the covariance
+        is exactly zero and the raw -log(trace) diverges, which would
+        stretch the C_R range and pin C_Rs near its floor. Flooring bounds
+        C_R at -log(3*floor^2).
         """
         sigma = np.asarray(sigma, dtype=float)
         floor_var = max(sigma_floor ** 2, 0.0)
@@ -1579,29 +1309,15 @@ class SharedAutonomyArbitrator(Node):
                                sigma_floor: float = 0.0):
         """Return (lo, hi) calibration bounds for scaling C_R into [-10, 10].
 
-        percentile == 0.0 (default): strict min/max over the active,
-            runtime-reachable range -- every sample maps to a distinct point
-            in [-10, 10], but a SINGLE extreme sample (e.g. a genuine but
-            transient tight-covariance point right after the start) sets the
-            ceiling/floor for the entire trajectory, compressing everything
-            else toward the middle/bottom of the scale.
-        percentile == p in (0, 50): use the p-th and (100-p)-th percentiles
-            of the C_R distribution instead of the strict min/max. The most
-            extreme p% of samples on EACH side no longer stretch the scale --
-            they simply CLAMP to +-gain in _scale_C_R_median (correct
-            semantically: "at least as confident/unconfident as the bulk of
-            the trajectory gets"), while the middle (100 - 2p)% of samples
-            -- the bulk of the motion -- get spread across the FULL
-            [-gain, +gain] range instead of a compressed sliver of it.
-            NOTE the shipped default is now 0.0: the divergent head this
-            clipping existed to suppress is removed at its source by
-            eigenvalue flooring (_floored_trace). See cr_calibration_percentile's
-            parameter doc for the concrete right-arm-model numbers that
-            motivated this (median C_Rs was stuck around +4 near the goal
-            under strict min/max, because one early-trajectory sample right
-            after the start set a ceiling the goal region could never reach).
-        Values outside [0, 49] are clamped defensively (50 would collapse
-        lo/hi to the same point)."""
+        percentile == 0.0 (default): strict min/max over the reachable
+            range; a single extreme sample sets the bound for the whole
+            trajectory.
+        percentile == p in (0, 50): the p-th and (100-p)-th percentiles. The
+            extreme p% on each side clamp to +-gain in _scale_C_R_median,
+            and the middle (100 - 2p)% spread over the full range. Not needed
+            with eigenvalue flooring (_floored_trace), which removes the
+            divergent start at its cause.
+        Values outside [0, 49] are clamped (50 would collapse lo/hi)."""
         cr = cls._cr_raw_values(sigma_t, n_active, sigma_floor)
         p = float(np.clip(percentile, 0.0, 49.0))
         if p <= 0.0:
@@ -1613,19 +1329,12 @@ class SharedAutonomyArbitrator(Node):
         return lo, hi
 
     def _confidence_covariances(self, ctx: ArmContext):
-        """Return (sigma_lin, sigma_ang) -- the covariance tables
-        AUTHORITATIVE for this context's currently-installed trajectory,
-        selected by ctx.trajectory_frame rather than assuming the base-frame
-        arrays (three-issue-fix handoff, Issue 1). A base-frame context's
-        real tables live in ctx.sigma_t/ctx.sigma_t_ori; an object-frame
-        context's real tables live in ctx.sigma_t_object/sigma_t_ori_object
-        -- the base-frame arrays are explicitly cleared to None by
-        _install_object_frame_tables, so reading ctx.sigma_t for an
-        object-frame context always fails. trace(Sigma) is invariant under
-        the rigid rotation used to convert base->object (see
-        _install_object_frame_tables' docstring), so calibrating from
-        either representation is numerically equivalent -- this helper only
-        ensures we read the array that actually holds data."""
+        """Return (sigma_lin, sigma_ang) for this context's installed
+        trajectory, selected by ctx.trajectory_frame: ctx.sigma_t/sigma_t_ori
+        for a base-frame context, ctx.sigma_t_object/sigma_t_ori_object for an
+        object-frame one (whose base-frame arrays are None). trace(Sigma) is
+        invariant under the base->object rotation, so either gives the same
+        calibration."""
         if ctx.trajectory_frame == 'object':
             return ctx.sigma_t_object, ctx.sigma_t_ori_object
         if ctx.trajectory_frame == 'base':
@@ -1634,20 +1343,11 @@ class SharedAutonomyArbitrator(Node):
             f"Unsupported trajectory_frame '{ctx.trajectory_frame}' for arm '{ctx.arm}'")
 
     def _calibrate_cr_bounds(self, ctx: ArmContext):
-        """Set THIS CONTEXT's C_R scaling bounds to its own trajectory's
-        robot-confidence range, restricted to ctx.n_active -- the SAME bound
-        the runtime j* search/lookahead can actually reach (see
-        _cr_active_range_indices) -- and, if cr_calibration_percentile > 0,
-        clipped via percentiles so a single extreme sample cannot set the
-        bound for the whole trajectory (see _cr_calibration_bounds). Runs
-        every time this arm's tables are (re)built, AFTER ctx.n_active has
-        already been computed by the caller. Never touches another
-        context's bounds. Set auto_calibrate_cr_bounds:=false to keep the
-        manually configured C_R_*_min/max instead. Uses
-        _confidence_covariances to resolve the arrays authoritative for
-        ctx.trajectory_frame (base vs. object) instead of assuming
-        ctx.sigma_t/sigma_t_ori -- see _confidence_covariances' docstring
-        (Issue 1 of the three-issue-fix handoff)."""
+        """Set this context's C_R scaling bounds and median to its own
+        trajectory's C_R range over ctx.n_active (_cr_active_range_indices),
+        optionally percentile-clipped (_cr_calibration_bounds). Runs every
+        time this arm's tables are (re)built, after ctx.n_active is set.
+        Never touches another context's bounds."""
         sigma_lin, sigma_ang = self._confidence_covariances(ctx)
         if sigma_lin is None:
             raise RuntimeError(
@@ -1677,18 +1377,9 @@ class SharedAutonomyArbitrator(Node):
             f"not the [min, max] midpoint -- see _scale_C_R_median.")
 
     def _report_confidence_range(self, ctx: ArmContext):
-        """Log the min/median/max of C_R over the SAME active,
-        runtime-reachable, artifact-excluded range used by
-        _calibrate_cr_bounds (see _cr_active_range_indices), and flag when
-        the configured bounds fail to bracket it (=> alpha saturated).
-        Sharing that range with calibration (rather than scanning the raw
-        trajectory, or a tau/dt-derived window that may exceed ctx.n_active,
-        here) avoids this diagnostic reporting a misleading min/max that
-        calibration itself no longer uses. Uses _confidence_covariances so
-        this diagnostic always reads the SAME arrays _calibrate_cr_bounds
-        used, rather than the base-frame arrays directly -- otherwise the
-        two could silently disagree for an object-frame context (Issue 1 of
-        the three-issue-fix handoff)."""
+        """Log the min/median/max of C_R over the same range and covariance
+        arrays _calibrate_cr_bounds uses, and warn when the configured bounds
+        fail to bracket it (=> alpha saturated)."""
         sigma_lin, sigma_ang = self._confidence_covariances(ctx)
         if sigma_lin is None:
             self.get_logger().warn(
@@ -1719,8 +1410,7 @@ class SharedAutonomyArbitrator(Node):
                         cfg_min: float, cfg_max: float, cfg_med: float,
                         param_names: str):
         """Warn when the configured C_R bounds cannot produce a graded C_Rs
-        for THIS model. Applied identically to both channels -- the angular
-        channel previously logged its range but was never checked.
+        for THIS model. Applied to both channels.
 
         Two distinct failures, both of which pin the robot term:
 
@@ -1730,15 +1420,11 @@ class SharedAutonomyArbitrator(Node):
 
         2. CENTRE OUTSIDE THE RANGE -- the sigmoid's 50% point (C_R_med)
            lies below lo or above hi. This is the failure the overlap test
-           MISSES, and it is the default when auto_calibrate_cr_bounds is
-           false: ArmContext.c_r_*_med is only ever assigned by
-           _calibrate_cr_bounds, so it keeps its 0.0 initialiser. A real
-           trace(Sigma) in m^2 is far below 1, so C_R = -log(trace) is
-           strongly POSITIVE (~5..12 on the trained right-arm model) and a
-           centre of 0.0 sits below the entire range -- every sample maps to
-           C_Rs >= 0 and the robot term saturates near its 0.5 ceiling for
-           the whole trajectory, i.e. maximum assistance everywhere, with no
-           overlap warning to say so."""
+           misses, and the default when auto_calibrate_cr_bounds is false:
+           only _calibrate_cr_bounds assigns c_r_*_med, so it stays 0.0.
+           C_R = -log(trace) is strongly positive (~5..12 on the right-arm
+           model), so a centre of 0.0 sits below the whole range and the
+           robot term saturates near 0.5 everywhere."""
         if cfg_max <= lo or cfg_min >= hi:
             self.get_logger().warn(
                 f"[C_R range:{ctx.arm}] {label} bounds do NOT overlap the real C_R "
@@ -1756,18 +1442,16 @@ class SharedAutonomyArbitrator(Node):
                 f"[{lo:.1f}, {hi:.1f}] and accept the midpoint centre.")
 
     # ------------------------------------------------------------------
-    # Unified ProDMP generalization ingestion (triago-unified-prodmp-
-    # generalization-migration-handoff, Section 6.2-6.6). ONE validated
-    # callback for EVERY arm; branches on msg.trajectory_frame to install
-    # either base-frame or object-frame tables via the two dedicated
-    # installers below, both fed by the SAME reconstruction helper.
+    # Generalization ingestion: one validated callback for every arm,
+    # branching on msg.trajectory_frame to the base-frame or object-frame
+    # installer, both fed by the same reconstruction helper.
     # ------------------------------------------------------------------
     def _generalization_callback(self, arm: str, msg: ProDMPGeneralization):
         """Validate, dedupe, reconstruct, and install ONE arm's ProDMP
         generalization. Operates EXCLUSIVELY on that arm's ArmContext; never
         touches another arm's context.
 
-        Dedup/staleness (Section 6.6): a redelivery of the SAME
+        Duplicates: a redelivery of the SAME
         (arm, generation_id, header.stamp) -- e.g. a restarted arbitrator
         re-receiving the TRANSIENT_LOCAL latch -- is ignored. The SAME
         generation_id arriving again with a DIFFERENT header.stamp is a
@@ -1806,16 +1490,10 @@ class SharedAutonomyArbitrator(Node):
                 "Rejecting -- a generation_id must be a stable, one-time identity.")
             return
 
-        # Strict trajectory_frame enum validation (three-issue-fix handoff,
-        # Issue 2): trajectory_frame is a uint8, so any value other than the
-        # two declared message constants (e.g. 2, 255 -- a malformed
-        # publisher, interface-version mismatch, memory corruption, or a
-        # future enum extension this arbitrator doesn't know about yet)
-        # must be REJECTED explicitly rather than silently falling back to
-        # 'base'. This check runs BEFORE _reconstruct_generalized_tables,
-        # before either installer, and before the dedup
-        # (last_generation_id/last_generation_stamp_ns) state update below
-        # -- a rejected message must never mutate active control state.
+        # trajectory_frame is a uint8: any value other than the two message
+        # constants is rejected, never treated as 'base'. Checked before
+        # reconstruction, installation and the duplicate-detection update,
+        # so a rejected message never changes control state.
         frame_value = int(msg.trajectory_frame)
         if frame_value == ProDMPGeneralization.TRAJECTORY_FRAME_BASE:
             msg_frame = 'base'
@@ -1856,14 +1534,9 @@ class SharedAutonomyArbitrator(Node):
 
     def _reconstruct_generalized_tables(self, ctx: ArmContext, msg: ProDMPGeneralization):
         """Reconstruct the generalized ProDMP trajectory distribution in the
-        BASE frame from msg's specification, using the SAME core math for
-        every arm regardless of trajectory_frame (Section 6.3/9 non-goal:
-        "Do not change the ProDMP extraction/DBA/covariance/rollout
-        mathematics"). Returns a small namespace of the reconstructed
-        arrays; does NOT install anything onto ctx -- that is the caller's
-        job (_install_base_frame_tables / _install_object_frame_tables),
-        which decide whether these base-frame arrays are the final result
-        (right) or must still be rotated into the object frame (left)."""
+        BASE frame from msg's specification, with the same math for every
+        arm. Installs nothing on ctx: the caller's installer uses the arrays
+        as-is (base frame) or rotates them into the object frame."""
         start_pos = np.array(msg.start_position, dtype=float)
         goal_pos = np.array(msg.goal_position, dtype=float)
         g_ori = np.array(msg.goal_orientation_rotvec, dtype=float)
@@ -1874,10 +1547,8 @@ class SharedAutonomyArbitrator(Node):
             return self._reconstruct_learning_tables(ctx, start_pos, goal_pos, g_ori, tau,
                                                      has_orientation)
 
-        # No s_floor literal here: prodmp_core.required_settle_time owns the
-        # canonical value. This used to hardcode 1e-4 alongside an independent
-        # 1e-4 in prodmp_params.yaml, so editing the YAML would desynchronise
-        # this rollout's length from the reference generator's.
+        # prodmp_core.required_settle_time owns s_floor, so this rollout has
+        # the same length as the reference generator's.
         settle = required_settle_time(self.alpha_s, tau)
         n_steps = int((tau + settle) / self.dt) + 1
 
@@ -1907,24 +1578,12 @@ class SharedAutonomyArbitrator(Node):
 
         # The transformation system is a critically damped spring to the goal
         # plus a forcing term that vanishes with the phase, so lim y(t) = g
-        # EXACTLY. Converging on the goal is the defining property of the
-        # primitive, not an approximation of it. mu_pos[-1] is merely a
-        # semi-implicit Euler ESTIMATE of that limit, truncated at t = tau,
-        # and on the deployed models it sits 0.281 mm (right) / 0.353 mm
-        # (left) short of g.
-        #
-        # That mattered because _select_command_target_index latches the
-        # COMMANDED pose to trajectory[-1] once the reference is inside
-        # terminal_target_lock_radius_m. The integration's truncation error
-        # therefore became the robot's terminal command error, and it scaled
-        # with s_floor, tau and dt -- integration settings silently deciding
-        # where the arm finishes. Writing the known analytic limit into the
-        # final sample removes that coupling: terminal accuracy is exact and
-        # independent of how long or how finely the rollout was integrated.
-        #
-        # sigma_pos[-1] is deliberately NOT pinned: the spread at the goal is a
-        # real measurement of how much the demonstrations disagreed there, and
-        # nothing latches onto it the way the position is latched.
+        # exactly; mu_pos[-1] is only a truncated Euler estimate of that limit
+        # (~0.3 mm short on the deployed models). _select_command_target_index
+        # latches the commanded pose to trajectory[-1] near the goal, so the
+        # final sample is set to the analytic limit: terminal accuracy does
+        # not depend on s_floor, tau or dt.
+        # sigma_pos[-1] is NOT pinned: the spread at the goal is real data.
         mu_pos = np.array(mu_pos, dtype=float, copy=True)
         mu_pos[-1] = goal_pos
         if has_orientation:
@@ -1963,13 +1622,10 @@ class SharedAutonomyArbitrator(Node):
 
     def _install_base_frame_tables(self, ctx: ArmContext, msg: ProDMPGeneralization,
                                    tables: "_ReconstructedTables") -> bool:
-        """Install a BASE-FRAME reconstruction directly as ctx's authoritative
-        trajectory tables (ctx.mu_t/sigma_t/mu_t_ori/sigma_t_ori) -- the
-        right arm's unchanged behavior. Clears stale object-frame tables if
-        this context previously held any (defensive; a context should not
-        flip trajectory_frame at runtime, but never leave stale arrays
-        readable if it somehow did). Never publishes HandoverSkillReady --
-        that handshake is object-frame-specific."""
+        """Install a BASE-FRAME reconstruction as ctx's trajectory tables
+        (ctx.mu_t/sigma_t/mu_t_ori/sigma_t_ori) and clear any object-frame
+        arrays, so no stale table stays readable. Never publishes
+        HandoverSkillReady (object frame only)."""
         ctx.last_generalization = msg
         ctx.path_committed = False
         ctx.mu_t = tables.mu_pos
@@ -1984,12 +1640,11 @@ class SharedAutonomyArbitrator(Node):
         ctx.gen_tau = tables.tau
         ctx.n_traj = ctx.mu_t.shape[0]
 
-        # Computed in _reconstruct_generalized_tables from the integrated path before its
-        # sample was pinned to the goal; recomputing it here from ctx.mu_t would
-        # see the pin's ~0.28 mm step as motion and lose the settle-tail bound.
+        # Computed before the goal pin; recomputing it from ctx.mu_t would
+        # see the pin's ~0.3 mm step as motion and lose the settle-tail bound.
         ctx.n_active = max(2, min(ctx.n_traj, tables.n_active))
 
-        # Clear any stale object-frame arrays (defensive -- see docstring).
+        # Clear any stale object-frame arrays.
         ctx.mu_t_object = None
         ctx.sigma_t_object = None
         ctx.mu_t_ori_object = None
@@ -2029,8 +1684,7 @@ class SharedAutonomyArbitrator(Node):
                                      tables: "_ReconstructedTables") -> bool:
         """Validate the object-frame fields, then rigidly rotate the
         reconstructed base-frame distribution into the held-object frame
-        active at generation time and cache it there (Option A brief,
-        Section 5.2):
+        active at generation time and cache it there:
             mu_object   = R_anchor^T @ (mu_base - p_anchor)
             sigma_object[j] = R_anchor^T @ sigma_base[j] @ R_anchor
         The base-frame arrays from `tables` are NOT retained as the
@@ -2071,13 +1725,11 @@ class SharedAutonomyArbitrator(Node):
         ctx.sigma_t_object = sigma_object
 
         if tables.has_orientation:
-            # Orientation anchor conversion (brief Section 5.3):
+            # Orientation anchor:
             #   q0_object = inverse(q_object_at_generation) * q0_nom_base
-            # The rotation-vector mean/covariance tables can be reused
-            # numerically unchanged as long as every later conversion to a
-            # base-frame target uses the CURRENT live object orientation
-            # together with this q0_object (see
-            # _run_object_frame_arbitration).
+            # The rotation-vector tables are reused unchanged, as long as every
+            # conversion back to a base-frame target uses the CURRENT object
+            # orientation with this q0_object (_run_object_frame_arbitration).
             ctx.q0_object = _quat_multiply(_quat_conjugate(anchor_orientation), ctx.q0_nom)
             ctx.mu_t_ori_object = tables.mu_ori
             ctx.sigma_t_ori_object = tables.sigma_ori
@@ -2092,14 +1744,11 @@ class SharedAutonomyArbitrator(Node):
         ctx.gen_tau = tables.tau
         ctx.n_traj = ctx.mu_t_object.shape[0]
 
-        # Same value as the base-frame install: the object-frame tables are a
-        # rigid transform of mu_pos, which preserves segment lengths exactly, so
-        # recomputing here could only ever reproduce tables.n_active -- or, after
-        # the goal pin, get it wrong. See _ReconstructedTables.n_active.
+        # A rigid transform preserves segment lengths, so n_active is the
+        # base-frame value (see _ReconstructedTables.n_active).
         ctx.n_active = max(2, min(ctx.n_traj, tables.n_active))
 
-        # Clear any stale base-frame arrays (defensive; see
-        # _install_base_frame_tables' docstring for the symmetric case).
+        # Clear any stale base-frame arrays.
         ctx.mu_t = None
         ctx.sigma_t = None
         ctx.mu_t_ori = None
@@ -2125,11 +1774,8 @@ class SharedAutonomyArbitrator(Node):
         ctx.skill_ready = True
 
         if self.auto_calibrate_cr_bounds:
-            # trace(Sigma) is invariant under rotation, so calibrating from
-            # the object-frame covariance gives IDENTICAL C_R bounds to
-            # calibrating from the base-frame covariance (brief Section
-            # 5.2: "Because covariance trace is invariant under rotation,
-            # the robot-confidence scale is unchanged by the conversion").
+            # trace(Sigma) is invariant under rotation: same C_R bounds as in
+            # the base frame.
             self._calibrate_cr_bounds(ctx)
 
         self.get_logger().info(
@@ -2145,9 +1791,8 @@ class SharedAutonomyArbitrator(Node):
         return True
 
     def _invalidate_object_relative_skill(self, ctx: ArmContext, reason: str) -> None:
-        """Invalidate ctx's cached object-relative skill package (brief
-        Section 11: "Do not regenerate the trajectory in response to a
-        large jump. Treat it as a skill invalidation."). Requires a NEW
+        """Invalidate ctx's cached object-relative skill package instead of
+        regenerating the trajectory (e.g. after a large object jump). Requires a NEW
         HandoverSkillActivation plus a fresh ProDMPGeneralization
         generation_id before this arm can arbitrate again; degrades to
         pass-through in the meantime."""
@@ -2170,7 +1815,7 @@ class SharedAutonomyArbitrator(Node):
         self._publish_skill_ready(ctx)
 
     def _publish_skill_ready(self, ctx: ArmContext) -> None:
-        """Publish the readiness handshake (brief Section 9) for ctx's
+        """Publish the readiness handshake for ctx's
         CURRENT object_id/candidate_id and ready state."""
         msg = HandoverSkillReady()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -2184,10 +1829,8 @@ class SharedAutonomyArbitrator(Node):
     # Subscriber callbacks
     # ------------------------------------------------------------------
     def _ee_callback(self, msg: QpState):
-        """Single subscription; updates BOTH arm contexts' EE pose from the
-        corresponding fields of the SAME message (Section 6.1: 'Continue
-        using the single /qp_debug/ee_real QpState subscription, but update
-        both ArmContext EE poses from the corresponding fields')."""
+        """Single subscription; updates both arm contexts' EE pose from the
+        corresponding fields of the same message."""
         for arm, ctx in self.contexts.items():
             pose = getattr(msg, f"ee_pose_{arm}", None)
             if pose is None:
@@ -2264,12 +1907,10 @@ class SharedAutonomyArbitrator(Node):
                     msg.arm, msg.grasp_phase, msg.object_id))
 
     # ------------------------------------------------------------------
-    # Held-object tracking (Option A hybrid-frame, brief Section 5.1/11).
-    # These callbacks are O(1) cache writes ONLY -- they update the live
-    # anchor fields of every trajectory_frame == 'object' context, but they
-    # NEVER rebuild a trajectory table (that happens exactly once, in
-    # _install_object_frame_tables). A large single-tick jump or excessive
-    # speed invalidates the skill package instead of regenerating it.
+    # Held-object tracking. These callbacks only update the live anchor of
+    # every object-frame context; they never rebuild a trajectory table
+    # (_install_object_frame_tables does, once). A large single-tick jump
+    # invalidates the skill package instead of regenerating it.
     # ------------------------------------------------------------------
     def _held_object_pose_callback(self, msg: PoseStamped) -> None:
         position = np.array([
@@ -2313,7 +1954,7 @@ class SharedAutonomyArbitrator(Node):
 
     def _check_object_pose_jump(self, ctx: ArmContext, position: np.ndarray,
                                 orientation: np.ndarray, now) -> None:
-        """Large single-tick discontinuity guard (brief Section 11): invalidate
+        """Large single-tick discontinuity guard: invalidate
         the skill package rather than attempt to regenerate the trajectory in
         response to a teleport-sized jump in the tracked object pose."""
         if ctx._prev_object_position is None or ctx._prev_object_stamp is None:
@@ -2339,7 +1980,7 @@ class SharedAutonomyArbitrator(Node):
 
     def _validate_live_anchor(self, ctx: ArmContext) -> bool:
         """True iff ctx's live held-object anchor is currently trustworthy
-        enough to arbitrate in the object frame (brief Section 7.1). Checks
+        enough to arbitrate in the object frame. Checks
         validity, object identity/ownership, and pose/twist freshness. Does
         NOT check tracking speed (that degrades assistance smoothly instead
         of gating outright -- see _object_feedforward and alpha scaling in
@@ -2392,13 +2033,9 @@ class SharedAutonomyArbitrator(Node):
                             mu_t_ori: Optional[np.ndarray] = None) -> int:
         """Windowed nearest-point projection of x_r onto a mean path.
 
-        mu_t/mu_t_ori default to ctx.mu_t/ctx.mu_t_ori (the base-frame
-        tables) when not given explicitly, preserving the original
-        single-representation call sites unchanged. The object-frame
-        arbitration path (_run_object_frame_arbitration) passes
-        ctx.mu_t_object/ctx.mu_t_ori_object instead, so the SAME windowed
-        search logic runs in either frame -- x_r/rv_r must already be
-        expressed in the SAME frame as whichever mu_t/mu_t_ori is passed.
+        mu_t/mu_t_ori default to the base-frame tables ctx.mu_t/ctx.mu_t_ori;
+        _run_object_frame_arbitration passes the object-frame tables instead.
+        x_r/rv_r must be in the same frame as the tables passed.
 
         The search is restricted to +/- nearest_search_window indices around the
         PREVIOUS index, so j* tracks the operator LOCALLY and can never teleport
@@ -2441,11 +2078,11 @@ class SharedAutonomyArbitrator(Node):
         """Select the spring-command index without making phase irreversible.
 
         ``j_star`` remains the bidirectional geometric projection used for
-        confidence and diagnostics.  Ordinarily its look-ahead target is
-        restricted to the active (non-settled) portion of the rollout.  Once
+        confidence and diagnostics. Ordinarily its look-ahead target is
+        restricted to the active (non-settled) portion of the rollout. Once
         that target reaches the active endpoint *and* the reference is inside
         the terminal basin, latch the command to the exact final rollout sample
-        (including its final orientation).  A small grasp-pose correction can
+        (including its final orientation). A small grasp-pose correction can
         then move ``j_star`` backward without replaying the demonstrated motion.
 
         The larger unlock radius preserves deliberate retreat: leaving the
@@ -2500,8 +2137,8 @@ class SharedAutonomyArbitrator(Node):
         guidance_point_max_speed_mps (position) and _radps (orientation); the
         tangents and covariances morph by the same fraction, so the geometry
         stays self-consistent. While the target moves slower than the limit
-        (normal tracking) it is published unchanged. See the parameter's
-        comment for why this lives on the haptic side only."""
+        (normal tracking) it is published unchanged. See
+        guidance_point_max_speed_mps for why this is on the haptic side only."""
         target = (np.asarray(position, dtype=float),
                   np.asarray(quaternion, dtype=float),
                   np.asarray(tangent, dtype=float),
@@ -2561,10 +2198,10 @@ class SharedAutonomyArbitrator(Node):
         """Publish ONE path sample with its tangents and covariances on
         /arbitrator/guidance_geometry/<arm>, in base_footprint. ``cov_ang``
         None means "no orientation channel" (has_orientation=false). Reached
-        only once every _timer_callback early-return gate (task assistance,
-        active arm, tables ready, grasp autonomy) has passed, so the topic
-        goes stale under exactly those conditions and haption_force_manager
-        degrades to sync-only feedback."""
+        only after every early-return gate (task assistance, active arm,
+        tables ready, grasp autonomy) has passed, so the topic goes stale
+        under exactly those conditions and haption_force_manager degrades to
+        sync-only feedback."""
         now = self.get_clock().now()
         (position, quaternion, tangent, tangent_ang, cov_lin, cov_ang) = \
             self._limit_geometry_speed(
@@ -2600,11 +2237,9 @@ class SharedAutonomyArbitrator(Node):
         already uses internally for blending THIS arm (j_target), with its
         covariance, for haption_force_manager's explicit W_guide term.
 
-        The *_base arguments let the OBJECT-FRAME arbitration path pass its
-        already-base-frame-transformed target/covariance (the left guidance
-        target must be published in base_footprint even though the stored
-        trajectory is object-relative). When omitted (the base-frame call
-        site) they default to ctx.mu_t/ctx.sigma_t indexed at j_target."""
+        The *_base arguments let the object-frame path pass its target and
+        covariance already transformed to base_footprint. When omitted they
+        default to ctx.mu_t/ctx.sigma_t at j_target."""
         if target_position_base is None:
             target_position_base = ctx.mu_t[j_target]
         if sigma_lin_base is None:
@@ -2708,8 +2343,8 @@ class SharedAutonomyArbitrator(Node):
         """C_R = -log(trace(Sigma_j*)), on the EIGENVALUE-FLOORED covariance.
 
         Uses the same sigma_floor as the Mahalanobis distance so both
-        confidence terms see the identical regularized covariance; see
-        _floored_trace for why the unfloored version diverged."""
+        confidence terms see the same regularized covariance (see
+        _floored_trace)."""
         return -np.log(max(
             float(SharedAutonomyArbitrator._floored_trace(sigma_j, sigma_floor)),
             1e-20))
@@ -2719,18 +2354,11 @@ class SharedAutonomyArbitrator(Node):
         """Eigenvalue-clamped regularization: Sigma_eff = V @ diag(max(lambda_i,
         floor^2)) @ V^T, where (lambda_i, V) is Sigma_j's eigendecomposition.
 
-        Deliberately NOT additive (Sigma_j + floor^2*I): an additive floor
-        shifts EVERY eigenvalue, including large well-estimated ones, pulling
-        the whole covariance toward isotropic as the floor dominates -- so a
-        tube that's genuinely tight in one axis and wide in another loses
-        that real anisotropic shape once regularized. Clamping only touches
-        eigenvalues that are BELOW the floor; any axis with more demonstrated
-        variance than the floor passes through completely unchanged, so the
-        demonstrations' real per-axis shape survives regularization. floor_var
-        is a numerical/physical noise floor (guards Sigma^-1 against
-        exploding on an exactly- or near-zero eigenvalue), not a statement
-        about acceptable tracking error -- see sigma_floor_m/_rad's parameter
-        docs."""
+        NOT additive (Sigma_j + floor^2*I), which would shift every
+        eigenvalue and pull the tube's anisotropic shape toward isotropic.
+        Only eigenvalues below the floor are changed. floor_var is a noise
+        floor that keeps Sigma^-1 finite, not an acceptable tracking error
+        (see sigma_floor_m/_rad)."""
         floor_var = max(sigma_floor ** 2, 1e-12)
         sigma_sym = 0.5 * (sigma_j + sigma_j.T)  # guard against float roundoff asymmetry
         eigvals, eigvecs = np.linalg.eigh(sigma_sym)
@@ -2741,12 +2369,10 @@ class SharedAutonomyArbitrator(Node):
     def _compute_mahalanobis_distance(cls, x, mu_j, sigma_j, sigma_floor=0.0) -> float:
         """M_D = sqrt((x - mu_j)^T Sigma_eff^{-1} (x - mu_j)).
 
-        Sigma_eff is Sigma_j with each eigenvalue individually floored (see
-        _regularize_covariance) so a razor-thin distribution (the start and
-        goal, where all demos agree) does not make Sigma^{-1} explode and
-        blow M_D up on a tiny, physically-unavoidable deviation -- while
-        preserving any axis that's genuinely above the floor exactly as
-        demonstrated.
+        Sigma_eff is Sigma_j with each eigenvalue floored
+        (_regularize_covariance), so a razor-thin distribution (start and
+        goal, where all demos agree) does not blow M_D up on a tiny,
+        unavoidable deviation.
         """
         diff = x - mu_j
         sigma_reg = cls._regularize_covariance(sigma_j, sigma_floor)
@@ -2762,31 +2388,18 @@ class SharedAutonomyArbitrator(Node):
         """Piecewise-linear map of C_R onto [-gain, +gain]: C_R_med -> 0 (the
         sigmoid's 50% point), C_R_min -> -gain, C_R_max -> +gain.
 
-        This is now the ONLY C_R -> C_Rs mapping in the node: both the
-        blending law and the haptic policy field call it, so the two cannot
-        drift apart again. It replaced a plain linear map that centred the
-        sigmoid on the geometric midpoint of [C_R_min, C_R_max]; this
-        centers it instead on what's TYPICAL
-        for the trajectory (its median C_R). For a right-skewed C_R
-        distribution (median closer to C_R_min than to C_R_max -- the
-        common case, since only a small tight-covariance tail near the
-        start/goal pulls C_R_max up), the geometric-midpoint version places
-        the 50% point at a tighter tube width than most of the trajectory
-        ever reaches, pinning sigmoid(C_Rs) near 0 for the bulk of the
-        motion. Centering on the median instead guarantees the 50% point
-        sits exactly at the trajectory's own typical tube width, so roughly
-        half the trajectory contributes above 0.25*2=0.5 of the sigmoid
-        term and half below, rather than nearly all of it saturating low.
-        The two segments generally have different slopes (gain/(C_R_med -
-        C_R_min) vs gain/(C_R_max - C_R_med)) precisely because of that same
-        skew.
+        The only C_R -> C_Rs mapping in the node (called by _run_channel).
+        Centred on the trajectory's median C_R rather than the midpoint of
+        [C_R_min, C_R_max]: C_R is right-skewed (a small tight-covariance
+        tail pulls C_R_max up), so a midpoint centre would put the 50% point
+        at a tube width most of the trajectory never reaches and pin
+        sigmoid(C_Rs) near 0. With the median, about half the trajectory
+        lies on each side. The two segments have different slopes because of
+        the same skew.
 
-        gain sets the sigmoid's STEEPNESS independent of where its center
-        sits: gain=10 (the default, matching the original paper-derived
-        scale) saturates sigmoid(C_Rs) within roughly the middle ~40% of
-        each segment; a smaller gain (e.g. 3-5) spreads the transition
-        across a wider fraction of the calibrated range for a more GRADED,
-        less binary response -- see c_r_sigmoid_gain_lin/_ang."""
+        gain sets the steepness independently of the centre: 10 (the
+        paper's scale) saturates within roughly the middle ~40% of each
+        segment; 3-5 gives a more graded response (c_r_sigmoid_gain_*)."""
         if C_R >= C_R_med:
             if C_R_max <= C_R_med:
                 return gain
@@ -2834,11 +2447,10 @@ class SharedAutonomyArbitrator(Node):
                                          q_current: np.ndarray) -> np.ndarray:
         """Shortest spatial rotation taking ``q_current`` to ``q_target``.
 
-        The old controller subtracted two principal rotation vectors.  Those
-        coordinates jump at +/-pi and can therefore request an almost-full
-        revolution for two physically close orientations.  Quaternion
-        composition followed by the logarithm is sign-invariant and always
-        returns the geodesic error with magnitude <= pi.  Its spatial-frame
+        Not a difference of rotation vectors: those jump at +/-pi and can
+        request an almost-full revolution between two close orientations.
+        Quaternion composition followed by the logarithm is sign-invariant
+        and returns the geodesic error with magnitude <= pi. The spatial-frame
         convention matches ``_integrate_quaternion``'s left multiplication.
         """
         q_error = _quat_multiply(q_target, _quat_conjugate(q_current))
@@ -2863,41 +2475,24 @@ class SharedAutonomyArbitrator(Node):
         fed to the sigmoid/blend -- published for the plotter so the two
         confidences can be compared on their own consistent scales.
 
-        C_R_med centers C_Rs's sigmoid on the trajectory's OWN median C_R
-        (see _scale_C_R_median) instead of the [C_R_min, C_R_max] midpoint.
-        When auto_calibrate_cr_bounds is false NOTHING assigns it and it
-        keeps ArmContext's 0.0 dataclass default, which is the midpoint of
-        the default symmetric manual bounds [-10, 10] but lies BELOW the
-        entire real C_R range of any actual model (C_R = -log(trace Sigma)
-        with a trace far under 1 is strongly positive, ~5..12 on the trained
-        right-arm model). Every sample then maps to C_Rs >= 0 and the robot
-        term saturates near its ceiling for the whole trajectory --
-        _warn_cr_bounds detects exactly this and logs the measured range to
-        copy in. Prefer auto_calibrate_cr_bounds. gain sets the sigmoid's
-        steepness (see _scale_C_R_median / c_r_sigmoid_gain_lin/_ang).
+        C_R_med centres C_Rs's sigmoid on the trajectory's median C_R
+        (_scale_C_R_median). Without auto_calibrate_cr_bounds it stays 0.0,
+        below any real C_R range, and the robot term saturates
+        (_warn_cr_bounds reports this). gain sets the sigmoid's steepness.
 
-        sigma_floor is the minimum trusted covariance EIGENVALUE for the
-        Mahalanobis distance (see _regularize_covariance), so C_H does not
-        collapse in the tight-covariance start/goal regions while any axis
-        genuinely above the floor keeps its real (possibly anisotropic)
-        shape.
+        sigma_floor is the minimum trusted covariance eigenvalue for the
+        Mahalanobis distance (_regularize_covariance), so C_H does not
+        collapse in the tight start/goal regions.
 
-        M_D/M_Da are computed EVERY call: x_r, mu_j, sigma_j are always valid
-        by the time this runs (x_ref is seeded and tables are ready before
-        _run_channel is ever called), and the geometric distance between the
-        reference and the trajectory mean doesn't stop being real just
-        because the operator paused -- x_ref itself is frozen while idle, so
-        M_D computed against it is exactly as meaningful as on the last
-        active tick.
+        M_D/M_Da are computed every call, also while the operator is idle:
+        x_ref is frozen then, so the distance stays meaningful.
 
-        alpha is likewise a pure function of the confidences and is NOT
-        zeroed while the operator is idle. It used to be, which made alpha
-        drop to 0 the moment the operator paused or clutched and jump back
-        on resuming. 'If the operator stops, the assistance stops' is
-        enforced where the assistance is applied instead: the callers zero
-        the automation's twist while the operator is idle (the base-frame
-        linear path follower is already paced by the operator's speed, so it
-        vanishes on its own)."""
+        alpha is a pure function of the confidences and is not zeroed while
+        the operator is idle, so it stays continuous through pauses and
+        clutching. 'If the operator stops, the assistance stops' is enforced
+        by the callers, which zero the automation's twist while idle (the
+        linear path follower is paced by the operator's speed and vanishes
+        on its own)."""
         C_R = self._compute_robot_confidence(sigma_j, sigma_floor)
         C_Rs = self._scale_C_R_median(C_R, C_R_min, C_R_max, C_R_med, gain)
         M_D = self._compute_mahalanobis_distance(x_r, mu_j, sigma_j, sigma_floor)
@@ -2924,16 +2519,14 @@ class SharedAutonomyArbitrator(Node):
     # Main loop
     # ------------------------------------------------------------------
     def _timer_callback(self):
-        """Always process every configured arm so every /qp/target_state/<arm>
-        command path remains alive (Section 4.1 'Per-arm command ownership').
-        See the module docstring's decision rule (Section 4.2) for the exact
-        ladder implemented below."""
+        """Process every configured arm each tick so every
+        /qp/target_state/<arm> stays alive. Gating order: no teleop target,
+        grasp, task selection, active arm, tables, EE pose (see the module
+        docstring)."""
         for arm in self.arms:
             ctx = self.contexts[arm]
 
-            # Nothing safe to publish before the first teleop message for
-            # this arm has arrived (mirrors the original single-arm node's
-            # startup gate, now evaluated per arm).
+            # Nothing safe to publish before this arm's first teleop message.
             if ctx.human_target is None:
                 self._set_gate_decision(ctx, 'no_human_target')
                 continue
@@ -2951,21 +2544,15 @@ class SharedAutonomyArbitrator(Node):
                 self._publish_pass_through(ctx)
                 continue
 
-            # Operator is not currently controlling the task-selected arm.
-            # STRICT equality (Option A brief, Section 10): before the first
-            # active_arm message ever arrives (self.active_arm is None), NO
-            # arm may blend -- this enforces the documented invariant
-            # task_assistance_arm == active_arm == arm exactly, closing a
-            # startup race where blending could begin before the teleoperation
-            # active-arm gate had published anything at all.
+            # Operator is not controlling the task-selected arm. Strict
+            # equality: before the first active_arm message (None) no arm
+            # blends, so blending cannot start before the gate has published.
             if self.active_arm != arm:
                 self._set_gate_decision(ctx, 'inactive_arm_pass_through')
                 self._publish_pass_through(ctx)
                 continue
 
-            # This arm's learned skill has not produced a generalized
-            # trajectory yet (base frame) / has not yet received a skill
-            # activation's one-shot init (object frame).
+            # No generalized trajectory installed yet for this arm.
             if not ctx.tables_ready:
                 self._set_gate_decision(ctx, 'no_tables_pass_through')
                 if not ctx.warned_no_tables:
@@ -3130,13 +2717,9 @@ class SharedAutonomyArbitrator(Node):
                 self._debug_vector(human_twist), ctx.alpha_lin))
 
     def _run_arbitration_for_arm(self, ctx: ArmContext):
-        """Dispatch to the frame-specific arbitration implementation (Option
-        A hybrid-frame brief, Section 6): base-frame contexts (right) run
-        the original single-representation law unchanged; object-frame
-        contexts (left) run the per-tick object<->base transform law. Do NOT
-        add frame-condition branches inside either implementation -- keep
-        the two paths separate and let this dispatch be the only place that
-        distinguishes them."""
+        """Dispatch to the base-frame or object-frame arbitration. Keep this
+        the only place that distinguishes the two: no frame-condition
+        branches inside either implementation."""
         if ctx.trajectory_frame == 'object':
             self._run_object_frame_arbitration(ctx)
         else:
@@ -3199,10 +2782,8 @@ class SharedAutonomyArbitrator(Node):
     def _run_base_frame_arbitration(self, ctx: ArmContext):
         """Run the full confidence-weighted blending law for a BASE-FRAME
         context (ctx.trajectory_frame == 'base') and publish the result on
-        /qp/target_state/<ctx.arm>, plus the haptic guidance contract and
-        diagnostics (per-arm AND legacy-unqualified mirrors). This is the
-        original single-representation arbitration law, UNCHANGED by the
-        Option A hybrid-frame refactor (right arm)."""
+        /qp/target_state/<ctx.arm>, plus the haptic guidance geometry and
+        diagnostics (per-arm and unqualified topics)."""
         # Seed x_ref from the current EE on the first valid tick for this arm.
         if ctx.x_ref is None:
             ctx.x_ref = ctx.ee_position.copy()
@@ -3245,8 +2826,8 @@ class SharedAutonomyArbitrator(Node):
             ctx.M_Da_lin, self.sigma_floor_m)
         ctx.alpha_lin = alpha_lin
         # Automation = path follower paced by the operator's own speed (paper
-        # Eq. 7 analogue); the look-ahead target below only feeds the haptic
-        # guidance pose, it no longer drives the blend.
+        # Eq. 7 analogue). The look-ahead target only feeds the angular spring
+        # and the haptic guidance pose, not the linear blend.
         tangent, _ = trajectory_tangent_and_speed(
             ctx.mu_t, j_star, self.dt, self.path_tangent_half_window, ctx.n_active)
         arc = self._cumulative_arc_length(ctx.arm, ctx.mu_t)
@@ -3297,9 +2878,8 @@ class SharedAutonomyArbitrator(Node):
 
         self._publish_guidance_geometry_base(ctx, j_star, j_target)
 
-        # ---- diagnostics: per-arm topics ALWAYS, legacy unqualified topics
-        # mirror whichever arm is CURRENTLY BLENDING (there is at most one,
-        # by construction of the gating in _timer_callback). --------------
+        # ---- diagnostics: per-arm topics, plus the unqualified topics that
+        # mirror the blending arm (at most one, by the gating) -------------
         self._publish_float(self.pub_alpha_lin_per_arm[ctx.arm], ctx.alpha_lin)
         self._publish_float(self.pub_alpha_ang_per_arm[ctx.arm], ctx.alpha_ang)
         self._publish_float(self.pub_j_star_per_arm[ctx.arm], float(j_star))
@@ -3324,7 +2904,7 @@ class SharedAutonomyArbitrator(Node):
             self._publish_debug_markers(ctx, ctx.mu_t[j_target])
 
     # ------------------------------------------------------------------
-    # Option A hybrid-frame: OBJECT-FRAME arbitration (brief Section 7)
+    # OBJECT-FRAME arbitration
     # ------------------------------------------------------------------
     def _run_object_frame_arbitration(self, ctx: ArmContext):
         """Run the confidence-weighted blending law for an OBJECT-FRAME
@@ -3332,19 +2912,19 @@ class SharedAutonomyArbitrator(Node):
         /qp/target_state/<ctx.arm>. x_ref/q_ref remain BASE-FRAME quantities
         throughout (they are what is published to the QP); every tick:
 
-          1. Validate the live held-object anchor (7.1). On failure, degrade
-             to alpha=0 pass-through with no stale guidance -- never block,
+          1. Validate the live held-object anchor. On failure, degrade to
+             alpha=0 pass-through with no stale guidance -- never block,
              never regenerate the trajectory.
           2. Transform the current base-frame reference into the object
-             frame (7.2).
-          3. Compute phase (j*) and confidence THERE, against the cached
-             object-relative tables (7.3).
-          4. Transform the selected look-ahead target back to base (7.4).
-          5. Compute the assistance in the base frame (7.5): the same path
+             frame.
+          3. Compute phase (j*) and confidence there, against the cached
+             object-relative tables.
+          4. Transform the selected look-ahead target back to base.
+          5. Compute the assistance in the base frame: the same path
              follower as the base-frame arm plus the bounded anchor-motion
              feedforward (linear), the look-ahead spring plus the anchor
              angular feedforward (angular).
-          6. Blend and integrate exactly like the base-frame path (7.6)."""
+          6. Blend and integrate exactly like the base-frame path."""
         if ctx.x_ref is None:
             ctx.x_ref = ctx.ee_position.copy()
             ctx.x_user = ctx.x_ref.copy()
@@ -3354,7 +2934,7 @@ class SharedAutonomyArbitrator(Node):
             self.get_logger().info(
                 f"[{ctx.arm}] x_ref seeded from the current EE pose (object-frame arbitration).")
 
-        # ---- 7.1: validate the live anchor -----------------------------------
+        # ---- 1: validate the live anchor -------------------------------------
         if not self._validate_live_anchor(ctx):
             ctx.alpha_lin = 0.0
             ctx.alpha_ang = 0.0
@@ -3375,18 +2955,18 @@ class SharedAutonomyArbitrator(Node):
         R_BO = Rotation.from_quat(ctx.object_orientation)
         p_BO = ctx.object_position
 
-        # ---- 7.2: transform the reference into the object frame -------------
+        # ---- 2: transform the reference into the object frame ---------------
         x_ref_object = R_BO.inv().apply(ctx.x_ref - p_BO)
         rv_ref_object = None
         if ctx.has_orientation and ctx.q0_object is not None:
             # q_ref_object = inverse(q_base_object_live) * q_ref_base, then its
-            # rotation vector relative to q0_object (matches the
-            # ctx.mu_t_ori_object convention -- see _build_object_relative_tables).
+            # rotation vector relative to q0_object (the ctx.mu_t_ori_object
+            # convention, see _install_object_frame_tables).
             q_ref_object = _quat_multiply(_quat_conjugate(ctx.object_orientation), ctx.q_ref)
             q_rel = _quat_multiply(_quat_conjugate(ctx.q0_object), q_ref_object)
             rv_ref_object = _quat_to_rotvec(q_rel)
 
-        # ---- 7.3: phase + confidence search in the OBJECT frame -------------
+        # ---- 3: phase + confidence search in the OBJECT frame ---------------
         j_star = self._find_nearest_point(
             ctx, x_ref_object, rv_ref_object,
             mu_t=ctx.mu_t_object, mu_t_ori=ctx.mu_t_ori_object)
@@ -3400,7 +2980,7 @@ class SharedAutonomyArbitrator(Node):
         j_target = self._select_command_target_index(
             ctx, j_star, x_ref_object, ctx.mu_t_object)
 
-        # ---- 7.4: transform the selected target back to base ----------------
+        # ---- 4: transform the selected target back to base ------------------
         target_object = ctx.mu_t_object[j_target]
         target_base = p_BO + R_BO.apply(target_object)
         near_object = ctx.mu_t_object[j_star]
@@ -3412,7 +2992,7 @@ class SharedAutonomyArbitrator(Node):
         else:
             q_target_base = ctx.q_ref
 
-        # ---- 7.5: assistance computed in the BASE frame ----------------------
+        # ---- 5: assistance computed in the BASE frame ------------------------
         sigma_lin_object = ctx.sigma_t_object[j_star]
         sigma_lin_base = R_BO.as_matrix() @ sigma_lin_object @ R_BO.as_matrix().T
 
@@ -3440,7 +3020,7 @@ class SharedAutonomyArbitrator(Node):
             path_length=float(arc[ctx.n_active - 1]))
         anchor_feedforward_linear = self._object_feedforward_linear(ctx, target_base, p_BO)
         assist_lin = path_follow_base + anchor_feedforward_linear
-        if not human_active:            # the spring is not paced by the operator
+        if not human_active:            # the feedforward is not paced by the operator
             assist_lin = np.zeros(3)
         v_blend_lin = (1.0 - alpha_lin) * user_lin + alpha_lin * assist_lin
 
@@ -3457,8 +3037,8 @@ class SharedAutonomyArbitrator(Node):
             ctx.alpha_ang = alpha_ang
 
             # Correct orientation along the shortest SO(3) path in the BASE
-            # frame.  Subtracting principal object-frame rotation vectors can
-            # cross their +/-pi branch and request a full wrist roll.
+            # frame. Subtracting object-frame rotation vectors can cross their
+            # +/-pi branch and request a full wrist roll.
             relative_omega_base = (
                 self.spring_gain_ang
                 * self._shortest_spatial_rotation_error(q_target_base, ctx.q_ref))
@@ -3482,7 +3062,7 @@ class SharedAutonomyArbitrator(Node):
             v_ref_lin = user_lin
             v_ref_ang = user_ang
 
-        # ---- 7.6: blend and integrate in the BASE frame ----------------------
+        # ---- 6: blend and integrate in the BASE frame ------------------------
         ctx.x_ref = ctx.x_ref + v_ref_lin * self._dt_loop
         ctx.q_ref = self._integrate_quaternion(ctx.q_ref, v_ref_ang, self._dt_loop)
         self._publish_reference(ctx, v_ref_lin, v_ref_ang)
@@ -3490,8 +3070,7 @@ class SharedAutonomyArbitrator(Node):
             ctx, near_base, sigma_lin_base, user_lin, v_ref_lin, assist_lin,
             human_active)
 
-        # ---- Section 8: guidance target / covariance / RViz, all published
-        # in base_footprint even though the stored trajectory is object-relative.
+        # ---- Guidance target / covariance / RViz, published in base_footprint.
         # As for the base-frame arm, the impedance covariance is the one of the
         # look-ahead sample j_target; the position covariance is rotated into
         # base, the rotation-vector covariance is used as it is (it is
@@ -3522,22 +3101,19 @@ class SharedAutonomyArbitrator(Node):
         self._publish_float_array(self.pub_conf_debug_lin, diag_lin)
         self._publish_float_array(self.pub_conf_debug_ang, diag_ang)
 
-        # RViz debug markers -- transform the object-relative near/target
-        # points into base_footprint first (right markers are unaffected;
-        # they are built directly in base frame by the base-frame path).
+        # RViz debug markers, with the target already in base_footprint.
         ctx.marker_tick += 1
         if ctx.marker_tick % self._marker_decim == 0:
             self._publish_debug_markers(ctx, target_base)
 
     def _object_feedforward_linear(self, ctx: ArmContext, target_base: np.ndarray,
                                    p_BO: np.ndarray) -> np.ndarray:
-        """Bounded object-anchor linear feedforward (brief Section 7.5):
+        """Bounded object-anchor linear feedforward:
             v_target = v_object + omega_object x offset
         where offset is the vector from the object's tracked origin to the
         selected base-frame target. Returns zero if
         object_feedforward_enabled is false or the object's twist estimate
-        is stale (brief Section 11: a stale twist must not silently inject a
-        stale feedforward)."""
+        is stale (a stale twist must not inject a stale feedforward)."""
         if not self.object_feedforward_enabled:
             return np.zeros(3)
         if ctx.object_twist_stamp is None:
@@ -3554,7 +3130,7 @@ class SharedAutonomyArbitrator(Node):
         return feedforward
 
     def _object_feedforward_angular(self, ctx: ArmContext) -> np.ndarray:
-        """Bounded object-anchor angular feedforward (brief Section 7.5):
+        """Bounded object-anchor angular feedforward:
         the object's own tracked angular velocity, clipped. Same staleness
         guard as the linear feedforward."""
         if not self.object_feedforward_enabled:
@@ -3573,9 +3149,8 @@ class SharedAutonomyArbitrator(Node):
     def _scale_alpha_for_tracking_speed(self, alpha: float, ctx: ArmContext,
                                         linear: bool) -> float:
         """Smoothly reduce authority as the tracked object's speed approaches
-        (and exceeds) the configured trackable-speed limit (brief Section 11:
-        "velocity above tracking limit: smoothly reduce assistance"), rather
-        than gating outright like the validity/staleness checks in
+        (and exceeds) the configured trackable-speed limit, rather than
+        gating outright like the validity/staleness checks in
         _validate_live_anchor. Scales linearly to zero at 2x the limit;
         unaffected (scale=1) at or below the limit."""
         speed = (float(np.linalg.norm(ctx.object_linear_velocity)) if linear
@@ -3607,8 +3182,8 @@ class SharedAutonomyArbitrator(Node):
         """Publish RViz markers for ctx's arbitration state:
           * Gripper at x_ref (the reference the QP tracks), the only marker
             that follows x_ref, coloured by the authority weight: green =
-            alpha 0 (teleoperation), red = alpha 1 (full autonomy).  The weight
-            shown is the larger of the linear and angular alphas.  When the
+            alpha 0 (teleoperation), red = alpha 1 (full autonomy). The weight
+            shown is the larger of the linear and angular alphas. When the
             reference is NOT blended (guidance_mode 'haptic_only') it stays
             green: the authority is then computed but does not move the robot.
           * Cyan arrow from x_ref to x_target (the look-ahead guidance target
