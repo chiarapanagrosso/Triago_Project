@@ -2,8 +2,8 @@
 """RViz phase-marker extension for the existing ProDMP reference generator.
 
 The executable name remains ``prodmp_reference_generator``.  This module reuses
-``ProDMPReferenceGenerator`` for rollout, target publication and the existing RViz
-look, and adds two goal sources on top of it:
+``ProDMPReferenceGenerator`` for the generalization broadcast and the existing
+RViz look, and adds two goal sources on top of it:
 
 * optionally replace the ProDMP final goal with one top-down pre-grasp pose for
   a selected graspable box in the canonical frozen perception scene. Real
@@ -44,9 +44,7 @@ from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
 from prodmp_processing.prodmp_reference_generator import ProDMPReferenceGenerator
-from prodmp_processing.prodmp_core import required_settle_time
-from prodmp_processing.prodmp_extractor import (
-    _quat_conjugate, _quat_multiply, _quat_to_rotvec, rotvec_to_quaternion)
+from prodmp_processing.online.quaternion import quat_conjugate, quat_multiply, quat_to_rotvec
 from triago_teleop_arms.grasp_module_manager import (
     DiscreteBoxGraspSolver,
     TopDownGraspSolver,
@@ -74,8 +72,8 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
 
         defaults = self._load_reference_default_params()
         # Extra RViz-only parameters. They are intentionally local to the
-        # reference generator, because this is the node that owns the actual
-        # startup-generalized rollout shown in RViz.
+        # reference generator, because this is the node that owns the
+        # generalized plan shown in RViz.
         self.declare_parameter(
             'rviz_show_orientation_arrows',
             bool(defaults.get('rviz_show_orientation_arrows', False)))
@@ -595,40 +593,31 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             if resolved is None:
                 return
             pregrasp_pos, pregrasp_ori, grasp_pos, idx = resolved
+            # Only the goal POSITION comes from the solver. The model keeps its
+            # own demonstrated goal orientation: the top-down solver copies the
+            # EE's CURRENT wrist yaw (a cylinder looks the same from every
+            # angle), which is the home pose's yaw, not the one the
+            # demonstrations ended with -- on the shield_world demos the two
+            # differ by ~146 deg, so the generalized orientation path rotated
+            # the other way. The grasp module tracks the real wrist yaw at
+            # grasp time anyway.
             self.goal_position_param = np.asarray(pregrasp_pos, dtype=float)
-            use_resolved_orientation = self._use_resolved_goal_orientation()
-            if use_resolved_orientation:
-                self.goal_orientation_param = np.asarray(pregrasp_ori, dtype=float)
             self.use_nominal_goal = False
             self.get_logger().info(
                 f"Using {self.grasp_goal_object_id} pre-grasp as ProDMP goal: "
                 f"candidate={idx}, pregrasp={np.round(pregrasp_pos, 3)}, "
-                f"grasp={np.round(grasp_pos, 3)}, "
-                f"orientation={np.round(pregrasp_ori, 4) if use_resolved_orientation else 'nominal'}")
+                f"grasp={np.round(grasp_pos, 3)}, orientation=model")
 
         super().ee_callback(msg)
 
     # ------------------------------------------------------------------
     # held_object goal source
     # ------------------------------------------------------------------
-    def _use_resolved_goal_orientation(self) -> bool:
-        """Whether the pick goal's orientation replaces the model's own.
-
-        The top-down solver copies the EE's CURRENT wrist yaw (a cylinder looks
-        the same from every angle), which is the home pose's yaw, not the one
-        the demonstrations ended with -- on the shield_world demos the two
-        differ by ~146 deg, so the generalized orientation path rotated the
-        other way. A prodmp_learning model therefore keeps its own demonstrated
-        goal orientation and takes only the goal POSITION from the solver; the
-        grasp module tracks the real wrist yaw at grasp time anyway.
-        """
-        return bool(self.grasp_goal_use_orientation) and self.learning_model is None
-
     def _setup_held_object_goal_source(self) -> None:
         """Wire the subscriptions for the held_object goal source.
 
         Initialization does NOT happen here: this node stays uninitialized
-        (no ProDMP rollout, no target publication) until an explicit
+        (no generalization, no RViz plan) until an explicit
         HandoverSkillActivation with active=true arrives AND the held-object
         tracker reports the SAME object_id as valid AND this arm's own EE
         pose has been observed at least once (see ee_callback above). The
@@ -784,43 +773,31 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         }
 
     def _build_static_markers(self):
-        """Build the reference-generator RViz view from the generalized rollout.
+        """Build the reference-generator RViz view from the generalized plan.
 
         This mirrors ``prodmp_reference_generator.py`` but stores the generalized
         plan so the arbitrator phase marker can be placed on that actual plan. It
-        does not use the nominal training rollout, and it does not use the
+        does not use the demonstrated trajectory, and it does not use the
         arbitrator guidance pose as a position source.
         """
         self._static_markers = []
         r, g, b = self._rgb
-        n_steps = int((self.tau + self.settle_time) / self.dt_val) + 1
 
-        # Same generalized mean trajectory as the current reference generator:
-        # anchored at the measured startup pose and spatially scaled/rotated.
-        learning_tables = None
-        if self.learning_model is not None:
-            learning_tables = self._learning_reference_tables()
-            pos_plan = learning_tables.mu_position
-        else:
-            _, pos_plan, _ = self.core.rollout(
-                self.mu_w, self.tau, self.start_pos, self.current_goal,
-                y0_d=self.y0_nom, g_d=self.g_nom, n_steps=n_steps)
+        tables = self._reference_tables()
+        pos_plan = tables.mu_position
         self._rviz_pos_plan = pos_plan
-        self._rviz_quat_plan = (self._learning_orientation_plan(learning_tables)
-                                if learning_tables is not None
-                                else self._rollout_orientation_plan(len(pos_plan)))
+        self._rviz_quat_plan = self._orientation_plan(tables)
 
-        # --- Convergence diagnostic: log the final rollout state vs the goal.
+        # --- Convergence diagnostic: log the final plan state vs the goal.
         pos_final = pos_plan[-1]
         pos_err = np.linalg.norm(pos_final - self.current_goal)
         ori_final_rv = None
         ori_err_deg = None
         if self.has_orientation and self._rviz_quat_plan is not None:
             # Convert final quaternion back to rotvec relative to q0_nom.
-            from prodmp_processing.prodmp_extractor import _quat_conjugate, _quat_multiply, _quat_to_rotvec
             q_final = self._rviz_quat_plan[-1]
-            q_rel = _quat_multiply(_quat_conjugate(self.q0_nom), q_final)
-            ori_final_rv = _quat_to_rotvec(q_rel)
+            q_rel = quat_multiply(quat_conjugate(self.q0_nom), q_final)
+            ori_final_rv = quat_to_rotvec(q_rel)
             ori_err_deg = float(np.linalg.norm(ori_final_rv - self.current_g_ori) * 180.0 / np.pi)
         self.get_logger().info(
             f"[Rollout convergence] pos_final={np.round(pos_final, 4)}, "
@@ -829,7 +806,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
                f"g_ori={np.round(self.current_g_ori, 4)}, ori_err={ori_err_deg:.1f} deg"
                if ori_final_rv is not None else "")
             + f" | y0_nom={np.round(self.y0_nom, 4)}, g_nom={np.round(self.g_nom, 4)}, "
-            f"gamma={self.gamma:.4f}, tau={self.tau:.2f}s, n_steps={n_steps}")
+            f"gamma={self.gamma:.4f}, tau={self.tau:.2f}s, n_steps={len(pos_plan)}")
 
         # 1. Mean trajectory line.
         line = self._marker(0, Marker.LINE_STRIP, (0.006, 0.0, 0.0), (r, g, b, self.rviz_line_alpha))
@@ -843,16 +820,8 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         tube_idxs = None
         if self.rviz_show_tube and self.sigma_w is not None:
             try:
-                if learning_tables is not None:
-                    sigma_t = learning_tables.sigma_position   # already generalized to this goal
-                    gamma_scale = 1.0
-                else:
-                    _, _, sigma_t = self.core.trajectory_distribution(
-                        self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
-                        self.tau, n_steps=n_steps)
-                    gamma_scale = self.gamma
-                rms = np.sqrt(np.clip(np.einsum('nii->n', sigma_t) / 3.0, 0.0, None))
-                radius = self.rviz_sigma_scale * gamma_scale * rms
+                rms = np.sqrt(np.clip(np.einsum('nii->n', tables.sigma_position) / 3.0, 0.0, None))
+                radius = self.rviz_sigma_scale * rms
                 k = max(2, int(self.rviz_tube_samples))
                 tube_idxs = np.linspace(0, len(pos_plan) - 1, k).astype(int)
                 for j, i in enumerate(tube_idxs):
@@ -906,28 +875,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
                 arrow.scale.x = 0.06
                 self._static_markers.append(arrow)
 
-    def _rollout_orientation_plan(self, n_steps: int) -> np.ndarray:
-        if not self.has_orientation:
-            q = self.start_quat.copy()
-            q = q / max(float(np.linalg.norm(q)), 1e-12)
-            return np.tile(q[None, :], (n_steps, 1))
-
-        rv = np.zeros(3)
-        rv_dot = np.zeros(3)
-        K_g = self.alpha_z * self.beta_z
-        D_g = self.alpha_z
-        quats = np.zeros((n_steps, 4))
-        for k in range(n_steps):
-            quats[k] = rotvec_to_quaternion(rv, self.q0_nom)
-            t_k = k * self.dt_val
-            s_k = float(np.exp(-(self.alpha_s / self.tau) * t_k))
-            f_o = self.core.basis(np.array([s_k]))[0] @ self.mu_w_ori.T
-            rv_dd = (K_g * (self.current_g_ori - rv)
-                     - D_g * self.tau * rv_dot + f_o) / (self.tau ** 2)
-            rv_dot = rv_dot + rv_dd * self.dt_val
-            rv = rv + rv_dot * self.dt_val
-        return quats
-
     def publish_reference_markers(self):
         """Publish the static reference view: trajectory + covariance tube +
         orientation arrows. No live target sphere, no trail, no gripper.
@@ -971,8 +918,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
                         y=float(plan_position_live[i][1]),
                         z=float(plan_position_live[i][2]))
             arr.markers.append(m)
-        # Discard the travelled history since we don't display it.
-        self._travelled.clear()
         self.rviz_pub.publish(arr)
 
 

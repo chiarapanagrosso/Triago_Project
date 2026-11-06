@@ -15,10 +15,10 @@ from typing import Tuple
 
 import numpy as np
 
-from prodmp_processing.prodmp_extractor import (
-    _quat_conjugate,
-    _quat_multiply,
-    _quat_to_rotvec,
+from prodmp_processing.online.quaternion import (
+    quat_conjugate,
+    quat_multiply,
+    quat_to_rotvec,
     rotvec_to_quaternion,
 )
 
@@ -126,8 +126,8 @@ def trajectory_angular_tangent_and_speed(
         rotvec_to_quaternion(orientation_trajectory[lo], q0))
     q_hi = _normalized_quaternion(
         rotvec_to_quaternion(orientation_trajectory[hi], q0))
-    q_delta_spatial = _quat_multiply(q_hi, _quat_conjugate(q_lo))
-    angular_displacement = _quat_to_rotvec(q_delta_spatial)
+    q_delta_spatial = quat_multiply(q_hi, quat_conjugate(q_lo))
+    angular_displacement = quat_to_rotvec(q_delta_spatial)
     angular_velocity = angular_displacement / window_time
     speed = float(np.linalg.norm(angular_velocity))
     if speed < max(float(min_speed), 1e-12):

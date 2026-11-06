@@ -4,7 +4,7 @@
 data_recorder_node.py
 
 ROS 2 node that records end-effector demonstrations for ONE arm at a time and
-writes them to CSV files, ready to train the ProDMP (prodmp_extractor).
+writes them to CSV files, ready to train the ProDMP (tools/extract_model.py).
 
 The left and right arms are recorded separately. Each recording ("take") is
 written to its own timestamped CSV file.

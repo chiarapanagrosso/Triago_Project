@@ -147,6 +147,8 @@ def _create_haption_manager_node(context, *args, **kwargs):
 
 
 def generate_launch_description():
+    robot_model_dir = os.path.join(
+        get_package_share_directory('prodmp_processing'), 'data', 'tutorial')
     share = get_package_share_directory('triago_teleop_arms')
     haption_interface_share = get_package_share_directory('haption_interface')
     config_default = os.path.join(share, 'config', 'teleop_robot.yaml')
@@ -293,6 +295,9 @@ def generate_launch_description():
                     get_package_share_directory('prodmp_processing'),
                     'launch', 'prodmp_reference.launch.py'])]),
             launch_arguments={
+                # The real robot uses the models learned from the tutorial
+                # world's demonstrations; the arbitrator loads the same folder.
+                'model_dir': robot_model_dir,
                 'arm': LaunchConfiguration('arbitrator_arm'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
                 'pick_selection_mode': 'single_box',
@@ -319,6 +324,7 @@ def generate_launch_description():
                 'guidance_mode': LaunchConfiguration('guidance_mode'),
                 'guidance_renderer': LaunchConfiguration('guidance_renderer'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
+                'model_dir': robot_model_dir,
                 # Always launches exactly ONE arbitrator process owning both
                 # arm contexts. The coordinator publishes the right -> none ->
                 # left task-assistance lifecycle when handover is enabled.

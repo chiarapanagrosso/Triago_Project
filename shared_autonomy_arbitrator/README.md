@@ -6,10 +6,10 @@ controller: it blends the human's twist with an assistive velocity that follows 
 learned ProDMP trajectory, weighted by how confident the robot and the human
 each are at the current point on the path.
 
-It depends on `prodmp_processing` for the ProDMP trajectory-distribution math
-(`prodmp_core.ProDMP`) and for the live, goal-generalized path broadcast by
-`prodmp_reference_generator`. It does **not** duplicate that math; it imports
-it as a library.
+It depends on `prodmp_processing` for the learned models and the
+trajectory-distribution math (`prodmp_processing.online.tables`), and for the
+goal-generalized path broadcast by `prodmp_reference_generator`. It does
+**not** duplicate that math; it imports it as a library.
 
 ## Single process, two arm contexts
 
@@ -430,10 +430,9 @@ practice and are worth understanding before tuning:
   snaps there, and the look-ahead spring then drags `x_ref` toward that
   point. Restricting the search to a window around the last known index
   makes `j*` track the operator locally and prevents this.
-- **The search also excludes the settle tail.** A generalized trajectory
-  table spans `tau + settle`, and the settle portion (often hundreds of
-  samples) is the DMP sitting converged at the goal — a large cluster of
-  near-identical points. If `x_ref` is anywhere near the goal, those points
+- **The search also excludes the settle tail.** The end of a generalized
+  trajectory table (often hundreds of samples) is the motion sitting
+  converged at the goal — a large cluster of near-identical points. If `x_ref` is anywhere near the goal, those points
   are all ~equidistant, the windowed `argmin` degenerates, and `j*` can run
   away through the whole window every tick. `settle_motion_tol_m` marks
   where the path stops moving; only the *active* portion before that point
@@ -558,12 +557,12 @@ ROS parameter -- see the launch file's inline comment).
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `data_dir`, `output_filename` | — | Locate `<data_dir>/<arm>/<output_filename>_<arm>.npz` for EACH configured arm, the model written by `prodmp_processing`'s extractor. `alpha_z`/`alpha_s`/`num_basis`/`basis_width` must match the values used to train it, and are shared across both arm contexts. `dt` must **not** — see its own row below. |
+| `model_dir`, `model_filename` | launch / `"prodmp_model"` | Locate `<model_dir>/<arm>/<model_filename>_<arm>.npz` for EACH configured arm, the model written by `prodmp_processing`'s `extract_model`. The launch sets `model_dir` to `prodmp_processing/data/<world>` (the tutorial models by default, which the real robot uses). |
 | `arms` | `["right", "left"]` | Which arm `ArmContext`s this single process loads/owns at startup. |
 | `initial_assistance_arm` | `"right"` | See launch-arguments table above. |
 | `assistance_arm_topic` | `"/handover/assistance_arm"` | See launch-arguments table above. |
 | `rate_hz` | `200.0` | Arbitration loop rate. |
-| `dt` | `0.01` | ProDMP **rollout sampling period** — NOT an extraction parameter. Basis centres depend only on `num_basis`/`alpha_s`, and `mu_w`/`sigma_w` are `dt`-independent, so a model can be resampled at any density without re-extracting. `dt` sets how finely the tube tables are discretised (`n_steps = int((tau+settle)/dt)+1`) and hence how many `rate_hz` ticks hold each tube sample. Lowered `0.1 → 0.01` to remove a visible staircase in `C_R`/`C_Rs`: at `0.1` each tube sample was held for ~24 ticks (~130 ms), giving `C_Rs` steps of 0.07–0.13; at `0.01` dwell is 2.0 ticks (12 ms) and the step is 0.016. **Every parameter expressed in trajectory samples scales inversely with `dt`** — see the warning below the table. |
+| `dt` | `0.01` | **Sampling period of the trajectory tables** built from the model. The model does not depend on it, so it can be resampled at any density without re-extracting. `dt` sets how finely the tube tables are discretised (`n_steps = int(tau/dt)+1`) and hence how many `rate_hz` ticks hold each tube sample. Lowered `0.1 → 0.01` to remove a visible staircase in `C_R`/`C_Rs`: at `0.1` each tube sample was held for ~24 ticks (~130 ms), giving `C_Rs` steps of 0.07–0.13; at `0.01` dwell is 2.0 ticks (12 ms) and the step is 0.016. **Every parameter expressed in trajectory samples scales inversely with `dt`** — see the warning below the table. |
 | `human_velocity_deadband` | `0.001` | Below this speed [m/s or rad/s] the operator counts as idle. Only needs to filter genuine device noise while the handle IS held -- "not touching" publishes an exact hardcoded zero twist (see `haption_strategy_*.py`), not noise. |
 | `human_input_timeout_s` | `0.2` | Stale teleop input is treated as idle. |
 | `path_following.psi_max_deg` | `60.0` | Largest angle between the base-frame automation's direction and the path tangent [deg]. |

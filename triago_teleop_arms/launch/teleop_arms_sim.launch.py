@@ -276,16 +276,23 @@ PICK_ASSISTANCE_ARM_BY_WORLD = {
 }
 
 
-def _learning_model_dir(world_name, arm='right'):
-    """Directory of this world's prodmp_learning model for `arm`
-    (<prodmp_processing share>/data/<world>/<arm>/prodmp_learning_model_<arm>.npz),
-    or '' when the world has none -- then the arm keeps the prodmp_processing
-    model exactly as before."""
+def _model_dir(world_name, arm):
+    """This world's model folder (<prodmp_processing share>/data/<world>) when
+    it holds `arm`'s model (<arm>/prodmp_model_<arm>.npz), '' otherwise."""
     directory = os.path.join(
         get_package_share_directory('prodmp_processing'), 'data', world_name)
-    model = os.path.join(directory, arm, f'prodmp_learning_model_{arm}.npz')
+    model = os.path.join(directory, arm, f'prodmp_model_{arm}.npz')
     return directory if os.path.isfile(model) else ''
 
+
+def _required_model_dir(world_name, arm):
+    directory = _model_dir(world_name, arm)
+    if not directory:
+        raise RuntimeError(
+            f"No learned ProDMP model for the {arm} arm in {world_name}: expected "
+            f"prodmp_processing/data/{world_name}/{arm}/prodmp_model_{arm}.npz "
+            "(extract it with extract_model).")
+    return directory
 
 
 def _bool_argument(value):
@@ -300,7 +307,7 @@ def _pick_assistance_actions(runtime, world_name, arm):
     follows the object wherever the world places it (it is NOT the nominal
     demonstrated pre-grasp, which belongs to wherever the object stood while
     recording)."""
-    learning_dir = _learning_model_dir(world_name, arm)
+    model_dir = _required_model_dir(world_name, arm)
     show_trajectory = runtime.get('show_learned_trajectory', True)
     pick_object_id = HANDOVER_OBJECT_ID_BY_WORLD.get(world_name, 'black_box')
     prodmp_launch = os.path.join(
@@ -321,8 +328,7 @@ def _pick_assistance_actions(runtime, world_name, arm):
                 # Side grasp with the model's learned final orientation (the
                 # demonstrations are lateral grasps), not a top-down one.
                 'cylinder_grasp': 'lateral',
-                'model_backend': 'prodmp_learning' if learning_dir else 'prodmp_processing',
-                'learning_model_dir': learning_dir,
+                'model_dir': model_dir,
                 # Kept in sync with grasp_module.pregrasp_distance_m in
                 # teleop_sim.yaml: the lateral pre-grasp standoff.
                 'pregrasp_distance_m': '0.10',
@@ -337,8 +343,7 @@ def _pick_assistance_actions(runtime, world_name, arm):
                 'guidance_renderer': runtime['guidance_renderer'],
                 'use_sim_time': 'true',
                 'initial_assistance_arm': arm,
-                'learning_model_arms': f'[{arm}]' if learning_dir else "['']",
-                'learning_model_dir': learning_dir,
+                'model_dir': model_dir,
                 'left_trajectory_frame': 'base',
                 'rviz_guidance_arrow': _bool_argument(show_trajectory),
             }.items(),
@@ -357,16 +362,13 @@ def _pick_assistance_actions(runtime, world_name, arm):
 def _assistance_actions(runtime, world_name):
     giver, receiver = HANDOVER_ROLES_BY_WORLD.get(world_name, DEFAULT_HANDOVER_ROLES)
     pick_arm = PICK_ASSISTANCE_ARM_BY_WORLD.get(world_name)
-    if pick_arm is not None and not _learning_model_dir(world_name, receiver):
+    if pick_arm is not None and not _model_dir(world_name, receiver):
         return _pick_assistance_actions(runtime, world_name, pick_arm)
-    giver_learning_dir = _learning_model_dir(world_name, giver)
-    # The receiver's model is chosen per world exactly like the giver's. Its
-    # trajectory stays generalized once per activation and held in the object
-    # frame by the arbitrator (<receiver>_trajectory_frame: object), whichever
-    # model format it comes from.
-    receiver_learning_dir = _learning_model_dir(world_name, receiver)
-    learning_arms = [arm for arm, directory in (
-        (giver, giver_learning_dir), (receiver, receiver_learning_dir)) if directory]
+    # Both arms' models come from the world's folder. The receiver's
+    # trajectory is generalized once per activation and held in the object
+    # frame by the arbitrator (<receiver>_trajectory_frame: object).
+    model_dir = _required_model_dir(world_name, giver)
+    _required_model_dir(world_name, receiver)
     prodmp_launch = os.path.join(
         get_package_share_directory('prodmp_processing'),
         'launch', 'prodmp_reference.launch.py')
@@ -392,13 +394,8 @@ def _assistance_actions(runtime, world_name):
                 'use_sim_time': 'true',
                 'pick_selection_mode': 'object_id',
                 'pick_object_id': handover_object_id,
-                'model_backend': (
-                    'prodmp_learning' if giver_learning_dir else 'prodmp_processing'),
-                'learning_model_dir': giver_learning_dir,
+                'model_dir': model_dir,
                 'receiver_arm': receiver,
-                'receiver_model_backend': (
-                    'prodmp_learning' if receiver_learning_dir else 'prodmp_processing'),
-                'receiver_learning_model_dir': receiver_learning_dir,
                 # Kept in sync with grasp_module.pregrasp_distance_m /
                 # top_down_pregrasp_distance_m in teleop_sim.yaml -- this is
                 # the same physical standoff, generated by a different node.
@@ -415,9 +412,7 @@ def _assistance_actions(runtime, world_name):
                 'guidance_renderer': runtime['guidance_renderer'],
                 'use_sim_time': 'true',
                 'initial_assistance_arm': giver,
-                'learning_model_arms': (
-                    f"[{','.join(learning_arms)}]" if learning_arms else "['']"),
-                'learning_model_dir': giver_learning_dir or receiver_learning_dir,
+                'model_dir': model_dir,
                 # The giver follows a base-frame pick; the receiver's trajectory
                 # lives in the held object's frame.
                 f'{giver}_trajectory_frame': 'base',

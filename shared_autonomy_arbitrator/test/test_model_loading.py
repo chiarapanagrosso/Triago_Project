@@ -1,5 +1,4 @@
-"""Stage 9: an arm configured with a prodmp_learning model gets its tables
-from that model, through the arbitrator's unchanged install path."""
+"""Each arm's learned model is loaded and its tables are built from it."""
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from shared_autonomy_arbitrator.arbitrator_node import SharedAutonomyArbitrator
 
-from prodmp_processing.learning import model_io  # noqa: E402
+from prodmp_processing.learning import model_io
 
 N_BASIS = 8
 
@@ -27,7 +26,7 @@ def _write_model(directory, arm="right"):
     reference = Rotation.from_euler("z", -70, degrees=True)
     y0_d = np.array([0.36, -0.2, 0.74, 1.2, -0.3, 0.1])
     (directory / arm).mkdir()
-    path = directory / arm / f"prodmp_learning_model_{arm}.npz"
+    path = directory / arm / f"prodmp_model_{arm}.npz"
     model_io.save_model(str(path), mu, sigma, reference, 3.0, 25.0, 3.0, N_BASIS,
                         ["x.csv"], y0_d, ridge=1e-8, shrinkage=1e-6)
     return reference, goals
@@ -35,16 +34,13 @@ def _write_model(directory, arm="right"):
 
 class _Node(SharedAutonomyArbitrator):
     def __init__(self, directory):
-        self.learning_model_arms = ["right"]
-        self.learning_model_dir = str(directory)
-        self.learning_model_filename = "prodmp_learning_model"
+        self.model_dir = str(directory)
+        self.model_filename = "prodmp_model"
         self.expected_trajectory_frame_by_arm = {"right": "base"}
         self._c_r_lin_min_default = self._c_r_ang_min_default = -10.0
         self._c_r_lin_max_default = self._c_r_ang_max_default = 10.0
         self.dt = 0.02
         self.settle_motion_tol_m = 1e-5
-        self.alpha_s = 4.0
-        self.core = MagicMock()  # must NOT be used for a learning model
 
     def __getattr__(self, name):
         mock = MagicMock()
@@ -52,13 +48,13 @@ class _Node(SharedAutonomyArbitrator):
         return mock
 
 
-def test_learning_arm_loads_with_the_reference_as_q0_nom(tmp_path):
+def test_the_model_loads_with_its_reference_as_q0_nom(tmp_path):
     reference, goals = _write_model(tmp_path)
     node = _Node(tmp_path)
 
     ctx = node._load_model_for_arm("right")
 
-    assert ctx.learning_model is not None and ctx.has_orientation
+    assert ctx.model is not None and ctx.has_orientation
     np.testing.assert_allclose(Rotation.from_quat(ctx.q0_nom).as_matrix(), reference.as_matrix(), atol=1e-9)
     np.testing.assert_allclose(ctx.g_nom, goals[:3], atol=1e-9)
     np.testing.assert_allclose(ctx.g_ori_nom, goals[3:], atol=1e-9)
@@ -72,7 +68,7 @@ def test_missing_model_file_fails_loudly(tmp_path):
         node._load_model_for_arm("right")
 
 
-def test_tables_come_from_the_learning_model_not_the_old_core(tmp_path):
+def test_tables_come_from_the_model(tmp_path):
     _write_model(tmp_path)
     node = _Node(tmp_path)
     ctx = node._load_model_for_arm("right")
@@ -82,7 +78,6 @@ def test_tables_come_from_the_learning_model_not_the_old_core(tmp_path):
 
     tables = node._reconstruct_generalized_tables(ctx, msg)
 
-    node.core.generalized_trajectory_distribution.assert_not_called()
     n = int(3.0 / 0.02) + 1
     assert tables.mu_pos.shape == (n, 3) and tables.sigma_pos.shape == (n, 3, 3)
     assert tables.mu_ori.shape == (n, 3) and tables.sigma_ori.shape == (n, 3, 3)
@@ -104,29 +99,19 @@ def test_without_orientation_the_orientation_tables_are_absent(tmp_path):
     assert tables.mu_ori is None and tables.sigma_ori is None and not tables.has_orientation
 
 
-def test_an_arm_not_listed_still_loads_the_old_format(tmp_path):
-    node = _Node(tmp_path)
-    node.learning_model_arms = []
-    node.data_dir = str(tmp_path)
-    node.output_filename = "prodmp_extracted_data"
-    with pytest.raises(FileNotFoundError):   # goes down the old path, which looks for the old file
-        node._load_model_for_arm("right")
-
-
 @pytest.mark.parametrize("arm", ["left", "right"])  # shield_world receiver / rack_world receiver
-def test_a_learning_receiver_arm_is_held_in_the_object_frame(tmp_path, arm):
+def test_a_receiver_arm_is_held_in_the_object_frame(tmp_path, arm):
     """The receiver's learned trajectory is generalized once and cached relative
     to the held object, so a moving object carries it along rigidly."""
     reference, _ = _write_model(tmp_path, arm=arm)
     node = _Node(tmp_path)
-    node.learning_model_arms = [arm]
     node.expected_trajectory_frame_by_arm = {arm: "object"}
     node.auto_calibrate_cr_bounds = True
     node.cr_calibration_percentile = 0.0
     node.sigma_floor_m, node.sigma_floor_rad = 0.002, 0.0349
     node._publish_skill_ready = MagicMock()
     ctx = node._load_model_for_arm(arm)
-    assert ctx.learning_model is not None and ctx.trajectory_frame == "object"
+    assert ctx.model is not None and ctx.trajectory_frame == "object"
 
     anchor = Rotation.from_euler("z", 35, degrees=True)
     anchor_position = np.array([0.9, 0.1, 0.8])

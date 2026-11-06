@@ -1,16 +1,10 @@
 shared_autonomy_arbitrator:
   ros__parameters:
-    # --- ProDMP model parameters (shared across both arm contexts) ---
-    # MUST match the alpha_z/alpha_s/num_basis/basis_width/dt used to train
-    # and roll out the model for EACH arm (see prodmp_processing's
-    # config/prodmp_params.yaml). data_dir/output_filename together with
-    # each arm name locate <data_dir>/<arm>/<output_filename>_<arm>.npz, the
-    # same per-arm layout written by prodmp_processing's extractor_node.py.
-    # Because only ONE arbitrator node remains (single-arbitrator refactor),
-    # node-name wildcard YAML scoping is no longer a concern for this
-    # package -- there is exactly one node block to configure.
-    data_dir: "/home/user/exchange/ros2_ws_sim_force_manager/src/prodmp_processing/data"
-    output_filename: "prodmp_extracted_data"
+    # --- Learned models ---
+    # Each arm's model is <model_dir>/<arm>/<model_filename>_<arm>.npz,
+    # written by prodmp_processing's extract_model. The launch sets model_dir
+    # to the world's model folder (prodmp_processing/data/<world>).
+    model_filename: "prodmp_model"
 
     # Which arm ArmContexts this node loads/owns at startup. Both models are
     # loaded once, here, at process start (see arbitrator_node.py's
@@ -98,25 +92,12 @@ shared_autonomy_arbitrator:
     max_object_feedforward_linear_mps: 0.5
     max_object_feedforward_angular_radps: 1.5
 
-    alpha_z: 30.0
-    alpha_s: 4.0
-    # MUST equal prodmp_processing/config/prodmp_params.yaml's num_basis: the
-    # arbitrator rebuilds the basis itself from this value and applies it to the
-    # extracted mu_w/sigma_w. Lowered 700 -> 80 with the move to position-space
-    # weight fitting, which needs a basis whose functions are distinguishable.
-    num_basis: 80
-    basis_width: 1.0
-    # dt is the ROLLOUT SAMPLING PERIOD the arbitrator uses when it rebuilds
-    # mu_t/sigma_t from the weights (see _generalization_callback:
-    # n_steps = (tau + settle)/dt + 1). It does NOT need to match the value
-    # used at extraction: the basis centres depend only on num_basis/alpha_s,
-    # and mu_w/sigma_w are dt-independent, so the model can be resampled at
-    # any density without re-extracting. alpha_z/alpha_s/num_basis/
-    # basis_width DO still have to match extraction.
-    # Lowered 0.1 -> 0.01 to test whether the staircase seen in C_R/C_Rs (and
-    # hence in the robot term of alpha) is purely a sampling artifact: at 0.1
-    # the 200 Hz loop held each tube sample for ~24 ticks. NOTE every
-    # parameter below expressed in TRAJECTORY SAMPLES was scaled x10 with it.
+    # dt is the SAMPLING PERIOD of the trajectory tables the arbitrator
+    # builds from the model (n_steps = tau/dt + 1). The model does not depend
+    # on it, so it can be resampled at any density without re-extracting.
+    # At 0.1 the 200 Hz loop held each sample for ~24 ticks, which showed as
+    # a staircase in C_R; every parameter below expressed in TRAJECTORY
+    # SAMPLES scales inversely with dt.
     dt: 0.01
 
     # --- Shared topics ---

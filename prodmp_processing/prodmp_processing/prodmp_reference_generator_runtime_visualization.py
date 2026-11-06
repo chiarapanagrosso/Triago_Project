@@ -141,7 +141,6 @@ class RuntimeVisualizationProDMPReferenceGenerator(
                     marker.pose.orientation.w = float(orientation_live[3])
             arr.markers.append(marker)
 
-        self._travelled.clear()
         self.rviz_pub.publish(arr)
 
 

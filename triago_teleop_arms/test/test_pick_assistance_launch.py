@@ -3,6 +3,8 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 LAUNCH_PATH = Path(__file__).resolve().parents[1] / 'launch' / 'teleop_arms_sim.launch.py'
 
 
@@ -21,8 +23,8 @@ def test_rack_world_without_a_right_model_uses_the_pick_only_profile():
     module = _module()
     assert module.PICK_ASSISTANCE_ARM_BY_WORLD == {'rack_world': 'left'}
     runtime = {'guidance_mode': 'blending_only', 'guidance_renderer': 'impedance'}
-    module._learning_model_dir = (
-        lambda world, arm='right': '/share/data/rack_world' if arm == 'left' else '')
+    module._model_dir = (
+        lambda world, arm: '/share/data/rack_world' if arm == 'left' else '')
 
     actions = module._assistance_actions(runtime, 'rack_world')
 
@@ -35,29 +37,27 @@ def test_rack_world_without_a_right_model_uses_the_pick_only_profile():
     assert gen['pick_object_id'] == 'red_cylinder'
     assert gen['cylinder_grasp'] == 'lateral'
     assert gen['pregrasp_distance_m'] == '0.10'
-    assert gen['model_backend'] == 'prodmp_learning'
-    assert gen['learning_model_dir'] == '/share/data/rack_world'
+    assert gen['model_dir'] == '/share/data/rack_world'
     arb = _arguments(arbitrator)
     assert arb['initial_assistance_arm'] == 'left'
-    assert arb['learning_model_arms'] == '[left]'
+    assert arb['model_dir'] == '/share/data/rack_world'
     assert arb['left_trajectory_frame'] == 'base'
     assert gate.node_executable == 'pick_assistance_gate'
     # no handover coordinator and no held-object tracker in this profile
     assert len(actions) == 3
 
 
-def test_without_a_model_the_pick_profile_falls_back_to_the_old_backend():
+def test_without_a_pick_model_the_pick_profile_is_refused():
     module = _module()
-    module._learning_model_dir = lambda world, arm='right': ''
-    actions = module._assistance_actions(
-        {'guidance_mode': 'blending_only', 'guidance_renderer': 'impedance'}, 'rack_world')
-    assert len(actions) == 3  # still the pick-only profile
-    assert _arguments(actions[0])['model_backend'] == 'prodmp_processing'
+    module._model_dir = lambda world, arm: ''
+    with pytest.raises(RuntimeError, match='left arm in rack_world'):
+        module._assistance_actions(
+            {'guidance_mode': 'blending_only', 'guidance_renderer': 'impedance'}, 'rack_world')
 
 
 def test_other_worlds_keep_the_handover_flow():
     module = _module()
-    module._learning_model_dir = lambda world, arm='right': ''
+    module._model_dir = lambda world, arm: f'/share/data/{world}'
     actions = module._assistance_actions({'guidance_mode': 'blending_only', 'guidance_renderer': 'impedance'}, 'shield_world')
     assert len(actions) == 4  # generator, arbitrator, held_object_tracker, handover_task_coordinator
 
@@ -74,7 +74,7 @@ def _display_arguments(actions):
 
 def test_hiding_the_learned_trajectory_reaches_every_generator_and_arbitrator():
     module = _module()
-    module._learning_model_dir = lambda world, arm='right': ''
+    module._model_dir = lambda world, arm: f'/share/data/{world}'
     for world in ('rack_world', 'shield_world', 'tutorial'):
         runtime = {'guidance_mode': 'haptic_only', 'guidance_renderer': 'impedance',
                    'show_learned_trajectory': False}
@@ -84,7 +84,7 @@ def test_hiding_the_learned_trajectory_reaches_every_generator_and_arbitrator():
 
 def test_the_learned_trajectory_is_shown_unless_hidden():
     module = _module()
-    module._learning_model_dir = lambda world, arm='right': ''
+    module._model_dir = lambda world, arm: f'/share/data/{world}'
     runtime = {'guidance_mode': 'haptic_only', 'guidance_renderer': 'impedance'}
     shown = _display_arguments(module._assistance_actions(runtime, 'shield_world'))
     assert shown == {'publish_rviz': {'true'}, 'rviz_guidance_arrow': {'true'}}

@@ -1,6 +1,6 @@
 import numpy as np
 
-from prodmp_processing.prodmp_extractor import _rotvec_to_quat
+from prodmp_processing.online.quaternion import _rotvec_to_quat
 from shared_autonomy_arbitrator.path_geometry import (
     arc_length_lookahead_index,
     trajectory_angular_tangent_and_speed,

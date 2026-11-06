@@ -3,7 +3,6 @@ validation_output/
 */validation/
 # Recordings stay local; only the extracted models are shared.
 *.csv
-# Alternative models from the alignment/fitting comparison (not loaded at runtime).
+# Local leftovers of earlier pipelines and of the method comparison (never loaded).
 learning_*.npz
-# Old-format models inside world folders are neither installed nor loaded.
 */*/prodmp_extracted_data_*.npz

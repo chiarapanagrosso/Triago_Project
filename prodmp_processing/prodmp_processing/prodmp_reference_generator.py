@@ -3,29 +3,18 @@
 """
 prodmp_reference_generator.py
 
-ROS 2 node that generates the autonomous Cartesian reference for one arm by
-integrating a learned ProDMP in real time and publishing position/velocity
-targets to the QP controller. If the loaded model has an orientation DMP
-(mu_w_ori/q0_nom/g_ori_nom in the .npz), orientation is integrated as a
-parallel 3-DOF system in rotation-vector space and published as a genuine
-quaternion + angular velocity; otherwise orientation is held constant at the
-captured start pose.
+ROS 2 node that resolves the generalization of one arm's learned ProDMP
+(start, goal, orientation goal, duration) and broadcasts it on
+/prodmp/generalization/<arm>. The arbitrator rebuilds the trajectory
+distribution from that message; this node draws the same plan in RViz.
 
-All ProDMP mathematics is delegated to ``prodmp_core.ProDMP``, so the basis
-functions, phase multiplier, spatial scaling and integration are identical to
-those used in offline training (prodmp_extractor).
+The model is the .npz written by extract_model
+(<model_dir>/<arm>/<model_filename>_<arm>.npz). Orientation is part of the
+model: rotation vectors measured from the model's reference rotation q0_nom.
 
-Implementation follows Cai & Liu (2023):
-  * f(s) = gamma R f_d(s)  (Eq. 5), gamma = ||g - x0|| / ||g_d - x0_d|| (Eq. 6),
-    R rotates the nominal direction onto the current one.
-  * tau^2 y_ddot = K (g - y) - D tau y_dot + f(s)  (Eq. 4).
-
-Orientation angular velocity: the orientation DMP integrates a rotation-vector
-RATE (rv_dot), which is NOT itself an angular velocity - the exponential map
-q(t) = q0 * exp(rv(t)) introduces the SO(3) right Jacobian between the two (see
-prodmp_extractor.rotvec_rate_to_angular_velocity). QpTarget.twist.angular
-publishes the resulting spatial angular velocity omega = R(t) @ J_r(rv) @
-rv_dot, in the same fixed/world frame as the linear velocity.
+Spatial generalization follows Cai & Liu (2023): the learned shape is
+rotated onto the new start-to-goal direction and scaled by
+gamma = ||g - x0|| / ||g_d - x0_d|| (Eqs. 5-6, core/spatial_scaling.py).
 """
 
 import os
@@ -45,19 +34,11 @@ from triago_qp_msgs.msg import QpState
 from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
-try:
-    from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
-except ImportError:  # pragma: no cover - standalone execution fallback
-    from prodmp_core import ProDMP, ProDMPConfig, required_settle_time
-
-try:
-    from prodmp_processing.prodmp_extractor import (
-        rotvec_to_quaternion, rotvec_rate_to_angular_velocity,
-        _quat_conjugate, _quat_multiply, _quat_to_rotvec)
-except ImportError:  # pragma: no cover - standalone execution fallback
-    from prodmp_extractor import (
-        rotvec_to_quaternion, rotvec_rate_to_angular_velocity,
-        _quat_conjugate, _quat_multiply, _quat_to_rotvec)
+from prodmp_processing.core.spatial_scaling import scaling
+from prodmp_processing.learning.model_io import load_model
+from prodmp_processing.online.quaternion import quat_conjugate, quat_multiply, quat_to_rotvec
+from prodmp_processing.online.tables import (
+    build_reference_tables, demonstrated_goal, demonstrated_start)
 
 
 class ProDMPReferenceGenerator(Node):
@@ -70,81 +51,38 @@ class ProDMPReferenceGenerator(Node):
     def __init__(self):
         super().__init__('prodmp_reference_generator')
 
-        # A prodmp_learning model (learning.model_io.Model) when model_backend is
-        # 'prodmp_learning'; None for the prodmp_processing .npz format.
-        self.learning_model = None
+        self.model = None
         self.load_yaml_parameters()
+        self.load_model(os.path.join(
+            self.model_dir, self.arm, f"{self.model_filename}_{self.arm}.npz"))
 
-        # Load the learned model and build the ProDMP core with the SAME parameters.
-        # Matches the per-arm subfolder layout written by extractor_node.py:
-        # <data_dir>/<arm>/<output_filename>_<arm>.npz
-        npz_path = os.path.join(self.data_dir, self.arm, f"{self.filename_val}_{self.arm}.npz")
-        if self.model_backend == 'prodmp_learning':
-            self.load_learning_model(os.path.join(
-                self.learning_model_dir, self.arm,
-                f"{self.learning_model_filename}_{self.arm}.npz"))
-        else:
-            self.load_prodmp_model(npz_path)
-        self.core = ProDMP(ProDMPConfig(
-            alpha_z=self.alpha_z, alpha_s=self.alpha_s,
-            num_basis=self.num_basis, basis_width=self.overlap, dt=self.dt_val))
-
-        # Integration state
         self.initialized = False
         self.start_pos = np.zeros(3)
         self.start_quat = np.array([0.0, 0.0, 0.0, 1.0])
-        self.current_pos = np.zeros(3)
-        self.current_vel = np.zeros(3)
-        # Orientation DMP state (rotation-vector space)
-        self.current_ori_rv = np.zeros(3)   # rotation vector relative to q0_nom
-        self.current_ori_rv_dot = np.zeros(3)
-        # Spatial/world-frame angular velocity (rad/s), derived from
-        # current_ori_rv/current_ori_rv_dot via the SO(3) right Jacobian (see
-        # prodmp_extractor.rotvec_rate_to_angular_velocity). A rotation-vector
-        # RATE is not itself an angular velocity, so this conversion is
-        # required before publishing on QpTarget.twist.angular.
-        self.current_angular_vel = np.zeros(3)
         self.gamma = 1.0
         self.R = np.eye(3)
-        self.tau = float(self.tau_avg)   # temporal scaling (no spurious doubling)
-        self.settle_time = (0.0 if self.learning_model is not None
-                            else self.settle_time_param if self.settle_time_param >= 0.0
-                            else required_settle_time(self.alpha_s, self.tau, self.s_floor))
-        self.t = 0.0
+        self.tau = float(self.tau_avg)
 
-        # ROS interfaces. Topics depend on the configured arm so a second instance
-        # can drive the other arm by simply changing the 'arm' parameter.
-        ee_field = f"ee_pose_{self.arm}"
-        self._ee_field = ee_field
-        # This node publishes no QpTarget. The ProDMP reaches the arbitrator
-        # only through /prodmp/generalization/<arm> (self.generalization_pub):
-        # the generalization SPECIFICATION (start, goal, tau, orientation
-        # goal, frame, anchor), from which the arbitrator rebuilds the whole
-        # trajectory distribution with the same weights -- it needs the full
-        # path to project j* onto and the covariance at every step for
-        # C_R/C_H. This node's own clock-driven rollout only feeds RViz; it
-        # runs independently of j*, so it is not a control input.
-        self.marker_pub = self.create_publisher(Marker, f"/rviz/prodmp_target_marker_{self.arm}", 1)
+        # Topics depend on the configured arm so a second instance can drive
+        # the other arm by changing the 'arm' parameter.
+        self._ee_field = f"ee_pose_{self.arm}"
 
-        # Rich RViz visualisation (planned path, +/-2 sigma tube, start/goal, live
-        # target, travelled path) published as a latched MarkerArray so a late
-        # RViz still receives the static parts.
+        # Rich RViz visualisation (planned path, +/-2 sigma tube, start/goal,
+        # orientation arrows) published as a latched MarkerArray so a late
+        # RViz still receives it.
         latched = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.rviz_pub = self.create_publisher(
             MarkerArray, f"/rviz/prodmp_reference_{self.arm}", latched)
 
         # Generalization broadcast: once the motion is anchored (ee_callback),
-        # publish the resolved start/goal/orientation-goal/tau that define the
-        # goal-GENERALIZED trajectory this node rolls out (and shows in RViz),
-        # on a LATCHED (TRANSIENT_LOCAL) topic so a late-joining
-        # shared_autonomy_arbitrator still receives it. The arbitrator
-        # reconstructs its own trajectory distribution from these values
-        # instead of the raw offline nominal (y0_nom/g_nom), so arbitration +
-        # haptic feedback + plotters all track the SAME generalized
-        # trajectory the operator sees in RViz rather than the
-        # offline-learned one (which ends at the trained goal, not the
-        # current goal).
+        # publish the resolved start/goal/orientation-goal/tau on a LATCHED
+        # (TRANSIENT_LOCAL) topic so a late-joining shared_autonomy_arbitrator
+        # still receives it. The arbitrator rebuilds the generalized trajectory
+        # distribution from these values (not the demonstrated start/goal), so
+        # arbitration, haptic feedback and plotters all track the SAME
+        # trajectory the operator sees in RViz. This node publishes no
+        # QpTarget.
         #
         # Every arm's generator publishes the same ProDMPGeneralization type;
         # the arbitrator branches on trajectory_frame. generation_id changes
@@ -161,7 +99,6 @@ class ProDMPReferenceGenerator(Node):
         self._generation_session = secrets.randbits(32)
         self._generation_counter = 0
         self._static_markers = []      # planned path, tube, start, goal (built at init)
-        self._travelled = []           # geometry_msgs/Point history of the live target
         self._marker_tick = 0
         # Per-arm colour so left/right are distinguishable in one RViz view.
         self._rgb = {'left': (0.10, 0.55, 1.0),
@@ -176,8 +113,8 @@ class ProDMPReferenceGenerator(Node):
         self.timer = self.create_timer(self.dt_val, self.timer_callback)
         self.get_logger().info(
             f"ProDMP reference generator ready for arm '{self.arm}' "
-            f"(tau={self.tau:.2f}s, num_basis={self.num_basis}, publishing the "
-            f"generalization on /prodmp/generalization/{self.arm}). "
+            f"(tau={self.tau:.2f}s, publishing the generalization on "
+            f"/prodmp/generalization/{self.arm}). "
             f"Waiting for EE state on /qp_debug/ee_real ...")
 
     # ------------------------------------------------------------ parameters ---
@@ -192,49 +129,29 @@ class ProDMPReferenceGenerator(Node):
                     yaml_content = yaml.safe_load(file)
                 if 'prodmp_reference_generator' in yaml_content:
                     default_params = yaml_content['prodmp_reference_generator']['ros__parameters']
-                elif 'prodmp_offline_extractor' in yaml_content:
-                    default_params = yaml_content['prodmp_offline_extractor']['ros__parameters']
         except Exception as exc:  # pragma: no cover
             self.get_logger().warn(f"Could not read YAML defaults: {exc}. Using hardcoded defaults.")
 
-        self.declare_parameter('data_dir', default_params.get('data_dir', '/tmp/prodmp_data'))
-        self.declare_parameter('output_filename', default_params.get('output_filename', 'prodmp_extracted_data'))
-        # Model format for THIS instance: 'prodmp_processing' (the
-        # .npz written by extractor_node, default) or 'prodmp_learning' (a
-        # model written by prodmp_learning's extract_model), loaded from
-        # <learning_model_dir>/<arm>/<learning_model_filename>_<arm>.npz
-        # ('' learning_model_dir -> data_dir). The arbitrator must load the SAME
-        # model for this arm (its learning_model_arms parameter).
-        self.declare_parameter('model_backend', 'prodmp_processing')
-        self.declare_parameter('learning_model_dir', '')
-        self.declare_parameter('learning_model_filename', 'prodmp_learning_model')
-        # Defaults below match config/prodmp_params.yaml.
-        self.declare_parameter('alpha_z', float(default_params.get('alpha_z', 30.0)))
-        self.declare_parameter('alpha_s', float(default_params.get('alpha_s', 3.0)))
+        # The model is <model_dir>/<arm>/<model_filename>_<arm>.npz. The
+        # arbitrator must load the SAME file for this arm.
+        self.declare_parameter('model_dir', default_params.get('model_dir', '/tmp/prodmp_models'))
+        self.declare_parameter('model_filename', default_params.get('model_filename', 'prodmp_model'))
+        # Sampling period of the RViz plan and of this node's timer.
         self.declare_parameter('dt', float(default_params.get('dt', 0.01)))
-        self.declare_parameter('num_basis', int(default_params.get('num_basis', 500)))
-        self.declare_parameter('basis_width', float(default_params.get('basis_width', 1.0)))
         # Which arm this instance drives.
         self.declare_parameter('arm', default_params.get('arm', 'left'))
         # Target goal for generalisation. When use_nominal_goal is false, these
-        # override the trained nominal goal with a user/perception-provided one.
+        # override the demonstrated goal with a user/perception-provided one.
         # goal_position: [x, y, z] in meters (base_footprint frame).
-        # goal_orientation: [qx, qy, qz, qw] unit quaternion. The orientation DMP
-        #   goal is recomputed as log(q0_nom_inv * goal_orientation) so the learned
-        #   orientation shape is preserved while converging to the new target.
+        # goal_orientation: [qx, qy, qz, qw] unit quaternion. The orientation
+        #   goal becomes log(q0_nom_inv * goal_orientation), so the learned
+        #   orientation shape is kept while converging to the new target.
         self.declare_parameter('goal_position', [0.0, 0.0, 0.0])
         self.declare_parameter('goal_orientation', [0.0, 0.0, 0.0, 0.0])
         self.declare_parameter('use_nominal_goal', True)
         # If True, also scale time by gamma (paper sets tau = gamma); default keeps
-        # the trained duration so the nominal task is reproduced exactly.
+        # the demonstrated duration.
         self.declare_parameter('temporal_scaling_with_gamma', False)
-        # Seconds to keep integrating after tau so the attractor settles on the goal.
-        # -1 (default) auto-computes the minimum settle needed for the canonical
-        # phase to decay below 's_floor' via prodmp_core.required_settle_time(),
-        # which guarantees the goal-side covariance/forcing has actually vanished
-        # regardless of alpha_s/tau, instead of relying on a fixed guess.
-        self.declare_parameter('settle_time', float(default_params.get('settle_time', -1.0)))
-        self.declare_parameter('s_floor', float(default_params.get('s_floor', 2e-2)))
         # RViz visualisation controls.
         self.declare_parameter('publish_rviz', True)
         self.declare_parameter('rviz_rate_hz', 20.0)      # marker-array publish rate
@@ -261,26 +178,12 @@ class ProDMPReferenceGenerator(Node):
 
         gp = self.get_parameter
         # expanduser() defensively: a literal "~" (e.g. from a hand-edited YAML
-        # value, or "-p data_dir:=~/foo" which bash itself would not expand
+        # value, or "-p model_dir:=~/foo" which bash itself would not expand
         # mid-word) would otherwise reach os.path.join()/os.path.exists()
-        # unexpanded and fail to find the trained model.
-        self.data_dir = os.path.expanduser(gp('data_dir').get_parameter_value().string_value)
-        self.filename_val = gp('output_filename').get_parameter_value().string_value
-        self.model_backend = gp('model_backend').get_parameter_value().string_value.strip().lower()
-        if self.model_backend not in ('prodmp_processing', 'prodmp_learning'):
-            self.get_logger().warn(
-                f"model_backend='{self.model_backend}' is not 'prodmp_processing' or "
-                "'prodmp_learning'; using 'prodmp_processing'.")
-            self.model_backend = 'prodmp_processing'
-        self.learning_model_dir = os.path.expanduser(
-            gp('learning_model_dir').get_parameter_value().string_value) or self.data_dir
-        self.learning_model_filename = gp(
-            'learning_model_filename').get_parameter_value().string_value
-        self.alpha_z = gp('alpha_z').get_parameter_value().double_value
-        self.alpha_s = gp('alpha_s').get_parameter_value().double_value
+        # unexpanded and fail to find the model.
+        self.model_dir = os.path.expanduser(gp('model_dir').get_parameter_value().string_value)
+        self.model_filename = gp('model_filename').get_parameter_value().string_value
         self.dt_val = gp('dt').get_parameter_value().double_value
-        self.num_basis = gp('num_basis').get_parameter_value().integer_value
-        self.overlap = gp('basis_width').get_parameter_value().double_value
         self.arm = gp('arm').get_parameter_value().string_value
         self.goal_position_param = np.array(
             gp('goal_position').get_parameter_value().double_array_value, dtype=float)
@@ -288,8 +191,6 @@ class ProDMPReferenceGenerator(Node):
             gp('goal_orientation').get_parameter_value().double_array_value, dtype=float)
         self.use_nominal_goal = gp('use_nominal_goal').get_parameter_value().bool_value
         self.temporal_scaling_with_gamma = gp('temporal_scaling_with_gamma').get_parameter_value().bool_value
-        self.settle_time_param = gp('settle_time').get_parameter_value().double_value
-        self.s_floor = gp('s_floor').get_parameter_value().double_value
         self.publish_rviz = gp('publish_rviz').get_parameter_value().bool_value
         self.rviz_rate_hz = gp('rviz_rate_hz').get_parameter_value().double_value
         self.rviz_tube_samples = gp('rviz_tube_samples').get_parameter_value().integer_value
@@ -298,7 +199,6 @@ class ProDMPReferenceGenerator(Node):
         self.rviz_tube_alpha = min(1.0, max(0.0, gp('rviz_tube_alpha').get_parameter_value().double_value))
         self.rviz_show_tube = gp('rviz_show_tube').get_parameter_value().bool_value
         self.rviz_arrow_count = max(0, gp('rviz_arrow_count').get_parameter_value().integer_value)
-        self.beta_z = self.alpha_z / 4.0
 
         self.generalization_trajectory_frame_param = str(
             gp('generalization.trajectory_frame').get_parameter_value().string_value
@@ -314,81 +214,40 @@ class ProDMPReferenceGenerator(Node):
         if self.arm not in ('left', 'right', 'head'):
             self.get_logger().warn(f"Unexpected arm '{self.arm}'; expected left/right/head.")
 
-    def load_prodmp_model(self, file_path: str):
-        if not os.path.exists(file_path):
-            self.get_logger().error(f"ProDMP model not found at {file_path}.")
-            raise FileNotFoundError(f"Missing ProDMP weights file: {file_path}")
-        data = np.load(file_path)
-        self.mu_w = data['mu_w']
-        self.sigma_w = data['sigma_w'] if 'sigma_w' in data.files else None
-        self.tau_avg = float(data['tau_avg'])     # use the trained duration directly
-        self.y0_nom = data['y0_nom']
-        self.g_nom = data['g_nom']
-
-        # Orientation DMP data (optional - not all models have it)
-        self.has_orientation = ('mu_w_ori' in data.files and 'q0_nom' in data.files
-                                and 'g_ori_nom' in data.files)
-        if self.has_orientation:
-            self.mu_w_ori = data['mu_w_ori']
-            self.sigma_w_ori = data['sigma_w_ori'] if 'sigma_w_ori' in data.files else None
-            self.q0_nom = data['q0_nom']
-            self.g_ori_nom = data['g_ori_nom']
-            ori_info = (f", orientation DMP loaded: q0_nom={np.round(self.q0_nom, 4)}, "
-                        f"g_ori_nom norm={np.linalg.norm(self.g_ori_nom)*180.0/np.pi:.1f} deg")
-        else:
-            self.mu_w_ori = None
-            self.sigma_w_ori = None
-            self.q0_nom = None
-            self.g_ori_nom = None
-            ori_info = ", no orientation DMP"
-
-        self.get_logger().info(
-            f"Loaded ProDMP model from {file_path}: tau_avg={self.tau_avg:.2f}s, "
-            f"start={np.round(self.y0_nom, 3)}, goal={np.round(self.g_nom, 3)}"
-            f"{'' if self.sigma_w is not None else ' (no sigma_w -> no uncertainty tube)'}"
-            f"{ori_info}")
-
-    def load_learning_model(self, file_path: str):
-        """Load a prodmp_learning model and expose it through the same
-        attributes the rest of this node reads from a prodmp_processing model.
+    def load_model(self, file_path: str):
+        """Load the learned model and its demonstrated start/goal.
 
         `q0_nom` is the model's REFERENCE rotation (every orientation rotation
         vector is measured from it); the orientation path does not start at
-        zero. The old-format weight arrays are not used for this backend."""
+        zero."""
         if not os.path.exists(file_path):
-            self.get_logger().error(f"prodmp_learning model not found at {file_path}.")
-            raise FileNotFoundError(f"Missing prodmp_learning model file: {file_path}")
-        from prodmp_processing.learning.model_io import load_model
-        from prodmp_processing.online.tables import demonstrated_goal, demonstrated_start
-        self.learning_model = load_model(file_path)
-        model = self.learning_model
+            self.get_logger().error(f"ProDMP model not found at {file_path}.")
+            raise FileNotFoundError(f"Missing ProDMP model file: {file_path}")
+        self.model = load_model(file_path)
+        model = self.model
         start_position, _ = demonstrated_start(model)
         goal_position, goal_rotvec = demonstrated_goal(model)
-        self.mu_w = model.mu
         self.sigma_w = model.sigma
         self.tau_avg = float(model.mean_duration)
         self.y0_nom = np.array(start_position, dtype=float)
         self.g_nom = np.array(goal_position, dtype=float)
         self.has_orientation = True
-        self.mu_w_ori = None
-        self.sigma_w_ori = None
         self.q0_nom = np.array(model.reference.as_quat(), dtype=float)
         self.g_ori_nom = np.array(goal_rotvec, dtype=float)
         self.get_logger().info(
-            f"Loaded prodmp_learning model from {file_path}: "
+            f"Loaded ProDMP model from {file_path}: "
             f"tau={self.tau_avg:.2f}s, n_basis={model.n_basis}, "
             f"start={np.round(self.y0_nom, 3)}, goal={np.round(self.g_nom, 3)}")
 
-    def _learning_reference_tables(self):
-        """The generalized trajectory distribution of the loaded prodmp_learning
-        model for the CURRENT start/goal/tau, on this node's dt grid (used for
-        the RViz plan; the arbitrator builds the identical tables itself)."""
-        from prodmp_processing.online.tables import build_reference_tables
+    def _reference_tables(self):
+        """The generalized trajectory distribution for the CURRENT
+        start/goal/tau, on this node's dt grid (used for the RViz plan; the
+        arbitrator builds the identical tables itself)."""
         return build_reference_tables(
-            self.learning_model, self.start_pos, self.current_goal, self.tau, self.dt_val,
+            self.model, self.start_pos, self.current_goal, self.tau, self.dt_val,
             goal_orientation_rotvec=self.current_g_ori if self.has_orientation else None)
 
-    def _learning_orientation_plan(self, tables) -> np.ndarray:
+    def _orientation_plan(self, tables) -> np.ndarray:
         rotations = (Rotation.from_quat(self.q0_nom)
                      * Rotation.from_rotvec(np.asarray(tables.mu_orientation)))
         return rotations.as_quat()
@@ -403,8 +262,7 @@ class ProDMPReferenceGenerator(Node):
         self.start_quat = np.array([pose.orientation.x, pose.orientation.y,
                                     pose.orientation.z, pose.orientation.w])
 
-        # Choose the goal: trained nominal goal, or a user/perception-provided one.
-        # Position goal
+        # Choose the goal: demonstrated goal, or a user/perception-provided one.
         if (self.use_nominal_goal
                 or self.goal_position_param.shape[0] != 3
                 or np.allclose(self.goal_position_param, 0.0)):
@@ -412,34 +270,14 @@ class ProDMPReferenceGenerator(Node):
         else:
             self.current_goal = self.goal_position_param.copy()
 
-        # Spatial generalisation (paper Eq. 5/6) computed by the shared core, so the
-        # rotation direction (nominal -> current) and the relative magnitude gamma
-        # are guaranteed consistent with training.
-        if self.learning_model is not None:
-            from prodmp_processing.core.spatial_scaling import scaling
-            self.gamma, self.R = scaling(
-                self.y0_nom, self.g_nom, self.start_pos, self.current_goal)
-        else:
-            self.gamma, self.R = self.core.spatial_scaling(
-                self.start_pos, self.current_goal, self.y0_nom, self.g_nom)
+        # Spatial generalisation (paper Eq. 5/6).
+        self.gamma, self.R = scaling(self.y0_nom, self.g_nom, self.start_pos, self.current_goal)
 
         self.tau = self.gamma * self.tau_avg if self.temporal_scaling_with_gamma else self.tau_avg
 
-        self.settle_time = (0.0 if self.learning_model is not None
-                            else self.settle_time_param if self.settle_time_param >= 0.0
-                            else required_settle_time(self.alpha_s, self.tau, self.s_floor))
-
-        self.current_pos = np.copy(self.start_pos)
-        self.current_vel = np.zeros(3)
-        # Initialize orientation DMP state: rv=0 by construction (relative to q0_nom)
-        self.current_ori_rv = np.zeros(3)
-        self.current_ori_rv_dot = np.zeros(3)
-        self.current_angular_vel = np.zeros(3)
-
         # Orientation goal: if a custom goal_orientation quaternion is provided
         # (and use_nominal_goal is false), recompute g_ori as log(q0_nom_inv * q_goal_new).
-        # The forcing term f_ori(s) still encodes the learned shape; only the
-        # attractor target changes, so the system converges to the new orientation.
+        # The learned orientation shape is kept; only the target changes.
         if self.has_orientation:
             if (not self.use_nominal_goal
                     and self.goal_orientation_param.shape[0] == 4
@@ -448,9 +286,9 @@ class ProDMPReferenceGenerator(Node):
                 q_goal_new = self.goal_orientation_param.copy()
                 q_goal_new = q_goal_new / (np.linalg.norm(q_goal_new) + 1e-12)
                 # Compute new orientation goal in rotation-vector space relative to q0_nom
-                q0_inv = _quat_conjugate(self.q0_nom)
-                q_rel = _quat_multiply(q0_inv, q_goal_new)
-                self.current_g_ori = _quat_to_rotvec(q_rel)
+                q0_inv = quat_conjugate(self.q0_nom)
+                q_rel = quat_multiply(q0_inv, q_goal_new)
+                self.current_g_ori = quat_to_rotvec(q_rel)
                 self.get_logger().info(
                     f"Orientation goal overridden: q_goal={np.round(q_goal_new, 4)}, "
                     f"g_ori_new (rotvec)={np.round(self.current_g_ori, 4)} "
@@ -459,11 +297,9 @@ class ProDMPReferenceGenerator(Node):
                 self.current_g_ori = np.array(self.g_ori_nom, dtype=float)
         else:
             self.current_g_ori = np.zeros(3)
-        self.t = 0.0
         self.initialized = True
         if self.publish_rviz:
             self._build_static_markers()
-            self._travelled = []
         # Broadcast the resolved generalization so the arbitrator can rebuild
         # the SAME generalized trajectory (see publisher declaration).
         self._publish_generalization()
@@ -471,7 +307,7 @@ class ProDMPReferenceGenerator(Node):
             f"EE captured for arm '{self.arm}'. gamma={self.gamma:.3f}, "
             f"goal_pos={np.round(self.current_goal, 3)}, "
             f"goal_ori_rv_norm={np.linalg.norm(self.current_g_ori)*180.0/np.pi:.1f} deg, "
-            f"tau={self.tau:.2f}s, settle_time={self.settle_time:.2f}s. Starting ProDMP execution.")
+            f"tau={self.tau:.2f}s.")
 
     def reanchor_callback(self, msg: PoseStamped):
         """Redraw the planned path from the pose the arbitrator now starts at.
@@ -484,7 +320,6 @@ class ProDMPReferenceGenerator(Node):
         self.start_quat = np.array([o.x, o.y, o.z, o.w])
         if self.publish_rviz:
             self._build_static_markers()
-            self._travelled = []
         self.get_logger().info(
             f"Path start re-anchored to the EE: {np.round(self.start_pos, 3)}.")
 
@@ -534,17 +369,16 @@ class ProDMPReferenceGenerator(Node):
 
     def _publish_generalization(self, preserve_state: bool = False):
         """Publish the ProDMPGeneralization message on the latched topic.
-        These fields fully determine the generalized
-        trajectory (together with the y0_nom/g_nom the arbitrator loads from
-        the SAME .npz), so the arbitrator reconstructs an identical
-        mu(s)/mu_dot(s)/Sigma(s) instead of the nominal offline trajectory.
+        These fields fully determine the generalized trajectory (together
+        with the model file the arbitrator loads for this arm), so the
+        arbitrator reconstructs an identical mu(s)/Sigma(s) instead of the
+        demonstrated trajectory.
 
         preserve_state: False for a fresh skill (re)initialization (the
         default), which resets the arbitrator's
         x_ref/q_ref/j_prev/alpha/M_Da for this arm's context. True marks this
         broadcast as an intentional new trajectory VERSION that must
-        preserve arbitration state across the update (e.g. a live retarget
-        of a continuously-tracked moving anchor) rather than a brand new
+        preserve arbitration state across the update rather than a brand new
         skill instance. See shared_autonomy_arbitrator/arbitrator_node.py's
         _generalization_callback for the consuming side.
 
@@ -580,80 +414,14 @@ class ProDMPReferenceGenerator(Node):
         self.generalization_pub.publish(msg)
 
     def timer_callback(self):
-        if not self.initialized:
+        """Republish the RViz plan at rviz_rate_hz. It is only ever sent from
+        this timer, so skipping it would leave RViz empty."""
+        if not self.initialized or not self.publish_rviz:
             return
-        if self.learning_model is not None:
-            # This node's own clock-driven rollout feeds nothing in the control
-            # path; a prodmp_learning model has no equivalent of
-            # the per-tick transformation-system integration below. The RViz
-            # plan is still republished at rviz_rate_hz: it is only ever sent
-            # from this timer, so skipping it would leave RViz empty.
-            if self.publish_rviz:
-                period = max(1, int(round((1.0 / max(self.rviz_rate_hz, 1e-3)) / self.dt_val)))
-                self._marker_tick += 1
-                if self._marker_tick % period == 0:
-                    self.publish_reference_markers()
-            return
-
-        # Phase (Eq. 3) and forcing term (Eq. 5/8) via the shared core.
-        s = float(np.exp(-(self.alpha_s / self.tau) * self.t))
-        f_d = self.core.basis(np.array([s]))[0] @ self.mu_w.T   # nominal-frame forcing (3,)
-        f_real = self.gamma * (self.R @ f_d)
-
-        # Transformation system (Eq. 4), integrated consistently with prodmp_core.rollout.
-        K_gain = self.alpha_z * self.beta_z
-        D_gain = self.alpha_z
-        yddot = (K_gain * (self.current_goal - self.current_pos)
-                 - D_gain * self.tau * self.current_vel + f_real) / (self.tau ** 2)
-        self.current_vel = self.current_vel + yddot * self.dt_val
-        self.current_pos = self.current_pos + self.current_vel * self.dt_val
-
-        # Orientation DMP integration (same phase, same tau, no spatial scaling).
-        # DMP dynamics: tau^2 * rv_ddot = K*(g_ori - rv) - D*tau*rv_dot + f_ori(s)
-        if self.has_orientation:
-            f_ori = self.core.basis(np.array([s]))[0] @ self.mu_w_ori.T  # (3,)
-            rv_ddot = (K_gain * (self.current_g_ori - self.current_ori_rv)
-                       - D_gain * self.tau * self.current_ori_rv_dot
-                       + f_ori) / (self.tau ** 2)
-            self.current_ori_rv_dot = self.current_ori_rv_dot + rv_ddot * self.dt_val
-            self.current_ori_rv = self.current_ori_rv + self.current_ori_rv_dot * self.dt_val
-            # Convert the rotation-vector RATE to a proper spatial angular
-            # velocity via the SO(3) right Jacobian, so QpTarget.twist.angular
-            # carries a physically meaningful command instead of always 0.
-            self.current_angular_vel = rotvec_rate_to_angular_velocity(
-                self.current_ori_rv, self.current_ori_rv_dot, self.q0_nom)
-
-        if self.t < self.tau + self.settle_time:
-            self.t += self.dt_val
-
-        if self.publish_rviz:
-            self.publish_marker()
-            self._travelled.append(Point(x=float(self.current_pos[0]),
-                                         y=float(self.current_pos[1]),
-                                         z=float(self.current_pos[2])))
-            period = max(1, int(round((1.0 / max(self.rviz_rate_hz, 1e-3)) / self.dt_val)))
-            self._marker_tick += 1
-            if self._marker_tick % period == 0:
-                self.publish_reference_markers()
-
-    def publish_marker(self):
-        marker = Marker()
-        marker.header.frame_id = "base_footprint"
-        marker.header.stamp = self.get_clock().now().to_msg()
-        marker.ns = f"prodmp_target_{self.arm}"
-        marker.id = 0
-        marker.type = Marker.SPHERE
-        marker.action = Marker.ADD
-        marker.pose.position.x = float(self.current_pos[0])
-        marker.pose.position.y = float(self.current_pos[1])
-        marker.pose.position.z = float(self.current_pos[2])
-        marker.pose.orientation.w = 1.0
-        marker.scale.x = marker.scale.y = marker.scale.z = 0.05
-        marker.color.a = 1.0
-        marker.color.r = 0.0
-        marker.color.g = 0.5
-        marker.color.b = 1.0
-        self.marker_pub.publish(marker)
+        period = max(1, int(round((1.0 / max(self.rviz_rate_hz, 1e-3)) / self.dt_val)))
+        self._marker_tick += 1
+        if self._marker_tick % period == 0:
+            self.publish_reference_markers()
 
     # ------------------------------------------------------- RViz reference ---
     def _marker(self, marker_id: int, mtype: int, scale, rgba) -> Marker:
@@ -673,26 +441,14 @@ class ProDMPReferenceGenerator(Node):
         return m
 
     def _build_static_markers(self):
-        """Precompute planned mean path, +/-2 sigma tube and start/goal markers.
-
-        Built once when the motion is anchored to the measured start pose. The
-        planned path is the generalised mean rollout (applies gamma, R); the tube
-        radius uses the learned nominal covariance (rotation-invariant trace),
-        scaled by gamma to reflect the spatial generalisation.
-        """
+        """Precompute the planned mean path, +/-2 sigma tube, start/goal and
+        orientation markers from the generalized trajectory distribution.
+        Built when the motion is anchored to the measured start pose."""
         self._static_markers = []
         r, g, b = self._rgb
-        n_steps = int((self.tau + self.settle_time) / self.dt_val) + 1
 
-        # Generalised mean trajectory (correct shape via rotation + scaling).
-        learning_tables = None
-        if self.learning_model is not None:
-            learning_tables = self._learning_reference_tables()
-            pos_plan = learning_tables.mu_position
-        else:
-            _, pos_plan, _ = self.core.rollout(
-                self.mu_w, self.tau, self.start_pos, self.current_goal,
-                y0_d=self.y0_nom, g_d=self.g_nom, n_steps=n_steps)
+        tables = self._reference_tables()
+        pos_plan = tables.mu_position
 
         # Planned path as a thin line strip (downsampled for RViz).
         line = self._marker(0, Marker.LINE_STRIP, (0.006, 0.0, 0.0), (r, g, b, self.rviz_line_alpha))
@@ -712,44 +468,24 @@ class ProDMPReferenceGenerator(Node):
                                    z=float(self.current_goal[2]))
         self._static_markers += [start, goal]
 
-        # Orientation arrows along the planned path (if orientation DMP exists).
-        # Each arrow shows the z-axis of the end-effector frame at that point,
-        # giving a visual sense of how the tool orientation evolves along the motion.
+        # Orientation arrows along the planned path: each shows the
+        # end-effector frame at that point.
         if self.has_orientation:
             n_arrows = min(self.rviz_arrow_count, len(pos_plan))
             arrow_idxs = np.linspace(0, len(pos_plan) - 1, n_arrows).astype(int)
-            # Pre-rollout orientation along the planned path (same integration as timer_callback)
-            ori_rvs = np.zeros((len(pos_plan), 3))
-            rv = np.zeros(3)
-            rv_dot = np.zeros(3)
-            K_g = self.alpha_z * self.beta_z
-            D_g = self.alpha_z
-            for k in range(0 if learning_tables is not None else len(pos_plan)):
-                ori_rvs[k] = rv
-                t_k = k * self.dt_val
-                s_k = float(np.exp(-(self.alpha_s / self.tau) * t_k))
-                f_o = self.core.basis(np.array([s_k]))[0] @ self.mu_w_ori.T
-                rv_dd = (K_g * (self.current_g_ori - rv)
-                         - D_g * self.tau * rv_dot + f_o) / (self.tau ** 2)
-                rv_dot = rv_dot + rv_dd * self.dt_val
-                rv = rv + rv_dot * self.dt_val
-            if learning_tables is not None:
-                ori_rvs = np.asarray(learning_tables.mu_orientation)
-
+            quats = self._orientation_plan(tables)
             arrow_len = 0.08  # meters
             for j, idx in enumerate(arrow_idxs):
-                q = rotvec_to_quaternion(ori_rvs[idx], self.q0_nom)
+                q = quats[idx]
                 arrow = self._marker(100 + j, Marker.ARROW, (0.008, 0.016, 0.0),
                                      (0.9, 0.2, 0.2, self.rviz_line_alpha))
                 arrow.pose.position = Point(x=float(pos_plan[idx][0]),
                                             y=float(pos_plan[idx][1]),
                                             z=float(pos_plan[idx][2]))
-                # Arrow orientation = EE orientation (quaternion xyzw -> geometry_msgs xyzw)
                 arrow.pose.orientation.x = float(q[0])
                 arrow.pose.orientation.y = float(q[1])
                 arrow.pose.orientation.z = float(q[2])
                 arrow.pose.orientation.w = float(q[3])
-                # Arrow length via scale.x
                 arrow.scale.x = arrow_len
                 self._static_markers.append(arrow)
 
@@ -757,16 +493,8 @@ class ProDMPReferenceGenerator(Node):
         # the learned position std along the motion.
         if self.rviz_show_tube and self.sigma_w is not None:
             try:
-                if learning_tables is not None:
-                    sigma_t = learning_tables.sigma_position   # already generalized to this goal
-                    gamma_scale = 1.0
-                else:
-                    _, _, sigma_t = self.core.trajectory_distribution(
-                        self.mu_w, self.sigma_w, self.y0_nom, self.g_nom,
-                        self.tau, n_steps=n_steps)
-                    gamma_scale = self.gamma
-                rms = np.sqrt(np.clip(np.einsum('nii->n', sigma_t) / 3.0, 0.0, None))
-                radius = self.rviz_sigma_scale * gamma_scale * rms   # 2-sigma radius (m)
+                rms = np.sqrt(np.clip(np.einsum('nii->n', tables.sigma_position) / 3.0, 0.0, None))
+                radius = self.rviz_sigma_scale * rms   # 2-sigma radius (m)
                 k = max(2, int(self.rviz_tube_samples))
                 idxs = np.linspace(0, len(pos_plan) - 1, k).astype(int)
                 for j, i in enumerate(idxs):
@@ -780,25 +508,12 @@ class ProDMPReferenceGenerator(Node):
                 self.get_logger().warn(f"Could not build uncertainty tube: {exc}")
 
     def publish_reference_markers(self):
-        """Publish the full MarkerArray: static parts + live target + travelled path."""
+        """Publish the static MarkerArray."""
         arr = MarkerArray()
         now = self.get_clock().now().to_msg()
         for m in self._static_markers:
             m.header.stamp = now
             arr.markers.append(m)
-
-        r, g, b = self._rgb
-        live = self._marker(3, Marker.SPHERE, 0.05, (r, g, b, 1.0))
-        live.pose.position = Point(x=float(self.current_pos[0]),
-                                   y=float(self.current_pos[1]),
-                                   z=float(self.current_pos[2]))
-        arr.markers.append(live)
-
-        if len(self._travelled) >= 2:
-            trail = self._marker(4, Marker.LINE_STRIP, (0.012, 0.0, 0.0), (1.0, 0.1, 0.6, 1.0))
-            trail.points = list(self._travelled)
-            arr.markers.append(trail)
-
         self.rviz_pub.publish(arr)
 
 

@@ -209,10 +209,11 @@ from triago_cbf_msgs.msg import GraspStateUpdate, HandoverSkillReady
 from triago_shared_autonomy_msgs.msg import ProDMPGeneralization
 from visualization_msgs.msg import Marker, MarkerArray
 
-from prodmp_processing.prodmp_core import ProDMP, ProDMPConfig, required_settle_time
-from prodmp_processing.prodmp_extractor import (
-    _quat_conjugate, _quat_multiply, _quat_to_rotvec,
-    rotvec_to_quaternion)
+from prodmp_processing.learning.model_io import load_model
+from prodmp_processing.online.quaternion import (
+    quat_conjugate, quat_multiply, quat_to_rotvec, rotvec_to_quaternion)
+from prodmp_processing.online.tables import (
+    build_reference_tables, demonstrated_goal, demonstrated_start)
 
 from shared_autonomy_arbitrator import reference_debug_layout
 from shared_autonomy_arbitrator.path_following_assist import (
@@ -268,22 +269,17 @@ class ArmContext:
     arm: str
 
     # --- Model (loaded once, read-only afterward) ------------------------
-    mu_w: np.ndarray
-    sigma_w: np.ndarray
+    # The learned model (prodmp_processing.learning.model_io.Model) and its
+    # demonstrated start/goal. q0_nom is the model's REFERENCE rotation:
+    # every orientation rotation vector is measured from it, so
+    # q_target = q0_nom * exp(rotvec).
+    model: object
     tau_avg: float
     y0_nom: np.ndarray
     g_nom: np.ndarray
     has_orientation: bool
-    mu_w_ori: Optional[np.ndarray] = None
-    sigma_w_ori: Optional[np.ndarray] = None
     q0_nom: Optional[np.ndarray] = None
     g_ori_nom: Optional[np.ndarray] = None
-    # A prodmp_learning model (learning.model_io.Model) when this arm loads one
-    # (see the learning_model_arms parameter); None for the prodmp_processing
-    # .npz format. When set, mu_w/sigma_w above hold its joint weights for
-    # information only and q0_nom is the model's REFERENCE rotation, so
-    # q_target = q0_nom * exp(rotvec) holds unchanged.
-    learning_model: Optional[object] = None
 
     # --- Trajectory frame -------------------------------------------------
     # "base": tables (mu_t/sigma_t/...) in base_footprint, rebuilt on every
@@ -436,13 +432,6 @@ class SharedAutonomyArbitrator(Node):
         # q_lin / q_ang can be changed while running (ros2 param set), so the
         # scale of C_H = exp(-M_Da / q) can be swept against the live plotter.
         self.add_on_set_parameters_callback(self._on_set_parameters)
-
-        self.core = ProDMP(ProDMPConfig(
-            alpha_z=self.alpha_z,
-            alpha_s=self.alpha_s,
-            num_basis=self.num_basis,
-            basis_width=self.basis_width,
-            dt=self.dt))
 
         self._dt_loop = 1.0 / self.rate_hz
 
@@ -600,30 +589,17 @@ class SharedAutonomyArbitrator(Node):
         # triggers a rebuild of the path from the EE (_reanchor_to_ee).
         self.reanchor_tolerance_m = 1e-3
 
-        # ProDMP model. alpha_z/alpha_s/num_basis/basis_width MUST match the
-        # values used at extraction for each arm (model files are per arm,
-        # <data_dir>/<arm>/...).
-        # dt is NOT an extraction parameter: the basis and mu_w/sigma_w do not
-        # depend on it. It is the rollout sampling period of the tube tables
-        # (n_steps = int((tau+settle)/dt)+1).
+        # Learned models, one file per arm:
+        # <model_dir>/<arm>/<model_filename>_<arm>.npz.
+        # dt is the sampling period of the trajectory tables built from them
+        # (n_steps = int(tau/dt)+1).
         # Every parameter counted in TRAJECTORY SAMPLES scales inversely with
         # dt -- lookahead_steps, nearest_search_window,
         # policy_field.tangent_half_window and settle_motion_tol_m (a
         # per-sample motion); _validate_dt_coupled_params() warns if they look
         # inconsistent with dt.
-        self.declare_parameter('data_dir', '/tmp/prodmp_data')
-        self.declare_parameter('output_filename', 'prodmp_extracted_data')
-        # Arms whose model is a prodmp_learning model instead of a
-        # prodmp_processing .npz. Loaded from
-        # <learning_model_dir>/<arm>/<learning_model_filename>_<arm>.npz
-        # ('' learning_model_dir -> data_dir).
-        self.declare_parameter('learning_model_arms', [''])
-        self.declare_parameter('learning_model_dir', '')
-        self.declare_parameter('learning_model_filename', 'prodmp_learning_model')
-        self.declare_parameter('alpha_z', 30.0)
-        self.declare_parameter('alpha_s', 4.0)
-        self.declare_parameter('num_basis', 80)
-        self.declare_parameter('basis_width', 1.0)
+        self.declare_parameter('model_dir', '/tmp/prodmp_models')
+        self.declare_parameter('model_filename', 'prodmp_model')
         # Defaults track config/arbitrator_params.yaml.
         self.declare_parameter('dt', 0.01)
 
@@ -882,19 +858,9 @@ class SharedAutonomyArbitrator(Node):
         self.declare_parameter('rviz_guidance_arrow', True)
 
         gp = self.get_parameter
-        self.data_dir = os.path.expanduser(
-            gp('data_dir').get_parameter_value().string_value)
-        self.output_filename = gp('output_filename').get_parameter_value().string_value
-        self.learning_model_arms = [
-            a for a in gp('learning_model_arms').get_parameter_value().string_array_value if a]
-        self.learning_model_dir = os.path.expanduser(
-            gp('learning_model_dir').get_parameter_value().string_value) or self.data_dir
-        self.learning_model_filename = gp(
-            'learning_model_filename').get_parameter_value().string_value
-        self.alpha_z = gp('alpha_z').get_parameter_value().double_value
-        self.alpha_s = gp('alpha_s').get_parameter_value().double_value
-        self.num_basis = gp('num_basis').get_parameter_value().integer_value
-        self.basis_width = gp('basis_width').get_parameter_value().double_value
+        self.model_dir = os.path.expanduser(
+            gp('model_dir').get_parameter_value().string_value)
+        self.model_filename = gp('model_filename').get_parameter_value().string_value
         self.dt = gp('dt').get_parameter_value().double_value
 
         arms_value = list(gp('arms').get_parameter_value().string_array_value)
@@ -1080,7 +1046,7 @@ class SharedAutonomyArbitrator(Node):
         """Warn when a parameter expressed in TRAJECTORY SAMPLES has not been
         rescaled to match dt.
 
-        The tube tables have n_steps = int((tau + settle)/dt) + 1 samples, so
+        The tube tables have n_steps = int(tau/dt) + 1 samples, so
         halving dt doubles the samples describing the same motion. These
         parameters count (or are per-) samples and must scale inversely with
         dt to keep their physical meaning:
@@ -1129,104 +1095,33 @@ class SharedAutonomyArbitrator(Node):
     # Model loading (per arm)
     # ------------------------------------------------------------------
     def _load_model_for_arm(self, arm: str) -> ArmContext:
-        """Load <data_dir>/<arm>/<output_filename>_<arm>.npz and return a
+        """Load <model_dir>/<arm>/<model_filename>_<arm>.npz and return a
         freshly populated ArmContext for it. Called once per arm at startup.
-        Arms listed in learning_model_arms load a prodmp_learning model
-        instead (_load_learning_model_for_arm)."""
-        if arm in self.learning_model_arms:
-            return self._load_learning_model_for_arm(arm)
-        npz_path = os.path.join(self.data_dir, arm, f"{self.output_filename}_{arm}.npz")
-        if not os.path.exists(npz_path):
-            self.get_logger().error(f"ProDMP model not found at {npz_path}.")
-            raise FileNotFoundError(f"Missing ProDMP weights file: {npz_path}")
-        data = np.load(npz_path)
-        mu_w = data['mu_w']
-        sigma_w = data['sigma_w'] if 'sigma_w' in data.files else None
-        if sigma_w is None:
-            self.get_logger().error(
-                f"Model for arm '{arm}' does not contain sigma_w. Arbitrator requires covariance.")
-            raise ValueError(f"sigma_w missing from model for arm '{arm}' - cannot compute arbitration.")
-        tau_avg = float(data['tau_avg'])
-        y0_nom = data['y0_nom']
-        g_nom = data['g_nom']
 
-        has_orientation = ('mu_w_ori' in data.files and 'q0_nom' in data.files
-                          and 'g_ori_nom' in data.files)
-        mu_w_ori = sigma_w_ori = q0_nom = g_ori_nom = None
-        if has_orientation:
-            mu_w_ori = data['mu_w_ori']
-            sigma_w_ori = data['sigma_w_ori'] if 'sigma_w_ori' in data.files else None
-            q0_nom = data['q0_nom']
-            g_ori_nom = data['g_ori_nom']
-            if sigma_w_ori is None:
-                self.get_logger().warn(
-                    f"Model for arm '{arm}' has mu_w_ori but no sigma_w_ori - "
-                    "disabling angular channel for this arm.")
-                has_orientation = False
-                mu_w_ori = sigma_w_ori = q0_nom = g_ori_nom = None
-
-        self.get_logger().info(
-            f"Loaded ProDMP model for arm '{arm}' from {npz_path}: tau_avg={tau_avg:.2f}s, "
-            f"mu_w shape={mu_w.shape}, has_orientation={has_orientation}, "
-            f"trajectory_frame='{self.expected_trajectory_frame_by_arm.get(arm, 'base')}'")
-
-        trajectory_frame = self.expected_trajectory_frame_by_arm.get(arm, 'base')
-
-        return ArmContext(
-            arm=arm,
-            mu_w=mu_w, sigma_w=sigma_w, tau_avg=tau_avg, y0_nom=y0_nom, g_nom=g_nom,
-            has_orientation=has_orientation,
-            mu_w_ori=mu_w_ori, sigma_w_ori=sigma_w_ori, q0_nom=q0_nom, g_ori_nom=g_ori_nom,
-            trajectory_frame=trajectory_frame,
-            gen_start=np.array(y0_nom, dtype=float),
-            current_goal=np.array(g_nom, dtype=float),
-            current_g_ori=(np.array(g_ori_nom, dtype=float) if has_orientation else np.zeros(3)),
-            gen_tau=tau_avg,
-            c_r_lin_min=self._c_r_lin_min_default, c_r_lin_max=self._c_r_lin_max_default,
-            c_r_ang_min=self._c_r_ang_min_default, c_r_ang_max=self._c_r_ang_max_default,
-        )
-
-    def _load_learning_model_for_arm(self, arm: str) -> ArmContext:
-        """Load a prodmp_learning model into an ArmContext.
-
-        The arbitrator's only dependence on the model is the table
-        reconstruction in _reconstruct_generalized_tables, plus the nominal
-        start/goal/orientation reference carried here. `q0_nom` is set to the
-        model's REFERENCE rotation: every orientation rotation vector in this
-        model is measured from it, and the arbitrator already forms the target
-        as q0_nom * exp(rotvec), so nothing else changes. Unlike the
-        prodmp_processing models, the orientation path does NOT start at
-        rotation-vector zero; its start is the model's demonstrated start.
+        The model is used only by _reconstruct_generalized_tables, plus the
+        demonstrated start/goal/orientation carried here. The orientation path
+        does NOT start at rotation-vector zero; its start is the model's
+        demonstrated start, measured from q0_nom.
         """
-        try:
-            from prodmp_processing.learning.model_io import load_model
-            from prodmp_processing.online.tables import demonstrated_goal, demonstrated_start
-        except ImportError as error:
-            self.get_logger().error(
-                f"Arm '{arm}' is configured for a prodmp_learning model but the "
-                f"package cannot be imported: {error}")
-            raise
-        path = os.path.join(
-            self.learning_model_dir, arm, f"{self.learning_model_filename}_{arm}.npz")
+        path = os.path.join(self.model_dir, arm, f"{self.model_filename}_{arm}.npz")
         if not os.path.exists(path):
-            self.get_logger().error(f"prodmp_learning model not found at {path}.")
-            raise FileNotFoundError(f"Missing prodmp_learning model file: {path}")
+            self.get_logger().error(f"ProDMP model not found at {path}.")
+            raise FileNotFoundError(f"Missing ProDMP model file: {path}")
         model = load_model(path)
         start_position, _ = demonstrated_start(model)
         goal_position, goal_rotvec = demonstrated_goal(model)
         trajectory_frame = self.expected_trajectory_frame_by_arm.get(arm, 'base')
         self.get_logger().info(
-            f"Loaded prodmp_learning model for arm '{arm}' from {path}: "
+            f"Loaded ProDMP model for arm '{arm}' from {path}: "
             f"tau={model.mean_duration:.2f}s, "
             f"n_basis={model.n_basis}, trajectory_frame='{trajectory_frame}'")
         return ArmContext(
             arm=arm,
-            mu_w=model.mu, sigma_w=model.sigma, tau_avg=float(model.mean_duration),
+            model=model, tau_avg=float(model.mean_duration),
             y0_nom=np.array(start_position, dtype=float), g_nom=np.array(goal_position, dtype=float),
             has_orientation=True,
             q0_nom=np.array(model.reference.as_quat(), dtype=float),
             g_ori_nom=np.array(goal_rotvec, dtype=float),
-            learning_model=model,
             trajectory_frame=trajectory_frame,
             gen_start=np.array(start_position, dtype=float),
             current_goal=np.array(goal_position, dtype=float),
@@ -1543,70 +1438,16 @@ class SharedAutonomyArbitrator(Node):
         tau = float(msg.tau)
         has_orientation = bool(msg.has_orientation) and ctx.has_orientation
 
-        if ctx.learning_model is not None:
-            return self._reconstruct_learning_tables(ctx, start_pos, goal_pos, g_ori, tau,
-                                                     has_orientation)
-
-        # prodmp_core.required_settle_time owns s_floor, so this rollout has
-        # the same length as the reference generator's.
-        settle = required_settle_time(self.alpha_s, tau)
-        n_steps = int((tau + settle) / self.dt) + 1
-
-        _, mu_pos, sigma_pos = self.core.generalized_trajectory_distribution(
-            ctx.mu_w, ctx.sigma_w, start_pos, goal_pos,
-            ctx.y0_nom, ctx.g_nom, tau, n_steps=n_steps)
-
-        if has_orientation:
-            _, mu_ori, sigma_ori = self.core.trajectory_distribution(
-                ctx.mu_w_ori, ctx.sigma_w_ori, np.zeros(3), g_ori,
-                tau, n_steps=n_steps)
-        else:
-            mu_ori = None
-            sigma_ori = None
-
-        # n_active is derived from the INTEGRATED path, BEFORE the goal pin
-        # below: the pin introduces a final sub-millimetre step that would
-        # otherwise register as "still moving" and silently defeat the
-        # settle-tail exclusion (settle_motion_tol_m is 1e-5 m, the pin is
-        # ~2.8e-4 m). Segment lengths are invariant under the rigid transform
-        # _install_object_frame_tables applies, so this single computation is
-        # exactly equivalent for both frames.
-        seg = np.linalg.norm(np.diff(mu_pos, axis=0), axis=1)
-        moving = np.where(seg > self.settle_motion_tol_m)[0]
-        n_active = int(moving[-1]) + 2 if moving.size else len(mu_pos)
-        n_active = max(2, min(len(mu_pos), n_active))
-
-        # The transformation system is a critically damped spring to the goal
-        # plus a forcing term that vanishes with the phase, so lim y(t) = g
-        # exactly; mu_pos[-1] is only a truncated Euler estimate of that limit
-        # (~0.3 mm short on the deployed models). _select_command_target_index
-        # latches the commanded pose to trajectory[-1] near the goal, so the
-        # final sample is set to the analytic limit: terminal accuracy does
-        # not depend on s_floor, tau or dt.
-        # sigma_pos[-1] is NOT pinned: the spread at the goal is real data.
-        mu_pos = np.array(mu_pos, dtype=float, copy=True)
-        mu_pos[-1] = goal_pos
-        if has_orientation:
-            mu_ori = np.array(mu_ori, dtype=float, copy=True)
-            mu_ori[-1] = g_ori
-
-        return _ReconstructedTables(
-            mu_pos=mu_pos, sigma_pos=sigma_pos, mu_ori=mu_ori, sigma_ori=sigma_ori,
-            start_position=start_pos, goal_position=goal_pos,
-            goal_orientation_rotvec=g_ori, tau=tau, has_orientation=has_orientation,
-            n_active=n_active)
-
-    def _reconstruct_learning_tables(self, ctx: ArmContext, start_pos, goal_pos, g_ori, tau,
-                                     has_orientation):
-        """_reconstruct_generalized_tables for a prodmp_learning model: mean
-        and per-sample 3x3 covariances from the joint 6-DoF distribution
-        (prodmp_processing.online.tables), on this node's own dt grid. The final
-        samples are pinned to the goal exactly as for the other backend."""
-        from prodmp_processing.online.tables import build_reference_tables
         built = build_reference_tables(
-            ctx.learning_model, start_pos, goal_pos, tau, self.dt,
+            ctx.model, start_pos, goal_pos, tau, self.dt,
             goal_orientation_rotvec=g_ori if has_orientation else None,
             settle_motion_tol_m=self.settle_motion_tol_m)
+
+        # _select_command_target_index latches the commanded pose to the last
+        # sample near the goal, so that sample is set to the goal itself:
+        # terminal accuracy does not depend on tau or dt. The spread at the
+        # goal is real data and is kept. n_active comes from the path before
+        # this pin, so the pin's final small step does not count as motion.
         mu_pos = np.array(built.mu_position, dtype=float, copy=True)
         mu_pos[-1] = goal_pos
         mu_ori = sigma_ori = None
@@ -1730,7 +1571,7 @@ class SharedAutonomyArbitrator(Node):
             # The rotation-vector tables are reused unchanged, as long as every
             # conversion back to a base-frame target uses the CURRENT object
             # orientation with this q0_object (_run_object_frame_arbitration).
-            ctx.q0_object = _quat_multiply(_quat_conjugate(anchor_orientation), ctx.q0_nom)
+            ctx.q0_object = quat_multiply(quat_conjugate(anchor_orientation), ctx.q0_nom)
             ctx.mu_t_ori_object = tables.mu_ori
             ctx.sigma_t_ori_object = tables.sigma_ori
         else:
@@ -2310,7 +2151,7 @@ class SharedAutonomyArbitrator(Node):
             cov_lin = R @ cov_lin @ R.T
             if has_orientation:
                 tangent_ang = R_BO.apply(tangent_ang)
-                quaternion = _quat_multiply(ctx.object_orientation, quaternion)
+                quaternion = quat_multiply(ctx.object_orientation, quaternion)
                 # cov_ang stays in the frame of its reference orientation,
                 # as for the base-frame arm.
         self._publish_guidance_geometry(
@@ -2438,7 +2279,7 @@ class SharedAutonomyArbitrator(Node):
             half = angle * 0.5
             s = np.sin(half)
             dq = np.array([axis[0] * s, axis[1] * s, axis[2] * s, np.cos(half)])
-        q_new = _quat_multiply(dq, q)
+        q_new = quat_multiply(dq, q)
         n = float(np.linalg.norm(q_new))
         return q_new / n if n > 1e-12 else q_new
 
@@ -2453,7 +2294,7 @@ class SharedAutonomyArbitrator(Node):
         and returns the geodesic error with magnitude <= pi. The spatial-frame
         convention matches ``_integrate_quaternion``'s left multiplication.
         """
-        q_error = _quat_multiply(q_target, _quat_conjugate(q_current))
+        q_error = quat_multiply(q_target, quat_conjugate(q_current))
         norm = float(np.linalg.norm(q_error))
         if norm < 1e-12:
             return np.zeros(3)
@@ -2463,8 +2304,8 @@ class SharedAutonomyArbitrator(Node):
     def _ref_rotvec(ctx: ArmContext) -> np.ndarray:
         """Rotation vector of ctx's current reference orientation relative to
         ctx.q0_nom (matches the ctx.mu_t_ori convention)."""
-        q_rel = _quat_multiply(_quat_conjugate(ctx.q0_nom), ctx.q_ref)
-        return _quat_to_rotvec(q_rel)
+        q_rel = quat_multiply(quat_conjugate(ctx.q0_nom), ctx.q_ref)
+        return quat_to_rotvec(q_rel)
 
     def _run_channel(self, x_r, mu_j, sigma_j, C_R_min, C_R_max, C_R_med, gain, q,
                      M_Da_prev, sigma_floor):
@@ -2962,9 +2803,9 @@ class SharedAutonomyArbitrator(Node):
             # q_ref_object = inverse(q_base_object_live) * q_ref_base, then its
             # rotation vector relative to q0_object (the ctx.mu_t_ori_object
             # convention, see _install_object_frame_tables).
-            q_ref_object = _quat_multiply(_quat_conjugate(ctx.object_orientation), ctx.q_ref)
-            q_rel = _quat_multiply(_quat_conjugate(ctx.q0_object), q_ref_object)
-            rv_ref_object = _quat_to_rotvec(q_rel)
+            q_ref_object = quat_multiply(quat_conjugate(ctx.object_orientation), ctx.q_ref)
+            q_rel = quat_multiply(quat_conjugate(ctx.q0_object), q_ref_object)
+            rv_ref_object = quat_to_rotvec(q_rel)
 
         # ---- 3: phase + confidence search in the OBJECT frame ---------------
         j_star = self._find_nearest_point(
@@ -2988,7 +2829,7 @@ class SharedAutonomyArbitrator(Node):
 
         if ctx.has_orientation and ctx.mu_t_ori_object is not None and ctx.q0_object is not None:
             q_target_object = rotvec_to_quaternion(ctx.mu_t_ori_object[j_target], ctx.q0_object)
-            q_target_base = _quat_multiply(ctx.object_orientation, q_target_object)
+            q_target_base = quat_multiply(ctx.object_orientation, q_target_object)
         else:
             q_target_base = ctx.q_ref
 

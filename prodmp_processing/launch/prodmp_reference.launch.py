@@ -16,28 +16,25 @@ either:
       (This has already been done for triago_qp_controller/rviz/rviz2.conf.rviz.)
 
 The generator anchors to the current end-effector pose (``/qp_debug/ee_real``),
-integrates the learned ProDMP and publishes:
+generalizes the learned ProDMP and publishes:
   * ``/prodmp/generalization/<arm>``      (ProDMPGeneralization) -> shared_autonomy_arbitrator
         The ONLY channel from this node into the control graph, published once
         per generalization on a latched topic. It carries the generalization
         SPECIFICATION (start, goal, tau, orientation goal, trajectory frame,
         anchor), from which the arbitrator rebuilds the full trajectory
-        distribution -- mean path AND per-step covariance -- using the same
-        .npz weights. The arbitrator blends that with the human's teleop
+        distribution -- mean path AND per-step covariance -- from the same
+        model file. The arbitrator blends that with the human's teleop
         target and publishes the final command on ``/qp/target_state/<arm>``.
-
-        A previous ``/prodmp/target_state/<arm>`` QpTarget topic was removed:
-        it was documented here as the arbitrator's input, but the arbitrator
-        never subscribed to it and has no prodmp_target_topic parameter. For
-        the per-tick autonomous contribution, use
-        ``/arbitrator/guidance_target/<arm>`` -- same message type, and it is
-        the look-ahead target that actually blends.
   * ``/rviz/prodmp_reference_<arm>``      (MarkerArray)       -> RViz live view
-        planned mean path, +/-2 sigma uncertainty tube, start/goal, the live
-        moving target and the travelled path.
+        planned mean path, +/-2 sigma uncertainty tube, start/goal and
+        orientation arrows.
 
 Arguments:
     arm:=left|right     which arm to drive (default: right)
+    model_dir:=<dir>    folder holding <arm>/prodmp_model_<arm>.npz for both
+                        generators: prodmp_processing/data/<world> (default:
+                        the tutorial models, which the real robot also uses).
+                        The arbitrator must load the same folder.
     both_arms:=true     launch a second generator for the left arm too. For the
                         left-handover shared-autonomy skill (see the repo's
                         left-handover implementation notes), the second
@@ -64,13 +61,6 @@ Arguments:
     receiver_arm:=left|right  arm of that second (handover-receiver) instance
                         (default left; rack_world uses right, with arm:=left
                         as the giver).
-    receiver_model_backend:=prodmp_processing|prodmp_learning  model format of
-                        the receiver instance; with prodmp_learning it loads
-                        receiver_learning_model_dir/<receiver_arm>/
-                        prodmp_learning_model_<receiver_arm>.npz (the arbitrator
-                        must load the same file) and the trajectory is still
-                        generalized once and held in the object frame by the
-                        arbitrator.
     pick_selection_mode:=object_id|single_box  right-pick selector. The
                         standalone launch defaults to the deterministic
                         simulation contract object_id + black_box; the real
@@ -90,20 +80,17 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
-    model_data_dir = os.path.join(
-        get_package_share_directory('prodmp_processing'), 'data')
+    default_model_dir = os.path.join(
+        get_package_share_directory('prodmp_processing'), 'data', 'tutorial')
     arm = LaunchConfiguration("arm")
     both_arms = LaunchConfiguration("both_arms")
     use_sim_time = LaunchConfiguration("use_sim_time")
     left_grasp_goal_source = LaunchConfiguration("left_grasp_goal_source")
     pick_selection_mode = LaunchConfiguration("pick_selection_mode")
     pick_object_id = LaunchConfiguration("pick_object_id")
-    model_backend = LaunchConfiguration("model_backend")
     pick_goal_enabled = LaunchConfiguration("pick_goal_enabled")
-    learning_model_dir = LaunchConfiguration("learning_model_dir")
+    model_dir = LaunchConfiguration("model_dir")
     receiver_arm = LaunchConfiguration("receiver_arm")
-    receiver_model_backend = LaunchConfiguration("receiver_model_backend")
-    receiver_learning_model_dir = LaunchConfiguration("receiver_learning_model_dir")
     cylinder_grasp = LaunchConfiguration("cylinder_grasp")
     publish_rviz = ParameterValue(
         LaunchConfiguration("publish_rviz"), value_type=bool)
@@ -117,24 +104,18 @@ def generate_launch_description():
                               description="true: resolve the primary generator's goal from the "
                                           "perceived object (default). false: use the model's own "
                                           "nominal goal (grasp_goal.enabled=false) -- for a "
-                                          "prodmp_learning model of a pick whose object does not "
-                                          "move and whose pre-grasp is the demonstrated end pose."),
+                                          "pick whose object does not move and whose pre-grasp "
+                                          "is the demonstrated end pose."),
         DeclareLaunchArgument("cylinder_grasp", default_value="top_down",
                               choices=["top_down", "lateral"],
                               description="How the primary generator's goal grasps a cylinder: "
                                           "'top_down' (default) or 'lateral' -- a side grasp "
                                           "with the model's learned final orientation, whose "
                                           "pre-grasp follows the cylinder wherever it stands."),
-        DeclareLaunchArgument("model_backend", default_value="prodmp_processing",
-                              choices=["prodmp_processing", "prodmp_learning"],
-                              description="Model format of the primary (arm:=...) generator: "
-                                          "'prodmp_processing' (extractor_node's .npz, default) "
-                                          "or 'prodmp_learning' (extract_model's .npz, loaded "
-                                          "from learning_model_dir/<arm>/). The arbitrator must "
-                                          "load the same model for that arm."),
-        DeclareLaunchArgument("learning_model_dir", default_value="",
-                              description="Directory holding <arm>/prodmp_learning_model_<arm>.npz "
-                                          "(e.g. <share>/data/shield_world). Empty -> the data dir."),
+        DeclareLaunchArgument("model_dir", default_value=default_model_dir,
+                              description="Directory holding <arm>/prodmp_model_<arm>.npz for "
+                                          "both generators (e.g. <share>/data/shield_world). "
+                                          "The arbitrator must load the same folder."),
         DeclareLaunchArgument("receiver_arm", default_value="left",
                               choices=["left", "right"],
                               description="Arm of the handover-RECEIVER generator started by "
@@ -142,19 +123,10 @@ def generate_launch_description():
                                           "left arm picks and the right arm receives, passes "
                                           "right). Must differ from arm:=..., the giver's "
                                           "generator."),
-        DeclareLaunchArgument("receiver_model_backend", default_value="prodmp_processing",
-                              choices=["prodmp_processing", "prodmp_learning"],
-                              description="Model format of the receiver generator, same meaning "
-                                          "as model_backend. The arbitrator must load the same "
-                                          "model for the receiver arm (learning_model_arms)."),
-        DeclareLaunchArgument("receiver_learning_model_dir", default_value="",
-                              description="Directory holding "
-                                          "<receiver_arm>/prodmp_learning_model_<receiver_arm>.npz "
-                                          "(e.g. <share>/data/shield_world). Empty -> the data dir."),
         DeclareLaunchArgument("publish_rviz", default_value="true",
                               choices=["true", "false"],
                               description="Draw the learned trajectory (planned path, "
-                                          "uncertainty tube, start/goal, live target) in "
+                                          "uncertainty tube, start/goal) in "
                                           "RViz. false in pure teleoperation (condition C): "
                                           "the generators still publish the generalization "
                                           "the arbitrator needs, only the display is off."),
@@ -225,10 +197,8 @@ def generate_launch_description():
             name="prodmp_reference_generator",
             output="screen",
             parameters=[{"arm": arm,
-                         "data_dir": model_data_dir,
-                         "model_backend": model_backend,
+                         "model_dir": model_dir,
                          "grasp_goal.enabled": ParameterValue(pick_goal_enabled, value_type=bool),
-                         "learning_model_dir": learning_model_dir,
                          "use_sim_time": ParameterValue(
                              use_sim_time, value_type=bool),
                          "grasp_goal.cylinder_grasp": cylinder_grasp,
@@ -254,9 +224,7 @@ def generate_launch_description():
             name=["prodmp_reference_generator_", receiver_arm],
             output="screen",
             parameters=[{"arm": receiver_arm,
-                         "data_dir": model_data_dir,
-                         "model_backend": receiver_model_backend,
-                         "learning_model_dir": receiver_learning_model_dir,
+                         "model_dir": model_dir,
                          # The held_object goal source always publishes the
                          # object frame; say so, or the node warns about the
                          # 'base' default.

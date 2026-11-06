@@ -23,30 +23,26 @@ def test_real_launch_starts_left_skill_and_snapshot_coordinator() -> None:
     assert 'handover_task_coordinator_learned_orientation:main' in setup
 
 
-def test_prodmp_launch_installs_and_routes_both_trained_models() -> None:
+def test_prodmp_launch_installs_and_routes_every_world_model() -> None:
     launch = _text('prodmp_processing/launch/prodmp_reference.launch.py')
     arbitrator_launch = _text(
         'shared_autonomy_arbitrator/launch/arbitrator.launch.py')
+    robot_launch = _text('triago_teleop_arms/launch/teleop_arms_robot.launch.py')
     setup = _text('prodmp_processing/setup.py')
 
-    assert '"data_dir": model_data_dir' in launch
-    assert '"data_dir": prodmp_data_dir' in arbitrator_launch
-    assert "glob('data/right/*.npz')" in setup
-    assert "glob('data/left/*.npz')" in setup
-    assert (
-        WORKSPACE_SRC
-        / 'prodmp_processing/data/right/prodmp_extracted_data_right.npz'
-    ).is_file()
-    left_model = (
-        WORKSPACE_SRC
-        / 'prodmp_processing/data/left/prodmp_extracted_data_left.npz')
-    assert left_model.is_file()
-    required_orientation_arrays = {
-        'mu_w_ori.npy', 'sigma_w_ori.npy', 'q0_nom.npy',
-        'g_ori_nom.npy', 'barycenter_ori.npy', 'raw_weights_ori.npy',
-    }
-    with zipfile.ZipFile(left_model) as archive:
-        assert required_orientation_arrays <= set(archive.namelist())
+    assert launch.count('"model_dir": model_dir') == 2      # giver and receiver
+    assert '"model_dir": LaunchConfiguration("model_dir")' in arbitrator_launch
+    assert robot_launch.count("'model_dir': robot_model_dir") == 2
+    assert "'data', 'tutorial')" in robot_launch
+    assert "glob('data/*/*/prodmp_model_*.npz')" in setup
+    required_arrays = {'mu.npy', 'sigma.npy', 'reference_quat.npy', 'y0_d.npy'}
+    for world in ('shield_world', 'rack_world', 'tutorial'):
+        for arm in ('left', 'right'):
+            model = (WORKSPACE_SRC / 'prodmp_processing/data' / world / arm
+                     / f'prodmp_model_{arm}.npz')
+            assert model.is_file(), model
+            with zipfile.ZipFile(model) as archive:
+                assert required_arrays <= set(archive.namelist())
 
 
 def test_pregrasp_arguments_are_forwarded_to_every_target_consumer() -> None:

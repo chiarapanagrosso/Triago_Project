@@ -1,13 +1,14 @@
-"""Stage 9: the reference generator can run on a prodmp_learning model."""
+"""The reference generator on a learned model: loading, the RViz plan, and the
+goal it resolves from a perceived pick."""
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_processing.learning import model_io  # noqa: E402
-
-from prodmp_processing.prodmp_reference_generator_with_arbitrator_phase import (  # noqa: E402
+from prodmp_processing.learning import model_io
+from prodmp_processing.prodmp_reference_generator_with_arbitrator_phase import (
     ProDMPReferenceGeneratorWithArbitratorPhase)
 
 N_BASIS = 8
@@ -32,7 +33,7 @@ def _write_model(path):
 
 class _Generator(ProDMPReferenceGeneratorWithArbitratorPhase):
     def __init__(self):                          # no ROS: attributes set by the tests
-        self.learning_model = None
+        self.model = None
         self._rgb = (1.0, 0.5, 0.1)
         self.rviz_sigma_scale = 2.0
         self.rviz_tube_samples = 10
@@ -55,23 +56,22 @@ class _Generator(ProDMPReferenceGeneratorWithArbitratorPhase):
 
 
 def _ready(tmp_path):
-    path = tmp_path / "prodmp_learning_model_right.npz"
+    path = tmp_path / "prodmp_model_right.npz"
     reference, goals = _write_model(path)
     node = _Generator()
-    node.load_learning_model(str(path))
+    node.load_model(str(path))
     node.start_pos = np.array([0.4, -0.15, 0.7])
     node.current_goal = np.array([0.62, 0.04, 0.91])
     node.current_g_ori = np.array([-0.8, 0.2, 0.3])
     node.tau = 3.0
     node.dt_val = 0.05
-    node.settle_time = 0.0
     node.gamma = 1.0
     return node, reference, goals
 
 
-def test_learning_model_is_exposed_through_the_old_attributes(tmp_path):
+def test_the_model_is_loaded_with_its_demonstrated_start_and_goal(tmp_path):
     node, reference, goals = _ready(tmp_path)
-    assert node.learning_model is not None and node.has_orientation
+    assert node.model is not None and node.has_orientation
     assert node.tau_avg == pytest.approx(3.0)
     np.testing.assert_allclose(node.g_nom, goals[:3])
     np.testing.assert_allclose(node.g_ori_nom, goals[3:])
@@ -81,15 +81,13 @@ def test_learning_model_is_exposed_through_the_old_attributes(tmp_path):
 def test_missing_file_fails_loudly(tmp_path):
     node = _Generator()
     with pytest.raises(FileNotFoundError):
-        node.load_learning_model(str(tmp_path / "nope.npz"))
+        node.load_model(str(tmp_path / "nope.npz"))
 
 
-def test_static_markers_are_built_from_the_learning_model_without_the_old_core(tmp_path):
+def test_static_markers_are_built_from_the_model(tmp_path):
     node, _, _ = _ready(tmp_path)
     node._build_static_markers()
 
-    node.core.rollout.assert_not_called()
-    node.core.trajectory_distribution.assert_not_called()
     assert len(node._static_markers) > 5
     np.testing.assert_allclose(node._rviz_pos_plan[0], node.start_pos, atol=1e-9)
     assert node._rviz_quat_plan.shape == (len(node._rviz_pos_plan), 4)
@@ -109,15 +107,7 @@ def test_tube_hidden_and_arrows_thinned(tmp_path):
     assert len([i for i in made if i >= 100]) <= 6      # arrows
 
 
-def test_the_clock_driven_rollout_is_skipped_for_a_learning_model(tmp_path):
-    node, _, _ = _ready(tmp_path)
-    node.initialized = True
-    node.publish_rviz = False
-    node.timer_callback()
-    node.core.basis.assert_not_called()
-
-
-def test_the_rviz_plan_is_still_republished_for_a_learning_model(tmp_path):
+def test_the_rviz_plan_is_republished_by_the_timer(tmp_path):
     node, _, _ = _ready(tmp_path)
     node.initialized = True
     node.publish_rviz = True
@@ -132,14 +122,32 @@ def test_the_rviz_plan_is_still_republished_for_a_learning_model(tmp_path):
     assert len(published.markers) > 5
 
 
-def test_a_learning_model_keeps_its_own_goal_orientation(tmp_path):
+def test_a_pick_goal_keeps_the_models_own_goal_orientation(tmp_path):
+    """The solver's pre-grasp sets the goal POSITION only."""
     node, _, _ = _ready(tmp_path)
-    node.grasp_goal_use_orientation = True
-    assert node._use_resolved_goal_orientation() is False
-    node.learning_model = None            # the old backend still takes the solver's orientation
-    assert node._use_resolved_goal_orientation() is True
-    node.grasp_goal_use_orientation = False
-    assert node._use_resolved_goal_orientation() is False
+    node.initialized = False
+    node.grasp_goal_enabled = True
+    node.grasp_goal_object_id = 'black_box'
+    node.use_nominal_goal = True
+    node.goal_position_param = np.zeros(3)
+    node.goal_orientation_param = np.zeros(4)
+    node.temporal_scaling_with_gamma = False
+    node.publish_rviz = False
+    node._publish_generalization = MagicMock()
+    node._ee_field = 'ee_pose_right'
+    pregrasp_position = np.array([0.7, -0.1, 0.85])
+    solver_orientation = Rotation.from_euler('x', 180, degrees=True).as_quat()
+    node._resolve_grasp_goal_pose = lambda *_: (
+        pregrasp_position, solver_orientation, pregrasp_position + [0.1, 0.0, 0.0], 0)
+    pose = SimpleNamespace(position=SimpleNamespace(x=0.4, y=-0.15, z=0.7),
+                           orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))
+
+    node.ee_callback(SimpleNamespace(ee_pose_right=pose))
+
+    assert node.initialized
+    np.testing.assert_allclose(node.current_goal, pregrasp_position)
+    np.testing.assert_allclose(node.current_g_ori, node.g_ori_nom)
+    node._publish_generalization.assert_called_once()
 
 
 def test_the_goal_is_the_pose_where_grasp_ready_is_declared(tmp_path):

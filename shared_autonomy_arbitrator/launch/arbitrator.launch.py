@@ -15,7 +15,6 @@ loads.
 """
 
 import os
-from typing import List
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -28,8 +27,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 def generate_launch_description() -> LaunchDescription:
     package_share = get_package_share_directory("shared_autonomy_arbitrator")
     default_params = os.path.join(package_share, "config", "arbitrator_params.yaml")
-    prodmp_data_dir = os.path.join(
-        get_package_share_directory("prodmp_processing"), "data")
+    default_model_dir = os.path.join(
+        get_package_share_directory("prodmp_processing"), "data", "tutorial")
 
     params_file_arg = DeclareLaunchArgument(
         "params_file",
@@ -109,20 +108,13 @@ def generate_launch_description() -> LaunchDescription:
         ),
     )
 
-    learning_model_arms_arg = DeclareLaunchArgument(
-        "learning_model_arms",
-        default_value="['']",
+    model_dir_arg = DeclareLaunchArgument(
+        "model_dir",
+        default_value=default_model_dir,
         description=(
-            "YAML list of arms whose model is a prodmp_learning model, e.g. "
-            "'[right]'. Every other arm loads the prodmp_processing .npz as before."
-        ),
-    )
-    learning_model_dir_arg = DeclareLaunchArgument(
-        "learning_model_dir",
-        default_value="",
-        description=(
-            "Directory holding <arm>/prodmp_learning_model_<arm>.npz for the arms "
-            "in learning_model_arms. Empty -> data_dir."
+            "Directory holding <arm>/prodmp_model_<arm>.npz for every arm: "
+            "prodmp_processing/data/<world>. Defaults to the tutorial models, "
+            "which the real robot also uses."
         ),
     )
 
@@ -174,13 +166,10 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
         parameters=[
             LaunchConfiguration("params_file"),
-            {"data_dir": prodmp_data_dir,
+            {"model_dir": LaunchConfiguration("model_dir"),
              "initial_assistance_arm": LaunchConfiguration("initial_assistance_arm"),
              "assistance_arm_topic": LaunchConfiguration("assistance_arm_topic"),
              "guidance_mode": LaunchConfiguration("guidance_mode"),
-             "learning_model_arms": ParameterValue(
-                 LaunchConfiguration("learning_model_arms"), value_type=List[str]),
-             "learning_model_dir": LaunchConfiguration("learning_model_dir"),
              "left_trajectory_frame": LaunchConfiguration("left_trajectory_frame"),
              "right_trajectory_frame": LaunchConfiguration("right_trajectory_frame"),
              "guidance_renderer": LaunchConfiguration("guidance_renderer"),
@@ -194,7 +183,7 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription([
         params_file_arg, initial_assistance_arm_arg,
         assistance_arm_topic_arg, guidance_mode_arg,
-        guidance_renderer_arg, learning_model_arms_arg, learning_model_dir_arg,
+        guidance_renderer_arg, model_dir_arg,
         left_trajectory_frame_arg, right_trajectory_frame_arg,
         rviz_guidance_arrow_arg, use_sim_time_arg,
         arbitrator_node])

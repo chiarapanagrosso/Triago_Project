@@ -117,12 +117,13 @@ all use the same assistance path.
 ```bash
 # 1. record demonstrations while teleoperating normally (pure mode)
 ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/demos
-# 2. extract the model
-ros2 run prodmp_processing extractor_node --ros-args -p arm:=right -p demo_dir:=/path/to/demos
+# 2. extract the model (DBA alignment + position fit); needs `pip install dtaidistance`
+ros2 run prodmp_processing extract_model --demos /path/to/demos \
+    --out <prodmp_processing>/data/<world>/right/prodmp_model_right.npz
 ```
 
-See `prodmp_processing`'s README for the full pipeline, the two covariance
--centering modes, and the grasp-derived-goal feature.
+See `prodmp_processing`'s README for the full pipeline and the
+grasp-derived goal.
 
 ## Clock policy
 
