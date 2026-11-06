@@ -14,8 +14,7 @@ the teleoperation command.
 1. RECORD     data_recorder_node        -> demo_<arm>_*.csv  (per-take demonstrations)
 2. EXTRACT    extractor_node            -> <data_dir>/<arm>/<output_filename>_<arm>.npz
                                              (mu_w, sigma_w, y0_nom, g_nom, tau_avg, ...)
-3. VALIDATE   scripts/validate_bimanual_prodmp.py
-4. GENERALIZE prodmp_reference_generator (+_with_arbitrator_phase)
+3. GENERALIZE prodmp_reference_generator (+_with_arbitrator_phase)
                  -> rolls out the model online, anchored to the live EE pose
                     and a (possibly grasp-derived) goal
                  -> publishes /prodmp/generalization/<arm>     (latched generalization spec)
@@ -24,8 +23,8 @@ the teleoperation command.
                  -> publishes /rviz/prodmp_reference_<arm>     (MarkerArray, live view)
 ```
 
-Steps 1–3 are run once per demonstrated task, offline, to produce the
-`.npz` model. Step 4 runs online, every time the shared-autonomy pipeline is
+Steps 1–2 are run once per demonstrated task, offline, to produce the
+`.npz` model. Step 3 runs online, every time the shared-autonomy pipeline is
 launched.
 
 ## Nodes
@@ -35,7 +34,6 @@ launched.
 | `data_recorder_node` | `data_recorder_node.py` | Records one arm's end-effector demonstrations to timestamped CSVs. Starts on the first `QpTarget` for the selected arm; stops automatically when the grasp module accepts a GRASP READY action (`GraspStateUpdate.APPROACHING`), or manually via the `~/start_recording` / `~/stop_recording` services. |
 | `extractor_node` | `extractor_node.py` | Offline: loads `demo_<arm>_*.csv`, DTW-aligns and barycenter-averages them, fits a ProDMP weight distribution (`mu_w`, `sigma_w`, and the orientation equivalents), and writes the `.npz` model. Requires `demo_dir`; aborts without writing a model if it holds fewer than `minimum_real_demonstrations` (3) demos. |
 | `prodmp_reference_generator` | `prodmp_reference_generator_with_arbitrator_phase.py` (registered under this name; see "Which class actually runs" below) | Online: integrates the learned ProDMP in real time, anchored to the live end-effector pose, and publishes the position/velocity reference, the goal-generalization broadcast, and the RViz view. |
-| `validate_bimanual_prodmp.py` | `scripts/validate_bimanual_prodmp.py` | The single validation entry point. Retrains from demonstrations (`--demo-dir`) to judge settings, or checks an already-saved model (`--model`) to judge the file you are about to deploy. `--arm left\|right\|both`; `--core-plots-only` for the routine six figures. Reports reconstruction error vs the DBA barycenter, retained demonstrated detour, terminal speed, tube calibration and coverage. |
 
 ### Which class actually runs `prodmp_reference_generator`
 
@@ -198,16 +196,7 @@ the offset between the empirical demo-weight mean and the DBA nominal
 weight — meaningful extra uncertainty when the demonstrations do not agree
 with the chosen DBA reference.
 
-### Practical observation from validation
-
-```bash
-python3 prodmp_processing/scripts/validate_bimanual_prodmp.py --plot --covariance-center both
-```
-
-produces, among others,
-`prodmp_bimanual_<arm>_covariance_modes_position_phase.png` and
-`prodmp_bimanual_<arm>_covariance_modes_heatmap.png`. In the current
-real-data validation the two covariance modes were similar, suggesting the
+On the real demonstrations the two covariance modes were similar, so the
 DBA reference is not far from the empirical demonstration-weight cloud.
 
 ### Recommended usage
@@ -246,17 +235,7 @@ Defaults for every parameter come from `config/prodmp_params.yaml`'s
 YAML anchor). This writes
 `<data_dir>/<arm>/<output_filename>_<arm>.npz`.
 
-### 3. Validate
-
-```bash
-cd prodmp_processing/scripts
-# check the model you are about to deploy
-python3 validate_bimanual_prodmp.py --arm right \
-    --model <data_dir>/right/prodmp_extracted_data_right.npz \
-    --out-dir /tmp/prodmp_validation --plot --core-plots-only
-```
-
-### 4. Launch the online reference generator
+### 3. Launch the online reference generator
 
 ```bash
 ros2 launch prodmp_processing prodmp_reference.launch.py arm:=right
@@ -322,7 +301,7 @@ between extraction and rollout.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `alpha_z`, `alpha_s`, `num_basis`, `basis_width`, `dt` | `30.0`, `4.0`, `700`, `1.0`, `0.1` | ProDMP model hyperparameters; must be identical between extraction and every consumer (reference generator, arbitrator). Re-run `scripts/tune_prodmp_params.py` if the task duration changes significantly. |
+| `alpha_z`, `alpha_s`, `num_basis`, `basis_width`, `dt` | `30.0`, `4.0`, `700`, `1.0`, `0.1` | ProDMP model hyperparameters; must be identical between extraction and every consumer (reference generator, arbitrator). |
 | `weight_reg`, `lwr_reg` | `1e-2`, `1e-1` | Weight-fitting regularization (ridge L2 penalty, or LWR kernel-support floor). |
 | `cov_shrinkage`, `cov_floor` | `0.1`, `1e-8` | Covariance shrinkage toward `(trace(S)/K) I`, plus a numerical floor. |
 | `covariance_center` | `"dba"` | See "Two covariance modes" above. |
@@ -346,15 +325,6 @@ between extraction and rollout.
   <world>/<arm>_demos/             # recorded demos, passed as demo_dir
     demo_<arm>_<timestamp>.csv
 ```
-
-## Diagnostic / offline scripts (`scripts/`)
-
-| Script | Purpose |
-| --- | --- |
-| `validate_bimanual_prodmp.py` | Compares covariance-centering modes; the source of the plots referenced above. |
-| `diagnose_forcing_variance.py` | Inspects per-basis forcing-term variance to spot ill-conditioned regions of the model. |
-| `sweep_weight_regularization.py` | Sweeps `weight_reg`/`lwr_reg` to find a stable fitting regularization before tuning covariance shrinkage. |
-| `tune_prodmp_params.py` | Helper for re-tuning `num_basis`/`basis_width`/`alpha_s` when the demonstrated task duration changes. |
 
 ## Design boundary
 

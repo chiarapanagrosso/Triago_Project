@@ -250,8 +250,7 @@ class ProDMPReferenceGenerator(Node):
         self.declare_parameter('model_backend', 'prodmp_processing')
         self.declare_parameter('learning_model_dir', '')
         self.declare_parameter('learning_model_filename', 'prodmp_learning_model')
-        # Defaults below match the cross-validated selection in
-        # scripts/tune_prodmp_params.py / config/prodmp_params.yaml.
+        # Defaults below match config/prodmp_params.yaml.
         self.declare_parameter('alpha_z', float(default_params.get('alpha_z', 30.0)))
         self.declare_parameter('alpha_s', float(default_params.get('alpha_s', 3.0)))
         self.declare_parameter('dt', float(default_params.get('dt', 0.01)))

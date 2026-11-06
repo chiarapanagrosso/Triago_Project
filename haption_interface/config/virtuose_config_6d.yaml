@@ -45,13 +45,9 @@
       # Last-line hardware safeguards, applied immediately before virtSetForce.
       # The watchdog prevents a crashed/stalled router from holding its last
       # transient command indefinitely.
-      # Placeholder values carried over from before this device's config was
-      # split out (haption_interface CONTEXT.md/README.md) -- this Virtuose 6D
-      # unit's own continuous force/torque rating is not yet in this repo.
-      # Replace with the real figures from its datasheet before use (see
-      # virtuose_config_desktop.yaml for the reasoning: use the CONTINUOUS
-      # rating here, not the maximum-before-damage one, since this clamp
-      # applies on every control tick during normal teleoperation).
+      # Values tested on the device. They sit below the Virtuose 6D ratings
+      # (force 26 N peak / 6.67 N continuous, torque 3.1 Nm peak / 1 Nm
+      # continuous); damping_ang and slew_ang below were scaled to 0.20 Nm.
       max_force_n: 10.0
       max_torque_nm: 0.20
       # Own budget of the vibration cues out of max_force_n (see

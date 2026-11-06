@@ -855,7 +855,7 @@ class TargetManager(Node):
         msg = QpTarget()
         # Stamp the header at publish time so cross-machine latency on the
         # docker->robot path can be measured with `ros2 topic delay`
-        # (requires the two clocks to be synchronised; see latency_tools/).
+        # (requires the two clocks to be synchronised).
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self.base_frame
         p, q = getattr(self, f'p_curr_{arm}'), getattr(self, f'q_curr_{arm}')

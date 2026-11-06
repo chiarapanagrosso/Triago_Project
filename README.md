@@ -74,7 +74,6 @@ and the arbitrator pause any blending while a grasp is in progress (see
 | `triago_cbf_msgs` | Shared message definitions for CBF/grasp-state coordination (`CBFParams`, `CBFVision`, `GraspStateUpdate`, `HandoverSkillActivation`, `HandoverSkillReady`, ...). |
 | `triago_shared_autonomy_msgs` | Shared-autonomy interfaces: the unified `ProDMPGeneralization` message published on `/prodmp/generalization/<arm>` by both base- and object-relative install paths. |
 | `triago_dashboard` | Offline/replay plotting tools for recorded bags (QP metrics, vision metrics, teleop workspace limiting). |
-| `latency_tools` | Cross-machine latency measurement between the real robot and the Docker teleoperation container. See `latency_tools/README.md`. |
 | `haption_interface`/`IFRA_LinkAttacher` | Gazebo link-attacher service used by the grasp module to rigidly attach/detach objects during simulated grasping. |
 | `pal-packages`, `tsid_ros2` | Third-party / vendored dependencies. |
 
@@ -120,12 +119,6 @@ all use the same assistance path.
 ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/demos
 # 2. extract the model
 ros2 run prodmp_processing extractor_node --ros-args -p arm:=right -p demo_dir:=/path/to/demos
-# 3. validate before using it for shared autonomy
-cd prodmp_processing/scripts
-# check the model you are about to deploy
-python3 validate_bimanual_prodmp.py --arm right \
-    --model <data_dir>/right/prodmp_extracted_data_right.npz \
-    --out-dir /tmp/prodmp_validation --plot --core-plots-only
 ```
 
 See `prodmp_processing`'s README for the full pipeline, the two covariance

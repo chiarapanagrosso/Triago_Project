@@ -668,9 +668,6 @@ ros2 param set /shared_autonomy_arbitrator q_lin 1.5
 ros2 param set /shared_autonomy_arbitrator q_ang 1.5
 ```
 
-`scripts/static_plot_shared_autonomy.py` remains as the offline counterpart
-(CSV from `scripts/bag_dump_confidence.py`).
-
 ## Design notes / boundaries
 
 - This package only ever *reads* the ProDMP model and the generalized-path

@@ -53,7 +53,6 @@ shared_prodmp_params: &shared_params
   ridge_reg: 1.0e-2
   # Covariance regularisation for Sigma_w, interpreted as a data-scaled shrinkage
   # intensity rho in [0, 1]: Sigma = (1-rho)*S + rho*(trace(S)/K)*I + floor*I.
-  # rho=0.1 is the value used by validate_bimanual_prodmp.py during evaluation.
   cov_shrinkage: 0.1
   cov_floor: 1.0e-8
   # sample: covariance around empirical aligned-demo weight mean w_bar. This is
