@@ -743,8 +743,6 @@ QPControllerNode::QPControllerNode() : Node("qp_controller_node") {
     cmd_pub_left = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_left_joint_space_controller_vel/joint_velocity_cmd", 10);
     cmd_pub_right = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_right_joint_space_controller_vel/joint_velocity_cmd", 10);
     cmd_pub_head = this->create_publisher<std_msgs::msg::Float64MultiArray>("/arm_head_joint_space_controller_vel/joint_velocity_cmd", 10); 
-    haptic_wrench_left_pub_ = this->create_publisher<geometry_msgs::msg::Wrench>("/qp/cbf_haptic_wrench/left", 10);
-    haptic_wrench_right_pub_ = this->create_publisher<geometry_msgs::msg::Wrench>("/qp/cbf_haptic_wrench/right", 10);
 
     slack_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/slack_scalar", 10);
     lambda_clf_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/qp_debug/clf_lambdas", 10);
@@ -2377,7 +2375,7 @@ void QPControllerNode::controlLoop() {
 
 
         // Downsample ONLY the heavy plot/debug topics (slack, multipliers, gamma,
-        // manipulability, haptic wrench). ee_real is published every tick below.
+        // manipulability). ee_real is published every tick below.
         static int loop_count = 0;
         const bool publish_debug = (loop_count++ % 10 == 0);
         if (publish_debug) {
@@ -2546,82 +2544,6 @@ void QPControllerNode::controlLoop() {
             manipulability_msg.data.push_back(w_left);
             manipulability_msg.data.push_back(w_right);
             manip_info_pub_->publish(manipulability_msg);
-
-        // ==============================================================================
-        // HAPTIC CBF WRENCH COMPUTATION (HIGHLY OPTIMIZED DUAL-SPACE PROJECTION)
-        // ==============================================================================
-        int joint_cbf_base_idx = MAX_CBF_CONSTRAINTS + 6;
-        
-        // 1. Allocate Joint Torque Arrays for Left and Right Arms
-        Eigen::VectorXd tau_left = Eigen::VectorXd::Zero(num_left_joints);
-        Eigen::VectorXd tau_right = Eigen::VectorXd::Zero(num_right_joints);
-        
-        // 2. Compute Joint-Space Torques for Left Arm Barrier Limits
-        for (int i = 0; i < num_left_joints; ++i) {
-            int global_dof_idx = left_col_offset_ + i;
-            int lam_idx = joint_cbf_base_idx + global_dof_idx;
-            double lam_val = std::abs(lam_g[lam_idx]);
-            
-            double q_curr = q_local[joint_q_indices_[global_dof_idx]];
-            double q_min = q_min_lims_[global_dof_idx];
-            double q_max = q_max_lims_[global_dof_idx];
-            double q_mid = 0.5 * (q_max + q_min);
-            
-            // Parabolic derivative sign assignment (Self-Flipping logic)
-            // Near upper limit: opposes positive velocity -> negative torque
-            // Near lower limit: opposes negative velocity -> positive torque
-            tau_left(i) = (q_curr > q_mid) ? -lam_val : lam_val;
-        }
-        
-        // 3. Compute Joint-Space Torques for Right Arm Barrier Limits
-        for (int i = 0; i < num_right_joints; ++i) {
-            int global_dof_idx = right_col_offset_ + i;
-            int lam_idx = joint_cbf_base_idx + global_dof_idx;
-            double lam_val = std::abs(lam_g[lam_idx]);
-            
-            double q_curr = q_local[joint_q_indices_[global_dof_idx]];
-            double q_min = q_min_lims_[global_dof_idx];
-            double q_max = q_max_lims_[global_dof_idx];
-            double q_mid = 0.5 * (q_max + q_min);
-            
-            tau_right(i) = (q_curr > q_mid) ? -lam_val : lam_val;
-        }
-        
-        // 4. Operational Space Projection via Damped Pseudo-Inverse: F = (J*J^T)^-1 * J * tau
-        // We use a small damping factor (regularizer) to guarantee numerical stability near singularities.
-        double regularizer = 1e-4;
-        
-        // Left Arm Wrench Projection
-        Eigen::MatrixXd JJT_left = J_left_active * J_left_active.transpose();
-        JJT_left.diagonal().array() += regularizer;
-        // ldlt().solve() is O(m^3) with m=6, executing in negligible stack-time
-        Eigen::VectorXd F_left = JJT_left.ldlt().solve(J_left_active * tau_left);
-        
-        // Right Arm Wrench Projection
-        Eigen::MatrixXd JJT_right = J_right_active * J_right_active.transpose();
-        JJT_right.diagonal().array() += regularizer;
-        Eigen::VectorXd F_right = JJT_right.ldlt().solve(J_right_active * tau_right);
-        
-        // 5. Pack and Publish Left Arm Haptic Wrench
-        geometry_msgs::msg::Wrench wrench_left_msg;
-        wrench_left_msg.force.x = F_left(0);
-        wrench_left_msg.force.y = F_left(1);
-        wrench_left_msg.force.z = F_left(2);
-        wrench_left_msg.torque.x = F_left(3);
-        wrench_left_msg.torque.y = F_left(4);
-        wrench_left_msg.torque.z = F_left(5);
-        haptic_wrench_left_pub_->publish(wrench_left_msg);
-        
-        // 6. Pack and Publish Right Arm Haptic Wrench
-        geometry_msgs::msg::Wrench wrench_right_msg;
-        wrench_right_msg.force.x = F_right(0);
-        wrench_right_msg.force.y = F_right(1);
-        wrench_right_msg.force.z = F_right(2);
-        wrench_right_msg.torque.x = F_right(3);
-        wrench_right_msg.torque.y = F_right(4);
-        wrench_right_msg.torque.z = F_right(5);
-        haptic_wrench_right_pub_->publish(wrench_right_msg);
-        // ==============================================================================
 
         }
 

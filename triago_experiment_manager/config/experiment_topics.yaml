@@ -16,10 +16,8 @@ topic_groups:
     - /qp_debug/head_tracking
     # Velocity the QP actually selected (vs. the per-arm commands above).
     - /triago/qp/selected_joint_velocity
-    # CBF parameters (constraint geometry) and the haptic wrench derived from them.
+    # CBF parameters (constraint geometry).
     - /triago/cbf_results
-    - /qp/cbf_haptic_wrench/left
-    - /qp/cbf_haptic_wrench/right
     - /joint_states
     - /qp_debug/freq_qp
     - /triago/freq_cbf

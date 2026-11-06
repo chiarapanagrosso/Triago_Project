@@ -10,7 +10,6 @@
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
-#include <geometry_msgs/msg/wrench.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 
 #include <triago_cbf_msgs/msg/cbf_params.hpp>
@@ -91,9 +90,6 @@ private:
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_right;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr cmd_pub_head;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr selected_velocity_pub_;
-    // All'interno della classe QPControllerNode sotto i membri privati (private:)
-    rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_left_pub_;
-    rclcpp::Publisher<geometry_msgs::msg::Wrench>::SharedPtr haptic_wrench_right_pub_;
     
     // Debug/Visualization Publishers
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr slack_pub_;
