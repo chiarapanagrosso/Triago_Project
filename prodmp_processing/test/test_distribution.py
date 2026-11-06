@@ -11,13 +11,13 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.core.position_basis import PositionBasis
-from prodmp_learning.core.boundary import position
-from prodmp_learning.learning.demos import Demonstration
-from prodmp_learning.learning.alignment import align_with_dba
-from prodmp_learning.learning.mean_path import mean_path
-from prodmp_learning.learning.distribution import weights_distribution, learn
-from prodmp_learning.learning import fit
+from prodmp_processing.core.position_basis import PositionBasis
+from prodmp_processing.core.boundary import position
+from prodmp_processing.learning.demos import Demonstration
+from prodmp_processing.learning.alignment import align_with_dba
+from prodmp_processing.learning.mean_path import mean_path
+from prodmp_processing.learning.distribution import weights_distribution, learn
+from prodmp_processing.learning import fit
 
 ALPHA = 25.0
 ALPHA_X = 3.0

@@ -9,10 +9,10 @@ import numpy as np
 import pytest
 from scipy.integrate import solve_ivp
 
-from prodmp_learning.core.phase import phase, forcing_basis
-from prodmp_learning.core.position_basis import PositionBasis
-from prodmp_learning.core.boundary import position_terms
-from prodmp_learning.core.spatial_scaling import unit_direction, rotation_matrix, scaling, scaled_position
+from prodmp_processing.core.phase import phase, forcing_basis
+from prodmp_processing.core.position_basis import PositionBasis
+from prodmp_processing.core.boundary import position_terms
+from prodmp_processing.core.spatial_scaling import unit_direction, rotation_matrix, scaling, scaled_position
 
 ALPHA = 25.0
 ALPHA_X = 3.0

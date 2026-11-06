@@ -3,9 +3,9 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.core.generalization import generalized_trajectory_distribution
-from prodmp_learning.learning.model_io import Model
-from prodmp_learning.online.tables import (
+from prodmp_processing.core.generalization import generalized_trajectory_distribution
+from prodmp_processing.learning.model_io import Model
+from prodmp_processing.online.tables import (
     basis_for, build_reference_tables, demonstrated_goal, demonstrated_start)
 
 N_BASIS = 8

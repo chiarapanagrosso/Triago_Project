@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from prodmp_learning.learning.demos import load_demonstrations
+from prodmp_processing.learning.demos import load_demonstrations
 
 COLUMNS = "time,pos_x,pos_y,pos_z,quat_x,quat_y,quat_z,quat_w,vel_x,vel_y,vel_z\n"
 

@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.learning.demos import Demonstration
-from prodmp_learning.learning.orientation import (
+from prodmp_processing.learning.demos import Demonstration
+from prodmp_processing.learning.orientation import (
     reference_orientation, to_rotation_vectors, max_angle_from_reference,
 )
 

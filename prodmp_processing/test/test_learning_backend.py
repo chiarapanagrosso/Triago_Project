@@ -5,8 +5,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-pytest.importorskip("prodmp_learning")
-from prodmp_learning.learning import model_io  # noqa: E402
+from prodmp_processing.learning import model_io  # noqa: E402
 
 from prodmp_processing.prodmp_reference_generator_with_arbitrator_phase import (  # noqa: E402
     ProDMPReferenceGeneratorWithArbitratorPhase)

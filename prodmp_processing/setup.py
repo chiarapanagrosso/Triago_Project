@@ -44,6 +44,8 @@ setup(
             'extractor_node = prodmp_processing.extractor_node:main',
             'prodmp_reference_generator = prodmp_processing.prodmp_reference_generator_active_visibility:main',
             'data_recorder_node = prodmp_processing.data_recorder_node:main',
+            'extract_model = prodmp_processing.tools.extract_model:main',
+            'validation_plotter = prodmp_processing.tools.validation_plotter:main',
         ],
     },
 )

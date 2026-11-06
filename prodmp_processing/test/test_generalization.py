@@ -12,9 +12,9 @@ shortcut cannot produce.
 import numpy as np
 import pytest
 
-from prodmp_learning.core.position_basis import PositionBasis
-from prodmp_learning.core.boundary import position
-from prodmp_learning.core.generalization import generalized_trajectory_distribution
+from prodmp_processing.core.position_basis import PositionBasis
+from prodmp_processing.core.boundary import position
+from prodmp_processing.core.generalization import generalized_trajectory_distribution
 
 ALPHA = 25.0
 ALPHA_X = 3.0

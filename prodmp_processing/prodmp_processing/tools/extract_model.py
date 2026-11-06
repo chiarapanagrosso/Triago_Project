@@ -5,23 +5,23 @@ All four (alignment x fitting) combinations remain selectable, not yet
 narrowed to one (Chiara, 15 Sep): pass --align and --fit to choose.
 
 Usage:
-    ros2 run prodmp_learning extract_model --align normalization --fit position \\
+    ros2 run prodmp_processing extract_model --align normalization --fit position \\
         --demos <directory> --out model.npz
 or, without a ROS environment sourced:
-    python3 -m prodmp_learning.tools.extract_model --align dba --fit forcing \\
+    python3 -m prodmp_processing.tools.extract_model --align dba --fit forcing \\
         --demos <directory> --out model.npz
 """
 import argparse
 
 import numpy as np
 
-from prodmp_learning.core.position_basis import PositionBasis
-from prodmp_learning.learning.demos import load_demonstrations
-from prodmp_learning.learning.preprocess import resample_uniform, trim_to_motion
-from prodmp_learning.learning.orientation import reference_orientation
-from prodmp_learning.learning.distribution import learn
-from prodmp_learning.learning.orientation import to_rotation_vectors
-from prodmp_learning.learning import model_io, fit_position
+from prodmp_processing.core.position_basis import PositionBasis
+from prodmp_processing.learning.demos import load_demonstrations
+from prodmp_processing.learning.preprocess import resample_uniform, trim_to_motion
+from prodmp_processing.learning.orientation import reference_orientation
+from prodmp_processing.learning.distribution import learn
+from prodmp_processing.learning.orientation import to_rotation_vectors
+from prodmp_processing.learning import model_io, fit_position
 
 ALPHA, ALPHA_X, N_BASIS = 25.0, 3.0, 25
 

@@ -155,4 +155,3 @@ snapshot:
     - triago_qp_controller
     - triago_cbf_constructor
     - triago_perception
-    - prodmp_learning

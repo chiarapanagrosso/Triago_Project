@@ -6,9 +6,9 @@ stage's figures are appended, never replacing earlier ones, so the plotter
 accumulates into one running record of what has been checked so far.
 
 Usage:
-    ros2 run prodmp_learning validation_plotter --stage 1 --out <directory>
+    ros2 run prodmp_processing validation_plotter --stage 1 --out <directory>
 or, without a ROS environment sourced:
-    python3 -m prodmp_learning.tools.validation_plotter --stage 1 --out <directory>
+    python3 -m prodmp_processing.tools.validation_plotter --stage 1 --out <directory>
 """
 import argparse
 from pathlib import Path
@@ -20,18 +20,18 @@ import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.core.phase import phase, forcing_basis
-from prodmp_learning.core.position_basis import PositionBasis
-from prodmp_learning.core.boundary import position, velocity, position_terms
-from prodmp_learning.core.distribution import trajectory_distribution
-from prodmp_learning.core.spatial_scaling import scaling, scaled_position
-from prodmp_learning.core.generalization import generalized_trajectory_distribution
-from prodmp_learning.learning.demos import load_demonstrations
-from prodmp_learning.learning.preprocess import resample_uniform, trim_to_motion, smooth_position
-from prodmp_learning.learning.orientation import reference_orientation, to_rotation_vectors
-from prodmp_learning.learning.alignment import normalize_duration, align_with_dba, time_map_to_barycenter
-from prodmp_learning.learning.distribution import learn
-from prodmp_learning.learning import fit_position
+from prodmp_processing.core.phase import phase, forcing_basis
+from prodmp_processing.core.position_basis import PositionBasis
+from prodmp_processing.core.boundary import position, velocity, position_terms
+from prodmp_processing.core.distribution import trajectory_distribution
+from prodmp_processing.core.spatial_scaling import scaling, scaled_position
+from prodmp_processing.core.generalization import generalized_trajectory_distribution
+from prodmp_processing.learning.demos import load_demonstrations
+from prodmp_processing.learning.preprocess import resample_uniform, trim_to_motion, smooth_position
+from prodmp_processing.learning.orientation import reference_orientation, to_rotation_vectors
+from prodmp_processing.learning.alignment import normalize_duration, align_with_dba, time_map_to_barycenter
+from prodmp_processing.learning.distribution import learn
+from prodmp_processing.learning import fit_position
 
 ALPHA, ALPHA_X, N_BASIS = 25.0, 3.0, 25
 
@@ -1028,8 +1028,8 @@ def fig_generalization(out, reference, mu, mean_demo, trajectories):
 
 def run_stage6(out_dir, demos_dir, n_points=200):
     import tempfile
-    from prodmp_learning.learning import model_io
-    from prodmp_learning.learning.mean_path import mean_path
+    from prodmp_processing.learning import model_io
+    from prodmp_processing.learning.mean_path import mean_path
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1147,7 +1147,7 @@ def run_stage3(out_dir, demos_dir):
     print(f"Wrote 3 figures to {out}")
     print("Raw durations (s):", [round(d.t[-1], 1) for d in raw])
     print("Clean durations (s):", [round(d.t[-1], 1) for d in cleaned])
-    from prodmp_learning.learning.orientation import max_angle_from_reference
+    from prodmp_processing.learning.orientation import max_angle_from_reference
     angles = [round(np.degrees(max_angle_from_reference(d.orientation, ref)), 1) for d in cleaned]
     print("Max angle from reference per demo (deg):", angles)
 

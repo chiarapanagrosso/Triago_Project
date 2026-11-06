@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.learning import model_io
+from prodmp_processing.learning import model_io
 
 
 def _round_trip(**kwargs):

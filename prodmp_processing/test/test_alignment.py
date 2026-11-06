@@ -9,8 +9,8 @@ import pytest
 from dtaidistance import dtw_ndim
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.learning.demos import Demonstration
-from prodmp_learning.learning.alignment import (
+from prodmp_processing.learning.demos import Demonstration
+from prodmp_processing.learning.alignment import (
     normalize_duration, compute_barycenter, align_with_dba, align,
     time_map_to_barycenter, _downsample_position,
 )
@@ -175,7 +175,7 @@ def test_align_dispatches_on_method_name():
 
 # --- regularized time map -------------------------------------------------
 
-from prodmp_learning.learning.alignment import regularize_time_map, warp_to_barycenter  # noqa: E402
+from prodmp_processing.learning.alignment import regularize_time_map, warp_to_barycenter  # noqa: E402
 
 
 def _staircase_map(n=400, span=30.0):

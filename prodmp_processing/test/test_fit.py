@@ -22,11 +22,11 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.core.phase import phase
-from prodmp_learning.core.position_basis import PositionBasis
-from prodmp_learning.core.boundary import position, velocity, position_terms
-from prodmp_learning.learning.demos import Demonstration
-from prodmp_learning.learning import fit_position, fit_forcing, fit
+from prodmp_processing.core.phase import phase
+from prodmp_processing.core.position_basis import PositionBasis
+from prodmp_processing.core.boundary import position, velocity, position_terms
+from prodmp_processing.learning.demos import Demonstration
+from prodmp_processing.learning import fit_position, fit_forcing, fit
 
 ALPHA = 25.0
 ALPHA_X = 3.0
@@ -71,7 +71,7 @@ def _reconstruct(basis, w_fit, demo):
     "rebuild from its own weights" check from the Stage 5 proposal."""
     w_fit = w_fit.reshape(6, N_BASIS + 1)
     s = (demo.t - demo.t[0]) / (demo.t[-1] - demo.t[0])
-    from prodmp_learning.learning.orientation import to_rotation_vectors
+    from prodmp_processing.learning.orientation import to_rotation_vectors
     signals = np.concatenate([demo.position, to_rotation_vectors(demo.orientation, REFERENCE)], axis=1)
     recon = np.empty_like(signals)
     for d in range(6):
@@ -189,7 +189,7 @@ def test_fit_forcing_demo_uses_recorded_velocity_for_position_only():
     w = fit_forcing.fit_demo(demo, basis, REFERENCE)
     w6 = w.reshape(6, N_BASIS + 1)
 
-    from prodmp_learning.learning.orientation import to_rotation_vectors
+    from prodmp_processing.learning.orientation import to_rotation_vectors
     signals = np.concatenate([demo.position, to_rotation_vectors(demo.orientation, REFERENCE)], axis=1)
     tau = float(demo.t[-1] - demo.t[0])
 

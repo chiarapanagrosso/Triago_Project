@@ -358,8 +358,8 @@ class ProDMPReferenceGenerator(Node):
         if not os.path.exists(file_path):
             self.get_logger().error(f"prodmp_learning model not found at {file_path}.")
             raise FileNotFoundError(f"Missing prodmp_learning model file: {file_path}")
-        from prodmp_learning.learning.model_io import load_model
-        from prodmp_learning.online.tables import demonstrated_goal, demonstrated_start
+        from prodmp_processing.learning.model_io import load_model
+        from prodmp_processing.online.tables import demonstrated_goal, demonstrated_start
         self.learning_model = load_model(file_path)
         model = self.learning_model
         start_position, _ = demonstrated_start(model)
@@ -383,7 +383,7 @@ class ProDMPReferenceGenerator(Node):
         """The generalized trajectory distribution of the loaded prodmp_learning
         model for the CURRENT start/goal/tau, on this node's dt grid (used for
         the RViz plan; the arbitrator builds the identical tables itself)."""
-        from prodmp_learning.online.tables import build_reference_tables
+        from prodmp_processing.online.tables import build_reference_tables
         return build_reference_tables(
             self.learning_model, self.start_pos, self.current_goal, self.tau, self.dt_val,
             goal_orientation_rotvec=self.current_g_ori if self.has_orientation else None)
@@ -416,7 +416,7 @@ class ProDMPReferenceGenerator(Node):
         # rotation direction (nominal -> current) and the relative magnitude gamma
         # are guaranteed consistent with training.
         if self.learning_model is not None:
-            from prodmp_learning.core.spatial_scaling import scaling
+            from prodmp_processing.core.spatial_scaling import scaling
             self.gamma, self.R = scaling(
                 self.y0_nom, self.g_nom, self.start_pos, self.current_goal)
         else:

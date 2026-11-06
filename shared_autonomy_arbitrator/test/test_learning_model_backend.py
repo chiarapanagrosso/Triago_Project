@@ -9,8 +9,7 @@ from scipy.spatial.transform import Rotation
 
 from shared_autonomy_arbitrator.arbitrator_node import SharedAutonomyArbitrator
 
-pytest.importorskip("prodmp_learning")
-from prodmp_learning.learning import model_io  # noqa: E402
+from prodmp_processing.learning import model_io  # noqa: E402
 
 N_BASIS = 8
 

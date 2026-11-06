@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from prodmp_learning.learning.demos import Demonstration
-from prodmp_learning.learning.preprocess import resample_uniform, trim_to_motion
+from prodmp_processing.learning.demos import Demonstration
+from prodmp_processing.learning.preprocess import resample_uniform, trim_to_motion
 
 def _smoothstep(t, t0, t1):
     s = np.clip((t - t0) / (t1 - t0), 0.0, 1.0)

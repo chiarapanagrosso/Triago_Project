@@ -1199,8 +1199,8 @@ class SharedAutonomyArbitrator(Node):
         rotation-vector zero; its start is the model's demonstrated start.
         """
         try:
-            from prodmp_learning.learning.model_io import load_model
-            from prodmp_learning.online.tables import demonstrated_goal, demonstrated_start
+            from prodmp_processing.learning.model_io import load_model
+            from prodmp_processing.online.tables import demonstrated_goal, demonstrated_start
         except ImportError as error:
             self.get_logger().error(
                 f"Arm '{arm}' is configured for a prodmp_learning model but the "
@@ -1600,9 +1600,9 @@ class SharedAutonomyArbitrator(Node):
                                      has_orientation):
         """_reconstruct_generalized_tables for a prodmp_learning model: mean
         and per-sample 3x3 covariances from the joint 6-DoF distribution
-        (prodmp_learning.online.tables), on this node's own dt grid. The final
+        (prodmp_processing.online.tables), on this node's own dt grid. The final
         samples are pinned to the goal exactly as for the other backend."""
-        from prodmp_learning.online.tables import build_reference_tables
+        from prodmp_processing.online.tables import build_reference_tables
         built = build_reference_tables(
             ctx.learning_model, start_pos, goal_pos, tau, self.dt,
             goal_orientation_rotvec=g_ori if has_orientation else None,

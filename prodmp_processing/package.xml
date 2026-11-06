@@ -3,7 +3,7 @@
 <package format="3">
   <name>prodmp_processing</name>
   <version>0.0.0</version>
-  <description>ProDMP extraction, reference generation, and visualization utilities.</description>
+  <description>ProDMP learning from demonstrations, online reference generation, and visualization.</description>
   <maintainer email="user@todo.todo">user</maintainer>
   <license>TODO: License declaration</license>
 
@@ -19,11 +19,9 @@
   <depend>triago_perception_msgs</depend>
   <depend>triago_shared_autonomy_msgs</depend>
 
-  <!-- Stage 9: models written by prodmp_learning's extract_model (imported lazily,
-       only for arms configured with model_backend / learning_model_arms) -->
-  <exec_depend>prodmp_learning</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-matplotlib</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
