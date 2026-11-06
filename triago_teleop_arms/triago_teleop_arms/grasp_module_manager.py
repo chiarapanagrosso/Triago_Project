@@ -705,8 +705,8 @@ class GraspModuleManager:
             manager.param('grasp_module.model_to_base_translation'), dtype=float)
         self.model_to_base_rotation = Rotation.from_euler(
             'xyz', manager.param('grasp_module.model_to_base_rpy')).as_matrix()
-        self.registry = self._load_registry_auto_or_manual(manager)
-        self.scene_registry = self._load_scene_auto_or_manual(manager)
+        self.registry = self._load_object_registry(manager)
+        self.scene_registry = self._load_scene_registry(manager)
         self.reference_frame = str(manager.param('grasp_module.reference_frame'))
 
         self.model_states_sub = manager.create_subscription(
@@ -984,32 +984,15 @@ class GraspModuleManager:
         return registry
 
     # =========================================================================
-    # SDF AUTO-DISCOVERY
+    # REGISTRY LOADING
     # =========================================================================
 
-    def _load_registry_auto_or_manual(self, manager) -> dict[str, dict[str, Any]]:
-        """Load registry from SDF if world_sdf_path is set, else from inline YAML."""
-        world_sdf_path = str(manager.param('grasp_module.world_sdf_path'))
-        grasp_strategies_yaml = str(manager.param('grasp_module.grasp_strategies_yaml'))
-
-        if world_sdf_path.strip():
-            registry = self._build_registry_from_sdf(world_sdf_path, grasp_strategies_yaml)
-            manager.get_logger().info(
-                f'Grasp module: auto-discovered {len(registry)} graspable objects from SDF.')
-            return registry
-        # Backward compatibility: load from inline YAML parameter.
+    def _load_object_registry(self, manager) -> dict[str, dict[str, Any]]:
+        """Graspable objects from the inline grasp_module.registry_yaml."""
         return self._load_registry(str(manager.param('grasp_module.registry_yaml')))
 
-    def _load_scene_auto_or_manual(self, manager) -> dict[str, dict[str, Any]]:
-        """Load scene from SDF if world_sdf_path is set, else from inline YAML."""
-        world_sdf_path = str(manager.param('grasp_module.world_sdf_path'))
-
-        if world_sdf_path.strip():
-            scene = self._build_scene_from_sdf(world_sdf_path)
-            manager.get_logger().info(
-                f'Grasp module: auto-discovered {len(scene)} scene objects from SDF.')
-            return scene
-        # Backward compatibility: load from inline YAML parameter.
+    def _load_scene_registry(self, manager) -> dict[str, dict[str, Any]]:
+        """Static scene objects from the inline grasp_module.scene_yaml."""
         return self._load_registry(str(manager.param('grasp_module.scene_yaml')))
 
     @staticmethod
@@ -1029,169 +1012,6 @@ class GraspModuleManager:
         # Default by shape type
         defaults = {'cylinder': [0.7, 0.0, 0.0, 0.65], 'box': [0.0, 0.7, 0.0, 0.65]}
         return defaults.get(shape_type, [0.7, 0.7, 0.7, 0.65])
-
-    def _build_registry_from_sdf(self, sdf_path: str, strategies_yaml: str) -> dict[str, dict]:
-        """Build the grasp registry from SDF world file + shape-type strategies."""
-        try:
-            from triago_perception.sdf_world_parser import parse_world_sdf
-            models = parse_world_sdf(sdf_path)
-        except Exception as e:
-            self.manager.get_logger().error(f'Failed to parse SDF: {e}')
-            return {}
-
-        # Parse strategies YAML
-        strategies = {}
-        if strategies_yaml.strip():
-            try:
-                data = yaml.safe_load(strategies_yaml)
-                strategies = data.get('grasp_strategies', {})
-            except yaml.YAMLError as e:
-                self.manager.get_logger().error(f'Invalid grasp_strategies_yaml: {e}')
-
-        registry = {}
-        for model in models:
-            if model['static']:
-                continue  # Static objects go to scene, not registry
-
-            shape = model['shape_type']
-            dims = model['dimensions']
-            shape_strategies = strategies.get(shape, [])
-            # Support both old format (single dict) and new format (list of dicts)
-            if isinstance(shape_strategies, dict):
-                shape_strategies = [shape_strategies]
-            if not shape_strategies:
-                continue  # No strategy for this shape type
-
-            # Build visualization dimensions and collision shape
-            if shape == 'cylinder':
-                viz_dims = [dims['radius'], dims['length']]
-                collision_dims = [dims['radius'], dims['length'] / 2.0, 0.0]
-                collision_type = 'cylinder'
-            elif shape == 'box':
-                viz_dims = [dims['x'], dims['y'], dims['z']]
-                collision_dims = [dims['x'] / 2.0, dims['y'] / 2.0, dims['z'] / 2.0]
-                collision_type = 'box'
-            else:
-                continue
-
-            color = self._gazebo_material_to_color(model.get('material_name'), shape)
-            viz_shape = 'cylinder' if shape == 'cylinder' else 'cube'
-
-            # Build grasp entries from all strategies for this shape
-            grasps = []
-            for strategy in shape_strategies:
-                generator = strategy.get('generator', 'cylinder_lateral')
-
-                if generator == 'cylinder_lateral':
-                    # Lateral approach: grasp_radius determines the radial offset
-                    if shape == 'cylinder':
-                        grasp_radius = dims['radius'] * float(
-                            strategy.get('grasp_offset_radius_scale', 0.0))
-                    else:
-                        grasp_radius = max(dims['x'] / 2.0, dims['y'] / 2.0) * float(
-                            strategy.get('grasp_offset_radius_scale', 0.0))
-
-                    grasps.append({
-                        'name': f'lateral_{len(grasps)}',
-                        'generator': 'cylinder_lateral',
-                        'cylinder_axis_object': strategy.get('cylinder_axis_object', [0.0, 0.0, 1.0]),
-                        'ee_z_direction_object': strategy.get('ee_z_direction_object', [0.0, 0.0, -1.0]),
-                        'position': [grasp_radius, 0.0, 0.0],
-                        'approach_axis_grasp': strategy.get('approach_axis_grasp', [1.0, 0.0, 0.0]),
-                    })
-
-                elif generator == 'top_down':
-                    # Top-down approach: grasp at the top face center, approach from above.
-                    # The grasp height offset is half the object height (top face).
-                    if shape == 'box':
-                        height_offset = dims['z'] / 2.0
-                    elif shape == 'cylinder':
-                        height_offset = dims['length'] / 2.0
-                    else:
-                        height_offset = 0.0
-
-                    grasps.append({
-                        'name': f'top_down_{len(grasps)}',
-                        'generator': 'top_down',
-                        'ee_z_direction_object': strategy.get('ee_z_direction_object', [0.0, 0.0, -1.0]),
-                        'approach_axis_object': strategy.get('approach_axis_object', [0.0, 0.0, -1.0]),
-                        'height_offset': height_offset,
-                    })
-
-                elif generator == 'discrete_box':
-                    # Discrete box solver: 4 lateral + 4 top-down = 8 poses
-                    grasps.append({
-                        'name': f'discrete_box_{len(grasps)}',
-                        'generator': 'discrete_box',
-                    })
-
-                elif generator == 'top_down_only':
-                    # Top-down only (continuous): approach from above, any wrist rotation
-                    grasps.append({
-                        'name': f'top_down_only_{len(grasps)}',
-                        'generator': 'top_down_only',
-                    })
-
-            entry = {
-                'gazebo_model': model['model_name'],
-                'gazebo_link': model['link_name'],
-                'visualization': {
-                    'shape': viz_shape,
-                    'dimensions': viz_dims,
-                    'color': color,
-                },
-                'collision_shape': {
-                    'type': collision_type,
-                    'dimensions': collision_dims,
-                },
-                'grasps': grasps,
-            }
-            registry[model['model_name']] = entry
-
-        return registry
-
-    def _build_scene_from_sdf(self, sdf_path: str) -> dict[str, dict]:
-        """Build scene registry (static objects) from SDF world file."""
-        try:
-            from triago_perception.sdf_world_parser import parse_world_sdf
-            models = parse_world_sdf(sdf_path)
-        except Exception as e:
-            self.manager.get_logger().error(f'Failed to parse SDF for scene: {e}')
-            return {}
-
-        scene = {}
-        for model in models:
-            if not model['static']:
-                continue  # Dynamic objects go to registry, not scene
-
-            shape = model['shape_type']
-            dims = model['dimensions']
-            color = self._gazebo_material_to_color(model.get('material_name'), shape)
-
-            if shape == 'cylinder':
-                viz_dims = [dims['radius'], dims['length']]
-                viz_shape = 'cylinder'
-            elif shape == 'box':
-                viz_dims = [dims['x'], dims['y'], dims['z']]
-                viz_shape = 'cube'
-            else:
-                continue
-
-            entry = {
-                'gazebo_model': model['model_name'],
-                'fallback_pose': {
-                    'position': [0.0, 0.0, 0.0],
-                    'rpy': [0.0, 0.0, 0.0],
-                },
-                'visualization': {
-                    'shape': viz_shape,
-                    'dimensions': viz_dims,
-                    'color': color,
-                },
-            }
-            scene[model['model_name']] = entry
-
-        return scene
 
     def _model_states_callback(self, msg: ModelStates) -> None:
         self.model_states.clear()

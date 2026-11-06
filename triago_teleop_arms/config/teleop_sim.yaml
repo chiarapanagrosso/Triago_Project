@@ -3,10 +3,9 @@
     # ==========================================================================
     # Simulation Grasp Configuration (all worlds)
     # ==========================================================================
-    # Single TargetManager profile for all Gazebo simulation worlds (tutorial,
-    # handover, etc.). The world_sdf_path is injected at launch time by
-    # teleop_arms_sim.launch.py, so the same config works regardless of which
-    # world is active. Object discovery is automatic from the SDF.
+    # Single TargetManager profile for all Gazebo simulation worlds. Object
+    # geometry comes from the perceived scene (PerceivedScene), so the same
+    # config works regardless of which world is active.
     # ==========================================================================
 
     strategy: haption_clutch
@@ -289,9 +288,6 @@
     grasp_module.align_orientation_tol_rad: 0.15
     grasp_module.align_standoff_m: 0.03
     grasp_module.align_timeout_s: 5.0
-
-    # --- World SDF path (set by launch file) ---
-    grasp_module.world_sdf_path: ""
 
     # --- Per-shape-type grasp strategies (world-agnostic) ---
     grasp_module.grasp_strategies_yaml: |

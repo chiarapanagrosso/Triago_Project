@@ -430,7 +430,6 @@ class TargetManager(Node):
             'grasp_module.align_orientation_tol_rad': 0.143,
             'grasp_module.align_standoff_m': 0.03,
             'grasp_module.align_timeout_s': 5.0,
-            'grasp_module.world_sdf_path': '',
             'grasp_module.grasp_strategies_yaml': '',
             'grasp_module.registry_yaml': '',
             'grasp_module.scene_yaml': '',

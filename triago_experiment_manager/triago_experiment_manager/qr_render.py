@@ -22,12 +22,6 @@ INSTALL_HINT = (
     'or "pip install qrcode".'
 )
 
-# Browsers (not xdg-open itself, which exists even when no browser does).
-BROWSER_EXECUTABLES = (
-    'firefox', 'chromium', 'chromium-browser', 'google-chrome',
-    'google-chrome-stable', 'epiphany', 'konqueror', 'brave-browser',
-)
-
 
 class QrUnavailableError(RuntimeError):
     """No QR backend could encode the text."""
@@ -125,7 +119,3 @@ def render_qr_photo(master: tk.Misc, text: str, max_px: int = 330) -> tk.PhotoIm
     photo = tk.PhotoImage(master=master, width=size * scale, height=size * scale)
     photo.put(' '.join(rows))
     return photo
-
-
-def browser_available() -> bool:
-    return any(shutil.which(name) for name in BROWSER_EXECUTABLES)

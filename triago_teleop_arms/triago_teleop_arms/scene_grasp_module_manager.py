@@ -111,16 +111,14 @@ class SceneGraspModuleManager(GraspModuleManager):
     # ------------------------------------------------------------------
     # Disable the legacy independent geometry providers.
     # ------------------------------------------------------------------
-    def _load_registry_auto_or_manual(self, manager) -> dict[str, dict[str, Any]]:
-        legacy_sdf = str(manager.param('grasp_module.world_sdf_path')).strip()
-        legacy_registry = str(manager.param('grasp_module.registry_yaml')).strip()
-        if legacy_sdf or legacy_registry:
+    def _load_object_registry(self, manager) -> dict[str, dict[str, Any]]:
+        if str(manager.param('grasp_module.registry_yaml')).strip():
             manager.get_logger().info(
-                'Ignoring grasp_module.world_sdf_path/registry_yaml: '
+                'Ignoring grasp_module.registry_yaml: '
                 'PerceivedScene is authoritative for object geometry.')
         return {}
 
-    def _load_scene_auto_or_manual(self, manager) -> dict[str, dict[str, Any]]:
+    def _load_scene_registry(self, manager) -> dict[str, dict[str, Any]]:
         return {}
 
     def _model_states_callback(self, _msg) -> None:

@@ -176,9 +176,7 @@ def _resolve_runtime_configuration(context):
     }
 
 
-def _target_manager_node(share, qp_controller_share, world_name, runtime):
-    world_sdf_path = os.path.join(
-        qp_controller_share, 'worlds', world_name + '.world')
+def _target_manager_node(share, runtime):
     return Node(
         package='triago_teleop_arms',
         executable='target_manager',
@@ -191,7 +189,6 @@ def _target_manager_node(share, qp_controller_share, world_name, runtime):
                 'strategy': runtime['strategy'],
                 'teleop.mode': runtime['teleop_mode'],
                 'use_sim_time': True,
-                'grasp_module.world_sdf_path': world_sdf_path,
             },
         ],
     )
@@ -461,8 +458,6 @@ def _launch_setup(context, *args, **kwargs):
     runtime = _resolve_runtime_configuration(context)
     world_name = _launch_value(context, 'world_name')
     share = get_package_share_directory('triago_teleop_arms')
-    qp_controller_share = get_package_share_directory(
-        'triago_qp_controller')
 
     actions = [LogInfo(msg=(
         f"teleop_device:={runtime['device']}, "
@@ -487,8 +482,7 @@ def _launch_setup(context, *args, **kwargs):
             ],
         ))
 
-    actions.append(_target_manager_node(
-        share, qp_controller_share, world_name, runtime))
+    actions.append(_target_manager_node(share, runtime))
 
     if runtime['device'] == 'haption':
         actions.extend(_haption_server_actions(

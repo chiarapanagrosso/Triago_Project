@@ -112,20 +112,6 @@ def compute_warping_path(traj_a: np.ndarray, traj_b: np.ndarray, dtw_window: int
     return _dtw_warping_path_python(traj_a, traj_b, dtw_window)
 
 
-def apply_zero_padding(dataset: List[Tuple[np.ndarray, np.ndarray]], pad_time: float = 1.5):
-    padded_dataset, padded_taus = [], []
-    for t, y in dataset:
-        dt = t[1] - t[0]
-        pad_steps = int(pad_time / dt)
-        t_pad = t[-1] + np.linspace(dt, pad_time, pad_steps)
-        y_pad = np.tile(y[-1, :], (pad_steps, 1))
-        t_new = np.concatenate([t, t_pad])
-        y_new = np.vstack([y, y_pad])
-        padded_dataset.append((t_new, y_new))
-        padded_taus.append(t_new[-1])
-    return padded_dataset, padded_taus
-
-
 def _detect_motion_onset_details(t: np.ndarray, y: np.ndarray,
                                  speed_threshold: float = 0.005,
                                  min_hold: float = 0.15,
@@ -915,42 +901,6 @@ def rotvec_rate_to_angular_velocity(rv: np.ndarray, rv_dot: np.ndarray,
     R_current = _quat_to_rotation_matrix(q_current)
     J_r = _right_jacobian_so3(rv)
     return R_current @ (J_r @ np.asarray(rv_dot, dtype=float))
-
-
-def angular_velocity_to_rotvec_rate(rv: np.ndarray, omega: np.ndarray,
-                                    q0: np.ndarray) -> np.ndarray:
-    """Inverse of rotvec_rate_to_angular_velocity: spatial angular velocity ->
-    rotation-vector-space RATE, for q(t) = q0 * exp(rv(t)).
-
-    omega = R(t) @ J_r(rv) @ rv_dot   =>   rv_dot = J_r(rv)^-1 @ R(t)^T @ omega.
-
-    Needed to feed a MEASURED spatial angular velocity (e.g. the operator's
-    commanded angular velocity) into the DMP's rotation-vector-space transformation
-    system (which evolves rv/rv_dot, not omega directly) -- the exact inverse
-    of the map already used to convert the DMP's OWN rv_dot output back into a
-    physical omega (see rotvec_rate_to_angular_velocity's docstring for why the
-    two are not interchangeable without this Jacobian).
-
-    Args:
-        rv: (3,) current rotation vector relative to q0.
-        omega: (3,) spatial angular velocity (same frame as q0), rad/s.
-        q0: (4,) reference quaternion (x, y, z, w) that rv is relative to.
-
-    Returns:
-        (3,) rotation-vector-space rate d(rv)/dt.
-    """
-    q_current = rotvec_to_quaternion(rv, q0)
-    R_current = _quat_to_rotation_matrix(q_current)
-    J_r = _right_jacobian_so3(rv)
-    # J_r is well-conditioned for rotation angles < pi (its eigenvalues stay
-    # bounded away from 0 there); regularise defensively in case a numerically
-    # extreme rv is ever encountered.
-    J_r_reg = J_r + 1e-9 * np.eye(3)
-    try:
-        J_r_inv = np.linalg.inv(J_r_reg)
-    except np.linalg.LinAlgError:
-        J_r_inv = np.linalg.pinv(J_r_reg)
-    return J_r_inv @ (R_current.T @ np.asarray(omega, dtype=float))
 
 
 def rotvec_to_quaternion(rv: np.ndarray, q0: np.ndarray) -> np.ndarray:
