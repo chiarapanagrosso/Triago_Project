@@ -14,10 +14,10 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py \
 It can also run independently:
 
 ```bash
-ros2 launch haption_force_manager haption_feedback.launch.py strategy:=clutch_shared_autonomy
+ros2 launch haption_force_manager haption_feedback.launch.py
 ```
 
-Feedback is off by default (`feedback.strategy: none`). The launches use
+In the teleop launches feedback is off by default (`feedback:=none`). The launches use
 `config/haption_feedback_desktop.yaml`, a conservative commissioning profile
 for the Virtuose Desktop. The previous higher-force settings remain in
 `config/haption_feedback.yaml` as an explicit rollback/reference profile.
@@ -164,7 +164,7 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
   condition:=CFBV world_name:=tutorial
 ```
 
-| Condition | Arbitrator behavior (upstream) | `feedback.strategy` | `feedback.clutch_shared_autonomy.guidance_enabled` | `guidance_renderer` |
+| Condition | Arbitrator behavior (upstream) | `feedback:=` | `feedback.clutch_shared_autonomy.guidance_enabled` | `guidance_renderer` |
 |---|---|---|---|---|
 | C    | Human reference only (`guidance_mode:=haptic_only`)   | `clutch_shared_autonomy` | `false` | inert |
 | CFI  | Human reference only (`guidance_mode:=haptic_only`)   | `clutch_shared_autonomy` | `true`  | `impedance` |
@@ -500,7 +500,7 @@ impedance (`CFI`) and vector-field (`CFV`) variants separately. Move to `CB`,
 
 ## Feedback strategies
 
-`feedback.strategy` has one option:
+`feedback:=` has one option:
 
 - **`clutch_shared_autonomy`** (canonical): composable `W_sync`
   (+ optional `W_guide`) strategy for the C/CFI/CFV/CB/CFBI/CFBV experiment above. Use

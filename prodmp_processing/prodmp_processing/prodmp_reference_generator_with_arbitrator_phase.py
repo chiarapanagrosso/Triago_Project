@@ -167,28 +167,13 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.declare_parameter(
             'grasp_goal.held_object_valid_topic',
             defaults.get('grasp_goal.held_object_valid_topic', '/handover/held_object_valid'))
-        # Declared but not read: held-object pose updates never trigger a
-        # regeneralization. Kept so existing params-file overrides still load.
-        self.declare_parameter(
-            'grasp_goal.retarget_translation_threshold_m',
-            float(defaults.get('grasp_goal.retarget_translation_threshold_m', 0.003)))
-        self.declare_parameter(
-            'grasp_goal.retarget_rotation_threshold_rad',
-            float(defaults.get('grasp_goal.retarget_rotation_threshold_rad', 0.0175)))
-        self.declare_parameter(
-            'grasp_goal.retarget_max_rate_hz',
-            float(defaults.get('grasp_goal.retarget_max_rate_hz', 20.0)))
-        # Mode flags. trajectory_runtime_frame is for logging only (the
-        # arbitrator branches on ArmContext.trajectory_frame).
-        # publish_live_regeneralization must stay false for the held_object
-        # goal source: object motion is handled by the arbitrator's
-        # object-frame transform, never by regenerating the trajectory.
+        # trajectory_runtime_frame is for logging only (the arbitrator
+        # branches on ArmContext.trajectory_frame). Object motion is handled
+        # by the arbitrator's object-frame transform, never by regenerating
+        # the trajectory.
         self.declare_parameter(
             'grasp_goal.trajectory_runtime_frame',
             defaults.get('grasp_goal.trajectory_runtime_frame', 'object'))
-        self.declare_parameter(
-            'grasp_goal.publish_live_regeneralization',
-            bool(defaults.get('grasp_goal.publish_live_regeneralization', False)))
 
         self.grasp_goal_skill_command_topic = str(
             self.get_parameter('grasp_goal.skill_command_topic').value)
@@ -198,14 +183,6 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             self.get_parameter('grasp_goal.held_object_valid_topic').value)
         self.grasp_goal_trajectory_runtime_frame = str(
             self.get_parameter('grasp_goal.trajectory_runtime_frame').value).strip().lower()
-        self.grasp_goal_publish_live_regeneralization = bool(
-            self.get_parameter('grasp_goal.publish_live_regeneralization').value)
-        if self.grasp_goal_publish_live_regeneralization:
-            self.get_logger().warn(
-                "grasp_goal.publish_live_regeneralization=true is NOT supported by "
-                "this node's held_object goal source any more (Option A hybrid-frame "
-                "removed the live-regeneralization control path); this flag is "
-                "ignored and no live retarget will be published regardless.")
 
         # Held-object goal-source state (only used when
         # grasp_goal_source == 'held_object').

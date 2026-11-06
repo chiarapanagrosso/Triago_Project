@@ -13,7 +13,6 @@
     # increasing it invalidates the force budget below.
     # Keep the original haption_feedback.yaml only as a legacy/high-force
     # reference, not as a Desktop-safe fallback.
-    feedback.strategy: none
     feedback.publish_rate_hz: 250.0
     feedback.force_topic: virtuose/external_force_cmd
     feedback.active_arm_topic: virtuose/active_arm

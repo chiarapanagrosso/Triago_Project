@@ -274,19 +274,11 @@ prodmp_reference_generator_left:
     # _generalization_runtime_context, and the arbitrator is the one that
     # actually branches on ArmContext.trajectory_frame, from its own
     # left_trajectory_frame parameter in arbitrator_params.yaml). Must stay
-    # "object" for the held_object goal source under Option A.
+    # "object" for the held_object goal source.
     generalization.trajectory_frame: "object"
     generalization.skill_name: "left_handover_lateral_approach"
-    # NOTE: grasp_goal.object_relative_init_topic REMOVED (unified ProDMP
-    # generalization migration): initialization is now published on the SAME
-    # /prodmp/generalization/left topic as every other generator.
-    # NOTE: the retarget_translation_threshold_m/retarget_rotation_threshold_
-    # rad/retarget_max_rate_hz/publish_live_regeneralization parameters were
-    # REMOVED from this file (they governed the live-regeneralization
-    # control path that Option A removed for the held_object goal source;
-    # the code still declares them -- with the SAME defaults -- purely so an
-    # older override elsewhere does not fail to load, but no live-retarget
-    # control path exists any more for them to rate-limit).
+    # Initialization is published on /prodmp/generalization/left, like every
+    # other generator.
 
 prodmp_data_recorder:
   ros__parameters:

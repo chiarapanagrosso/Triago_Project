@@ -1,4 +1,4 @@
-"""Run one configured Haption feedback strategy."""
+"""Run the Haption feedback node and the force router."""
 
 import os
 
@@ -13,9 +13,6 @@ def generate_launch_description():
     share = get_package_share_directory('haption_force_manager')
     return LaunchDescription([
         DeclareLaunchArgument(
-            'strategy', default_value='clutch_shared_autonomy',
-            description='clutch_shared_autonomy (the only feedback strategy)'),
-        DeclareLaunchArgument(
             'config',
             default_value=os.path.join(
                 share, 'config', 'haption_feedback_desktop.yaml'),
@@ -25,10 +22,7 @@ def generate_launch_description():
             package='haption_force_manager',
             executable='haption_manager_node',
             name='haption_force_manager', output='screen',
-            parameters=[
-                LaunchConfiguration('config'),
-                {'feedback.strategy': LaunchConfiguration('strategy')},
-            ]),
+            parameters=[LaunchConfiguration('config')]),
         Node(
             package='haption_force_manager',
             executable='haption_force_router',

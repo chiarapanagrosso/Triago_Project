@@ -128,7 +128,6 @@ def _create_haption_manager_node(context, *args, **kwargs):
 
     parameters = [
         LaunchConfiguration('feedback_config'),
-        {'feedback.strategy': feedback},
         {'use_sim_time': ParameterValue(
             LaunchConfiguration('use_sim_time'), value_type=bool)},
     ]

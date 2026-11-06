@@ -236,7 +236,6 @@ def _haption_force_actions(feedback_manager_share, runtime):
     if runtime['feedback_strategy'] != 'none':
         parameters = [
             feedback_config,
-            {'feedback.strategy': runtime['feedback_strategy']},
             {'use_sim_time': True},
         ]
         if runtime['feedback_strategy'] == 'clutch_shared_autonomy':
