@@ -2,15 +2,9 @@
 //
 // gtest test that compiles and instantiates the REAL production headers
 // (model/haptic_types.hpp, components/sync_feedback_component.hpp), not a
-// mirror. Complements test/test_sync_feedback_component_pbt.cpp (the
-// pre-existing standalone mirror test), per the "Completion, Upstream
-// Contract, and Vector-Field Guidance Handoff" document, Section 4.1.
+// mirror.
 //
 // Built via ament_cmake_gtest (see CMakeLists.txt). Eigen-only.
-//
-// SANDBOX NOTE: see test_first_order_filter.cpp's header comment -- this
-// file was sanity-compiled/run in this session against a local,
-// non-committed Eigen3 + gtest shim (see CONTEXT.md).
 
 #include "haption_force_manager/components/sync_feedback_component.hpp"
 #include "haption_force_manager/model/haptic_types.hpp"

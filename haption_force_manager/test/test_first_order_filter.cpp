@@ -1,26 +1,10 @@
 // test_first_order_filter.cpp
 //
 // gtest test that compiles and instantiates the REAL production header
-// (components/first_order_filter.hpp), not a mirror. This complements
-// test/test_first_order_filter_pbt.cpp (the pre-existing standalone
-// property-based mirror test), which remains as a supplementary regression
-// check per the "Completion, Upstream Contract, and Vector-Field Guidance
-// Handoff" document (Section 4.1: "Keep the mirror tests as supplementary
-// tests, but add tests that include and instantiate the real components").
+// (components/first_order_filter.hpp), not a mirror.
 //
 // Built via ament_cmake_gtest (see CMakeLists.txt). Eigen-only, no ROS
 // dependency, matching the production header's own dependency contract.
-//
-// SANDBOX NOTE: this file was authored and sanity-compiled/run in this
-// session against a minimal local Eigen3 + gtest shim (NOT part of the
-// repository, NOT committed -- see CONTEXT.md "Sandbox / verification
-// constraints") because no real Eigen3/gtest/ROS2/colcon toolchain is
-// available here. It uses only the small, standard subset of the Eigen and
-// gtest APIs (Vector3d, Quaterniond, TEST/EXPECT_*) that ament_cmake_gtest
-// and a real Eigen3 install both provide, so it is expected to compile
-// unchanged against the real libraries once run via `colcon test` on a ROS 2
-// workstation. Running the real `colcon build && colcon test` there remains
-// required before merging to a robot-facing branch.
 
 #include "haption_force_manager/components/first_order_filter.hpp"
 

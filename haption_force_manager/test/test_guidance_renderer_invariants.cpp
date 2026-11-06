@@ -1,16 +1,11 @@
 // test_guidance_renderer_invariants.cpp
 //
-// gtest test protecting the core cross-cutting invariant of the whole
-// refactor, exercised directly against the REAL production headers: W_guide
+// gtest test protecting the core cross-cutting invariant of the force
+// manager, exercised directly against the REAL production headers: W_guide
 // must be completely independent of the executed QP reference used by
 // W_sync. This is what makes W_guide^CFx == W_guide^CFBx possible (CFx and CFBx
 // differ only in the executed reference fed to W_sync; the guidance
 // component never sees it at all).
-//
-// Per the "Completion, Upstream Contract, and Vector-Field Guidance
-// Handoff" document, Section 4.1.2 ("Renderer invariant: changing the
-// executed QP reference must not alter W_guide") and Section 8.2
-// ("Renderer-independent invariants").
 //
 // Covers BOTH renderers: the IMPEDANCE renderer (GuidanceImpedanceFeedback)
 // and the vector_field renderer (GuidanceVecFieldFeedback, the tube strategy,
@@ -18,10 +13,6 @@
 // structurally the same way: GuidanceVecFieldInput (the sole input to
 // GuidanceVecFieldFeedback::compute()) has no field representing the
 // executed QP reference at all.
-//
-// SANDBOX NOTE: see test_first_order_filter.cpp's header comment -- this
-// file was sanity-compiled/run in this session against a local,
-// non-committed Eigen3 + gtest shim (see CONTEXT.md).
 
 #include "haption_force_manager/components/guidance_impedance_feedback.hpp"
 #include "haption_force_manager/components/guidance_vec_field_feedback.hpp"
@@ -171,9 +162,9 @@ TEST(GuidanceRendererInvariants, VectorFieldGuidanceIgnoresExecutedReference) {
 }
 
 TEST(GuidanceRendererInvariants, BothRenderersAgreeOnCfEqualsCfbGivenIdenticalFieldInput) {
-    // Renderer invariant (handoff Section 7.5): "For a given renderer
-    // selection, CFx and CFBx must use exactly the same W_guide computation
-    // and the same guidance inputs." Checked here for vector_field with an
+    // Renderer invariant: for a given renderer selection, CFx and CFBx
+    // must use exactly the same W_guide computation and the same guidance
+    // inputs. Checked here for vector_field with an
     // INDEPENDENT pair of components (as the real composite strategy would
     // have -- it does not reuse component instances across conditions,
     // but each instance's output for identical input is what must match).

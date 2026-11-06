@@ -2,16 +2,9 @@
 //
 // gtest test that compiles and instantiates the REAL production headers
 // (model/haptic_types.hpp, components/guidance_impedance_feedback.hpp,
-// components/first_order_filter.hpp), not a mirror. Complements
-// test/test_guidance_impedance_feedback_pbt.cpp (the pre-existing standalone
-// mirror test), per the "Completion, Upstream Contract, and Vector-Field
-// Guidance Handoff" document, Section 4.1.
+// components/first_order_filter.hpp), not a mirror.
 //
 // Built via ament_cmake_gtest (see CMakeLists.txt). Eigen-only.
-//
-// SANDBOX NOTE: see test_first_order_filter.cpp's header comment -- this
-// file was sanity-compiled/run in this session against a local,
-// non-committed Eigen3 + gtest shim (see CONTEXT.md).
 
 #include "haption_force_manager/components/guidance_impedance_feedback.hpp"
 #include "haption_force_manager/model/haptic_types.hpp"
