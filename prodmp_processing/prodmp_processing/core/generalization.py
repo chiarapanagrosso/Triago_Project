@@ -58,7 +58,7 @@ def generalized_trajectory_distribution(basis, t, t_b, y0, dy0, mu_wg, sigma_wg,
         are used, to measure Cai & Liu's rotate-and-rescale against; the
         demonstrated *goal* needed for the same comparison is recovered
         directly from `mu_wg` (each DoF's own last fitted weight is exactly
-        that DoF's fitted goal -- see fit_position.py/fit_forcing.py), so it
+        that DoF's fitted goal -- see fit_position.py), so it
         does not need to be stored anywhere separately.
     goal : array (6,) -- the new goal to retarget to, all 6 DoFs (3
         position in metres, 3 orientation as a rotation vector relative to

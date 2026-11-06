@@ -1,5 +1,5 @@
-"""The position route: fit reconstructed position directly to recorded
-position, using the ProDMP closed form. Part of Step 6 (weight fitting).
+"""Weight fitting: fit reconstructed position directly to recorded
+position, using the ProDMP closed form. Step 6 of the offline pipeline.
 
 [Addition, but literature-natural]: none of the three sources say to fit
 this way, but it is the direct, intended use of Li et al.'s closed form
@@ -14,9 +14,7 @@ duration. This is safe because the model is exactly duration-invariant at
 matched progress fractions (Li et al.'s Eq. 15 construction; checked
 directly in test_core_maths.py::test_shape_is_invariant_to_duration) -- a
 demonstration at any real duration and one built with tau=1.0, evaluated at
-the same fraction, trace the same shape for the same weights. One shared
-basis therefore fits demonstrations of different durations (normalisation)
-and one shared duration (DBA) with identical code.
+the same fraction, trace the same shape for the same weights.
 """
 import numpy as np
 

@@ -1217,7 +1217,7 @@ class SharedAutonomyArbitrator(Node):
         trajectory_frame = self.expected_trajectory_frame_by_arm.get(arm, 'base')
         self.get_logger().info(
             f"Loaded prodmp_learning model for arm '{arm}' from {path}: "
-            f"{model.align_method} x {model.fit_method}, tau={model.mean_duration:.2f}s, "
+            f"tau={model.mean_duration:.2f}s, "
             f"n_basis={model.n_basis}, trajectory_frame='{trajectory_frame}'")
         return ArmContext(
             arm=arm,

@@ -7,9 +7,9 @@ a *given* Gaussian over the weights propagates to a trajectory, not how to
 estimate that Gaussian) would set the mean to the sample average of every
 demonstration's own fitted weights, and the covariance to their spread
 around that same sample average. Here the mean is instead fixed to the
-weights of *the mean path itself* (mean_path.py: the DBA barycenter, or
-normalisation's plain average) -- the one trajectory Stage 4 was already
-built to validate as the representative shape -- and the covariance is the
+weights of *the mean path itself* (mean_path.py: the DBA barycenter) --
+the one trajectory Stage 4 was already built to validate as the
+representative shape -- and the covariance is the
 spread of every individual demonstration's own weights around that fixed
 point, not around their own average.
 
@@ -27,13 +27,12 @@ samples, which does not apply when the mean comes from somewhere else.
 """
 import numpy as np
 
-from . import fit
+from . import fit_position
 from .mean_path import mean_path
 from .orientation import reference_orientation
 
 
-def weights_distribution(mean_demo, demonstrations, basis, reference, method="position",
-                          shrinkage=1e-6, **fit_kwargs):
+def weights_distribution(mean_demo, demonstrations, basis, reference, shrinkage=1e-6, **fit_kwargs):
     """mu = weights of `mean_demo`; sigma = spread of every demonstration's
     own weights around mu (not around their own sample mean), divided by N.
 
@@ -45,9 +44,9 @@ def weights_distribution(mean_demo, demonstrations, basis, reference, method="po
     demonstration) is exposed for validation (leave-one-out, reconstruction
     checks), not just the two summary statistics.
     """
-    mu = fit.fit_demo(mean_demo, basis, reference, method=method, **fit_kwargs)
+    mu = fit_position.fit_demo(mean_demo, basis, reference, **fit_kwargs)
     per_demo = np.stack([
-        fit.fit_demo(d, basis, reference, method=method, **fit_kwargs) for d in demonstrations
+        fit_position.fit_demo(d, basis, reference, **fit_kwargs) for d in demonstrations
     ])
     deviations = per_demo - mu
     sigma = (deviations.T @ deviations) / len(demonstrations)
@@ -55,11 +54,10 @@ def weights_distribution(mean_demo, demonstrations, basis, reference, method="po
     return mu, sigma, per_demo
 
 
-def learn(demonstrations, basis, align_method="normalization", fit_method="position",
-          shrinkage=1e-6, n_points=400, align_kwargs=None, fit_kwargs=None):
-    """The full Step 6+7 pipeline for one (alignment, fitting) combination:
-    build the mean path, fit it and every demonstration, and derive the
-    distribution from them per `weights_distribution`'s rule.
+def learn(demonstrations, basis, shrinkage=1e-6, n_points=400, align_kwargs=None, fit_kwargs=None):
+    """The full Step 6+7 pipeline: build the mean path, fit it and every
+    demonstration, and derive the distribution from them per
+    `weights_distribution`'s rule.
 
     Returns (mu, sigma, mean_demo, per_demo_weights, trajectories):
     `trajectories` are the demonstrations on the shared clock the mean path
@@ -67,9 +65,7 @@ def learn(demonstrations, basis, align_method="normalization", fit_method="posit
     pair each row of `per_demo_weights` with the demonstration it came from.
     """
     reference = reference_orientation(demonstrations)
-    demo, trajectories = mean_path(demonstrations, method=align_method, n_points=n_points,
-                                    **(align_kwargs or {}))
+    demo, trajectories = mean_path(demonstrations, n_points=n_points, **(align_kwargs or {}))
     mu, sigma, per_demo = weights_distribution(demo, trajectories, basis, reference,
-                                                method=fit_method, shrinkage=shrinkage,
-                                                **(fit_kwargs or {}))
+                                                shrinkage=shrinkage, **(fit_kwargs or {}))
     return mu, sigma, demo, per_demo, trajectories

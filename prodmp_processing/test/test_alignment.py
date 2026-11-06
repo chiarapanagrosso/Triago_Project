@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 
 from prodmp_processing.learning.demos import Demonstration
 from prodmp_processing.learning.alignment import (
-    normalize_duration, compute_barycenter, align_with_dba, align,
+    compute_barycenter, align_with_dba,
     time_map_to_barycenter, _downsample_position,
 )
 
@@ -33,12 +33,6 @@ def _warped_demo(power, angle_rate=0.0, n=1000, source="demo"):
     g = T * (t / T) ** power
     orientation = Rotation.from_euler("z", angle_rate * t, degrees=True)
     return Demonstration(t=t, position=_true_shape(g), orientation=orientation, source=source)
-
-
-def test_normalize_duration_is_a_pass_through():
-    demos = ["a", "b", "c"]
-    assert normalize_duration(demos) == demos
-    assert normalize_duration(demos) is not demos
 
 
 def test_compute_barycenter_converges_and_recovers_the_common_shape():
@@ -165,12 +159,6 @@ def test_orientation_is_retimed_by_the_same_map_as_position():
     diff = (actual_angle - expected_angle + 180) % 360 - 180
     assert np.abs(diff).max() < 0.5  # nearest-sample lookup at ~0.05 s spacing
 
-
-def test_align_dispatches_on_method_name():
-    demos = [1, 2, 3]
-    assert align(demos, method="normalization") == demos
-    with pytest.raises(ValueError, match="unknown alignment method"):
-        align(demos, method="not-a-real-method")
 
 
 # --- regularized time map -------------------------------------------------

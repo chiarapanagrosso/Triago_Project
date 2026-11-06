@@ -375,8 +375,8 @@ class ProDMPReferenceGenerator(Node):
         self.q0_nom = np.array(model.reference.as_quat(), dtype=float)
         self.g_ori_nom = np.array(goal_rotvec, dtype=float)
         self.get_logger().info(
-            f"Loaded prodmp_learning model from {file_path}: {model.align_method} x "
-            f"{model.fit_method}, tau={self.tau_avg:.2f}s, n_basis={model.n_basis}, "
+            f"Loaded prodmp_learning model from {file_path}: "
+            f"tau={self.tau_avg:.2f}s, n_basis={model.n_basis}, "
             f"start={np.round(self.y0_nom, 3)}, goal={np.round(self.g_nom, 3)}")
 
     def _learning_reference_tables(self):

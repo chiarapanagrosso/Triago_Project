@@ -82,32 +82,6 @@ def test_trim_to_motion_finds_the_moving_part():
     assert np.linalg.norm(trimmed.position[-1] - amplitude) < 0.01
 
 
-def test_resample_uniform_carries_velocity_through():
-    """Stage 7's velocity/angular_velocity fields must be resampled onto the
-    same grid as position, the same way (linear interpolation), and left as
-    None when absent -- checked separately by every other test above, which
-    never set them."""
-    demo = _still_bump_still()
-    velocity = np.stack([demo.t, 2 * demo.t, -demo.t], axis=1)  # any distinct, checkable signal
-    demo.velocity = velocity
-
-    resampled = resample_uniform(demo, dt=0.01)
-    direct = np.stack([np.interp(resampled.t, demo.t, velocity[:, i]) for i in range(3)], axis=1)
-    assert np.abs(resampled.velocity - direct).max() < 1e-9
-    assert resampled.angular_velocity is None
-
-
-def test_trim_to_motion_trims_velocity_to_the_same_window():
-    """The velocity field must end up the same length as the trimmed
-    position, not the original, untrimmed length."""
-    demo = _still_bump_still()
-    demo.velocity = np.stack([demo.t, 2 * demo.t, -demo.t], axis=1)
-
-    trimmed = trim_to_motion(demo, speed_threshold=0.02, smoothing_seconds=0.3)
-    assert trimmed.velocity.shape == trimmed.position.shape
-    assert trimmed.angular_velocity is None
-
-
 def test_trim_to_motion_raises_on_a_demonstration_that_never_moves():
     """A demonstration whose speed never crosses the threshold must fail
     clearly, not silently return an empty or nonsensical result."""

@@ -1,22 +1,17 @@
 """Putting every demonstration on one clock. Step 4 of the offline pipeline.
 
-[Addition]: not part of any of the three trusted sources. Two methods are
-built side by side behind a config switch (Chiara's authorised comparison):
-plain duration normalisation, which needs no code beyond what Stage 1's
-phase clock and Stage 3's cleaning already provide, and DTW Barycenter
-Averaging (DBA), built here with dtaidistance's C-accelerated DTW.
+[Addition]: not part of any of the three trusted sources. DTW Barycenter
+Averaging (DBA), built with dtaidistance's C-accelerated DTW. Without it,
+differences in timing between demonstrations would stay in the learned
+spread alongside differences in shape.
 
 DBA computes an *average shape* -- not present in any single recording --
 and aligns every demonstration to it, rather than picking one recording as
-an arbitrary reference (an earlier version of this module did the latter).
-Revised to DBA on Chiara's instruction. `prodmp_processing`'s own audit
-(ARCH-32) found DBA "never converges" there, but traced that specifically
-to smoothing applied *inside* the convergence loop, which perpetually
-perturbs the very barycenter the loop is trying to settle on -- not to a
-fundamental flaw in DBA itself. This module's loop applies no smoothing
-between iterations, and converges to a shift of exactly 0.0 m within 64
-iterations on the real left-arm demonstrations (see test_alignment.py and
-the build log for the measurement).
+an arbitrary reference. Smoothing applied *inside* the convergence loop
+would keep perturbing the barycenter the loop is trying to settle on, so
+this loop applies none between iterations; it converges to a shift of
+exactly 0.0 m within 64 iterations on the real left-arm demonstrations
+(see test_alignment.py).
 
 Reference: F. Petitjean, A. Ketterlin, P. Gancarski, "A global averaging
 method for dynamic time warping, with applications to clustering", Pattern
@@ -34,15 +29,6 @@ from scipy.spatial.transform import Slerp
 
 from .demos import Demonstration
 from .preprocess import smooth_position
-
-
-def normalize_duration(demonstrations):
-    """The "do nothing extra" branch. Each demonstration keeps its own
-    duration as tau; the phase clock (core/phase.py) already expresses every
-    demonstration's progress as a fraction of its own tau, so no resampling
-    is needed here. Returned unchanged, for symmetry with align_with_dba.
-    """
-    return list(demonstrations)
 
 
 def _downsample_position(demo, n_points):
@@ -242,12 +228,3 @@ def align_with_dba(demonstrations, dtw_points=400, max_iter=100, tol=1e-6, regul
     aligned = [warp_to_barycenter(d, barycenter, barycenter_t, dtw_points, regularize) for d in demonstrations]
     return aligned, barycenter, shifts, raw_barycenter
 
-
-def align(demonstrations, method="normalization", **kwargs):
-    """The config-switch entry point Stage 5's pipeline will call."""
-    if method == "normalization":
-        return normalize_duration(demonstrations)
-    if method == "dba":
-        aligned, _, _, _ = align_with_dba(demonstrations, **kwargs)
-        return aligned
-    raise ValueError(f"unknown alignment method {method!r}; use 'normalization' or 'dba'")

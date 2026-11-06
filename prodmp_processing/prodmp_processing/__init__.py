@@ -27,15 +27,12 @@ Design decisions taken before any code was written:
 * The covariance is joint across degrees of freedom (no per-axis independence).
 * Cai and Liu Eq. (7) is implemented exactly as written, including R = -I at
   theta = pi (which is a reflection, not a rotation).
-* Time alignment is built two ways -- plain duration normalisation and Dynamic
-  Time Warping (one warping path per demonstration, applied to every degree of
-  freedom together) -- behind a config switch, and compared before one is kept.
-  Without DTW, differences in *timing* between demonstrations remain baked into
-  the learned trajectory distribution alongside differences in *shape*.
-* Weight fitting from demonstrations is likewise built two ways -- a
-  forcing-term route (classical DMP: differentiate position twice, fit basis
-  weights to the reconstructed push) and a position route (ProDMP closed form:
-  fit weights so the reconstructed position matches the recorded position
-  directly, with no differentiation) -- behind a config switch, and compared
-  before one is kept.
+* Time alignment uses DTW Barycenter Averaging (one warping path per
+  demonstration, applied to every degree of freedom together). Without it,
+  differences in *timing* between demonstrations would remain baked into the
+  learned trajectory distribution alongside differences in *shape*.
+* Weights are fitted on position through the ProDMP closed form (the
+  reconstructed position matches the recorded position directly, with no
+  differentiation). Both choices were compared against plain duration
+  normalisation and a classical forcing-term fit before being kept.
 """

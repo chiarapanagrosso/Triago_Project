@@ -29,7 +29,7 @@ def _write_model(directory, arm="right"):
     (directory / arm).mkdir()
     path = directory / arm / f"prodmp_learning_model_{arm}.npz"
     model_io.save_model(str(path), mu, sigma, reference, 3.0, 25.0, 3.0, N_BASIS,
-                        "dba", "position", ["x.csv"], y0_d, ridge=1e-8, shrinkage=1e-6)
+                        ["x.csv"], y0_d, ridge=1e-8, shrinkage=1e-6)
     return reference, goals
 
 

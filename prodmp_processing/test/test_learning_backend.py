@@ -24,7 +24,7 @@ def _write_model(path):
     a = rng.normal(0, 1, (6 * block, 6 * block))
     sigma = 1e-4 * (a @ a.T) / (6 * block)
     reference = Rotation.from_euler("z", -70, degrees=True)
-    model_io.save_model(str(path), mu, sigma, reference, 3.0, 25.0, 3.0, N_BASIS, "dba", "position",
+    model_io.save_model(str(path), mu, sigma, reference, 3.0, 25.0, 3.0, N_BASIS,
                         ["x.csv"], np.array([0.36, -0.2, 0.74, 1.2, -0.3, 0.1]),
                         ridge=1e-8, shrinkage=1e-6)
     return reference, goals

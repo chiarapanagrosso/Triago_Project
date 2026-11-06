@@ -8,7 +8,6 @@ estimator, checked directly by constructing a case where the two would
 disagree if the code silently fell back to the textbook one.
 """
 import numpy as np
-import pytest
 from scipy.spatial.transform import Rotation
 
 from prodmp_processing.core.position_basis import PositionBasis
@@ -17,7 +16,7 @@ from prodmp_processing.learning.demos import Demonstration
 from prodmp_processing.learning.alignment import align_with_dba
 from prodmp_processing.learning.mean_path import mean_path
 from prodmp_processing.learning.distribution import weights_distribution, learn
-from prodmp_processing.learning import fit
+from prodmp_processing.learning import fit_position
 
 ALPHA = 25.0
 ALPHA_X = 3.0
@@ -34,26 +33,6 @@ def _demo_from_weights(w_g_per_dof, tau=6.0, n=300, source="demo"):
                           orientation=REFERENCE * Rotation.from_rotvec(y[:, 3:]), source=source)
 
 
-def test_mean_path_normalization_is_a_plain_average_on_a_shared_progress_axis():
-    """Two constant-velocity demonstrations of different durations: their
-    plain average at each progress fraction is easy to predict by hand."""
-    t1 = np.linspace(0.0, 2.0, 201)
-    d1 = Demonstration(t=t1, position=np.stack([t1, np.zeros_like(t1), np.zeros_like(t1)], axis=1),
-                        orientation=Rotation.identity() * Rotation.from_rotvec(np.zeros((201, 3))), source="d1")
-    t2 = np.linspace(0.0, 4.0, 401)
-    d2 = Demonstration(t=t2, position=np.stack([np.zeros_like(t2), t2, np.zeros_like(t2)], axis=1),
-                        orientation=Rotation.identity() * Rotation.from_rotvec(np.zeros((401, 3))), source="d2")
-
-    demo, trajectories = mean_path([d1, d2], method="normalization", n_points=101)
-    assert demo.t[-1] == pytest.approx(3.0)  # mean of 2.0 and 4.0
-    # at progress fraction s, d1 has moved s*2.0 in x (since t1 spans [0,2] at unit speed);
-    # d2 has moved s*4.0 in y. The plain average is (s*2.0)/2 in x, (s*4.0)/2 in y.
-    s = np.linspace(0.0, 1.0, 101)
-    assert np.abs(demo.position[:, 0] - s * 1.0).max() < 1e-9
-    assert np.abs(demo.position[:, 1] - s * 2.0).max() < 1e-9
-    assert trajectories == [d1, d2]
-
-
 def test_mean_path_dba_uses_the_real_barycenter_and_its_own_timeline():
     demos = []
     rng = np.random.default_rng(0)
@@ -66,7 +45,7 @@ def test_mean_path_dba_uses_the_real_barycenter_and_its_own_timeline():
         pos = np.stack([np.interp(g, t_shape, shape[:, i]) for i in range(3)], axis=1)
         demos.append(Demonstration(t=t, position=pos, orientation=Rotation.identity(len(t)), source=f"d{k}"))
 
-    demo, trajectories = mean_path(demos, method="dba", n_points=150)
+    demo, trajectories = mean_path(demos, n_points=150)
     _, barycenter, _, _ = align_with_dba(demos, dtw_points=150)
     assert np.array_equal(demo.position, barycenter)
     # built by two different (mathematically equivalent) linspace constructions -- allclose, not exact
@@ -79,7 +58,7 @@ def test_weights_distribution_means_is_the_mean_paths_own_fit_not_the_sample_ave
     to the textbook "average the per-demo weights" estimator, mu would equal
     per_demo.mean(axis=0) instead, which this asserts it does not.
 
-    mu is checked against fit.fit_demo(mean_demo, ...) called directly,
+    mu is checked against fit_position.fit_demo(mean_demo, ...) called directly,
     rather than against the weight vector the mean path was generated from:
     the position basis is severely ill-conditioned (test_fit.py), so a fit
     is not obliged to recover an arbitrary injected weight component
@@ -96,9 +75,9 @@ def test_weights_distribution_means_is_the_mean_paths_own_fit_not_the_sample_ave
     mean_demo = _demo_from_weights(mean_weights, source="mean")
 
     mu, sigma, per_demo = weights_distribution(mean_demo, demos, BASIS, REFERENCE,
-                                                method="position", shrinkage=0.0, ridge=1e-10)
+                                                shrinkage=0.0, ridge=1e-10)
 
-    expected_mu = fit.fit_demo(mean_demo, BASIS, REFERENCE, method="position", ridge=1e-10)
+    expected_mu = fit_position.fit_demo(mean_demo, BASIS, REFERENCE, ridge=1e-10)
     naive_mu = per_demo.mean(axis=0)
     assert np.array_equal(mu, expected_mu)
     assert np.abs(mu - naive_mu).max() > 1.0, "mu matches the naive per-demo average -- the fixed-mean rule was not applied"
@@ -115,8 +94,7 @@ def test_learn_end_to_end_on_synthetic_demonstrations():
     demos = [_demo_from_weights(w, tau=tau, source=f"d{i}")
              for i, (w, tau) in enumerate(zip(demo_weights, (5.0, 6.0, 5.5, 6.5)))]
 
-    mu, sigma, mean_demo, per_demo, trajectories = learn(demos, BASIS, align_method="normalization",
-                                                          fit_method="position", shrinkage=1e-8,
+    mu, sigma, mean_demo, per_demo, trajectories = learn(demos, BASIS, shrinkage=1e-8,
                                                           fit_kwargs=dict(ridge=1e-8))
     assert mu.shape == (6 * (N_BASIS + 1),)
     assert sigma.shape == (6 * (N_BASIS + 1), 6 * (N_BASIS + 1))

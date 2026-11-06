@@ -25,7 +25,6 @@ def _model(seed=0):
     sigma = 1e-4 * (a @ a.T) / (6 * block)
     return Model(format_version=2, mu=mu, sigma=sigma, reference=Rotation.identity(),
                  mean_duration=24.0, alpha=25.0, alpha_x=3.0, n_basis=N_BASIS,
-                 align_method="dba", fit_method="position",
                  dof_labels=("x", "y", "z", "r1", "r2", "r3"), demo_sources=("a",),
                  y0_d=starts, ridge=1e-8, shrinkage=1e-6)
 

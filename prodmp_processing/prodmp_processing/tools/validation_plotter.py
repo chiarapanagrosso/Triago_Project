@@ -22,14 +22,14 @@ from scipy.spatial.transform import Rotation
 
 from prodmp_processing.core.phase import phase, forcing_basis
 from prodmp_processing.core.position_basis import PositionBasis
-from prodmp_processing.core.boundary import position, velocity, position_terms
+from prodmp_processing.core.boundary import position, position_terms
 from prodmp_processing.core.distribution import trajectory_distribution
 from prodmp_processing.core.spatial_scaling import scaling, scaled_position
 from prodmp_processing.core.generalization import generalized_trajectory_distribution
 from prodmp_processing.learning.demos import load_demonstrations
 from prodmp_processing.learning.preprocess import resample_uniform, trim_to_motion, smooth_position
 from prodmp_processing.learning.orientation import reference_orientation, to_rotation_vectors
-from prodmp_processing.learning.alignment import normalize_duration, align_with_dba, time_map_to_barycenter
+from prodmp_processing.learning.alignment import align_with_dba, time_map_to_barycenter
 from prodmp_processing.learning.distribution import learn
 from prodmp_processing.learning import fit_position
 
@@ -342,27 +342,6 @@ def fig_rotation_vectors(out, demos_dir):
     return ref, cleaned
 
 
-def _corridor_width_cm(data):
-    """data: (M demos, T points, 3). Mean and worst per-axis spread across
-    demonstrations at matching points -- a rough, fitting-free stand-in for
-    the eventual ProDMP corridor, used only to compare alignment methods."""
-    sd = data.std(axis=0)
-    return sd.mean() * 100, sd.max() * 100
-
-
-def _leave_one_out_coverage(data):
-    """Share of (demo, point, axis) values within 2 std of the rest -- the
-    same fitting-free proxy as above, applied to a leave-one-out split."""
-    inside, total = 0, 0
-    for i in range(data.shape[0]):
-        rest = np.delete(data, i, axis=0)
-        mu, sd = rest.mean(0), rest.std(0)
-        z = np.abs(data[i] - mu) / np.maximum(sd, 1e-6)
-        inside += (z <= 2).sum()
-        total += z.size
-    return inside / total
-
-
 def fig_dba_barycenter_smoothing(out, barycenter, raw_barycenter, bary_t, shifts):
     """What the post-convergence smoothing pass (compute_barycenter's last
     step) actually changes: the barycenter exactly as DBA's loop converged
@@ -430,47 +409,11 @@ def fig_warp_functions(out, cleaned, aligned, barycenter):
     plt.close(fig)
 
 
-def fig_alignment_comparison(out, cleaned, dba_aligned):
-    """Corridor width and leave-one-out coverage, normalisation vs DBA,
-    on raw resampled position -- no ProDMP fitting involved yet."""
-    n_points = 200
-    s = np.linspace(0.0, 1.0, n_points)
-
-    normed = normalize_duration(cleaned)
-    normed_data = np.stack([
-        np.stack([np.interp(s, d.t / d.t[-1], d.position[:, k]) for k in range(3)], axis=1)
-        for d in normed
-    ])
-
-    bary_s = dba_aligned[0].t / dba_aligned[0].t[-1]
-    dba_data = np.stack([
-        np.stack([np.interp(s, bary_s, d.position[:, k]) for k in range(3)], axis=1)
-        for d in dba_aligned
-    ])
-
-    results = {}
-    fig, ax = plt.subplots(figsize=(6, 4.5))
-    for name, data, color in (("normalisation", normed_data, "#0B6FA4"), ("DBA", dba_data, "#B06A12")):
-        mean_w, max_w = _corridor_width_cm(data)
-        coverage = _leave_one_out_coverage(data) * 100
-        results[name] = (mean_w, max_w, coverage)
-        sd = data.std(axis=0).mean(axis=1) * 100
-        ax.plot(s * 100, sd, color=color, label=f"{name} (mean {mean_w:.2f} cm)")
-    ax.set(title="Corridor width by alignment method (fitting-free proxy)",
-           xlabel="% progress", ylabel="mean cross-axis std (cm)")
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(out / "15_alignment_comparison.png", dpi=130)
-    plt.close(fig)
-    return results
-
-
 def _resample_pose(demos, progress_of, reference, n_points=200):
     """Resample every demonstration's position and rotation-vector angles
     onto a common 0-100% progress axis. `progress_of(d)` gives the source
-    progress values matching demonstration `d`'s own samples -- each
-    demonstration's own fraction of its duration for normalisation, or the
-    one shared clock every demonstration already sits on after DTW.
+    progress values matching demonstration `d`'s own samples (the one shared
+    clock every demonstration sits on after DTW).
     """
     s = np.linspace(0.0, 1.0, n_points)
     pos = np.empty((len(demos), n_points, 3))
@@ -488,54 +431,39 @@ def fig_barycenter_corpus(out, cleaned, dba_aligned, barycenter):
     """What DBA warping actually produces: every demonstration, position and
     orientation together, against the shared progress axis.
 
-    The two rows' coloured lines are not the same kind of "average", and
-    this figure draws them differently so they are not mistaken for one
-    another. Normalisation has no averaging algorithm behind it at all --
-    both its position and orientation lines are a plain, instant-by-instant
-    mean of the (unwarped) demonstrations, included only as the "do nothing"
-    baseline. DBA's position line is the actual converged barycenter
+    The position line is the actual converged barycenter
     (`compute_barycenter`'s output, smoothed once after convergence -- see
-    alignment.py), the curve the whole alignment step exists to produce, not
-    a re-derived average. DBA's orientation line is still a plain mean of
-    the barycenter-warped orientations, because DBA's own iteration only
-    ever touches position (see align_with_dba) -- there is no equivalent
-    "orientation barycenter" to show.
+    alignment.py). The orientation line is a plain mean of the
+    barycenter-warped orientations, because DBA's own iteration only ever
+    touches position (see align_with_dba) -- there is no "orientation
+    barycenter" to show.
     """
     reference = reference_orientation(cleaned)
-    s, normed_pos, normed_rot = _resample_pose(normalize_duration(cleaned), lambda d: d.t / d.t[-1], reference)
-
     dba_progress = dba_aligned[0].t / dba_aligned[0].t[-1]
-    _, dba_pos, dba_rot = _resample_pose(dba_aligned, lambda d: dba_progress, reference)
+    s, dba_pos, dba_rot = _resample_pose(dba_aligned, lambda d: dba_progress, reference)
 
     bary_s = np.linspace(0.0, 1.0, len(barycenter))
     barycenter_on_s = np.stack([np.interp(s, bary_s, barycenter[:, k]) for k in range(3)], axis=1) * 100
 
     labels = ["position x", "position y", "position z", "rotation vector 1", "rotation vector 2", "rotation vector 3"]
     units = ["cm", "cm", "cm", "deg", "deg", "deg"]
-    fig, axes = plt.subplots(2, 6, figsize=(22, 7))
-    for row, (name, pos, rot, color) in enumerate((
-        ("Normalisation\n(each demo's own duration)", normed_pos, normed_rot, "#0B6FA4"),
-        ("DBA\n(all demos warped onto the barycenter)", dba_pos, dba_rot, "#B06A12"),
-    )):
-        data6 = np.concatenate([pos * 100, rot], axis=2)  # position in cm, rotation already in degrees
-        for col in range(6):
-            ax = axes[row, col]
-            for m in range(data6.shape[0]):
-                ax.plot(s * 100, data6[m, :, col], color="#B0B8BF", linewidth=0.8, alpha=0.7)
-            if row == 1 and col < 3:
-                avg_label, avg_line = "DBA barycenter", barycenter_on_s[:, col]
-            else:
-                avg_label, avg_line = "plain average", data6[:, :, col].mean(axis=0)
-            ax.plot(s * 100, avg_line, color=color, linewidth=2, label=avg_label)
-            if row == 0:
-                ax.set_title(f"{labels[col]} ({units[col]})", fontsize=9)
-            if col == 0:
-                ax.set_ylabel(name, fontsize=9)
-            if row == 1:
-                ax.set_xlabel("% progress")
-            ax.legend(fontsize=6, loc="best")
-    fig.suptitle("Every demonstration (grey) against the average (colour) -- a real DBA barycenter for "
-                 "DBA's position columns, a plain mean everywhere else")
+    fig, axes = plt.subplots(1, 6, figsize=(22, 4))
+    data6 = np.concatenate([dba_pos * 100, dba_rot], axis=2)  # position in cm, rotation already in degrees
+    for col in range(6):
+        ax = axes[col]
+        for m in range(data6.shape[0]):
+            ax.plot(s * 100, data6[m, :, col], color="#B0B8BF", linewidth=0.8, alpha=0.7)
+        if col < 3:
+            avg_label, avg_line = "DBA barycenter", barycenter_on_s[:, col]
+        else:
+            avg_label, avg_line = "plain average", data6[:, :, col].mean(axis=0)
+        ax.plot(s * 100, avg_line, color="#B06A12", linewidth=2, label=avg_label)
+        ax.set_title(f"{labels[col]} ({units[col]})", fontsize=9)
+        ax.set_xlabel("% progress")
+        ax.legend(fontsize=6, loc="best")
+    axes[0].set_ylabel("DBA\n(all demos warped onto the barycenter)", fontsize=9)
+    fig.suptitle("Every demonstration (grey) against the average (colour) -- the DBA barycenter for "
+                 "position, a plain mean of the warped demonstrations for orientation")
     fig.tight_layout()
     fig.savefig(out / "16_barycenter_corpus.png", dpi=130)
     plt.close(fig)
@@ -572,40 +500,27 @@ def run_stage4(out_dir, demos_dir):
     raw_aligned, _, _, _ = align_with_dba(cleaned, regularize=False)
     print("Sharpness of the aligned demonstrations (peak / mean speed along the path, mean over demos; "
           "lower = smoother):")
-    print(f"  normalisation {_sharpness(normalize_duration(cleaned)):.1f}   "
+    print(f"  no warp {_sharpness(cleaned):.1f}   "
           f"DBA raw DTW warp {_sharpness(raw_aligned):.1f}   DBA regularized warp {_sharpness(aligned):.1f}")
 
     fig_dba_barycenter_smoothing(out, barycenter, raw_barycenter, aligned[0].t, shifts)
     fig_dba_warp_effect(out, cleaned, aligned, barycenter, shifts)
     fig_warp_functions(out, cleaned, aligned, barycenter)
-    results = fig_alignment_comparison(out, cleaned, aligned)
     fig_barycenter_corpus(out, cleaned, aligned, barycenter)
-    print("Wrote 5 figures to", out)
-    print("\nComparison (raw empirical stats, no ProDMP fitting -- not a final verdict, see build log):")
-    for name, (mean_w, max_w, coverage) in results.items():
-        print(f"  {name}: mean std {mean_w:.2f} cm, max std {max_w:.2f} cm, leave-one-out coverage {coverage:.1f}%")
+    print("Wrote 4 figures to", out)
 
 
 DOF_LABELS = ["position x", "position y", "position z",
               "rotation vector 1", "rotation vector 2", "rotation vector 3"]
 DOF_UNITS = ["cm", "cm", "cm", "deg", "deg", "deg"]
 FIT_BASIS = PositionBasis(1.0, ALPHA, ALPHA_X, N_BASIS, t_end=1.0, points_per_tau=2000)
-STAGE5_COMBINATIONS = [("normalization", "position"), ("normalization", "forcing"),
-                        ("dba", "position"), ("dba", "forcing")]
+FIT_KWARGS = dict(ridge=fit_position.DEFAULT_RIDGE)
 
 
 def _dof_signal(demo, reference):
     """(n, 6): position in metres, then rotation vector in radians relative
-    to `reference` -- the same 6-DoF layout fit.py fits and stacks."""
+    to `reference` -- the same 6-DoF layout fit_position.py fits and stacks."""
     return np.concatenate([demo.position, to_rotation_vectors(demo.orientation, reference)], axis=1)
-
-
-def _fit_kwargs_for(fit_method):
-    """Explicit, not relying on fit_position's own default silently: this
-    value also needs to be recorded in the saved model file (Stage 6), so
-    it is named here once, from the same constant, rather than guessed
-    back out of an empty kwargs dict later."""
-    return dict(ridge=fit_position.DEFAULT_RIDGE) if fit_method == "position" else {}
 
 
 def _propagate_band(mean_demo, mu, sigma, reference):
@@ -638,81 +553,66 @@ def _to_display_units(array_6xn):
     return out
 
 
-def fig_reconstruction_gap(out, cleaned, reference, results):
+def fig_reconstruction_gap(out, cleaned, reference, result):
     """Per-demonstration reconstruction gap: each demonstration refit on its
     own (per_demo_weights from distribution.learn), rebuilt, and compared to
-    its own recording -- "rebuild each demonstration from its own weights
-    and measure the worst gap" from the Stage 5 proposal. Not leave-one-out:
-    this checks the fitting routine's own resolution, not generalisation."""
+    its own recording. Not leave-one-out: this checks the fitting routine's
+    own resolution, not generalisation."""
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
-    width = 0.2
     x = np.arange(len(cleaned))
-    for i, (align_method, fit_method) in enumerate(STAGE5_COMBINATIONS):
-        trajectories = results[(align_method, fit_method)]["trajectories"]
-        per_demo = results[(align_method, fit_method)]["per_demo"]
-        pos_gap, rot_gap = [], []
-        for demo, w in zip(trajectories, per_demo):
-            s = (demo.t - demo.t[0]) / (demo.t[-1] - demo.t[0])
-            signals = _dof_signal(demo, reference)
-            w = w.reshape(6, N_BASIS + 1)
-            recon = np.empty_like(signals)
-            for d in range(6):
-                y_b, dy_b = fit_position.boundary_state(demo.t, signals[:, d])
-                recon[:, d] = position(FIT_BASIS, s, 0.0, y_b, dy_b, w[d])
-            gap = np.abs(signals - recon)
-            pos_gap.append(gap[:, :3].max() * 100)
-            rot_gap.append(np.degrees(gap[:, 3:].max()))
-        label = f"{align_method} / {fit_method}"
-        axes[0].bar(x + (i - 1.5) * width, pos_gap, width, label=label)
-        axes[1].bar(x + (i - 1.5) * width, rot_gap, width, label=label)
+    pos_gap, rot_gap = [], []
+    for demo, w in zip(result["trajectories"], result["per_demo"]):
+        s = (demo.t - demo.t[0]) / (demo.t[-1] - demo.t[0])
+        signals = _dof_signal(demo, reference)
+        w = w.reshape(6, N_BASIS + 1)
+        recon = np.empty_like(signals)
+        for d in range(6):
+            y_b, dy_b = fit_position.boundary_state(demo.t, signals[:, d])
+            recon[:, d] = position(FIT_BASIS, s, 0.0, y_b, dy_b, w[d])
+        gap = np.abs(signals - recon)
+        pos_gap.append(gap[:, :3].max() * 100)
+        rot_gap.append(np.degrees(gap[:, 3:].max()))
+    axes[0].bar(x, pos_gap, 0.6, color="#B06A12")
+    axes[1].bar(x, rot_gap, 0.6, color="#B06A12")
     axes[0].set(title="Position reconstruction gap", xlabel="demonstration", ylabel="worst gap (cm)")
     axes[1].set(title="Orientation reconstruction gap", xlabel="demonstration", ylabel="worst gap (deg)")
     axes[0].set_xticks(x)
     axes[1].set_xticks(x)
-    axes[0].legend(fontsize=7)
     fig.suptitle("Each demonstration reconstructed from its own fitted weights")
     fig.tight_layout()
     fig.savefig(out / "17_reconstruction_gap.png", dpi=130)
     plt.close(fig)
 
 
-def fig_mean_band(out, cleaned, reference, results, fit_method):
+def fig_mean_band(out, cleaned, reference, result):
     """The learned mean path and its +-2 std band (from the real fitted
     covariance, not a raw-position proxy), against every demonstration --
-    one row per alignment method, one column per degree of freedom."""
-    fig, axes = plt.subplots(2, 6, figsize=(22, 7))
-    for row, align_method in enumerate(("normalization", "dba")):
-        r = results[(align_method, fit_method)]
-        s, mean_traj, std_traj = r["band"]
-        mean_d, std_d = _to_display_units(mean_traj), _to_display_units(std_traj)
-        for col in range(6):
-            ax = axes[row, col]
-            for demo in r["trajectories"]:
-                sig = _to_display_units(_resample_signal(demo, s, reference))
-                ax.plot(s * 100, sig[col], color="#B0B8BF", linewidth=0.8, alpha=0.7)
-            ax.plot(s * 100, mean_d[col], color="#B06A12", linewidth=2, label="learned mean")
-            ax.fill_between(s * 100, mean_d[col] - 2 * std_d[col], mean_d[col] + 2 * std_d[col],
-                             color="#B06A12", alpha=0.2, label="+-2 std")
-            if row == 0:
-                ax.set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
-            if col == 0:
-                ax.set_ylabel(align_method, fontsize=9)
-            if row == 1:
-                ax.set_xlabel("% progress")
-    axes[0, 0].legend(fontsize=7, loc="best")
-    fig.suptitle(f"Learned trajectory distribution, {fit_method} route -- demonstrations (grey) inside the band")
+    one column per degree of freedom."""
+    fig, axes = plt.subplots(1, 6, figsize=(22, 4))
+    s, mean_traj, std_traj = result["band"]
+    mean_d, std_d = _to_display_units(mean_traj), _to_display_units(std_traj)
+    for col in range(6):
+        ax = axes[col]
+        for demo in result["trajectories"]:
+            sig = _to_display_units(_resample_signal(demo, s, reference))
+            ax.plot(s * 100, sig[col], color="#B0B8BF", linewidth=0.8, alpha=0.7)
+        ax.plot(s * 100, mean_d[col], color="#B06A12", linewidth=2, label="learned mean")
+        ax.fill_between(s * 100, mean_d[col] - 2 * std_d[col], mean_d[col] + 2 * std_d[col],
+                         color="#B06A12", alpha=0.2, label="+-2 std")
+        ax.set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
+        ax.set_xlabel("% progress")
+    axes[0].legend(fontsize=7, loc="best")
+    fig.suptitle("Learned trajectory distribution -- demonstrations (grey) inside the band")
     fig.tight_layout()
-    number = "18" if fit_method == "position" else "19"
-    fig.savefig(out / f"{number}_mean_band_{fit_method}.png", dpi=130)
+    fig.savefig(out / "18_mean_band.png", dpi=130)
     plt.close(fig)
 
 
 def _reconstruct_from_weights(demo, w, reference, basis=None):
     """(s, real (6, n), reconstructed (6, n)) in SI units (m, rad): `demo`'s
-    own recorded signal against what `w` (a weight+goal vector fitted by
-    either route) reconstructs for it, through the same closed-form
-    equation (core.boundary.position) both routes are meant to be used
-    with identically. `basis` defaults to the module's own FIT_BASIS, but
+    own recorded signal against what `w` (a fitted weight+goal vector)
+    reconstructs for it, through the closed-form equation
+    (core.boundary.position). `basis` defaults to the module's own FIT_BASIS, but
     Stage 6 passes one rebuilt from a saved model file's own settings, to
     prove the file is self-describing rather than relying on this module's
     constants."""
@@ -727,92 +627,70 @@ def _reconstruct_from_weights(demo, w, reference, basis=None):
     return s, sig.T, recon.T
 
 
-def fig_demo_reconstruction(out, reference, results, fit_method):
+def fig_demo_reconstruction(out, reference, result):
     """Every demonstration's own recording (grey) against what its own
     fitted weights reconstruct for it (dashed) -- the curves behind
     figure 17's bar-chart summary, so a gap can be seen, not just measured."""
-    fig, axes = plt.subplots(2, 6, figsize=(22, 7))
-    for row, align_method in enumerate(("normalization", "dba")):
-        r = results[(align_method, fit_method)]
-        for demo, w in zip(r["trajectories"], r["per_demo"]):
-            s, sig, recon = _reconstruct_from_weights(demo, w, reference)
-            sig_d, recon_d = _to_display_units(sig), _to_display_units(recon)
-            for col in range(6):
-                axes[row, col].plot(s * 100, sig_d[col], color="#B0B8BF", linewidth=1.0, alpha=0.8)
-                axes[row, col].plot(s * 100, recon_d[col], color="#B06A12", linewidth=1.0,
-                                     linestyle="--", alpha=0.9)
-        axes[row, 0].set_ylabel(align_method, fontsize=9)
+    fig, axes = plt.subplots(1, 6, figsize=(22, 4))
+    for demo, w in zip(result["trajectories"], result["per_demo"]):
+        s, sig, recon = _reconstruct_from_weights(demo, w, reference)
+        sig_d, recon_d = _to_display_units(sig), _to_display_units(recon)
+        for col in range(6):
+            axes[col].plot(s * 100, sig_d[col], color="#B0B8BF", linewidth=1.0, alpha=0.8)
+            axes[col].plot(s * 100, recon_d[col], color="#B06A12", linewidth=1.0,
+                            linestyle="--", alpha=0.9)
     for col in range(6):
-        axes[0, col].set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
-        axes[1, col].set_xlabel("% progress")
-    axes[0, 0].plot([], [], color="#B0B8BF", label="real recording")
-    axes[0, 0].plot([], [], color="#B06A12", linestyle="--", label="reconstructed from its own weights")
-    axes[0, 0].legend(fontsize=7, loc="best")
-    fig.suptitle(f"Every demonstration against its own reconstruction, {fit_method} route")
+        axes[col].set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
+        axes[col].set_xlabel("% progress")
+    axes[0].plot([], [], color="#B0B8BF", label="real recording")
+    axes[0].plot([], [], color="#B06A12", linestyle="--", label="reconstructed from its own weights")
+    axes[0].legend(fontsize=7, loc="best")
+    fig.suptitle("Every demonstration against its own reconstruction")
     fig.tight_layout()
-    number = "21" if fit_method == "position" else "22"
-    fig.savefig(out / f"{number}_demo_reconstruction_{fit_method}.png", dpi=130)
+    fig.savefig(out / "21_demo_reconstruction.png", dpi=130)
     plt.close(fig)
 
 
-def fig_mean_reconstruction(out, reference, results):
+def fig_mean_reconstruction(out, reference, result):
     """The minimum useful version of the above: just the average path,
-    real against reconstructed, both alignment methods and both fitting
-    routes together in one figure."""
-    fig, axes = plt.subplots(2, 6, figsize=(22, 7))
-    route_colors = {"position": "#0B6FA4", "forcing": "#B06A12"}
-    for row, align_method in enumerate(("normalization", "dba")):
-        mean_demo = results[(align_method, "position")]["mean_demo"]
-        s = (mean_demo.t - mean_demo.t[0]) / (mean_demo.t[-1] - mean_demo.t[0])
-        real = _to_display_units(_dof_signal(mean_demo, reference).T)
-        for col in range(6):
-            axes[row, col].plot(s * 100, real[col], color="#1A2027", linewidth=2)
-        for fit_method in ("position", "forcing"):
-            mu = results[(align_method, fit_method)]["mu"]
-            _, _, recon = _reconstruct_from_weights(mean_demo, mu, reference)
-            recon_d = _to_display_units(recon)
-            for col in range(6):
-                axes[row, col].plot(s * 100, recon_d[col], color=route_colors[fit_method],
-                                     linewidth=1.5, linestyle="--")
-        axes[row, 0].set_ylabel(align_method, fontsize=9)
+    real against reconstructed from the mean weights."""
+    fig, axes = plt.subplots(1, 6, figsize=(22, 4))
+    mean_demo = result["mean_demo"]
+    s = (mean_demo.t - mean_demo.t[0]) / (mean_demo.t[-1] - mean_demo.t[0])
+    real = _to_display_units(_dof_signal(mean_demo, reference).T)
+    _, _, recon = _reconstruct_from_weights(mean_demo, result["mu"], reference)
+    recon_d = _to_display_units(recon)
     for col in range(6):
-        axes[0, col].set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
-        axes[1, col].set_xlabel("% progress")
-    axes[0, 0].plot([], [], color="#1A2027", linewidth=2, label="real average path")
-    axes[0, 0].plot([], [], color=route_colors["position"], linestyle="--", label="reconstructed (position route)")
-    axes[0, 0].plot([], [], color=route_colors["forcing"], linestyle="--", label="reconstructed (forcing route)")
-    axes[0, 0].legend(fontsize=7, loc="best")
-    fig.suptitle("The average path (DBA barycenter / normalisation average) against its own reconstruction")
+        axes[col].plot(s * 100, real[col], color="#1A2027", linewidth=2)
+        axes[col].plot(s * 100, recon_d[col], color="#0B6FA4", linewidth=1.5, linestyle="--")
+        axes[col].set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
+        axes[col].set_xlabel("% progress")
+    axes[0].plot([], [], color="#1A2027", linewidth=2, label="real average path")
+    axes[0].plot([], [], color="#0B6FA4", linestyle="--", label="reconstructed from the mean weights")
+    axes[0].legend(fontsize=7, loc="best")
+    fig.suptitle("The average path (DBA barycenter) against its own reconstruction")
     fig.tight_layout()
     fig.savefig(out / "23_mean_reconstruction.png", dpi=130)
     plt.close(fig)
 
 
-def fig_stage5_comparison(out, results):
-    """Leave-one-out coverage under the *actual fitted model* (not the
-    fitting-free position-spread proxy from Stage 4) -- the comparison the
-    alignment decision was deferred to."""
-    fig, ax = plt.subplots(figsize=(10, 5))
-    labels = [f"{a}\n{f}" for a, f in STAGE5_COMBINATIONS]
-    coverage = [results[k]["coverage"] * 100 for k in STAGE5_COMBINATIONS]
-    nearest = [results[k]["coverage_nearest"] * 100 for k in STAGE5_COMBINATIONS]
-    in_sample = [results[k]["in_sample"] * 100 for k in STAGE5_COMBINATIONS]
-    colors = ["#0B6FA4", "#3FA7D6", "#B06A12", "#E0A458"]
+def fig_coverage(out, result):
+    """Leave-one-out coverage under the fitted model, three ways."""
+    fig, ax = plt.subplots(figsize=(7, 5))
+    labels = ["training demos as aligned,\nequal progress (in-sample)",
+              "held-out demo NOT aligned,\nequal progress",
+              "held-out demo at nearest phase\n(as the arbitrator does)"]
+    values = [result["in_sample"] * 100, result["coverage"] * 100, result["coverage_nearest"] * 100]
     xs = np.arange(len(labels))
-    ax.bar(xs - 0.27, in_sample, 0.26, color=colors, hatch="..", edgecolor="white",
-           label="training demos as aligned, equal progress (in-sample)")
-    ax.bar(xs, coverage, 0.26, color=colors,
-           label="held-out demo NOT aligned, equal progress")
-    ax.bar(xs + 0.27, nearest, 0.26, color=colors, hatch="//", edgecolor="white",
-           label="held-out demo at nearest phase (as the arbitrator does)")
+    ax.bar(xs, values, 0.6, color=["#B06A12", "#0B6FA4", "#3FA7D6"])
     ax.set_xticks(xs)
-    ax.set_xticklabels(labels)
+    ax.set_xticklabels(labels, fontsize=8)
     ax.axhline(95.4, color="black", linestyle="--", linewidth=1, label="95.4% (ideal for a +-2 std band)")
     ax.set(title="Coverage under the fitted model", ylabel="% of samples inside the +-2 std band")
-    ax.set_ylim(0, 128)
-    ax.legend(fontsize=8, loc="upper center", ncol=2)
+    ax.set_ylim(0, 110)
+    ax.legend(fontsize=8, loc="lower right")
     fig.tight_layout()
-    fig.savefig(out / "20_stage5_comparison.png", dpi=130)
+    fig.savefig(out / "20_coverage.png", dpi=130)
     plt.close(fig)
 
 
@@ -823,92 +701,73 @@ def run_stage5(out_dir, demos_dir, n_points=200):
     cleaned = [trim_to_motion(resample_uniform(d, dt=0.01)) for d in raw]
     reference = reference_orientation(cleaned)
 
-    results = {}
-    for align_method, fit_method in STAGE5_COMBINATIONS:
-        fit_kwargs = _fit_kwargs_for(fit_method)
-        mu, sigma, mean_demo, per_demo, trajectories = learn(
-            cleaned, FIT_BASIS, align_method=align_method, fit_method=fit_method,
-            shrinkage=1e-6, n_points=n_points, fit_kwargs=fit_kwargs)
-        band = _propagate_band(mean_demo, mu, sigma, reference)
+    mu, sigma, mean_demo, per_demo, trajectories = learn(
+        cleaned, FIT_BASIS, shrinkage=1e-6, n_points=n_points, fit_kwargs=FIT_KWARGS)
+    band = _propagate_band(mean_demo, mu, sigma, reference)
 
-        # The training demonstrations exactly as the model saw them (aligned), at equal
-        # progress: by construction of the alignment these should sit inside the band.
-        s_full, mean_full, std_full = band
-        in_sample_inside = sum(
-            int((np.abs(_resample_signal(d, s_full, reference) - mean_full) / np.maximum(std_full, 1e-9) <= 2).sum())
-            for d in trajectories)
-        in_sample = in_sample_inside / (len(trajectories) * mean_full.size)
+    # The training demonstrations exactly as the model saw them (aligned), at equal
+    # progress: by construction of the alignment these should sit inside the band.
+    s_full, mean_full, std_full = band
+    in_sample_inside = sum(
+        int((np.abs(_resample_signal(d, s_full, reference) - mean_full) / np.maximum(std_full, 1e-9) <= 2).sum())
+        for d in trajectories)
+    in_sample = in_sample_inside / (len(trajectories) * mean_full.size)
 
-        inside, total = 0, 0
-        inside_n, total_n = 0, 0
-        for i in range(len(cleaned)):
-            train = cleaned[:i] + cleaned[i + 1:]
-            mu_i, sigma_i, mean_demo_i, _, _ = learn(train, FIT_BASIS, align_method=align_method,
-                                                      fit_method=fit_method, shrinkage=1e-6,
-                                                      n_points=n_points, fit_kwargs=fit_kwargs)
-            s_i, mean_i, std_i = _propagate_band(mean_demo_i, mu_i, sigma_i, reference)
-            left_out = _resample_signal(cleaned[i], s_i, reference)
-            z = np.abs(left_out - mean_i) / np.maximum(std_i, 1e-9)
-            inside += int((z <= 2).sum())
-            total += z.size
-            # Matched the way the arbitrator does at run time: each sample of the
-            # held-out demo is compared at the mean-path point NEAREST to it in
-            # position (its phase j*), not at the same percentage of progress --
-            # which would count a demonstration's different pacing as error
-            # against a band whose timing variance was removed on purpose.
-            signals_i = _dof_signal(cleaned[i], reference).T
-            j_star = np.argmin(((signals_i[:3, :, None] - mean_i[:3, None, :]) ** 2).sum(0), axis=1)
-            z_n = np.abs(signals_i - mean_i[:, j_star]) / np.maximum(std_i[:, j_star], 1e-9)
-            inside_n += int((z_n <= 2).sum())
-            total_n += z_n.size
-        coverage = inside / total
-        coverage_nearest = inside_n / total_n
+    inside, total = 0, 0
+    inside_n, total_n = 0, 0
+    for i in range(len(cleaned)):
+        train = cleaned[:i] + cleaned[i + 1:]
+        mu_i, sigma_i, mean_demo_i, _, _ = learn(train, FIT_BASIS, shrinkage=1e-6,
+                                                  n_points=n_points, fit_kwargs=FIT_KWARGS)
+        s_i, mean_i, std_i = _propagate_band(mean_demo_i, mu_i, sigma_i, reference)
+        left_out = _resample_signal(cleaned[i], s_i, reference)
+        z = np.abs(left_out - mean_i) / np.maximum(std_i, 1e-9)
+        inside += int((z <= 2).sum())
+        total += z.size
+        # Matched the way the arbitrator does at run time: each sample of the
+        # held-out demo is compared at the mean-path point NEAREST to it in
+        # position (its phase j*), not at the same percentage of progress --
+        # which would count a demonstration's different pacing as error
+        # against a band whose timing variance was removed on purpose.
+        signals_i = _dof_signal(cleaned[i], reference).T
+        j_star = np.argmin(((signals_i[:3, :, None] - mean_i[:3, None, :]) ** 2).sum(0), axis=1)
+        z_n = np.abs(signals_i - mean_i[:, j_star]) / np.maximum(std_i[:, j_star], 1e-9)
+        inside_n += int((z_n <= 2).sum())
+        total_n += z_n.size
+    coverage = inside / total
+    coverage_nearest = inside_n / total_n
 
-        results[(align_method, fit_method)] = dict(
-            mu=mu, sigma=sigma, mean_demo=mean_demo, per_demo=per_demo,
-            trajectories=trajectories, band=band, coverage=coverage, coverage_nearest=coverage_nearest,
-            in_sample=in_sample)
-        print(f"{align_method:12s} x {fit_method:8s}: within the +-2 std band -- training demos as aligned, equal "
-              f"progress {in_sample * 100:.1f}%;  held-out demo NOT aligned, equal progress {coverage * 100:.1f}%;  "
-              f"held-out demo at nearest phase (run-time matching) {coverage_nearest * 100:.1f}%")
+    result = dict(mu=mu, sigma=sigma, mean_demo=mean_demo, per_demo=per_demo,
+                  trajectories=trajectories, band=band, coverage=coverage,
+                  coverage_nearest=coverage_nearest, in_sample=in_sample)
+    print(f"Within the +-2 std band -- training demos as aligned, equal progress {in_sample * 100:.1f}%;  "
+          f"held-out demo NOT aligned, equal progress {coverage * 100:.1f}%;  "
+          f"held-out demo at nearest phase (run-time matching) {coverage_nearest * 100:.1f}%")
 
-    fig_reconstruction_gap(out, cleaned, reference, results)
-    fig_mean_band(out, cleaned, reference, results, "position")
-    fig_mean_band(out, cleaned, reference, results, "forcing")
-    fig_demo_reconstruction(out, reference, results, "position")
-    fig_demo_reconstruction(out, reference, results, "forcing")
-    fig_mean_reconstruction(out, reference, results)
-    fig_stage5_comparison(out, results)
-    print("Wrote 7 figures to", out)
+    fig_reconstruction_gap(out, cleaned, reference, result)
+    fig_mean_band(out, cleaned, reference, result)
+    fig_demo_reconstruction(out, reference, result)
+    fig_mean_reconstruction(out, reference, result)
+    fig_coverage(out, result)
+    print("Wrote 5 figures to", out)
 
 
-def fig_model_roundtrip(out, reference, roundtrip):
+def fig_model_roundtrip(out, roundtrip):
     """Model file round trip: save, reload, rebuild the basis from the
     loaded file's own settings (not this module's constants), reconstruct
     -- against the real average path. Proves Step 8's whole point: the
     saved file is self-describing."""
-    fig, axes = plt.subplots(2, 6, figsize=(22, 7))
-    route_colors = {"position": "#0B6FA4", "forcing": "#B06A12"}
-    for row, align_method in enumerate(("normalization", "dba")):
-        s = roundtrip[(align_method, "position")]["s"]
-        real = roundtrip[(align_method, "position")]["real"]
-        for col in range(6):
-            axes[row, col].plot(s * 100, real[col], color="#1A2027", linewidth=2)
-        for fit_method in ("position", "forcing"):
-            recon = roundtrip[(align_method, fit_method)]["recon"]
-            for col in range(6):
-                axes[row, col].plot(s * 100, recon[col], color=route_colors[fit_method],
-                                     linewidth=1.5, linestyle="--")
-        axes[row, 0].set_ylabel(align_method, fontsize=9)
+    fig, axes = plt.subplots(1, 6, figsize=(22, 4))
+    s, real, recon = roundtrip["s"], roundtrip["real"], roundtrip["recon"]
     for col in range(6):
-        axes[0, col].set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
-        axes[1, col].set_xlabel("% progress")
-    axes[0, 0].plot([], [], color="#1A2027", linewidth=2, label="real average path")
-    axes[0, 0].plot([], [], color=route_colors["position"], linestyle="--",
-                    label="reconstructed from the saved+reloaded file (position)")
-    axes[0, 0].plot([], [], color=route_colors["forcing"], linestyle="--",
-                    label="reconstructed from the saved+reloaded file (forcing)")
-    axes[0, 0].legend(fontsize=7, loc="best")
+        axes[col].plot(s * 100, real[col], color="#1A2027", linewidth=2)
+        axes[col].plot(s * 100, recon[col], color="#0B6FA4", linewidth=1.5, linestyle="--")
+        axes[col].set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
+        axes[col].set_xlabel("% progress")
+    axes[0].plot([], [], color="#1A2027", linewidth=2, label="real average path")
+    axes[0].plot([], [], color="#0B6FA4", linestyle="--",
+                 label="reconstructed from the saved+reloaded file")
+    axes[0].legend(fontsize=7, loc="best")
     fig.suptitle("Model file round trip: saved, reloaded, and reconstructed from its own settings alone")
     fig.tight_layout()
     fig.savefig(out / "24_model_roundtrip.png", dpi=130)
@@ -945,16 +804,13 @@ def fig_generalization(out, reference, mu, mean_demo, trajectories):
     fitted nudges -- the shape keeps its bend relative to the new
     start-to-goal line, not relative to the old absolute directions.
 
-    Orientation (the 3 rotation-vector axes) uses the *other* method,
-    on Chiara's instruction to match `prodmp_processing`'s own choice
-    (`prodmp_core.py`, Sec. "Goal-GENERALIZED distributions": orientation is
-    "intentionally NOT spatially scaled anywhere" there): the fitted nudges
-    are left completely untouched, and only the one number that is each
-    orientation axis's own goal is swapped for the new target, expressed as
-    a rotation vector relative to the same `reference` orientation the
-    model was trained against -- exactly `prodmp_reference_generator.py`'s
-    own q0_nom-relative retargeting, translated to this package's identical
-    representation. This only changes anything for the one case below that
+    Orientation (the 3 rotation-vector axes) is not spatially scaled, on
+    Chiara's instruction: the fitted nudges are left completely untouched,
+    and only the one number that is each orientation axis's own goal is
+    swapped for the new target, expressed as a rotation vector relative to
+    the same `reference` orientation the model was trained against --
+    exactly `prodmp_reference_generator.py`'s own q0_nom-relative
+    retargeting. This only changes anything for the one case below that
     asks for a new orientation goal; the other three leave orientation at
     its trained value, which is the correct behaviour, not an omission --
     they are only generalizing position.
@@ -1018,7 +874,7 @@ def fig_generalization(out, reference, mu, mean_demo, trajectories):
         axes[col].set_title(f"{DOF_LABELS[col]} ({DOF_UNITS[col]})", fontsize=9)
         axes[col].set_xlabel("% progress")
     axes[0].legend(fontsize=6.3, loc="best")
-    fig.suptitle("Generalization to a new start/goal (real fitted weights, normalization x position) "
+    fig.suptitle("Generalization to a new start/goal (real fitted weights) "
                  "-- no recording exists at any of these, so this is a plausibility check by eye, "
                  "not a pass/fail number")
     fig.tight_layout()
@@ -1029,7 +885,6 @@ def fig_generalization(out, reference, mu, mean_demo, trajectories):
 def run_stage6(out_dir, demos_dir, n_points=200):
     import tempfile
     from prodmp_processing.learning import model_io
-    from prodmp_processing.learning.mean_path import mean_path
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1037,41 +892,28 @@ def run_stage6(out_dir, demos_dir, n_points=200):
     cleaned = [trim_to_motion(resample_uniform(d, dt=0.01)) for d in raw]
     reference = reference_orientation(cleaned)
 
-    roundtrip = {}
-    gen_inputs = None
+    mu, sigma, mean_demo, per_demo, trajectories = learn(
+        cleaned, FIT_BASIS, shrinkage=1e-6, n_points=n_points, fit_kwargs=FIT_KWARGS)
+    mean_duration = float(mean_demo.t[-1] - mean_demo.t[0])
+    y0_d = np.concatenate([mean_demo.position[0],
+                            to_rotation_vectors(mean_demo.orientation, reference)[0]])
     with tempfile.TemporaryDirectory() as tmp:
-        for align_method, fit_method in STAGE5_COMBINATIONS:
-            fit_kwargs = _fit_kwargs_for(fit_method)
-            mu, sigma, mean_demo, per_demo, trajectories = learn(
-                cleaned, FIT_BASIS, align_method=align_method, fit_method=fit_method,
-                shrinkage=1e-6, n_points=n_points, fit_kwargs=fit_kwargs)
-            mean_duration = float(mean_demo.t[-1] - mean_demo.t[0])
-            ridge = fit_kwargs.get("ridge") if fit_method == "position" else None
-            y0_d = np.concatenate([mean_demo.position[0],
-                                    to_rotation_vectors(mean_demo.orientation, reference)[0]])
+        path = Path(tmp) / "model.npz"
+        model_io.save_model(path, mu, sigma, reference, mean_duration, ALPHA, ALPHA_X, N_BASIS,
+                             [d.source for d in raw], y0_d,
+                             ridge=FIT_KWARGS["ridge"], shrinkage=1e-6)
+        model = model_io.load_model(path)
+    assert np.array_equal(model.mu, mu), "loaded mu does not match what was saved"
+    assert np.array_equal(model.sigma, sigma), "loaded sigma does not match what was saved"
 
-            path = Path(tmp) / f"model_{align_method}_{fit_method}.npz"
-            model_io.save_model(path, mu, sigma, reference, mean_duration, ALPHA, ALPHA_X, N_BASIS,
-                                 align_method, fit_method, [d.source for d in raw], y0_d,
-                                 ridge=ridge, shrinkage=1e-6)
-            model = model_io.load_model(path)
-            assert np.array_equal(model.mu, mu), "loaded mu does not match what was saved"
-            assert np.array_equal(model.sigma, sigma), "loaded sigma does not match what was saved"
+    basis_from_file = PositionBasis(1.0, model.alpha, model.alpha_x, model.n_basis,
+                                     t_end=1.0, points_per_tau=2000)
+    s, real, recon = _reconstruct_from_weights(mean_demo, model.mu, model.reference,
+                                                basis=basis_from_file)
+    print(f"Saved and reloaded exactly ({model.mean_duration:.1f} s, ridge={model.ridge})")
 
-            basis_from_file = PositionBasis(1.0, model.alpha, model.alpha_x, model.n_basis,
-                                             t_end=1.0, points_per_tau=2000)
-            s, real, recon = _reconstruct_from_weights(mean_demo, model.mu, model.reference,
-                                                        basis=basis_from_file)
-            roundtrip[(align_method, fit_method)] = dict(s=s, real=_to_display_units(real),
-                                                          recon=_to_display_units(recon))
-            print(f"{align_method:12s} x {fit_method:8s}: saved to {path.name}, "
-                  f"reloaded exactly ({model.mean_duration:.1f} s, ridge={model.ridge})")
-
-            if (align_method, fit_method) == ("normalization", "position"):
-                gen_inputs = dict(mu=mu, mean_demo=mean_demo, trajectories=trajectories)
-
-    fig_model_roundtrip(out, reference, roundtrip)
-    fig_generalization(out, reference, gen_inputs["mu"], gen_inputs["mean_demo"], gen_inputs["trajectories"])
+    fig_model_roundtrip(out, dict(s=s, real=_to_display_units(real), recon=_to_display_units(recon)))
+    fig_generalization(out, reference, mu, mean_demo, trajectories)
     print("Wrote 2 figures to", out)
 
 
@@ -1131,8 +973,7 @@ def run_stage8(out_dir, demos_dir, n_points=200):
     reference = reference_orientation(cleaned)
 
     mu, sigma, mean_demo, per_demo, trajectories = learn(
-        cleaned, FIT_BASIS, align_method="normalization", fit_method="position",
-        shrinkage=1e-6, n_points=n_points, fit_kwargs=dict(ridge=fit_position.DEFAULT_RIDGE))
+        cleaned, FIT_BASIS, shrinkage=1e-6, n_points=n_points, fit_kwargs=FIT_KWARGS)
 
     fig_generalized_band(out, reference, mu, sigma, mean_demo, trajectories)
     print("Wrote 1 figure to", out)
