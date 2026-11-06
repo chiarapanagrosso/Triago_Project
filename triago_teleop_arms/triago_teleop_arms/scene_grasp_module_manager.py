@@ -48,8 +48,9 @@ class SceneGraspModuleManager(GraspModuleManager):
         self._handover_candidate_locks: dict[str, dict[str, Any]] = {}
 
         # The base constructor calls the virtual methods overridden below.
-        # Returning empty registries prevents its legacy SDF discovery, and the
-        # overridden model-state callback prevents direct Gazebo geometry use.
+        # They return empty registries (geometry comes from PerceivedScene),
+        # and the overridden model-state callback prevents direct Gazebo
+        # geometry use.
         super().__init__(manager)
 
         raw_strategies = str(manager.param('grasp_module.grasp_strategies_yaml'))
@@ -109,7 +110,7 @@ class SceneGraspModuleManager(GraspModuleManager):
                 manager.declare_parameter(name, default)
 
     # ------------------------------------------------------------------
-    # Disable the legacy independent geometry providers.
+    # Disable the base class's own geometry sources.
     # ------------------------------------------------------------------
     def _load_object_registry(self, manager) -> dict[str, dict[str, Any]]:
         if str(manager.param('grasp_module.registry_yaml')).strip():
@@ -455,9 +456,9 @@ class SceneGraspModuleManager(GraspModuleManager):
                     obj.pose.orientation.w,
                 ], dtype=float),
             )
-            # Candidate tracking indexes poses through gazebo_model for legacy
-            # compatibility. In simulation this is attachment_model; in real
-            # perception it falls back to the stable object ID.
+            # Candidate tracking indexes poses through gazebo_model. In
+            # simulation this is attachment_model; in real perception it
+            # falls back to the stable object ID.
             states[entry['gazebo_model']] = pose
             states[obj.object_id] = pose
 

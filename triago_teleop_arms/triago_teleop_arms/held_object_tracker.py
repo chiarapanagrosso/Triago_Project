@@ -3,8 +3,7 @@
 """
 held_object_tracker.py
 
-ROS 2 node implementing the "live held-object pose" tracker described in the
-left-arm handover shared-autonomy handoff (Section 5). It continuously
+ROS 2 node tracking the live pose of a held object. It continuously
 reconstructs the pose of whichever object is currently rigidly attached to
 one arm ("the giver"), so a second arm's shared-autonomy handover-approach
 skill can track a moving handover target instead of relying on a one-time
@@ -30,9 +29,8 @@ target_manager's internal Python state:
     special-case "was this ATTACHED update from the giver or the receiver of
     a handover".
   * it estimates a held-object TWIST (via filtered pose differencing) that
-    grasp_module_manager does not publish, needed for the "bounded
-    anchor-motion feedforward" term the handoff describes for the left
-    arbitrator (Section 6.5).
+    grasp_module_manager does not publish, needed for the arbitrator's
+    bounded anchor-motion feedforward.
 
 --------------------------------------------------------------------------
 OWNERSHIP AND VALIDITY
@@ -50,7 +48,7 @@ transferred (receiver ATTACHED published, giver RELEASED not yet published),
 the tracker follows the MOST RECENT ATTACHED update's arm, which will be the
 receiver once its attach completes -- ownership "switches" automatically the
 moment the receiver's ATTACHED update arrives, with no special-casing needed
-here (see the handoff's "Pose ownership" note in Section 5.3).
+here.
 
 --------------------------------------------------------------------------
 TOPICS
@@ -59,16 +57,14 @@ Subscribed:
   * grasp_state_topic (/grasp_module/grasp_state, GraspStateUpdate) -- phase
     transitions and periodic ATTACHED pose republishes for both arms.
 
-Published (see the handoff's Section 5.3 "Suggested tracker output"):
+Published:
   * /handover/held_object_pose   (geometry_msgs/PoseStamped)
   * /handover/held_object_twist  (geometry_msgs/TwistStamped) -- filtered
         finite-difference estimate; zero while invalid or on the first sample
         after (re)validation.
   * /handover/held_object_valid  (std_msgs/Bool)
   * /handover/held_object_id     (std_msgs/String)
-  * /handover/held_object_owner  (std_msgs/String) -- "left"/"right"/"" ; not
-        in the handoff's minimal list but trivial to derive here and useful
-        for diagnostics/coordinator logic without re-deriving it downstream.
+  * /handover/held_object_owner  (std_msgs/String) -- "left"/"right"/"".
 """
 
 from __future__ import annotations
@@ -101,7 +97,7 @@ class HeldObjectTracker(Node):
         # pose samples. cutoff_hz shapes a first-order low-pass on the raw
         # differenced velocity so a single noisy pose sample does not spike
         # the published twist (consumed downstream as a bounded feedforward
-        # term -- see the handoff's Section 6.5).
+        # term in the arbitrator).
         self.declare_parameter('twist_filter_cutoff_hz', 5.0)
         self.declare_parameter('publish_rate_hz', 100.0)
 

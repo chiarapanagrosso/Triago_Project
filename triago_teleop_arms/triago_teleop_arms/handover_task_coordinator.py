@@ -4,29 +4,23 @@
 handover_task_coordinator.py
 
 ROS 2 node implementing the bimanual handover task/skill-lifecycle
-coordinator described in the left-arm handover shared-autonomy handoff
-(Sections 3, 4, 12.1, 13.1). It OWNS the task-phase state machine and the
+coordinator. It OWNS the task-phase state machine and the
 left handover skill's activate/deactivate lifecycle; it does NOT publish QP
 targets, does NOT duplicate the grasp transfer logic (owned by
 grasp_module_manager.py), and does NOT compute Haption force (owned by
 haption_force_manager).
 
 --------------------------------------------------------------------------
-STATE MACHINE (Option A hybrid-frame brief, Section 9/12; extends the
-original left-arm handover shared-autonomy handoff's Section 4)
+STATE MACHINE
 --------------------------------------------------------------------------
 RESET -> RIGHT_PICK_ASSISTED -> RIGHT_GRASP_TRANSACTION -> WAIT_RIGHT_LIFT_COMPLETE
       -> LEFT_HANDOVER_ARMED -> LEFT_HANDOVER_PREPARING -> LEFT_HANDOVER_ASSISTED
       -> LEFT_GRASP_TRANSACTION -> LEFT_HOLDING_OBJECT -> LEFT_PLACE / DONE
 Any state -> ABORT/RESET on object loss, grasp error, or explicit task reset.
 
-LEFT_HANDOVER_PREPARING is a DETERMINISTIC READINESS HANDSHAKE (Option A
-brief, Section 9), inserted between activation and assistance: this
-coordinator previously published assistance_arm = receiver_arm immediately
-after publishing the HandoverSkillActivation, which is safe only because the
-arbitrator falls back to pass-through while its trajectory tables are
-unavailable -- but the task-lifecycle state would claim "assisted" before
-the arbitrator's object-relative context was actually ready. Now:
+LEFT_HANDOVER_PREPARING is a readiness handshake between activation and
+assistance, so the task state never claims "assisted" before the
+arbitrator's object-relative context is ready:
   activation published -> state = LEFT_HANDOVER_PREPARING, assistance_arm
       stays 'none'
   -> the left ProDMP reference generator publishes a triago_shared_autonomy_msgs/
@@ -57,7 +51,7 @@ right arm's PREGRASP/GRASP_ALIGN/FINAL_APPROACH/CLOSE internal sub-states
     abort) -> disable all assistance and go to ABORT/RESET.
 
 --------------------------------------------------------------------------
-ACTIVATION GATE (handoff Section 4.1/4.2, 13.1)
+ACTIVATION GATE
 --------------------------------------------------------------------------
 Activation requires ALL of:
   1. right arm published HOLDING for object_id == target_object_id (or any
@@ -69,7 +63,7 @@ aborted) and retried on every held_object_valid update while the pending
 HOLDING context remains fresh (see _try_activate_left_skill).
 
 --------------------------------------------------------------------------
-CANDIDATE SELECTION (handoff Section 9)
+CANDIDATE SELECTION
 --------------------------------------------------------------------------
 This coordinator does NOT run the grasp solver itself (that geometry lives
 in triago_teleop_arms.grasp_module_manager.DiscreteBoxGraspSolver and is
@@ -86,12 +80,9 @@ PUBLISHED CONTRACT
   * handover/left_skill_command (HandoverSkillActivation, TRANSIENT_LOCAL) --
     the explicit activate/deactivate contract for the left handover skill.
   * /handover/assistance_arm (std_msgs/String, TRANSIENT_LOCAL) -- the
-    task-lifecycle assistance selector consumed by the single
-    shared_autonomy_arbitrator process (single-arbitrator-dual-arm-shared-
-    autonomy handoff, Sections 1, 4.3, 6.4). Values: "right", "left", "none".
-    This makes task ownership of shared-autonomy assistance OBSERVABLE and
-    removes any hidden coupling between the arbitrator and this
-    coordinator's internal state -- the arbitrator only ever reads this
+    task-lifecycle assistance selector consumed by the
+    shared_autonomy_arbitrator. Values: "right", "left", "none". The
+    arbitrator only ever reads this
     topic (plus the device-independent active-arm runtime gate) to decide which arm,
     if any, may receive blending on a given tick. This coordinator NEVER
     infers the assistance arm from /teleop/active_arm: the operator may
@@ -134,8 +125,7 @@ class HandoverTaskCoordinator(Node):
     RIGHT_GRASP_TRANSACTION = 'RIGHT_GRASP_TRANSACTION'
     WAIT_RIGHT_LIFT_COMPLETE = 'WAIT_RIGHT_LIFT_COMPLETE'
     LEFT_HANDOVER_ARMED = 'LEFT_HANDOVER_ARMED'
-    # Option A hybrid-frame brief, Section 9: inserted between activation and
-    # assistance. The skill has been activated (HandoverSkillActivation
+    # Between activation and assistance: the skill has been activated (HandoverSkillActivation
     # published) but the arbitrator has not yet confirmed (via
     # HandoverSkillReady) that its object-relative trajectory tables are
     # built. assistance_arm remains 'none' throughout this state.
@@ -154,8 +144,7 @@ class HandoverTaskCoordinator(Node):
         self.declare_parameter('held_object_pose_topic', '/handover/held_object_pose')
         self.declare_parameter('skill_command_topic', 'handover/left_skill_command')
         self.declare_parameter('assistance_arm_topic', '/handover/assistance_arm')
-        # Readiness handshake (Option A hybrid-frame brief, Section 9):
-        # published by the arbitrator once its object-relative trajectory
+        # Readiness handshake, published by the arbitrator once its object-relative trajectory
         # tables for THIS activation are built and cached.
         self.declare_parameter('skill_ready_topic', '/handover/left_skill_ready')
         self.declare_parameter('qp_state_topic', '/qp_debug/ee_real')
@@ -170,24 +159,17 @@ class HandoverTaskCoordinator(Node):
         # window or a startup race). See _try_activate_left_skill.
         self.declare_parameter('activation_pending_timeout_s', 2.0)
         # How long LEFT_HANDOVER_PREPARING waits for a matching
-        # HandoverSkillReady before abandoning the activation (Option A
-        # brief, Section 9: "Add a preparation timeout. On timeout, keep
-        # assistance at none and abort or return to a defined safe task
-        # state."). See _check_preparation_timeout.
+        # HandoverSkillReady before abandoning the activation (assistance
+        # stays 'none'). See _check_preparation_timeout.
         self.declare_parameter('preparation_timeout_s', 3.0)
-        # Box dimensions for the DiscreteBoxGraspSolver candidate lock. In the
-        # absence of a live registry lookup (this coordinator intentionally
-        # does not depend on Gazebo/SDF parsing -- see the handoff's
-        # coordinator boundary table, Section 12.1: "should not depend
-        # directly on Gazebo if a robot-state-based tracker is available"),
-        # these are configured directly. Override to match the real target
-        # object's collision half-extents.
+        # Box dimensions for the DiscreteBoxGraspSolver candidate lock,
+        # configured directly (this coordinator does not depend on Gazebo).
+        # Override to match the real target object's collision half-extents.
         self.declare_parameter('object_half_extents_m', [0.015, 0.025, 0.05])
         self.declare_parameter('pregrasp_distance_m', 0.18)
         self.declare_parameter('top_down_pregrasp_distance_m', 0.18)
         # Only lateral candidates (indices [0:8)) are valid for a handover
-        # lateral approach (handoff Section 9: "The left handover requires a
-        # lateral candidate").
+        # lateral approach.
         self.declare_parameter('lateral_candidate_count', 8)
 
         gp = self.get_parameter
@@ -243,8 +225,8 @@ class HandoverTaskCoordinator(Node):
         # the held-object tracker has not yet caught up.
         self._pending_object_id = None
         self._pending_stamp = None
-        # LEFT_HANDOVER_PREPARING context (Option A hybrid-frame brief,
-        # Section 9): the object_id/candidate_id THIS activation published,
+        # LEFT_HANDOVER_PREPARING context: the object_id/candidate_id THIS
+        # activation published,
         # and when preparation started -- used to reject a stale
         # HandoverSkillReady (an older activation's readiness arriving late)
         # and to enforce preparation_timeout_s.
@@ -274,7 +256,7 @@ class HandoverTaskCoordinator(Node):
         self.sub_skill_ready = self.create_subscription(
             HandoverSkillReady, self.skill_ready_topic, self._skill_ready_callback,
             activation_qos)
-        # Periodic check for the LEFT_HANDOVER_PREPARING timeout (Section 9).
+        # Periodic check for the LEFT_HANDOVER_PREPARING timeout.
         # A timer rather than only checking on message receipt, so a
         # NEVER-arriving HandoverSkillReady (e.g. the arbitrator failed to
         # load the left model) still times out deterministically.
@@ -292,8 +274,7 @@ class HandoverTaskCoordinator(Node):
         self._current_assistance_arm: str | None = None
 
         # Publish the starting assistance selection immediately: the giver's
-        # pick approach is assisted from task startup (handoff Section 4.3,
-        # "Startup / right pick approach" row).
+        # pick approach is assisted from task startup.
         self._publish_assistance_arm(self.giver_arm)
 
         self.get_logger().info(
@@ -304,8 +285,7 @@ class HandoverTaskCoordinator(Node):
 
     # ------------------------------------------------------------------
     def _publish_assistance_arm(self, value: str) -> None:
-        """Publish the task-lifecycle assistance selector (handoff Section
-        4.3/6.4). Deduplicates identical consecutive values so the
+        """Publish the task-lifecycle assistance selector. Deduplicates identical consecutive values so the
         TRANSIENT_LOCAL latch does not spam redundant re-publishes, but ALWAYS
         publishes on the first call (self._current_assistance_arm is None)
         so a fresh/restarted coordinator immediately establishes its
@@ -366,16 +346,14 @@ class HandoverTaskCoordinator(Node):
             if self.state in (self.RESET,):
                 self.state = self.RIGHT_PICK_ASSISTED
             self.state = self.RIGHT_GRASP_TRANSACTION
-            # Handoff Section 4.3 "Right grasp transaction APPROACHING /
-            # ATTACHED / lift" row: pause assistance while the grasp module
-            # owns the giver arm's motion.
+            # Pause assistance while the grasp module owns the giver arm's
+            # motion.
             self._publish_assistance_arm('none')
             return
 
         if msg.grasp_phase == GraspStateUpdate.ATTACHED:
             # Recorded as attachment success but does NOT activate the left
-            # skill (handoff Section 3, requirement 2 -- the critical
-            # correction from any earlier ATTACHED-gated design).
+            # skill: activation waits for HOLDING (LIFT complete).
             if self.state in (self.RIGHT_GRASP_TRANSACTION, self.RIGHT_PICK_ASSISTED):
                 self.state = self.WAIT_RIGHT_LIFT_COMPLETE
             self.get_logger().info(
@@ -427,8 +405,7 @@ class HandoverTaskCoordinator(Node):
 
     def _on_receiver_event(self, msg: GraspStateUpdate) -> None:
         if msg.grasp_phase == GraspStateUpdate.APPROACHING:
-            # Grasp ownership boundary (handoff Section 3, requirement 8):
-            # the left grasp manager now owns final alignment/approach/close/
+            # Grasp ownership boundary: the left grasp manager now owns final alignment/approach/close/
             # transfer. Shared-autonomy guidance must yield.
             if self._left_skill_active:
                 self.get_logger().info(
@@ -436,23 +413,19 @@ class HandoverTaskCoordinator(Node):
                     "owns the arm; deactivating shared-autonomy skill.")
                 self._deactivate_left_skill(reason='left grasp transaction started')
             self.state = self.LEFT_GRASP_TRANSACTION
-            # Handoff Section 4.3 "Left grasp transaction begins" row: pause
-            # assistance while the grasp module owns the receiver arm.
+            # Pause assistance while the grasp module owns the receiver arm.
             self._publish_assistance_arm('none')
             return
 
         if msg.grasp_phase == GraspStateUpdate.ATTACHED:
             # Transfer complete: the receiver now holds the object. Clear any
             # stale left-skill context (should already be deactivated above,
-            # but this is the authoritative completion point per the handoff's
-            # requirement 9).
+            # but this is the authoritative completion point).
             if self._left_skill_active:
                 self._deactivate_left_skill(reason='transfer complete')
             self.state = self.LEFT_HOLDING_OBJECT
-            # Handoff Section 4.3 "Transfer complete / left HOLDING" row:
-            # "task dependent" -- no shared-autonomy skill is defined yet for
-            # a post-transfer placement phase, so remain at 'none' until a
-            # later placement skill (non-goal for this refactor) exists.
+            # No shared-autonomy skill exists for a post-transfer placement
+            # phase, so assistance stays 'none'.
             self._publish_assistance_arm('none')
             self.get_logger().info(
                 f"{self.receiver_arm} now holds '{msg.object_id}'. Handover complete.")
@@ -501,8 +474,7 @@ class HandoverTaskCoordinator(Node):
 
         self._publish_activation(object_id, candidate, active=True)
         self._left_skill_active = True
-        # Option A hybrid-frame brief, Section 9: do NOT jump straight to
-        # LEFT_HANDOVER_ASSISTED / publish assistance_arm=receiver here. The
+        # Do NOT jump straight to LEFT_HANDOVER_ASSISTED / publish assistance_arm=receiver here. The
         # arbitrator has not yet built its object-relative tables for THIS
         # activation -- wait for a matching HandoverSkillReady first (see
         # _skill_ready_callback). assistance_arm stays 'none' throughout
@@ -522,8 +494,7 @@ class HandoverTaskCoordinator(Node):
             f"HandoverSkillReady on '{self.skill_ready_topic}' before assisting.")
 
     def _skill_ready_callback(self, msg: HandoverSkillReady) -> None:
-        """Consume the arbitrator's readiness handshake (Option A hybrid-frame
-        brief, Section 9). Only acts while LEFT_HANDOVER_PREPARING AND the
+        """Consume the arbitrator's readiness handshake. Only acts while LEFT_HANDOVER_PREPARING AND the
         message's object_id/candidate_id match THIS activation -- a ready
         message for an older activation (candidate_id mismatch, e.g. arriving
         late after a re-activation) is rejected outright, never accepted."""
@@ -556,8 +527,7 @@ class HandoverTaskCoordinator(Node):
         self._preparing_object_id = None
         self._preparing_candidate_id = None
         self._preparing_stamp = None
-        # Handoff Section 4.3 "Right HOLDING and held-object tracker valid"
-        # row: transfer assistance eligibility to the receiver, NOW that the
+        # Transfer assistance eligibility to the receiver, now that the
         # arbitrator has confirmed its object-relative context is ready. The
         # arbitrator will only actually blend once the operator ALSO
         # switches /teleop/active_arm to this arm (the runtime gate) --
@@ -584,7 +554,7 @@ class HandoverTaskCoordinator(Node):
     def _select_lateral_candidate(self, object_position, object_orientation, ee_position):
         """Lock one lateral pregrasp candidate relative to the held object.
 
-        Mirrors the handoff's Section 9 pseudocode: solve all box candidates,
+        Solve all box candidates,
         restrict to the lateral subset, score by proximity to the receiver's
         current EE position, and return the candidate expressed as a
         transform relative to the object (so it can be recomposed with the
@@ -659,7 +629,7 @@ class HandoverTaskCoordinator(Node):
             return
         self._publish_activation(self._held_object_id or '', None, active=False)
         self._left_skill_active = False
-        # Clear any in-progress preparation handshake context (Section 9):
+        # Clear any in-progress preparation handshake context:
         # deactivating mid-LEFT_HANDOVER_PREPARING must not leave a stale
         # object_id/candidate_id that a later, unrelated HandoverSkillReady
         # could spuriously match against.
@@ -678,8 +648,7 @@ class HandoverTaskCoordinator(Node):
         self._preparing_candidate_id = None
         self._preparing_stamp = None
         self.state = self.ABORT
-        # Handoff Section 4.3 "Abort / reset" row + Definition of Done:
-        # "never leave stale assistance active". Deterministically drop to
+        # Never leave stale assistance active: deterministically drop to
         # 'none' rather than leaving whatever arm was selected before the
         # abort -- the operator must not receive autonomous assistance while
         # the task is in an unknown/aborted state.

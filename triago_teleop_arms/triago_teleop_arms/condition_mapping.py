@@ -3,9 +3,8 @@
 Single source of truth for the clutch shared-autonomy experiment selector,
 used by teleop_arms_robot.launch.py, teleop_arms_sim.launch.py and the
 experiment manager so the condition -> (guidance_mode, guidance_enabled,
-renderer) mapping is defined exactly once (per the completion handoff,
-Section 4.2.3: "Do not duplicate the condition mapping across multiple
-launch files.").
+renderer) mapping is defined exactly once. Do not duplicate it in launch
+files.
 
 The six conditions are the cells of the B (blending) x F (explicit haptic
 guidance) design, with F split by the guidance renderer:
@@ -30,10 +29,9 @@ GUIDANCE_RENDERERS = ('impedance', 'vector_field')
 # Canonical condition -> (arbitrator guidance_mode, F on/off, renderer) mapping.
 # The feedback strategy is ALWAYS 'clutch_shared_autonomy' for every
 # condition -- only guidance_mode (B), guidance_enabled (F) and the renderer
-# vary. This is the "recommended simplification" from the handoff
-# (Section 4.2.2 footnote): using mode:=shared for all conditions keeps the
-# same arbitrator/reference pipeline present in every cell, reducing
-# structural differences between experimental conditions.
+# vary. Using mode:=shared for all conditions keeps the same
+# arbitrator/reference pipeline present in every cell, reducing structural
+# differences between experimental conditions.
 #
 # `renderer` is None where F is off: no W_guide is rendered, so there is no
 # renderer to choose.
@@ -62,8 +60,7 @@ _LEGACY_CONDITIONS = {
 
 # The single feedback strategy used for every condition. Only guidance_mode,
 # guidance_enabled and the renderer change -- the strategy name itself never
-# does (see CONTEXT.md invariant: "no blending_enabled branch in the force
-# equation").
+# does (there is no blending branch in the force equation).
 CONDITION_FEEDBACK_STRATEGY = 'clutch_shared_autonomy'
 
 CONDITION_NAMES = tuple(CONDITION_MAPPING)

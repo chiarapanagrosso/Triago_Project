@@ -48,20 +48,11 @@ def trajectory_tangent_and_speed(
 
     ``min_speed`` [m/s] is the smallest window-averaged speed the direction
     is trusted at; below it the tangent is treated as UNKNOWN (returns zero)
-    rather than as "genuinely zero". The default zero-vs-nonzero check alone
-    (``distance < 1e-12``) only ever catches an EXACTLY stationary window --
-    it lets through a window that barely moved (a few microns near where
-    "the demonstrated motion starts at rest", already a known property of
-    these rollouts -- see lookahead_distance_m's docstring), whose
-    delta/distance is then a unit vector pointing in whatever direction
-    floating-point/discretisation noise in that tiny displacement happens to
-    lie: a well-defined but physically meaningless direction. A caller that
-    renders that direction (near start/goal, where this noise floor bites
-    hardest) turns a few microns of numerical noise into a real,
-    wildly-swinging torque -- the mechanism behind "the device starts
-    rotating almost randomly" at low-covariance points. 0.0 (the default) preserves the
-    original exactly-zero-only behaviour for callers that have not opted in
-    to a physical threshold."""
+    rather than as "genuinely zero". The rollouts start and settle at rest,
+    so near the start/goal a window moves only a few microns and
+    delta/distance is a unit vector pointing wherever the numerical noise
+    lies; a renderer would turn that into a wildly swinging force. 0.0 (the
+    default) only rejects an exactly stationary window."""
     trajectory = np.asarray(trajectory, dtype=float)
     lo, hi = _window_bounds(len(trajectory), index, half_window, active_length)
     if hi <= lo:
@@ -116,14 +107,10 @@ def trajectory_angular_tangent_and_speed(
 
     ``min_speed`` [rad/s] is the smallest window-averaged angular speed the
     axis is trusted at; below it the axis is treated as UNKNOWN (returns
-    zero) rather than as "genuinely zero" -- see trajectory_tangent_and_
-    speed's docstring for why this matters: near start/goal, where the
-    orientation has nearly converged, a barely-changing orientation
-    yields an axis dominated by numerical noise in that tiny rotation,
-    rendered as a wildly-swinging torque at high gain -- "the device starts
-    rotating almost randomly". 0.0 (the default) preserves the original
-    exactly-zero-only behaviour for callers that have not opted in to a
-    physical threshold."""
+    zero) rather than as "genuinely zero" (see
+    trajectory_tangent_and_speed): near start/goal a barely changing
+    orientation yields an axis dominated by numerical noise. 0.0 (the
+    default) only rejects an exactly stationary window."""
     orientation_trajectory = np.asarray(orientation_trajectory, dtype=float)
     q0 = _normalized_quaternion(q0)
     lo, hi = _window_bounds(

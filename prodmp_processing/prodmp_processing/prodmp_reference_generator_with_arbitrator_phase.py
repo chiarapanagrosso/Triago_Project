@@ -3,7 +3,7 @@
 
 The executable name remains ``prodmp_reference_generator``.  This module reuses
 ``ProDMPReferenceGenerator`` for rollout, target publication and the existing RViz
-look, and adds three groups of behavior on top of it:
+look, and adds two goal sources on top of it:
 
 * optionally replace the ProDMP final goal with one top-down pre-grasp pose for
   a selected graspable box in the canonical frozen perception scene. Real
@@ -18,23 +18,11 @@ look, and adds three groups of behavior on top of it:
   ``HandoverSkillActivation`` before initializing at all, then generalize the
   left ProDMP ONCE against the held-object pose observed at that moment and
   publish a single ``triago_shared_autonomy_msgs/ProDMPGeneralization``
-  message with ``trajectory_frame=TRAJECTORY_FRAME_OBJECT`` -- this is the
-  "Option A hybrid-frame shared autonomy" architecture: the arbitrator
-  converts this one-shot base-frame trajectory into the held-object frame and
-  caches it there, so ordinary object motion during the handover NEVER
-  triggers another ProDMP generalization or trajectory-table rebuild (see
-  shared_autonomy_arbitrator/arbitrator_node.py's ArmContext.trajectory_frame
-  and the repo's left-handover steering note). This SUPERSEDES the earlier
-  "minimum viable online-retargeting fallback" (repeatedly recomputing the
-  world-frame goal and republishing generalization with preserve_state=True
-  on every held-object pose update), which is now removed for the
-  held_object goal source. It also SUPERSEDES the intermediate Option A
-  left-only typed ``triago_cbf_msgs/ObjectRelativeProDMPInit`` contract on a
-  separate topic (``/prodmp/object_relative_init/left``): under the unified
-  ProDMP generalization interface (triago-unified-prodmp-generalization-
-  migration-handoff), the SAME ``/prodmp/generalization/<arm>`` topic and
-  message type carries both the right (base-frame) and left (object-frame)
-  generalization specifications;
+  message with ``trajectory_frame=TRAJECTORY_FRAME_OBJECT`` on
+  ``/prodmp/generalization/<arm>``. The arbitrator converts this one-shot
+  base-frame trajectory into the held-object frame and caches it there, so
+  object motion during the handover never triggers another generalization
+  (see arbitrator_node.py, ArmContext.trajectory_frame).
 """
 
 from __future__ import annotations
@@ -96,7 +84,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         #                   derived from a graspable box in the canonical
         #                   frozen PerceivedScene. selection_mode determines
         #                   whether shape-only or object-ID selection is used.
-        #   'held_object'  -- the left-handover behavior (handoff Section 7):
+        #   'held_object'  -- the receiving-arm handover behavior:
         #                   wait for an explicit HandoverSkillActivation, then
         #                   track a MOVING goal derived from the live
         #                   held-object pose composed with the activation's
@@ -169,7 +157,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.declare_parameter(
             'grasp_goal.use_orientation',
             bool(defaults.get('grasp_goal.use_orientation', True)))
-        # --- held_object goal-source parameters (Option A hybrid-frame) -----
+        # --- held_object goal-source parameters ------------------------------
         self.declare_parameter(
             'grasp_goal.skill_command_topic',
             defaults.get('grasp_goal.skill_command_topic', 'handover/left_skill_command'))
@@ -179,21 +167,8 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.declare_parameter(
             'grasp_goal.held_object_valid_topic',
             defaults.get('grasp_goal.held_object_valid_topic', '/handover/held_object_valid'))
-        # NOTE: grasp_goal.object_relative_init_topic REMOVED (unified ProDMP
-        # generalization migration): the held_object goal source now
-        # publishes on the SAME /prodmp/generalization/<arm> topic as every
-        # other generator, via the base class's generalization_pub (see
-        # _generalization_runtime_context override below). There is no
-        # separate one-shot init topic any more.
-        # DEPRECATED / OBSOLETE for the Option A hybrid-frame control path
-        # (brief Section 4.2: "Remove the live-regeneralization control
-        # path"). No longer read by _resolve_held_object_goal_pose /
-        # _held_object_pose_callback_for_goal below -- ordinary held-object
-        # pose updates now only cache the live pose for RViz/diagnostics and
-        # NEVER trigger a ProDMP regeneralization or trajectory-table
-        # rebuild. Kept declared (default-only, unused) so an existing
-        # override in a params file does not fail to load; do not add new
-        # call sites that read these.
+        # Declared but not read: held-object pose updates never trigger a
+        # regeneralization. Kept so existing params-file overrides still load.
         self.declare_parameter(
             'grasp_goal.retarget_translation_threshold_m',
             float(defaults.get('grasp_goal.retarget_translation_threshold_m', 0.003)))
@@ -203,15 +178,11 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.declare_parameter(
             'grasp_goal.retarget_max_rate_hz',
             float(defaults.get('grasp_goal.retarget_max_rate_hz', 20.0)))
-        # Explicit mode flags (Option A brief, Section 13, prodmp_params.yaml
-        # bullet list). trajectory_runtime_frame is informational/logging
-        # only from this node's side (the arbitrator is the one that
-        # actually branches on ArmContext.trajectory_frame); publish_live_
-        # regeneralization MUST stay false for the held_object goal source
-        # under Option A -- true would resurrect the removed live-retarget
-        # control path this refactor deletes. Not intended to be set true in
-        # this codebase; kept as an explicit, visible switch rather than a
-        # silently-hardcoded assumption.
+        # Mode flags. trajectory_runtime_frame is for logging only (the
+        # arbitrator branches on ArmContext.trajectory_frame).
+        # publish_live_regeneralization must stay false for the held_object
+        # goal source: object motion is handled by the arbitrator's
+        # object-frame transform, never by regenerating the trajectory.
         self.declare_parameter(
             'grasp_goal.trajectory_runtime_frame',
             defaults.get('grasp_goal.trajectory_runtime_frame', 'object'))
@@ -246,8 +217,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         # RViz-only cache of the object pose active at initialization time,
         # used purely to transform the object-relative visualization plan
         # (plan_position_object/plan_orientation_object) with the LIVE object
-        # pose every publish -- this path never feeds the arbitrator or QP
-        # (Option A brief, Section 4.4).
+        # pose every publish -- this path never feeds the arbitrator or QP.
         self._anchor_object_position = None
         self._anchor_object_orientation = None
 
@@ -603,22 +573,12 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             if self.grasp_goal_use_orientation:
                 self.goal_orientation_param = goal_orientation
             self.use_nominal_goal = False
-            # Anchor pose used for THIS resolution -- captured before
-            # super().ee_callback() runs so it exactly matches the start/goal
-            # composed above (Option A brief, Section 4.1: "Capture the
-            # current left EE pose" + "Compose the locked candidate with the
-            # current held-object pose"). This is the p_anchor/R_anchor the
-            # arbitrator will use to convert the base-frame trajectory into
-            # the object frame -- it must be the SAME pose used to compute
-            # goal_position/goal_orientation above, not a later sample.
-            # Cache the anchor BEFORE calling super().ee_callback(): that
-            # call ends by invoking self._publish_generalization(), whose
-            # _generalization_runtime_context() override below reads
-            # self._anchor_object_position/_anchor_object_orientation to
-            # populate the unified ProDMPGeneralization message's anchor_id/
-            # candidate_id/anchor_pose fields for THIS activation. Must be
-            # the SAME object pose used to compute goal_position/
-            # goal_orientation above, not a later sample.
+            # Anchor pose for THIS resolution: the p_anchor/R_anchor the
+            # arbitrator uses to convert the trajectory into the object frame.
+            # It must be the same object pose used for goal_position/
+            # goal_orientation above, and is cached BEFORE
+            # super().ee_callback(), which publishes the generalization
+            # (_generalization_runtime_context reads it for anchor_pose).
             self._anchor_object_position = self._held_object_position.copy()
             self._anchor_object_orientation = self._held_object_orientation.copy()
             super().ee_callback(msg)
@@ -672,8 +632,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         super().ee_callback(msg)
 
     # ------------------------------------------------------------------
-    # held_object goal source (handoff Section 7: minimum viable
-    # online-retargeting fallback)
+    # held_object goal source
     # ------------------------------------------------------------------
     def _use_resolved_goal_orientation(self) -> bool:
         """Whether the pick goal's orientation replaces the model's own.
@@ -695,11 +654,9 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         (no ProDMP rollout, no target publication) until an explicit
         HandoverSkillActivation with active=true arrives AND the held-object
         tracker reports the SAME object_id as valid AND this arm's own EE
-        pose has been observed at least once (see ee_callback above). This
-        matches the handoff's requirement that the left skill "becomes
-        eligible only after the right-arm LIFT has completed" -- the
-        activation message itself is only published once that has happened
-        (see triago_teleop_arms/handover_task_coordinator.py).
+        pose has been observed at least once (see ee_callback above). The
+        activation is published only after the giving arm's LIFT has
+        completed (triago_teleop_arms/handover_task_coordinator.py).
         """
         activation_qos = QoSProfile(
             depth=1, history=HistoryPolicy.KEEP_LAST,
@@ -713,11 +670,8 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self.sub_held_object_pose_for_goal = self.create_subscription(
             PoseStamped, self.grasp_goal_held_object_pose_topic,
             self._held_object_pose_callback_for_goal, 10)
-        # No separate one-shot init publisher any more (unified ProDMP
-        # generalization migration): initialization is published on the
-        # SAME /prodmp/generalization/<arm> topic as every other generator,
-        # via the base class's self.generalization_pub (see
-        # _generalization_runtime_context override below).
+        # Initialization is published through the base class's
+        # self.generalization_pub, like every other generator.
         self.get_logger().info(
             "Held-object goal source enabled (Option A hybrid-frame, unified ProDMP "
             f"generalization interface): waiting for HandoverSkillActivation on "
@@ -770,16 +724,10 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         self._held_object_valid = bool(msg.data)
 
     def _held_object_pose_callback_for_goal(self, msg: PoseStamped) -> None:
-        """Cache the live held-object pose ONLY (RViz visualization + used
-        once by ee_callback to resolve the initialization goal). Option A
-        hybrid-frame REMOVES the previous live-regeneralization control
-        path: this callback must NEVER call a ProDMP regeneralization or
-        trajectory-table rebuild in response to ordinary object motion --
-        that responsibility now belongs entirely to the arbitrator's
-        per-tick object-frame transform (see
-        shared_autonomy_arbitrator/arbitrator_node.py's
-        _run_object_frame_arbitration). The removed call here was
-        self._maybe_retarget_held_object_goal(); do not reintroduce it."""
+        """Cache the live held-object pose only (for RViz, and once by
+        ee_callback to resolve the initialization goal). Must never trigger a
+        regeneralization: object motion is handled by the arbitrator's
+        per-tick object-frame transform (_run_object_frame_arbitration)."""
         self._held_object_position = np.array([
             msg.pose.position.x, msg.pose.position.y, msg.pose.position.z])
         self._held_object_orientation = np.array([
@@ -798,9 +746,8 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         return self._compute_world_goal_from_held_object()
 
     def _compute_world_goal_from_held_object(self):
-        """T_base_goal(t) = T_base_object_live(t) * T_object_selected_pregrasp
-        (handoff Section 9.2) -- the central runtime behavior: translating or
-        rotating the giver arm after grasp/LIFT moves this goal coherently."""
+        """T_base_goal(t) = T_base_object_live(t) * T_object_selected_pregrasp:
+        moving the giver arm after grasp/LIFT moves this goal with it."""
         R_obj = Rotation.from_quat(self._held_object_orientation)
         goal_position = (
             self._held_object_position
@@ -810,15 +757,13 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         return goal_position, goal_orientation
 
     def _generalization_runtime_context(self) -> dict:
-        """Override the base class's hook (triago-unified-prodmp-
-        generalization-migration-handoff, Section 5.3) for the held_object
-        goal source ONLY: return TRAJECTORY_FRAME_OBJECT plus the locked
+        """Override the base class's hook for the held_object goal source
+        ONLY: return TRAJECTORY_FRAME_OBJECT plus the locked
         candidate's object_id/candidate_id and the anchor pose cached by
         ee_callback just before calling super().ee_callback() (which is what
         triggers this hook, via _publish_generalization()). For every other
-        goal source (scene_box), defer entirely to the base class's
-        implementation (base-frame, no object anchor) -- this is exactly the
-        same behavior as before this migration for the right arm."""
+        goal source (scene_box), defer to the base class (base frame, no
+        object anchor)."""
         if self.grasp_goal_source != 'held_object':
             return super()._generalization_runtime_context()
 
@@ -944,7 +889,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             except Exception as exc:  # pragma: no cover
                 self.get_logger().warn(f"Could not build uncertainty tube: {exc}")
 
-        # --- Option A brief, Section 4.4: cache an OBJECT-RELATIVE copy of
+        # --- Cache an OBJECT-RELATIVE copy of
         # the line/tube points, expressed relative to the held-object pose
         # active at generation time (self._anchor_object_position/
         # _anchor_object_orientation). This is used ONLY by
@@ -1010,7 +955,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         """Publish the static reference view: trajectory + covariance tube +
         orientation arrows. No live target sphere, no trail, no gripper.
 
-        For the held_object goal source (Option A brief, Section 4.4): if an
+        For the held_object goal source: if an
         object-relative copy of the plan was cached at generation time
         (self._plan_position_object), re-project it with the CURRENT live
         held-object pose before publishing, so the displayed line/tube

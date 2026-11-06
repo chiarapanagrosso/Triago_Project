@@ -54,11 +54,10 @@ class TargetManager(Node):
         self.track_max_lead_rad = float(self.param('grasp_module.track_max_lead_rad'))
 
         # --- PURE TELEOPERATION vs SHARED TELEOPERATION ---------------------
-        # PURE  (default, unchanged behaviour): control_loop() writes directly
-        #       to topics.qp_target_{left,right} (/qp/target_state/<arm>),
-        #       exactly as before this toggle existed. The QP controller
-        #       consumes the teleop target with no intermediary.
-        # SHARED: control_loop() can no longer publish on /qp/target_state/<arm>
+        # PURE  (default): control_loop() writes directly to
+        #       topics.qp_target_{left,right} (/qp/target_state/<arm>); the QP
+        #       controller consumes the teleop target with no intermediary.
+        # SHARED: control_loop() does not publish on /qp/target_state/<arm>
         #       (that topic is reserved for the shared_autonomy_arbitrator's
         #       final blended output). Instead it publishes the SAME QpTarget
         #       (full desired pose + twist) on the intermediate
@@ -181,8 +180,8 @@ class TargetManager(Node):
             'haption.autonomous_topic': 'virtuose/autonomous_motion',
             'haption.cue_topic': 'virtuose/haptic_cue',
             # --- PURE vs SHARED teleoperation mode. ---------------------------
-            # 'pure'   : unchanged legacy behaviour -- publish target_state
-            #            directly on topics.qp_target_{left,right}.
+            # 'pure'   : publish target_state directly on
+            #            topics.qp_target_{left,right}.
             # 'shared' : publish on topics.teleop_target_{left,right} instead;
             #            the shared_autonomy_arbitrator reads that, blends it
             #            with the ProDMP autonomous reference, and publishes
@@ -198,8 +197,8 @@ class TargetManager(Node):
             # operator's twist on our own previous target. This keeps the
             # operator's target from drifting away from the blended command the
             # robot tracks -- the operator reacts to the CURRENT robot reference,
-            # not to an independently-drifting one. Ignored in 'pure' mode. Set
-            # false to restore the old open-loop integration.
+            # not to an independently-drifting one. Ignored in 'pure' mode.
+            # false = open-loop integration on our own previous target.
             'teleop.reanchor_blended': True,
             'topics.qp_state': 'qp_debug/ee_real',
             'topics.qp_target_left': 'qp/target_state/left',
@@ -241,9 +240,9 @@ class TargetManager(Node):
             'grasp_module.detach_service': '/DETACHLINK',
             'grasp_module.left.ee_link': 'gripper_left_base_link',
             'grasp_module.right.ee_link': 'gripper_right_base_link',
-            # PRE-GRASP standoff distance. Now that GRASP READY is measured
-            # against the pre-grasp pose, this is the pose the operator commits
-            # from -- it must be a CLEAR hover point, i.e. far enough back that
+            # PRE-GRASP standoff distance. GRASP READY is measured against the
+            # pre-grasp pose, so this is the pose the operator commits from --
+            # it must be a CLEAR hover point, i.e. far enough back that
             # the ~0.14 m gripper collision capsule does not overlap the object
             # (otherwise the still-active CBF fights the operator trying to
             # reach it).
@@ -259,15 +258,10 @@ class TargetManager(Node):
             # ones).
             #
             # gripper_capsule_reach_m: forward reach of the gripper's collision
-            # capsule from the EE frame, along the approach axis.
-            # Empirically calibrated: at 0.14, /grasp_module/error/<arm>
-            # showed pos_error STALLED at 0.057m (ori_error kept decreasing --
-            # the textbook signature of a real CBF barrier holding a hard
-            # line, not a slow approach) while trying to reach the pregrasp
-            # pose. Required reach = 0.14 + 0.057 = 0.197 -- matches the raw
+            # capsule from the EE frame, along the approach axis. Matches the
             # capsule geometry in cbf_optimizer.cpp's CASE B (T_offset.z 0.11
-            # + capsule_half_length 0.035 + radius 0.065 = 0.21) almost
-            # exactly, confirming that derivation was right all along.
+            # + capsule_half_length 0.035 + radius 0.065 = 0.21); measured:
+            # with 0.14 the CBF stopped the approach 0.057 m short.
             'grasp_module.gripper_capsule_reach_m': 0.20,
             # Must match triago_cbf_constructor/include/triago_cbf_constructor/
             # cbf_optimizer.hpp's safety_margin_ (0.03m). Duplicated here because
@@ -344,15 +338,11 @@ class TargetManager(Node):
             # restored / the arm handed back to teleop anyway, regardless of
             # measured position, so the operator is never left without an arm
             # indefinitely. A WARN is logged when this fires.
-            #
-            # A prior version tried alternative retreat directions (up,
-            # sideways) once stalled, recomputed from wherever the arm had
-            # reached, instead of giving up. That was reverted: during a
-            # handover departure the CBF's giver<->receiver end-effector pair
-            # is deliberately relaxed (see cbf_optimizer.cpp's
-            # relaxHandoverContactPairs), so a direction chosen blind to the
-            # other arm's position could walk the two grippers into each
-            # other -- which is what happened live.
+            # Do not try alternative retreat directions instead: during a
+            # handover departure the giver<->receiver end-effector CBF pair is
+            # relaxed (cbf_optimizer.cpp, relaxHandoverContactPairs), so a
+            # direction chosen blind to the other arm can drive the two
+            # grippers into each other.
             'grasp_module.retreat_timeout_s': 5.0,
             'grasp_module.retreat_position_tolerance_m': 0.02,
             'grasp_module.retreat_debug_period_s': 0.25,
@@ -411,7 +401,7 @@ class TargetManager(Node):
             # only follow the EE once it moves more than candidate_leash_m,
             # and another candidate must beat the shown one by
             # candidate_switch_margin (combined pos + 0.1*ori error) to
-            # replace it. 0 restores the old follow-the-EE behavior.
+            # replace it. 0 = follow the EE directly.
             'grasp_module.candidate_leash_m': 0.04,
             'grasp_module.candidate_switch_margin': 0.03,
             # The leash shrinks when the EE is misplaced with respect to the

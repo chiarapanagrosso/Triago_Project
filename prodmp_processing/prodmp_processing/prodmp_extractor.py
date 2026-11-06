@@ -8,7 +8,8 @@ Primitives (ProDMP). The module processes recorded demonstrations to:
 1. compute a temporally aligned geometric mean trajectory with DTW/DBA;
 2. pad the mean trajectory at the goal so the learned DMP reaches zero terminal
    velocity instead of overshooting after the forcing term vanishes;
-3. fit the nominal forcing weights mu_w with the same ProDMP basis used at runtime;
+3. fit the nominal weights mu_w (in position space) with the same ProDMP basis
+   used at runtime;
 4. fit per-demonstration weights in the same padded, aligned, nominal weight
    space and estimate covariance from those weights.
 
@@ -120,15 +121,10 @@ def _detect_motion_onset_details(t: np.ndarray, y: np.ndarray,
                                  min_active_fraction: float = 0.80):
     """Detect sustained motion using a fixed physical-time displacement window.
 
-    The previous detector differentiated adjacent raw samples. That made its
-    behaviour depend strongly on recorder frequency: a 10 Hz trajectory needed
-    only about two consecutive above-threshold differences for a 0.15 s hold,
-    while a 100 Hz sample-and-hold trajectory needed about fifteen. Repeated
-    identical high-rate position samples therefore reset the hold timer even
-    while the arm was clearly moving.
-
-    Here, speed at sample ``i`` is estimated over a trailing physical-time
-    window instead of one adjacent sample::
+    Differentiating adjacent samples would make the result depend on the
+    recorder rate: repeated identical samples of a high-rate sample-and-hold
+    recorder reset the hold timer while the arm is clearly moving. So speed
+    at sample ``i`` is estimated over a trailing physical-time window::
 
         v_i = ||y_i - y_j|| / (t_i - t_j),  t_j ~= t_i - speed_window
 
@@ -138,9 +134,9 @@ def _detect_motion_onset_details(t: np.ndarray, y: np.ndarray,
     not break a real motion segment.
 
     Returns:
-        ``(onset_index, details)``. ``onset_index`` remains 0 on detection
-        failure for backward compatibility, while ``details['detected']``
-        disambiguates failure from a genuine onset at the first sample.
+        ``(onset_index, details)``. ``onset_index`` is 0 on detection
+        failure; ``details['detected']`` distinguishes that from a genuine
+        onset at the first sample.
     """
     t = np.asarray(t, dtype=float).reshape(-1)
     y = np.asarray(y, dtype=float)
@@ -243,9 +239,9 @@ def detect_motion_onset(t: np.ndarray, y: np.ndarray,
     produce comparable onset decisions for low-rate recordings and high-rate
     sample-and-hold recordings of the same physical motion.
 
-    Returns 0 when no reliable onset is found for backward compatibility.
-    ``trim_leading_dwell`` uses the internal diagnostics to distinguish that
-    failure from a genuine onset at sample 0.
+    Returns 0 when no reliable onset is found. ``trim_leading_dwell`` uses
+    the internal diagnostics to distinguish that from a genuine onset at
+    sample 0.
     """
     onset_idx, _ = _detect_motion_onset_details(
         t, y,
@@ -356,11 +352,6 @@ class ProDMPExtractor:
                 each demonstration receives an arbitrary member of an infinite
                 solution set and the weight covariance is meaningless. Can also
                 be set through the environment variable PRODMP_RIDGE_REG.
-
-        NOTE: 'lwr_reg' was REMOVED along with the whole inverse-dynamics route
-        (differentiate twice, scale by tau^2, fit the forcing by locally weighted
-        regression). Weights are now fitted directly against recorded position;
-        there is no forcing to regularise and PRODMP_LWR_REG is no longer read.
         """
         if covariance_center not in ("sample", "dba", "both"):
             raise ValueError("covariance_center must be one of: 'sample', 'dba', 'both'")
@@ -449,12 +440,8 @@ class ProDMPExtractor:
         duration, and on the right arm those disagree by ~4% (302 samples over
         28.771 s is 0.0960 s, against a configured dt of 0.1). position_basis and
         rollout both step at exactly self.dt, so fitting against raw sample indices
-        places the demonstration ~1.3 s later than the model believes. Measured: that
-        alone turns a 2.8 mm reconstruction into 11.5 mm.
-
-        The inverse-dynamics route this replaced was immune, because it fitted in the
-        phase domain using the true sample times. Position-space fitting is not, so
-        the resampling is mandatory rather than cosmetic.
+        places the demonstration ~1.3 s later than the model believes (measured:
+        2.8 mm reconstruction error becomes 11.5 mm). The resampling is mandatory.
         """
         n_steps = int(tau_padded / self.dt) + 1
         t_src = np.linspace(0.0, tau_padded, len(y_padded))
@@ -526,21 +513,9 @@ class ProDMPExtractor:
 
         Returns:
             ``(sigma_w, all_demo_weights, diagnostics)``. The diagnostics dict is
-            RETURNED rather than stored on the instance. It used to be assigned to
-            ``self.last_covariance_diagnostics`` and read back later by
-            save_dataset() -- but extractor_node calls this method TWICE on the
-            SAME extractor (once for position, once for orientation), so the
-            orientation pass silently overwrote the position results. Every model
-            saved that way carried the ORIENTATION covariance and orientation
-            rotation-vector trajectories under the position field names
-            (sigma_w_sample_centered / sigma_w_dba_centered /
-            aligned_trajectories / s_phase_aligned), which made the whole
-            validation report meaningless: the position tube was drawn by
-            propagating an orientation covariance ~200x larger in trace.
-            The active ``sigma_w`` was never affected -- it is passed to
-            save_dataset directly -- so runtime blending was always correct.
-            Returning the dict removes the shared mutable state that allowed the
-            collision, rather than relying on call ordering.
+            returned, not stored on the instance: extractor_node calls this
+            method twice on the same extractor (position, then orientation), and
+            shared state would let the second pass overwrite the first.
         """
         M = len(cleaned_dataset)
         D = mu_w.shape[0]
@@ -649,9 +624,8 @@ class ProDMPExtractor:
                 - 'barycenter_ori': (N, 3) orientation barycenter in rotvec space
             covariance_diagnostics: the dict returned by
                 extract_covariance_raw_data for the POSITION channel. Passed
-                explicitly (not read off the instance) so an orientation pass on
-                the same extractor cannot overwrite it -- see that method's
-                docstring for the bug this prevents.
+                explicitly so an orientation pass on the same extractor cannot
+                overwrite it.
             orientation_diagnostics: the same dict for the ORIENTATION channel.
                 Stored under '*_ori' names so both channels survive.
         """
@@ -680,9 +654,8 @@ class ProDMPExtractor:
         for key in _diag_keys:
             if key in covariance_diagnostics:
                 save_dict[key] = covariance_diagnostics[key]
-        # Orientation diagnostics keep their own '*_ori' names so BOTH channels
-        # are preserved. Previously the orientation pass overwrote the position
-        # entries above and its own results were never stored under any name.
+        # Orientation diagnostics keep their own '*_ori' names so both channels
+        # are preserved.
         for key in _diag_keys:
             if key in orientation_diagnostics:
                 save_dict[f"{key}_ori"] = orientation_diagnostics[key]

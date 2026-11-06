@@ -16,8 +16,8 @@ at activation time the pregrasp is displaced by ``[0, +0.18, 0]`` in
 ``base_footprint`` from the detected object center (the left side of the
 object). This is a learned-skill contract, not a free nearest-face grasp
 selection. The activation-time base-frame offset is converted once to an
-object-relative transform; Option A then carries that immutable transform with
-the live held-object pose during arbitration.
+object-relative transform; the arbitrator then carries that immutable
+transform with the live held-object pose.
 
 Detected dimensions come directly from the canonical PerceivedScene. They are
 used to validate the target as a box and to obtain the lateral gripper

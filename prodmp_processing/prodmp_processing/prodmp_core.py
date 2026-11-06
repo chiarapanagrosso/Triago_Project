@@ -9,43 +9,23 @@ import numpy as np
 def required_settle_time(alpha_s: float, tau: float, s_floor: float = 2e-2) -> float:
     """Extra time beyond tau needed so canonical phase decays below ``s_floor``.
 
-    THE DEFAULT IS THE SINGLE CANONICAL VALUE for the whole workspace. Call this
-    with two arguments; do not pass a literal at the call site. Three call sites
-    used to hardcode 1e-4 while prodmp_params.yaml also carried 1e-4, so editing
-    the YAML would silently desynchronise the reference generator from the
-    arbitrator and they would build trajectories of DIFFERENT LENGTHS from the
-    same model -- which makes the arbitrator's phase index j* meaningless as a
-    shared quantity between them.
+    The default is the single canonical value for the whole workspace: call
+    this with two arguments, never pass a literal. The reference generator and
+    the arbitrator must build trajectories of the same length from the same
+    model, or j* is not a shared quantity between them.
 
-    Why 2e-2 and not 1e-4. The canonical phase is an exponential decay, so it
-    never reaches zero and "wait until the phase is zero" has no answer. What
-    actually has to be true before integration stops is that the MOTION has
-    arrived. Measured on the trained right-arm model (alpha_s=4, tau=31.771 s):
-    at t=tau the phase reads exp(-4)=0.0183 and the rollout is already 0.46 mm
-    from the goal, moving at 0.6 mm/s -- below the model's own 2.1 mm
-    reconstruction error and far below the 34.7 mm covariance tube. Demanding
-    1e-4 instead appended 41.38 s of a stationary robot, so the arbitrator built
-    7316 samples of which ~42% lay beyond the settle-tail bound that
-    _rebuild_tables derives from settle_motion_tol_m and are unreachable by the
-    j* look-ahead.
+    Why 2e-2: the phase is an exponential decay and never reaches zero; what
+    matters is that the MOTION has arrived. On the right-arm model (alpha_s=4)
+    at t=tau the phase is exp(-4)=0.0183 and the rollout is 0.46 mm from the
+    goal, below the model's own 2.1 mm reconstruction error. A smaller s_floor
+    only appends stationary samples beyond the arbitrator's settle-tail bound.
+    The final sample is still set to the analytic goal by the arbitrator
+    (_reconstruct_generalized_tables), so terminal accuracy does not depend on
+    this value.
 
-    ONE SAMPLE OF THAT TAIL IS NOT UNREACHABLE, and shortening the rollout moves
-    it. arbitrator_node._select_command_target_index implements a terminal target
-    lock that, once the reference is inside terminal_target_lock_radius_m, latches
-    the commanded pose to trajectory[len-1] -- the LAST sample of the full
-    rollout, deliberately bypassing the n_active bound. The long tail was
-    therefore doing one real job: it let that final sample converge onto the
-    learned goal exactly. Ending at tau instead leaves it 0.281 mm / 0.085 deg
-    short on the right arm and 0.353 mm / 0.012 deg on the left (measured on the
-    deployed models). Both are far below the model's own 2.1 mm reconstruction
-    error, but they are not zero -- if the terminal command must be exact,
-    target the known goal_position directly rather than buying accuracy with
-    thousands of settle samples.
-
-    2e-2 sits just above exp(-4), so at the standard alpha_s=4 this
-    returns exactly 0.0 -- and it still returns a real settle time for a
-    slower-decaying phase (alpha_s < ~3.9), where the forcing genuinely has not
-    died out by tau. The criterion adapts; only the wasteful margin is gone.
+    2e-2 sits just above exp(-4), so at alpha_s=4 this returns 0.0, and it
+    still returns a real settle time for a slower-decaying phase
+    (alpha_s < ~3.9), where the forcing has not died out by tau.
     """
     if alpha_s <= 0.0 or s_floor <= 0.0 or s_floor >= np.exp(-alpha_s):
         return 0.0
@@ -109,12 +89,9 @@ def _quadratic_form_rows(B: np.ndarray, S: np.ndarray) -> np.ndarray:
 class ProDMP:
     """Core ProDMP math shared by extraction, validation, and rollout.
 
-    Weights are fitted in POSITION space (see fit_weights_position); it is the
-    only fitting method. The classical inverse-dynamics route -- differentiate
-    the demonstration twice, scale by tau^2, read off the forcing, fit it by
-    locally weighted regression -- was removed: see fit_weights_position_deviation
-    for the measurements that condemned it. Rollout and covariance propagation
-    use the normalised forcing basis.
+    Weights are fitted in POSITION space (see fit_weights_position_deviation),
+    the only fitting method. Rollout and covariance propagation use the
+    normalised forcing basis.
     """
 
     def __init__(self, config: Optional[ProDMPConfig] = None, **kwargs) -> None:
@@ -159,19 +136,9 @@ class ProDMP:
 
         position(t) = y_base(t) + P(t) @ w is exact (see position_basis), so the
         weights follow from a regularised least squares against position itself.
-        This replaces the classical route -- differentiate the recording twice,
-        multiply the acceleration by tau^2, and invert the transformation system
-        to read off the forcing.
-
-        That route was the dominant error source in this pipeline. tau^2 is ~1200
-        for these ~35 s reaches, so hand-tremor in a teleoperated recording reached
-        the forcing amplified a thousandfold. Measured on the right arm: across the
-        seven demonstrations the spring term K(g-y) stayed in 88..106 (as it must,
-        every demo spans the same displacement) while tau^2*yddot ranged 80..2495.
-        Since Sigma_w is estimated from how much the per-demo weights differ, that
-        30x manufactured spread WAS the tube, which is why the tube was miscalibrated
-        by 3-5x while the mean stayed accurate (averaging removes the tremor before
-        differentiation; measuring disagreement does not).
+        Differentiating the recording twice instead would amplify hand tremor by
+        tau^2 (~1200 for these ~35 s reaches); since Sigma_w measures how much the
+        per-demo weights differ, that spread would become the tube.
 
         ``ridge`` is the tie-breaker, and it is not optional. The basis is
         over-complete -- at num_basis=700 the columns of P are numerically
@@ -188,9 +155,7 @@ class ProDMP:
         and no time remains for its response to accumulate), so a single absolute value
         attenuated basis 70-80 by 0.096 while leaving basis 0-10 at 0.998. That deleted
         the end of the learned motion: reconstruction error was 6.72 mm over the last
-        10% of the reach against 1.10 mm over the second half, visible as the terminal
-        curve being cut in tube_pos_active_time. It is the same pathology as the old
-        global lwr_reg floor, in a different guise.
+        10% of the reach against 1.10 mm over the second half.
 
         See prodmp_params.yaml (num_basis, ridge_reg) for the values in use.
         """

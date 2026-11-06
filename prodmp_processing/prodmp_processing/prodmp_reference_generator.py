@@ -11,12 +11,9 @@ parallel 3-DOF system in rotation-vector space and published as a genuine
 quaternion + angular velocity; otherwise orientation is held constant at the
 captured start pose.
 
-This node delegates ALL ProDMP mathematics to ``prodmp_core.ProDMP`` so that the
-basis functions, phase multiplier, spatial scaling and integration are guaranteed
-to be identical to those used during offline training (prodmp_extractor) and
-offline validation. This fixes the previous inconsistencies where the runtime
-used a different RBF width, dropped the phase multiplier, doubled tau, and applied
-the spatial rotation/scaling in the wrong convention.
+All ProDMP mathematics is delegated to ``prodmp_core.ProDMP``, so the basis
+functions, phase multiplier, spatial scaling and integration are identical to
+those used in offline training (prodmp_extractor).
 
 Implementation follows Cai & Liu (2023):
   * f(s) = gamma R f_d(s)  (Eq. 5), gamma = ||g - x0|| / ||g_d - x0_d|| (Eq. 6),
@@ -119,29 +116,14 @@ class ProDMPReferenceGenerator(Node):
         # can drive the other arm by simply changing the 'arm' parameter.
         ee_field = f"ee_pose_{self.arm}"
         self._ee_field = ee_field
-        # This node has NO QpTarget publisher. It used to publish its
-        # clock-integrated rollout on /prodmp/target_state/<arm>, described as
-        # an input to the arbitrator -- but the arbitrator never subscribed to
-        # it (it has no prodmp_target_topic parameter and no such
-        # subscription), so that topic fed nothing but RViz and the bag
-        # recorder while claiming to be part of the control path.
-        #
-        # The ProDMP now reaches the arbitrator through exactly ONE channel:
-        # /prodmp/generalization/<arm> (see self.generalization_pub below).
-        # That message carries the generalization SPECIFICATION -- start, goal,
-        # tau, orientation goal, frame, anchor -- from which the arbitrator
-        # rebuilds the full trajectory distribution (mean path AND per-step
-        # covariance) using the same .npz weights. A single QpTarget pose could
-        # never replace it: the arbitrator needs the whole path to project j*
-        # onto, and the covariance at every step for C_R/C_H.
-        #
-        # For the per-tick autonomous contribution, use
-        # /arbitrator/guidance_target/<arm>: it is the same QpTarget type, it
-        # is the look-ahead target that ACTUALLY blends, it is driven by the
-        # geometric j* rather than this node's independent clock, and it is
-        # already recorded. This node's own clock advances independently of
-        # j*, so its integrated pose drifts out of sync with the blend as soon
-        # as the operator pauses or moves at a different speed than the model.
+        # This node publishes no QpTarget. The ProDMP reaches the arbitrator
+        # only through /prodmp/generalization/<arm> (self.generalization_pub):
+        # the generalization SPECIFICATION (start, goal, tau, orientation
+        # goal, frame, anchor), from which the arbitrator rebuilds the whole
+        # trajectory distribution with the same weights -- it needs the full
+        # path to project j* onto and the covariance at every step for
+        # C_R/C_H. This node's own clock-driven rollout only feeds RViz; it
+        # runs independently of j*, so it is not a control input.
         self.marker_pub = self.create_publisher(Marker, f"/rviz/prodmp_target_marker_{self.arm}", 1)
 
         # Rich RViz visualisation (planned path, +/-2 sigma tube, start/goal, live
@@ -164,40 +146,16 @@ class ProDMPReferenceGenerator(Node):
         # offline-learned one (which ends at the trained goal, not the
         # current goal).
         #
-        # Unified ProDMP generalization interface (triago-unified-prodmp-
-        # generalization-migration-handoff): this is a typed
-        # triago_shared_autonomy_msgs/ProDMPGeneralization message, the SAME
-        # message type published by every arm's reference generator
-        # regardless of trajectory-frame mode. The single arbitrator
-        # subscribes with ONE subscription type / ONE callback per arm and
-        # branches internally on trajectory_frame (see
-        # shared_autonomy_arbitrator/arbitrator_node.py's
-        # _generalization_callback). This REPLACES the previous untyped
-        # Float64MultiArray broadcast (right) and the left-only typed
-        # triago_cbf_msgs/ObjectRelativeProDMPInit contract -- both are
-        # removed from the active control graph after this migration.
-        # _generation_id increments only on a FRESH generalization (see
-        # _publish_generalization/​_generalization_runtime_context below);
-        # the arbitrator keys its dedup/staleness logic on
-        # (arm, generation_id, header.stamp) rather than a floating-point
-        # comparison over start/goal.
+        # Every arm's generator publishes the same ProDMPGeneralization type;
+        # the arbitrator branches on trajectory_frame. generation_id changes
+        # only on a FRESH generalization, and the arbitrator detects
+        # duplicates on (arm, generation_id, header.stamp).
         #
-        # Restart-safe generation identity (three-issue-fix handoff, Issue
-        # 3): a plain per-process counter starting at 0 is only unique
-        # WITHIN one process's lifetime. If this generator process is
-        # restarted while the arbitrator keeps running, a bare counter would
-        # replay generation_id=1 with a new header.stamp, which the
-        # arbitrator (correctly, given ITS contract) treats as a CONFLICT
-        # and rejects -- permanently blocking a fresh trajectory until the
-        # arbitrator itself is also restarted or its dedup state is reset.
-        # Fix: split the uint64 generation_id into a random 32-bit
-        # process-session prefix (self._generation_session, drawn once at
-        # startup) and a 32-bit per-process counter
-        # (self._generation_counter). This keeps monotonic local ordering
-        # AND makes the composite id collide across restarts only with
-        # negligible probability, without changing the message definition
-        # -- see _next_generation_id below and _publish_generalization's
-        # use of it.
+        # generation_id is restart-safe: a random 32-bit session prefix
+        # (self._generation_session, drawn at startup) plus a 32-bit counter
+        # (self._generation_counter). A bare counter would replay
+        # generation_id=1 after a generator restart, which the arbitrator
+        # rejects as a conflict (see _next_generation_id).
         self.generalization_pub = self.create_publisher(
             ProDMPGeneralization, f"/prodmp/generalization/{self.arm}", latched)
         self._generation_session = secrets.randbits(32)
@@ -241,7 +199,7 @@ class ProDMPReferenceGenerator(Node):
 
         self.declare_parameter('data_dir', default_params.get('data_dir', '/tmp/prodmp_data'))
         self.declare_parameter('output_filename', default_params.get('output_filename', 'prodmp_extracted_data'))
-        # Model format for THIS instance (Stage 9): 'prodmp_processing' (the
+        # Model format for THIS instance: 'prodmp_processing' (the
         # .npz written by extractor_node, default) or 'prodmp_learning' (a
         # model written by prodmp_learning's extract_model), loaded from
         # <learning_model_dir>/<arm>/<learning_model_filename>_<arm>.npz
@@ -256,19 +214,8 @@ class ProDMPReferenceGenerator(Node):
         self.declare_parameter('dt', float(default_params.get('dt', 0.01)))
         self.declare_parameter('num_basis', int(default_params.get('num_basis', 500)))
         self.declare_parameter('basis_width', float(default_params.get('basis_width', 1.0)))
-        # Which arm this instance drives and where its reference is published.
-        # NOTE: previously hardcoded to 'left' here, unlike every other parameter in
-        # this function, so a YAML edit to arm: right had NO effect on this node
-        # (it was always overridden back to 'left' at declare_parameter time,
-        # unless a launch-file/CLI override was passed explicitly).
+        # Which arm this instance drives.
         self.declare_parameter('arm', default_params.get('arm', 'left'))
-        # NOTE: the 'target_topic' parameter was REMOVED along with the
-        # /prodmp/target_state/<arm> publisher it configured. Nothing in the
-        # workspace subscribed to that topic; the ProDMP now reaches the
-        # arbitrator only through /prodmp/generalization/<arm>. An override for
-        # 'target_topic' left in an old YAML or launch file is simply ignored
-        # (ROS 2 tolerates undeclared parameter overrides passed this way), so
-        # a stale config cannot silently resurrect a dead publisher.
         # Target goal for generalisation. When use_nominal_goal is false, these
         # override the trained nominal goal with a user/perception-provided one.
         # goal_position: [x, y, z] in meters (base_footprint frame).
@@ -300,16 +247,11 @@ class ProDMPReferenceGenerator(Node):
         # Orientation arrows drawn along the path (fewer = less clutter).
         self.declare_parameter('rviz_arrow_count', 6)
 
-        # Explicit generalization frame/skill metadata (unified ProDMP
-        # generalization migration, Section 8.2). This is a declarative,
-        # deployment-level statement of what THIS node is expected to
-        # publish -- used for validation/logging in
-        # _generalization_runtime_context (which warns if a subclass tries
-        # to publish a frame other than 'base' from the BASE implementation)
-        # and echoed into every ProDMPGeneralization message's skill_name
-        # field. The actual per-message trajectory_frame enum value is
-        # always derived from this string, not read twice from two
-        # different places.
+        # Generalization frame/skill metadata this node is expected to
+        # publish: checked in _generalization_runtime_context (which warns if
+        # the BASE implementation is asked for a frame other than 'base') and
+        # echoed into skill_name. The message's trajectory_frame enum is
+        # always derived from this string.
         self.declare_parameter(
             'generalization.trajectory_frame',
             str(default_params.get('generalization.trajectory_frame', 'base')))
@@ -547,11 +489,9 @@ class ProDMPReferenceGenerator(Node):
             f"Path start re-anchored to the EE: {np.round(self.start_pos, 3)}.")
 
     def _generalization_runtime_context(self) -> dict:
-        """Return this generator's frame/metadata for the unified
-        ProDMPGeneralization message (triago-unified-prodmp-generalization-
-        migration-handoff, Section 5.2). The BASE implementation here is the
-        right-arm/base-frame default: TRAJECTORY_FRAME_BASE, no object
-        anchor. The held-object left-handover subclass
+        """Return this generator's frame/metadata for the
+        ProDMPGeneralization message. This BASE implementation returns
+        TRAJECTORY_FRAME_BASE with no object anchor. The held-object subclass
         (prodmp_reference_generator_with_arbitrator_phase.py) overrides this
         to return TRAJECTORY_FRAME_OBJECT plus the object_id/candidate_id/
         anchor_pose for its 'held_object' goal source, and otherwise defers
@@ -581,18 +521,10 @@ class ProDMPReferenceGenerator(Node):
         this process's random session prefix (self._generation_session,
         drawn once at __init__ via secrets.randbits(32)), the low 32 bits
         are a per-process monotonic counter (self._generation_counter).
-        This is the preferred fix for the three-issue-fix handoff's Issue
-        3: a bare per-process counter starting at 0 collides with a
-        pre-restart generator's identity of the same value, causing the
-        arbitrator to reject a perfectly fresh post-restart generalization
-        as a conflict. A restarted process draws a NEW random session
-        prefix, so its first fresh generalization gets a composite id the
-        arbitrator has never seen and is accepted -- while ordering WITHIN
-        one process session remains strictly monotonic (unchanged local
-        behavior). Supports > 4 billion generations per process session
-        before raising; shared unchanged by the held-object subclass, which
-        calls this via the inherited _publish_generalization rather than
-        reimplementing generation_id assignment."""
+        A restarted process draws a new prefix, so its first generalization
+        is never mistaken by the arbitrator for a conflicting redelivery of a
+        pre-restart id. Raises after 2^32 generations per session. Also used
+        by the held-object subclass via _publish_generalization."""
         self._generation_counter += 1
         if self._generation_counter > 0xFFFFFFFF:
             raise OverflowError(
@@ -601,15 +533,14 @@ class ProDMPReferenceGenerator(Node):
         return (self._generation_session << 32) | self._generation_counter
 
     def _publish_generalization(self, preserve_state: bool = False):
-        """Publish the unified ProDMPGeneralization message on the latched
-        topic (triago-unified-prodmp-generalization-migration-handoff,
-        Section 5.1/5.2). These fields fully determine the generalized
+        """Publish the ProDMPGeneralization message on the latched topic.
+        These fields fully determine the generalized
         trajectory (together with the y0_nom/g_nom the arbitrator loads from
         the SAME .npz), so the arbitrator reconstructs an identical
         mu(s)/mu_dot(s)/Sigma(s) instead of the nominal offline trajectory.
 
-        preserve_state: False for a fresh skill (re)initialization -- the
-        default, unchanged behavior, which resets the arbitrator's
+        preserve_state: False for a fresh skill (re)initialization (the
+        default), which resets the arbitrator's
         x_ref/q_ref/j_prev/alpha/M_Da for this arm's context. True marks this
         broadcast as an intentional new trajectory VERSION that must
         preserve arbitration state across the update (e.g. a live retarget
@@ -617,15 +548,10 @@ class ProDMPReferenceGenerator(Node):
         skill instance. See shared_autonomy_arbitrator/arbitrator_node.py's
         _generalization_callback for the consuming side.
 
-        _generation_id is incremented HERE, on every call to this method --
-        i.e. once per fresh generalization, matching the "increment on
-        fresh initialization" row of the migration handoff's Section 5.4
-        lifecycle table. A caller that wants to republish the SAME
-        generalization idempotently (e.g. a restarted arbitrator's
-        TRANSIENT_LOCAL re-delivery) relies on the publisher's QoS to
-        redeliver the LAST published message, not on this method being
-        called again -- do not call this method to "resend" without an
-        actual new resolution.
+        A new generation_id is drawn on every call, i.e. once per fresh
+        generalization. Redelivery of the SAME generalization (e.g. to a
+        restarted arbitrator) relies on the TRANSIENT_LOCAL QoS, so do not
+        call this method to "resend" without a new resolution.
         """
         context = self._generalization_runtime_context()
 
@@ -658,7 +584,7 @@ class ProDMPReferenceGenerator(Node):
             return
         if self.learning_model is not None:
             # This node's own clock-driven rollout feeds nothing in the control
-            # path (see ARCH-02); a prodmp_learning model has no equivalent of
+            # path; a prodmp_learning model has no equivalent of
             # the per-tick transformation-system integration below. The RViz
             # plan is still republished at rviz_rate_hz: it is only ever sent
             # from this timer, so skipping it would leave RViz empty.
@@ -709,15 +635,6 @@ class ProDMPReferenceGenerator(Node):
             self._marker_tick += 1
             if self._marker_tick % period == 0:
                 self.publish_reference_markers()
-
-    # NOTE: publish_target() was REMOVED. It packed self.current_pos/
-    # current_vel/current_ori_rv into a QpTarget on /prodmp/target_state/<arm>
-    # every tick. Nothing in the workspace subscribed to that topic. The
-    # integrated state it published is still computed (timer_callback) and is
-    # still shown in RViz via publish_marker/publish_reference_markers, but it
-    # is no longer broadcast as if it were a control input. The per-tick
-    # autonomous contribution that actually blends is published by the
-    # arbitrator on /arbitrator/guidance_target/<arm>.
 
     def publish_marker(self):
         marker = Marker()

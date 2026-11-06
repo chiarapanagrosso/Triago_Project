@@ -38,8 +38,7 @@ class HaptionStrategyClutch(HaptionStrategyBase):
         # comes up, and that residual device velocity has no relationship to
         # intended robot motion. Applying it as a raw step input excites a
         # ring in W_sync's spring-damper (observed on hardware: sharp force/
-        # velocity bursts immediately after clutch release, see
-        # haption_force_manager/CONTEXT.md). Ramp v_cmd/w_cmd linearly from 0
+        # velocity bursts right after clutch release). Ramp v_cmd/w_cmd linearly from 0
         # to their real value over this duration instead of jumping straight
         # to whatever the device happens to read right then. Only the
         # RELEASE is ramped -- engagement still halts instantly (0.0 above),

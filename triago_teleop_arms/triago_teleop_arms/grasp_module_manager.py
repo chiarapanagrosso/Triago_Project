@@ -36,14 +36,10 @@ from triago_teleop_arms.handover_grasp_band import (
 def _align_single_axis(source: np.ndarray, target: np.ndarray) -> Rotation:
     """Rotation mapping the single vector ``source`` onto ``target``.
 
-    Aligning just one vector pair leaves the rotation ABOUT that axis
-    undetermined (any twist satisfies the constraint) -- SciPy warns
-    "Optimal rotation is not uniquely or poorly defined" for exactly this
-    reason. That is expected here, not a bug: every caller immediately
+    One vector pair leaves the twist about that axis undetermined, so SciPy
+    warns "Optimal rotation is not uniquely or poorly defined". Every caller
     composes the result with an explicit `Rotation.from_euler('z', theta)`
-    to pin down that missing twist, so the underdetermined component is
-    handled deliberately rather than silently relied upon. Suppress the
-    warning at the source instead of at every call site or globally.
+    that fixes the twist, so the warning is suppressed here.
     """
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -1530,8 +1526,8 @@ class GraspModuleManager:
         insertion we first null the LATERAL offset from the object's approach
         axis and square up the orientation. The centering
         target keeps (or slightly backs off to) a small standoff behind the grasp
-        point so the correction happens in free space -- it does NOT retreat all
-        the way to the pregrasp pose (that was the slow, wide motion).
+        point so the correction happens in free space, without retreating all
+        the way to the pregrasp pose.
         """
         p_real = getattr(self.manager, f'p_real_{arm}')
         if p_real is None:
@@ -1600,10 +1596,7 @@ class GraspModuleManager:
         /model_states (via _world_to_base_pose), falling back to the grasp
         candidate's planned grasp pose/orientation when the live object pose
         is unavailable (e.g. object not yet seen in /model_states this tick).
-        This is the "attachment transform" the handoff's held-object tracker
-        composes with the live EE pose every tick, instead of approximating
-        the object as exactly coincident with the EE origin (see
-        _attached_object_pose).
+        _attached_object_pose composes it with the live EE pose every tick.
         """
         ee_position = getattr(self.manager, f'p_real_{arm}')
         ee_orientation = getattr(self.manager, f'q_real_{arm}')
@@ -1633,11 +1626,9 @@ class GraspModuleManager:
 
             T_base_object(t) = T_base_ee(t) * T_ee_object
 
-        Falls back to treating the object as coincident with the EE (the
-        previous approximation) when no attach transform was captured (e.g.
-        loaded from an older session / attach happened before this feature
-        existed). Returns (position, orientation_xyzw) or (None, None) if the
-        EE pose itself is unavailable.
+        Falls back to treating the object as coincident with the EE when no
+        attach transform was captured. Returns (position, orientation_xyzw)
+        or (None, None) if the EE pose itself is unavailable.
         """
         ee_position = getattr(self.manager, f'p_real_{arm}')
         ee_orientation = getattr(self.manager, f'q_real_{arm}')
@@ -2535,7 +2526,7 @@ class GraspModuleManager:
                 markers.markers.append(sphere)
             else:
                 self._delete_marker(markers, stamp, f'continuous_grasp_ready_{arm}', id_offset + 70)
-            # The old "GRASP READY" text marker is gone; make sure none is left.
+            # Delete any GRASP READY text marker still shown in RViz.
             self._delete_marker(markers, stamp, f'continuous_grasp_text_{arm}', id_offset + 50)
 
             # During a grasp transaction, show the grasp target (contact
@@ -3373,8 +3364,7 @@ class GraspModuleManager:
         obstacles) stays correct as the grasping arm moves. The object moves
         rigidly with the EE; its live pose is reconstructed from the current
         EE pose composed with the rigid transform captured at attach time
-        (see _capture_attach_transform / _attached_object_pose), rather than
-        approximated as exactly coincident with the EE origin.
+        (see _capture_attach_transform / _attached_object_pose).
         """
         for arm in ('left', 'right'):
             candidate = self.attached[arm]

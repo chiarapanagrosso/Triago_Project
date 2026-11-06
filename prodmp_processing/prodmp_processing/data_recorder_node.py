@@ -22,9 +22,9 @@ Automatic recording:
   * One automatic take is recorded per node lifetime. Restart only this recorder
     node for the next take; the simulation/robot stack can remain running.
 
-Optional legacy fallback:
-  * stop_on_gripper_button_fallback:=true restores stopping on the raw Haption
-    gripper-button rising edge. This is useful only when the grasp module is not
+Optional fallback:
+  * stop_on_gripper_button_fallback:=true stops on the raw Haption
+    gripper-button rising edge instead. Useful only when the grasp module is not
     publishing GraspStateUpdate messages.
 
 Manual fallback services:
@@ -43,11 +43,9 @@ Record the left-arm handover approach the SAME way as any other arm's demos
 left-handover skill assumes the held object is stationary during the
 demonstrated approach (start the take once the right arm is already holding
 the object, before moving it again); no object-pose columns are needed in
-training data. Object motion AFTER training is handled entirely at runtime
-by prodmp_reference_generator_with_arbitrator_phase.py's held_object goal
-source, which retargets the goal from the live held-object pose without
-touching the learned trajectory shape -- see the left-handover steering
-note for the full split between train-time and run-time responsibilities.
+training data. Object motion is handled at runtime: the reference generator
+generalizes once against the held-object pose at activation, and the
+arbitrator carries the trajectory with the live object pose.
 """
 
 import csv
@@ -79,7 +77,7 @@ class DataRecorderNode(Node):
             'grasp_state_topic', '/grasp_module/grasp_state'
         ).get_parameter_value().string_value
 
-        # Optional legacy fallback for stacks without grasp-state messages.
+        # Optional fallback for stacks without grasp-state messages.
         self.stop_on_gripper_button_fallback = self.declare_parameter(
             'stop_on_gripper_button_fallback', False
         ).get_parameter_value().bool_value
@@ -169,7 +167,7 @@ class DataRecorderNode(Node):
             self._close_take()
 
     def buttons_callback(self, msg: Int8MultiArray):
-        """Optional legacy stop on the raw Haption gripper-button edge."""
+        """Optional stop on the raw Haption gripper-button edge."""
         buttons = list(msg.data)
         if not self._previous_buttons:
             self._previous_buttons = buttons
