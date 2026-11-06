@@ -4,8 +4,8 @@
 #include "haption_force_manager/strategies/sync_force_feedback.hpp"
 
 // SyncForceFeedback is the only feedback strategy this package ships
-// (W_external = W_sync + optional W_guide, see CONTEXT.md); there is no
-// longer a `feedback.strategy` selector to branch on here.
+// (W_external = W_sync + optional W_guide); the node reads no strategy
+// selector.
 int main(int argc, char ** argv) {
     rclcpp::init(argc, argv);
     rclcpp::NodeOptions options;

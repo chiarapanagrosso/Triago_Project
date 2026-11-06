@@ -3,25 +3,21 @@
 
 // guidance_impedance_feedback.hpp
 //
-// Canonical implementation of W_guide: the single explicit ProDMP guidance
-// force law shared by BOTH the CFx and CFBx experimental conditions (see
-// CONTEXT.md, "Core experimental invariant": W_guide^CFx == W_guide^CFBx for
-// identical operator/guidance inputs). This is the same math currently
-// embedded in TrajectoryGuidanceStrategy; TrajectoryGuidanceStrategy is
-// refactored (follow-up commit) into a thin wrapper delegating to this
-// component.
+// Impedance implementation of W_guide: the explicit ProDMP guidance force
+// law shared by BOTH the CFI and CFBI experimental conditions. Core
+// experimental invariant: W_guide^CFI == W_guide^CFBI for identical
+// operator/guidance inputs (test_guidance_renderer_invariants.cpp).
 //
 // INVARIANT: this component must NOT read the executed QP reference
 // (/qp/target_state/<arm>) and must NOT know whether B (upstream reference
-// blending) is enabled -- see CONTEXT.md invariants 2 and 4. Its operator
+// blending) is enabled. Its operator
 // anchor is always the RAW teleop target (GuidanceInput::operator_state),
 // supplied by the caller.
 //
 // INVARIANT: Eigen only, no ROS headers. No frame conversion or global
 // limiting here -- that remains the exclusive responsibility of
 // HapticStrategyBase. Guidance-only limiting (max_force/max_torque below)
-// happens BEFORE summation with W_sync, as required by the handoff (Point 4:
-// "Guidance-only limiting happens before summing with W_sync").
+// happens BEFORE summation with W_sync.
 
 #include "haption_force_manager/components/first_order_filter.hpp"
 #include "haption_force_manager/model/haptic_types.hpp"
@@ -31,10 +27,9 @@
 
 namespace haption_force_manager {
 
-// 2026-10-02: simplified to a pure spring toward the guidance target. The
-// damping term (and the target velocity it needed), the position/orientation
-// error saturation, the authority scaling and the velocity filter are gone;
-// only the final force/torque norm is limited. See CONTEXT.md.
+// A pure spring toward the guidance target: no damping, no error
+// saturation, no authority scaling, no velocity filter; only the final
+// force/torque norm is limited.
 struct GuidanceFeedbackConfig {
     double linear_stiffness{30.0};    // N/m
     double angular_stiffness{0.3};    // Nm/rad

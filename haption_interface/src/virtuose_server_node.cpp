@@ -3,9 +3,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 // Configuration-file-driven Virtuose server: Triago base frame alignment, a
 // watchdog on the incoming force command, command slew-limiting, and
-// same-tick device damping applied before the hardware force clamp. This is
-// the only virtuose_server_node -- the older bare/no-safety variant (no
-// watchdog, no slew limit, no damping) has been removed.
+// same-tick device damping applied before the hardware force clamp.
 
 // Libraries
 #include <iostream>
@@ -141,16 +139,10 @@ private:
 
     // Same-tick damping is passive with respect to CROSS-PROCESS latency
     // (see the comment above), but virtGetPhysicalSpeed is still a raw,
-    // unfiltered sensor reading -- and this codebase already documents the
-    // consequence elsewhere (haption_force_manager's SyncFeedbackComponent):
-    // "unfiltered sensor noise multiplied by damping shows up directly as
-    // high-frequency force on the handle". Reported symptom: continuous
-    // small-amplitude buzz on virtuose/velocity with no grasp/teleop action
-    // and a smooth (non-oscillating) commanded force -- i.e. the noise is
-    // injected HERE, by feeding raw velocity noise through damping into a
-    // real motor torque, not upstream. y[k] = alpha*x[k] + (1-alpha)*y[k-1];
-    // alpha=1.0 (default) is a no-op -- filtering must be enabled/tuned on
-    // the device to confirm before changing the default.
+    // unfiltered sensor reading: sensor noise multiplied by damping shows up
+    // directly as high-frequency force on the handle. This optional filter
+    // acts on the velocity fed to the damping only:
+    // y[k] = alpha*x[k] + (1-alpha)*y[k-1]; alpha=1.0 (default) is a no-op.
     double damping_velocity_lpf_alpha_{1.0};
     std::array<float, 6> filtered_velocity_{};
 
@@ -704,8 +696,7 @@ private:
         // debug_mode is on silently eats into the same tick budget the
         // servo loop's fixed timestep depends on (see the jitter check
         // above), and can itself be the thing causing the jitter that
-        // trips it. Only the log line used to be throttled -- now the
-        // actual SDK calls are too.
+        // trips it.
         if (debug_mode_) {
             const bool due_for_hw_poll = !have_last_hw_poll_ ||
                 std::chrono::duration<double>(

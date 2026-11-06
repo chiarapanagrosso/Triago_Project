@@ -1199,14 +1199,11 @@ void QPControllerNode::controlLoop() {
         // discontinuous image jump (jiggle) every tick the gaze hovers near
         // that threshold; unconditionally reseeding every cycle defeats it.
         //
-        // The one thing plain persistence gets wrong is recovery: after a
-        // single near-vertical gaze tick (e.g. looking straight down during
-        // tuck at startup) swaps head_gaze_up_ to the fallback axis, nothing
-        // ever moved it back, stranding every later frame on that fallback
-        // even once gaze was nowhere near vertical. Fix that with a second,
-        // looser threshold (0.9 vs lookAtOpticalRotation's 0.98) purely for
-        // recovering to the canonical axis -- a Schmitt trigger, so the two
-        // thresholds never fight and can't flip-flop tick to tick.
+        // Persistence alone would never recover: one near-vertical gaze tick
+        // (e.g. looking straight down during tuck) would leave head_gaze_up_
+        // on the fallback axis for good. A second, looser threshold (0.9 vs
+        // lookAtOpticalRotation's 0.98) recovers the canonical axis -- a
+        // Schmitt trigger, so the two thresholds cannot flip-flop.
         if (gaze_distance > 1.0e-9 &&
             !head_gaze_up_.isApprox(hand_tracking_world_up_, 1e-9) &&
             std::abs(gaze_direction.dot(hand_tracking_world_up_)) < 0.9) {
@@ -1505,8 +1502,8 @@ void QPControllerNode::controlLoop() {
         current_delta_vis(0) = sol[n_dof_ + 4]; // Vis Left
         current_delta_vis(1) = sol[n_dof_ + 5]; // Vis Right
 
-        // Head CLF slacks are appended after the existing arm and vision slacks,
-        // preserving all legacy indices.
+        // Head CLF slacks are appended after the arm and vision slacks, so
+        // their indices are unchanged.
         const double current_head_slack_pos = sol[n_dof_ + 6];
         const double current_head_slack_rot = sol[n_dof_ + 7];
 
@@ -1793,11 +1790,9 @@ void QPControllerNode::controlLoop() {
             manip_info_pub_->publish(manipulability_msg);
 
         // ==============================================================================
-        // HAPTIC CBF WRENCH COMPUTATION (HIGHLY OPTIMIZED DUAL-SPACE PROJECTION)
-        // Disabled 2026-09-22: nothing on the device actually renders this wrench
-        // (only live_plotter_QP_wrench.py and the experiment rosbag recorder ever
-        // subscribed to /qp/cbf_haptic_wrench/<arm>); kept as reference while we
-        // investigate a continuous sim-only device vibration unrelated to this path.
+        // HAPTIC CBF WRENCH COMPUTATION (DUAL-SPACE PROJECTION) -- DISABLED.
+        // Nothing on the device renders this wrench. The publishers are still
+        // created, so /qp/cbf_haptic_wrench/<arm> exists but carries no data.
         // ==============================================================================
         /*
         int joint_cbf_base_idx = MAX_CBF_CONSTRAINTS + 6;

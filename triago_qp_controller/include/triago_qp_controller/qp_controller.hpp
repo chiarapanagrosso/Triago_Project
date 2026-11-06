@@ -184,8 +184,7 @@ private:
     // lookAtOpticalRotation()'s hysteresis (only swapping to a fallback axis
     // once gaze gets within ~11 deg of the CURRENT up) is what prevents a
     // ~90 deg discontinuous image jump every tick the gaze direction hovers
-    // near that threshold. Reseeding it from hand_tracking_world_up_ every
-    // cycle was tried and reintroduced exactly that jiggle.
+    // near that threshold; reseeding it every cycle would bring that jump back.
     //
     // The self-tracking branch instead recovers this back to
     // hand_tracking_world_up_ with a second, looser threshold, purely to

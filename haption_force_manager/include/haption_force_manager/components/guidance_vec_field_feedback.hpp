@@ -43,8 +43,8 @@
 // INVARIANT: Eigen only, no ROS headers. No trajectory tables here: only the
 // one path sample published by the arbitrator.
 //
-// INVARIANT: no velocity enters the law. (A velocity-gated "leaving cue" was
-// removed 2026-10-02: it destabilised the control loop.)
+// INVARIANT: no velocity enters the law (a velocity-gated term destabilises
+// the control loop).
 
 #include "haption_force_manager/components/first_order_filter.hpp"
 #include "haption_force_manager/model/haptic_types.hpp"

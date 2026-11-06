@@ -551,10 +551,7 @@ private:
     // surface-module dependency). The FINAL accepted plane's footprint (used
     // for object association) additionally applies percentile-trimming
     // (see computeRobustFootprint()), which is the specific robustness
-    // improvement of avoiding raw extrema from plane inliers. A true
-    // convex-hull polygon footprint is a reasonable future
-    // refinement if the rectangle approximation proves too permissive/tight
-    // in practice.
+    // improvement of avoiding raw extrema from plane inliers.
     std::optional<PlaneCandidate> findSupportSurface(
         const pcl::PointCloud<pcl::PointXYZ>::Ptr& preprocessed_cloud)
     {
@@ -1405,17 +1402,9 @@ private:
         for (auto& trk : tracked_objects_) {
             if (trk.state == TrackState::DELETED) continue;
             // Temporal quality: how many consecutive successful observations
-            // this track has, relative to what's needed for confirmation.
-            // NOTE: this used to be "consecutive_hits / (track_age_s * 5.0)",
-            // which silently assumed a 5Hz input rate (inherited from the
-            // an older hard-coded 5 Hz assumption).
-            // At the actual ~1Hz /filtered_cloud rate observed in practice,
-            // consecutive_hits and track_age_s grow at the same pace, so that
-            // formula was mathematically capped at ~0.2 forever regardless
-            // of how long/well a track was observed -- confidence could
-            // never reach any reasonable convergence threshold. Using a
-            // frame-count ratio instead of a hardcoded rate assumption makes
-            // this correct at any input rate.
+            // this track has, relative to what's needed for confirmation. A
+            // frame-count ratio, so it does not depend on the input rate
+            // (/filtered_cloud arrives at ~1 Hz).
             float temporal_q = std::clamp(
                 static_cast<float>(trk.consecutive_hits) / (2.0f * static_cast<float>(confirmation_hits_)),
                 0.0f, 1.0f);

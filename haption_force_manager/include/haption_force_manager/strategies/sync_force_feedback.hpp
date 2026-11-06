@@ -3,11 +3,8 @@
 
 // sync_force_feedback.hpp
 //
-// SyncForceFeedback is the NEW canonical composite strategy for
-// all four clutch shared-autonomy experimental conditions (C, CFI, CFV, CB, CFBI, CFBV).
-// See CONTEXT.md for the full architecture rationale; this header is the
-// direct implementation of handoff Sections 4, 6 (Points 9-19), and the
-// reference pseudocode in Section 13.
+// SyncForceFeedback is the composite feedback strategy for all six clutch
+// shared-autonomy experimental conditions (C, CFI, CFV, CB, CFBI, CFBV).
 //
 // W_external = W_sync + (guidance_enabled && guidance fresh ? W_guide : 0)
 //
@@ -21,16 +18,14 @@
 //   W_sync reference input  : /qp/target_state/<arm>   (executed QP reference)
 //   W_sync actual input     : /qp_debug/ee_real         (actual robot EE)
 //   W_guide operator anchor : /teleop/target_state/<arm> (RAW operator target,
-//                              NEVER the executed/blended reference -- see
-//                              CONTEXT.md invariant 4)
+//                              NEVER the executed/blended reference)
 //   W_guide path geometry   : /arbitrator/guidance_geometry/<arm>
 //                              (GuidanceGeometry: one path sample + tangent +
 //                              covariance, see the msg for which sample)
 //
-// Fail-safe behavior (handoff Point 15):
+// Fail-safe behavior:
 //   * stale/missing actual state OR executed reference -> zero external
-//     wrench (matches every other strategy's "invalid state -> zero"
-//     convention).
+//     wrench.
 //   * stale/missing guidance input (operator anchor or path geometry) ->
 //     degrade to sync-only (W_guide is simply not added); NEVER zero all
 //     feedback just because guidance is unavailable.
@@ -54,8 +49,7 @@
 // The renderer selects the RENDERING LAW only, when guidance_enabled (F) is
 // on; it is orthogonal to B. Both renderers need the same two fresh inputs
 // (operator anchor + geometry), so there is exactly one per-tick modality
-// branch (guidance_ready) and no blending_enabled concept anywhere (see
-// CONTEXT.md, "Renderer invariant").
+// branch (guidance_ready) and no blending_enabled concept anywhere.
 
 #include "haption_force_manager/components/guidance_impedance_feedback.hpp"
 #include "haption_force_manager/components/guidance_vec_field_feedback.hpp"
@@ -81,7 +75,7 @@ class SyncForceFeedback final : public HapticStrategyBase {
 public:
     explicit SyncForceFeedback(const rclcpp::NodeOptions & options)
     : HapticStrategyBase(options) {
-        // --- W_sync configuration (handoff Point 20 defaults) ---
+        // --- W_sync configuration ---
         SyncFeedbackConfig sync_config;
         sync_config.linear_stiffness = declare_parameter<double>(
             "feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m", 30.0);
@@ -174,7 +168,7 @@ public:
             });
 
         // --- W_guide subscriptions: RAW operator target (NEVER the executed
-        // reference -- see the header comment / CONTEXT.md invariant 4) ---
+        // reference -- see the header comment) ---
         left_operator_sub_ = create_subscription<triago_qp_msgs::msg::QpTarget>(
             declare_parameter<std::string>(
                 "feedback.topics.teleop_target_left", "/teleop/target_state/left"),
@@ -212,7 +206,7 @@ public:
                 right_.geometry_stamp = now();
             });
 
-        // --- Debug publishers (handoff Point 23): robot-frame,
+        // --- Debug publishers: robot-frame,
         // pre-Haption-transform wrenches, published with frame_id =
         // base_footprint, matching the rest of the Cartesian reference
         // architecture. ---
@@ -225,8 +219,8 @@ public:
     }
 
 protected:
-    // Reference pseudocode: handoff Section 13. Exactly ONE modality branch
-    // (guidance_ready): NO blending_enabled branch anywhere here.
+    // Exactly ONE modality branch (guidance_ready): NO blending_enabled
+    // branch anywhere here.
     FeedbackParts compute_feedback_parts() override {
         std::lock_guard<std::mutex> lock(data_mutex_);
         // An arm switch must reset sync_component_'s velocity filters even
@@ -318,9 +312,7 @@ private:
     // fresh(): true iff `stamp` was ever set AND the elapsed time since is
     // within `timeout_s`. Uses node-local receipt time (set via now() in the
     // subscription callbacks above), NOT the message's own header stamp, to
-    // avoid incompatible remote clock assumptions across nodes/machines (see
-    // handoff Point 15: "Use node-local receipt time as the primary
-    // watchdog").
+    // avoid incompatible remote clock assumptions across nodes/machines.
     bool fresh(const rclcpp::Time & stamp, double timeout_s) const {
         if (stamp.nanoseconds() == 0) return false;  // never received
         return (now() - stamp).seconds() <= timeout_s;

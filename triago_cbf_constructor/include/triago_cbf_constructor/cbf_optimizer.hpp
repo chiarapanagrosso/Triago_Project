@@ -272,8 +272,8 @@ private:
     //                     enough to brake from the max approach speed.
     // k_brake_          : predictive lookahead [s]; margin grows with approach speed.
     double alpha_ = 0.5;                 // tunable
-    double safety_margin_ = 0.03;        // raised from 0.01 (1cm -> 3cm standoff)
-    double detection_horizon_ = 0.20;    // raised from 0.10 (10cm -> 20cm braking room)
+    double safety_margin_ = 0.03;        // 3 cm standoff
+    double detection_horizon_ = 0.20;    // 20 cm braking room
     double k_brake_ = 0.5;               // predictive braking lookahead [s]
     double selected_velocity_timeout_ = 0.10;
 

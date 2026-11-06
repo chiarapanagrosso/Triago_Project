@@ -6,8 +6,7 @@
 // ROS-independent data model shared by the force components
 // (SyncFeedbackComponent, GuidanceImpedanceFeedback). Decoupling the force
 // mathematics from ROS messages lets the components be unit-tested without
-// constructing any rclcpp/geometry_msgs objects, and lets the same math be
-// reused unchanged across strategies (see CONTEXT.md for the rationale).
+// constructing any rclcpp/geometry_msgs objects.
 //
 // INVARIANT: this header must depend on Eigen only. Do not include any
 // rclcpp/*_msgs headers here -- that dependency belongs in the strategy
@@ -68,7 +67,7 @@ struct GuidanceGeometry {
 // GuidanceInput: everything GuidanceImpedanceFeedback::compute() needs for
 // one tick. Deliberately does NOT contain the executed QP reference -- the
 // guidance component must not know whether B (upstream reference blending)
-// is enabled (see CONTEXT.md, invariant 4).
+// is enabled.
 struct GuidanceInput {
     // ProDMP look-ahead attractor (mu(s)): the `point` of the
     // GuidanceGeometry message. Only its pose is used.

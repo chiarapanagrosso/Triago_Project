@@ -12,9 +12,6 @@
 // This header DOES include ROS message headers (unlike model/haptic_types.hpp
 // and components/*.hpp, which must stay ROS-free). It is meant to be included
 // only from strategy headers.
-//
-// SANDBOX NOTE: there is no ROS 2 toolchain in this session, so this header
-// cannot be compiled here (see CONTEXT.md).
 
 #include "haption_force_manager/model/haptic_types.hpp"
 #include <Eigen/Geometry>

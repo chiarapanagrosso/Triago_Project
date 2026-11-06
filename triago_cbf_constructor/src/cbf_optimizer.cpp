@@ -69,15 +69,13 @@ CBFConstructor::CBFConstructor(
         rclcpp::QoS(rclcpp::KeepLast(1)).transient_local(),
         std::bind(&CBFConstructor::robotDescriptionCallback, this, std::placeholders::_1));
 
-    // auto start_time = std::chrono::steady_clock::now();
     rclcpp::Time start_time = this->now();
     rclcpp::Rate rate(10); // Check 10Hz
     
     while (!urdf_received_ && rclcpp::ok()) {
         rclcpp::spin_some(this->get_node_base_interface());
         
-        // Controllo Timeout
-        //auto elapsed = std::chrono::steady_clock::now() - start_time;
+        // Timeout check
         rclcpp::Time current_time = this->now();
         auto elapsed = current_time - start_time;
         if (elapsed > std::chrono::seconds(5)) {
@@ -395,12 +393,9 @@ void CBFConstructor::qpSelectedVelocityCallback(
 namespace {
 // Shape types matching the visualization_msgs/Marker::{CUBE,CYLINDER,SPHERE}
 // constants that gazebo_groundtruth_obstacles.py and tabletop_perception_node
-// already emit (see triago_perception's marker-construction code). This is
-// the Phase-1 "respect the reported shape type" fix (engineering brief,
-// Section 1.3): every perceived object was previously boxed regardless of
-// marker.type, which is INCORRECT TODAY for any CYLINDER marker (e.g. a
-// "red_cylinder" obstacle gets approximated as a box using scale.x/y/z as if
-// they were box side lengths, rather than [diameter, diameter, length]).
+// already emit (see triago_perception's marker-construction code), so each
+// obstacle gets its reported shape (a CYLINDER marker's scale is
+// [diameter, diameter, length], not box side lengths).
 bool isFiniteAndPositive(double v) { return std::isfinite(v) && v > 0.0; }
 }  // namespace
 
@@ -412,15 +407,13 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
     bool model_changed = false;
 
     for (const auto& marker : msg->markers) {
-        // --- Frame validation (Section 1.3: "Validate header.frame_id"). ---
+        // --- Frame validation. ---
         // obstacleCallback places geometry directly in the universe/world
         // frame (joint 0), which is what the CBF/QP pipeline treats as
         // base_footprint. A marker in any other frame would be silently
         // misplaced with no TF transform applied, corrupting collision
-        // geometry. We do not yet have a generic TF lookup here (Phase 2+ if
-        // a real sensor-frame source is added); for now, reject anything that
-        // isn't already in the expected frame rather than silently
-        // mis-placing it.
+        // geometry. There is no TF lookup here, so anything not already in
+        // the expected frame is rejected.
         static const std::string kExpectedFrame = "base_footprint";
         if (!marker.header.frame_id.empty() && marker.header.frame_id != kExpectedFrame) {
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
@@ -435,15 +428,13 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
         // The groundtruth node sets ns = gazebo_model_name (e.g., "red_cylinder",
         // "picking_table"), which is the same identifier the grasp module uses
         // in GraspStateUpdate.object_id. This ensures both systems refer to the
-        // same obstacle by the same name. tabletop_perception_node (Phase 1)
-        // now sets ns = "<role>_<track_id>" (e.g. "target_17"), which is
-        // likewise unique per tracked object -- both sources satisfy the
-        // "one CBF object per perceived object" identity contract without any
-        // change to this key-extraction line.
+        // same obstacle by the same name. tabletop_perception_node sets
+        // ns = "<role>_<track_id>" (e.g. "target_17"), likewise unique per
+        // tracked object: one CBF object per perceived object.
         std::string obs_name = marker.ns;
 
         // Handle DELETEALL: clear every obstacle this callback has ever
-        // registered (Section 1.3: "Handle DELETE and DELETEALL"). We only
+        // registered. We only
         // clear the marker-sourced obstacles -- world_objects_ registered via
         // GraspStateUpdate are a distinct registry and are intentionally left
         // alone (they are managed by the grasp lifecycle, not this topic).
@@ -492,8 +483,8 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
         double sy = marker.scale.y;
         double sz = marker.scale.z;
 
-        // --- Reject invalid geometry/pose (Section 1.3: "Reject zero, NaN or
-        // invalid dimensions"). A malformed marker must never reach FCL: a
+        // --- Reject invalid geometry/pose (zero, NaN or invalid
+        // dimensions). A malformed marker must never reach FCL: a
         // zero or NaN dimension can produce an FCL shape with undefined
         // collision behaviour, silently defeating the safety boundary this
         // callback exists to enforce. ---
@@ -510,7 +501,7 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
         Eigen::Quaterniond quat(quat_w, quat_x, quat_y, quat_z);
         quat.normalize();
 
-        // --- Shape-aware geometry construction (Section 1.3). ---
+        // --- Shape-aware geometry construction. ---
         // Mirrors the marker-construction convention documented in
         // triago_perception/scripts/gazebo_groundtruth_obstacles.py:
         //   CUBE     -> Box with FULL side lengths (scale.x/y/z), not half-extents.
@@ -566,12 +557,10 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
             geom_model_.geometryObjects[geom_id].placement.translation() = Eigen::Vector3d(x, y, z);
             geom_model_.geometryObjects[geom_id].placement.rotation() = quat.toRotationMatrix();
 
-            // --- Update dimensions/shape when changed (Section 1.3: "Update
-            // geometry when dimensions change beyond a configurable
-            // threshold"). The previous implementation only ever updated
-            // pose; a shrinking/growing perceived object (or a shape-type
-            // change, e.g. UNKNOWN->CYLINDER once enough points accumulate)
-            // never reached the collision model after creation.
+            // --- Update dimensions/shape when they change beyond a
+            // threshold, so a shrinking/growing perceived object (or a
+            // shape-type change, e.g. UNKNOWN->CYLINDER once enough points
+            // accumulate) reaches the collision model, not only its pose.
             //
             // Determine "did the shape category change" by comparing the
             // just-built fcl_shape's runtime type against the existing
@@ -590,7 +579,7 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
                 // same convention used to build it, gated by a small
                 // configurable threshold so pose-only republishes (the common
                 // case) don't trigger a swap every frame.
-                const double kDimChangeThresholdM = 0.01; // 1cm, matches Section 1.3's "configurable threshold"
+                const double kDimChangeThresholdM = 0.01; // 1 cm
                 if (auto* box = dynamic_cast<hpp::fcl::Box*>(geom_model_.geometryObjects[geom_id].geometry.get())) {
                     Eigen::Vector3d full_side = box->halfSide * 2.0;
                     dims_changed = (std::abs(full_side.x() - sx) > kDimChangeThresholdM)
@@ -641,8 +630,7 @@ void CBFConstructor::obstacleCallback(const visualization_msgs::msg::MarkerArray
     }
 
     // If a new object was added, we MUST reinitialize the geom_data_ struct
-    // so FCL knows about the new collision pairs (Section 1.3: "Reinitialize
-    // GeometryData when geometry objects or collision pairs change").
+    // so FCL knows about the new collision pairs.
     if (model_changed) {
         geom_data_ = pinocchio::GeometryData(geom_model_);
     }
@@ -2056,16 +2044,12 @@ void CBFConstructor::configureAttachedObjectPairs(const std::string& arm, const 
 void CBFConstructor::restoreObjectCollisionPairs(const std::string& arm, const std::string& object_id) {
     std::lock_guard<std::mutex> lock(geom_mutex_);
 
-    // Drop any stale per-arm bookkeeping. The rebuild below does NOT rely on it:
-    // the previous approach (store the removed CollisionPair objects, then
-    // addCollisionPair() them back on release) proved fragile. Pinocchio's
-    // addCollisionPair() skips any pair that existCollisionPair() considers
-    // already-present, and CollisionPair equality is order-independent, so the
-    // round-trip could silently fail to re-insert the pairs -- leaving the
-    // gripper<->object and arm<->object collisions permanently unenforced after
-    // release (observed: "Restored N" logged but the active pair count did not
-    // grow, and the next approach found nothing to relax). We now rebuild the
-    // object's pairs deterministically instead.
+    // Drop any stale per-arm bookkeeping; the rebuild below does not rely on
+    // it. Re-adding stored CollisionPair objects is unreliable: Pinocchio's
+    // addCollisionPair() skips pairs existCollisionPair() considers present
+    // (equality is order-independent), which can leave the gripper<->object
+    // and arm<->object collisions unenforced after release. So the object's
+    // pairs are rebuilt deterministically.
     removed_pairs_.erase(objectArmKey(object_id, arm));
 
     // Re-resolve the object's geometry index fresh (defends against a stale

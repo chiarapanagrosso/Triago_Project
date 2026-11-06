@@ -5,15 +5,11 @@
 //
 // Canonical implementation of W_sync: the clutch synchronization
 // spring-damper felt by the operator in EVERY experimental condition
-// (C, CFI, CFV, CB, CFBI, CFBV). See CONTEXT.md for the full architecture rationale.
+// (C, CFI, CFV, CB, CFBI, CFBV).
 //
-// This is the single reusable implementation of the force law that
-// PoseErrorStrategy already computes; PoseErrorStrategy is refactored (in a
-// follow-up commit) into a thin wrapper delegating to this component, and
-// the new SyncForceFeedback uses it directly with
-// executed_reference = /qp/target_state/<arm> (whatever is currently
-// published there -- human-only or blended; this component does not know or
-// care which).
+// SyncForceFeedback uses it with executed_reference = /qp/target_state/<arm>
+// (whatever is published there -- human-only or blended; this component
+// does not know or care which).
 //
 // INVARIANT: Eigen only, no ROS headers. This component must not apply the
 // robot->Haption frame conversion or any global force/torque limiting --
@@ -28,10 +24,7 @@ namespace haption_force_manager {
 struct SyncFeedbackConfig {
     double linear_stiffness{20.0};
     double angular_stiffness{1.0};
-    // Velocity damping terms are a configurable EXTENSION over the legacy
-    // PoseErrorStrategy behavior. Defaulted to 0 so that, with legacy-default
-    // gains, SyncFeedbackComponent reproduces PoseErrorStrategy's output
-    // numerically exactly (see test/test_sync_feedback_component_pbt.cpp).
+    // Velocity damping terms. Defaulted to 0 (pure spring).
     double linear_damping{0.0};
     double angular_damping{0.0};
     // Low-pass filter applied to actual_robot's velocity BEFORE it enters the
@@ -41,11 +34,8 @@ struct SyncFeedbackConfig {
     // output-side lpf_alpha). actual_robot.linear/angular_velocity is
     // measured (ultimately from /joint_states), and unfiltered sensor noise
     // multiplied by *_damping shows up directly as high-frequency force on
-    // the handle -- see README.md "Desktop commissioning": "for
-    // high-frequency buzz correlated with velocity noise, try less damping".
-    // Defaulted to 1.0 (no filtering) so, combined with linear_damping/
-    // angular_damping defaulting to 0, legacy-default gains still reproduce
-    // PoseErrorStrategy's output numerically exactly.
+    // the handle -- see README.md "Desktop commissioning". Defaulted to 1.0
+    // (no filtering).
     double velocity_lpf_alpha{1.0};
 };
 
@@ -59,16 +49,13 @@ public:
     // compute(): F_sync = Kp_lin*(p_actual - p_ref) + Kd_lin*(v_actual_filtered - v_ref)
     //            tau_sync = Kp_ang*orientation_error(actual, ref)
     //                       + Kd_ang*(omega_actual_filtered - omega_ref)
-    // Position sign convention is preserved EXACTLY from the legacy
-    // PoseErrorStrategy: actual minus reference (not reference minus
+    // Position sign convention: actual minus reference (not reference minus
     // actual). Orientation error uses shortest-path quaternion handling (q
-    // and -q must produce the same error), matching PoseErrorStrategy's
-    // existing dot-product sign flip.
+    // and -q must produce the same error) via a dot-product sign flip.
     //
     // v_actual_filtered/omega_actual_filtered are the outputs of a
     // first-order low-pass filter (velocity_lpf_alpha) that this call
-    // advances by one tick, so compute() is no longer stateless/const --
-    // see reset().
+    // advances by one tick, so compute() is stateful -- see reset().
     Wrench6d compute(
         const CartesianState & executed_reference,
         const CartesianState & actual_robot) {

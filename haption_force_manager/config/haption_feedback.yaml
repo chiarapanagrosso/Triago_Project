@@ -25,36 +25,31 @@
     feedback.topics.guidance_geometry_left: /arbitrator/guidance_geometry/left
     feedback.topics.guidance_geometry_right: /arbitrator/guidance_geometry/right
 
-    # clutch_shared_autonomy (feedback:=clutch_shared_autonomy): the NEW
-    # canonical composite strategy for the C/CFI/CFV/CB/CFBI/CFBV shared-autonomy
+    # clutch_shared_autonomy (feedback:=clutch_shared_autonomy): the
+    # composite strategy for the C/CFI/CFV/CB/CFBI/CFBV shared-autonomy
     # factorial experiment. W_external = W_sync + (guidance_enabled ? W_guide
     # : 0). B (blending) is NOT a parameter here -- it is reflected
     # automatically because W_sync reads whatever is currently published on
     # qp/target_state/<arm> (human-only or blended). See
-    # haption_force_manager/CONTEXT.md and README.md for the full
-    # architecture and the condition -> parameter mapping table.
+    # haption_force_manager/README.md for the architecture and the
+    # condition -> parameter mapping table.
     feedback.clutch_shared_autonomy.guidance_enabled: false
     feedback.clutch_shared_autonomy.input_timeout_s: 0.25
     feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
     # W_sync (clutch synchronization feedback, felt in EVERY condition).
     # Damping (linear_damping_ns_per_m/angular_damping_nms_per_rad) is
-    # deliberately 0 here and NOT tunable back on: it moved to
-    # virtuose_config.yaml's damping_lin_ns_per_m/damping_ang_nms_per_rad,
-    # applied same-tick in virtuose_server_node_config.cpp instead. A damper
-    # is only passive if applied in the same tick its velocity was measured;
-    # this is a SEPARATE PROCESS from the device server (crossing at least
-    # one ROS topic hop just to receive /qp_debug/ee_real, then more hops to
-    # deliver the force), so a velocity-dependent term computed here cannot
-    # be passive -- see the reference haption_teleoperation implementation,
-    # which applies the identical rule (ENABLE_GLOBAL_DAMPING* = False in
-    # every force-manager variant, damping only in virtuose_server_node).
+    # deliberately 0 here: it is applied same-tick in virtuose_server_node
+    # (damping_lin_ns_per_m/damping_ang_nms_per_rad in
+    # haption_interface/config/virtuose_config_*.yaml). A damper is only
+    # passive if applied in the same tick its velocity was measured; this
+    # process is ROS topic hops away from the device, so a velocity term
+    # computed here cannot be passive.
     feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m: 30.0
     feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 0.0
     feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 0.5
     feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
-    # Low-pass filter (first-order, alpha in (0,1]) on v_actual; kept even
-    # with damping now zero, since W_sync's damping terms may be re-tuned on
-    # here again later -- 1.0 = no filtering (legacy behavior).
+    # Low-pass filter (first-order, alpha in (0,1]) on v_actual, which only
+    # feeds the (zero) damping terms above. 1.0 = no filtering.
     feedback.clutch_shared_autonomy.sync.velocity_lpf_alpha: 1.0
 
 
@@ -62,9 +57,9 @@
     # arbitrator's guidance_renderer parameter (launch argument guidance_renderer).
 
     # W_guide "impedance" renderer: a pure spring from the operator's raw pose
-    # toward the ProDMP look-ahead target pose (2026-10-02: no damping, no
-    # error saturation, no authority scaling). Identical law for both CFx and
-    # CFBx -- see the core experimental invariant in CONTEXT.md. The force
+    # toward the ProDMP look-ahead target pose (no damping, no error
+    # saturation, no authority scaling). Identical law for both CFx and
+    # CFBx (the core experimental invariant, see README.md). The force
     # grows linearly with the distance and is capped by max_force_n/
     # max_torque_nm only.
     feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 45.0

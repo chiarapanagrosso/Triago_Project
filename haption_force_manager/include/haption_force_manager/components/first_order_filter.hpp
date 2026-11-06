@@ -7,7 +7,7 @@
 // Used by GuidanceImpedanceFeedback to smooth the raw guidance force before
 // it is summed with W_sync (see guidance_impedance_feedback.hpp).
 //
-// INVARIANT: Eigen only, no ROS headers (see CONTEXT.md / haptic_types.hpp).
+// INVARIANT: Eigen only, no ROS headers (see haptic_types.hpp).
 
 #include <Eigen/Dense>
 #include <algorithm>

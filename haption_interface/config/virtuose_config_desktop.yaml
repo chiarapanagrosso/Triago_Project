@@ -34,35 +34,24 @@
       # amplification would occur after the software's max_force_n norm clamp
       # below.
       force_factor: 1.0
-      # Reverted to 1.0: raising this to 2.0 to compensate for the smaller
-      # device made force glitching worse (see CONTEXT.md/README.md -- a live
-      # capture showed it correlated with sharp Virtuose-measured velocity
-      # spikes, not a clean scaling effect). Prefer
+      # Keep at 1.0: 2.0 made force glitching worse (correlated with sharp
+      # measured velocity spikes). Tune the motion range with
       # haption.linear_scale/angular_scale in
-      # triago_teleop_arms/config/teleop_*.yaml for motion-range tuning
-      # instead of this parameter until the underlying glitch is understood.
+      # triago_teleop_arms/config/teleop_*.yaml instead.
       speed_factor: 1.0  # Scales all velocity outputs (0.1 - 2.0 recommended)
       # Last-line Desktop safeguards, applied immediately before virtSetForce.
       # The watchdog prevents a crashed/stalled router from holding its last
       # transient command indefinitely.
-      # Values are the Haption Desktop 3D/6D's CONTINUOUS ratings (Notice
-      # Desktop3D6D MEP11.00 TXT9.01, Section D): "Translation force: 10 N
-      # (maximum), 3 N (continuous)" / "Rotation torque (6D configuration):
-      # 0.8 Nm (maximum), 0.2 Nm (continuous)". This clamp is applied on
-      # every control tick during normal teleoperation (not a one-off peak),
-      # so it uses the continuous rating, not the maximum-before-damage
-      # figure -- sustaining force above the continuous rating risks the
-      # device's own thermal cutout (status codes 91-96: "Force feedback
-      # restricted to avoid a risk of overheating").
-      # 2026-09-25: raised from 3.0 (continuous rating) to 10.0 (datasheet
-      # maximum) so bursts up to the upstream caps (feedback.max_force_n 5 N)
-      # reach the handle. The upstream caps, not this clamp, now set the
-      # operating level; sustained force above ~3 N risks the thermal cutout
-      # (status 91-96) described above.
+      # Desktop 3D/6D ratings (Notice Desktop3D6D MEP11.00 TXT9.01, Section
+      # D): force 10 N maximum / 3 N continuous; torque (6D) 0.8 Nm maximum /
+      # 0.2 Nm continuous. This clamp is set to the MAXIMUM so bursts up to
+      # the upstream caps (feedback.max_force_n 5 N) reach the handle; the
+      # upstream caps set the operating level. Sustained force above the
+      # continuous rating risks the device's thermal cutout (status 91-96:
+      # "Force feedback restricted to avoid a risk of overheating").
       max_force_n: 10.0
-      # 2026-09-25: raised from 0.2 (continuous rating) to 0.8 (datasheet
-      # maximum), same reasoning as max_force_n. The operating level is set by
-      # haption_feedback_desktop.yaml (feedback.max_torque_nm 0.40).
+      # Operating level set by haption_feedback_desktop.yaml
+      # (feedback.max_torque_nm 0.40).
       max_torque_nm: 0.8
       # Vibration cues (ownership buzz, grasp-alignment taps) have their OWN
       # budget out of max_force_n: sustained force (guidance, holds, damping) is
@@ -77,57 +66,36 @@
       # ========================================
       # Live here (not in haption_force_manager, a separate process): a
       # damper is only passive if applied in the same tick its velocity was
-      # measured, which a separate process cannot guarantee -- see the
-      # reference haption_teleoperation/virtuose_server_node.cpp, which uses
-      # the identical pattern. Both are live-tunable with `ros2 param set`.
-      # damping_ang scaled down from the reference's 0.025 Nms/rad by the
-      # ratio of our max_torque_nm (0.20) to theirs (0.5 Nm); retune live if
-      # it feels wrong once tested.
+      # measured, which a separate process cannot guarantee (same pattern as
+      # the reference haption_teleoperation/virtuose_server_node.cpp). Both
+      # are live-tunable with `ros2 param set`.
+      # damping_ang: the reference's 0.025 Nms/rad scaled by 0.20/0.5 Nm
+      # (torque limit ratio); not yet validated on the device.
       #
-      # 2026-09-22: damping_lin_ns_per_m raised from 0.35 to 2.0. 0.35 was
-      # never checked against W_sync's own stiffness -- it has no derivation
-      # comment (unlike damping_ang above), so it was likely just copied from
-      # the reference implementation as-is. Against feedback.clutch_shared_
-      # autonomy.sync.linear_stiffness_n_per_m (30 N/m here) and this
-      # device's own stated "350 g apparent inertia" (README's Desktop
-      # envelope), 0.35 Ns/m gives a damping ratio of only ~0.054 (5%) at a
-      # natural frequency of ~1.5 Hz -- a resonance that takes ~8 s to
-      # visibly settle (4/(zeta*omega_n)). That matches a reported symptom
-      # directly: virtuose/velocity clean at first, then a transient (clutch
-      # release / fast motion) kicks it, then several seconds of what looks
-      # like continuous vibration but is really a slow ring, not noise and
-      # not a bug elsewhere -- it explains why the commanded force looked
-      # smooth (same oscillation, much smaller at the plot's N-scale) while
-      # velocity looked buzzy (v = omega*x amplifies the same motion).
-      # 2.0 Ns/m targets zeta ~= 0.31 (c = zeta * 2*sqrt(k*m)); NOT yet
-      # confirmed on the device -- may feel heavier/more sluggish than
-      # before, retune from here. If angular buzz (also reported, smaller
-      # amplitude) doesn't improve with this, damping_ang_nms_per_rad likely
-      # needs the same treatment, but this device's angular apparent inertia
-      # isn't documented anywhere in this repo, so it isn't guessed here.
-      # 2026-10-02: raised from 2.0 to 4.0 for the impedance guidance (a pure
-      # spring, 70 N/m, no damping of its own). With the 0.35 kg apparent
-      # inertia, zeta = c / (2*sqrt(k*m)) goes from ~0.20 to ~0.40 at k = 70 N/m
-      # (k_sync adds to k). Always on: 4 N*s/m * 0.2 m/s = 0.8 N of drag in free
-      # motion. First guess, live-tunable with ros2 param set.
+      # damping_lin_ns_per_m, from zeta = c / (2*sqrt(k*m)) with W_sync's
+      # 30 N/m and the device's ~0.35 kg apparent inertia: 0.35 Ns/m gives
+      # only zeta ~= 0.05, a ~1.5 Hz ring lasting ~8 s after a transient
+      # (seen as "vibration" on virtuose/velocity); 2.0 Ns/m targets
+      # zeta ~= 0.31. Not yet confirmed on the device.
+      # Set to 4.0 here for the impedance guidance (a pure spring, 70 N/m, no
+      # damping of its own): zeta ~= 0.40 at k = 70 N/m (k_sync adds to k).
+      # Always on: 4 N*s/m * 0.2 m/s = 0.8 N of drag in free motion. First
+      # guess, live-tunable.
       damping_lin_ns_per_m: 4.0
       damping_ang_nms_per_rad: 0.01
       # Filters ONLY the velocity fed into the two damping terms above (not
       # the published virtuose/velocity topic), independent of the damping
       # value itself. y[k] = alpha*x[k] + (1-alpha)*y[k-1]; 1.0 = no
-      # filtering (default, unchanged behavior). Kept as a secondary knob --
-      # the resonance analysis above is now the primary hypothesis, not raw
-      # sensor noise (that would be present uniformly, not only after a
-      # transient, which is what was actually observed).
+      # filtering (default). A secondary knob: the ring above appears after
+      # transients, which points at damping rather than sensor noise.
       damping_velocity_lpf_alpha: 1.0
       # Bounds how fast the commanded wrench can change per second, so the
       # actuator never sees a step regardless of what produced a sudden jump
       # upstream (mode switch, arm switch, a spring discharging). 0 disables
-      # an axis's limit. slew_ang scaled down by the same max_torque_nm ratio.
-      # Raised from 10: at 10 N/s a 4 N guidance force takes 0.4 s to build, so
-      # short corrections never reached their cap.
+      # an axis's limit. 40 N/s builds a 4 N guidance force in 0.1 s (at
+      # 10 N/s short corrections never reached their cap).
       slew_lin_n_per_s: 40.0
-      # Raised from 2.4 with the force slew: 40 N/s * 0.08 m lever arm.
+      # 40 N/s * 0.08 m lever arm.
       slew_ang_nm_per_s: 3.2
 
 
