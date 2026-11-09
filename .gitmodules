@@ -2,3 +2,7 @@
 	path = IFRA_LinkAttacher
 	url = https://github.com/chiarapanagrosso/IFRA_LinkAttacher.git
 	branch = triago-customizations
+[submodule "pal-packages"]
+	path = pal-packages
+	url = https://gitlab.inria.fr/rainbow/triago/customized-ros-packages/pal-packages.git
+	branch = main

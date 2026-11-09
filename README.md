@@ -75,7 +75,7 @@ and the arbitrator pause any blending while a grasp is in progress (see
 | `triago_shared_autonomy_msgs` | Shared-autonomy interfaces: the unified `ProDMPGeneralization` message published on `/prodmp/generalization/<arm>` by both base- and object-relative install paths. |
 | `triago_dashboard` | Offline/replay plotting tools for recorded bags (QP metrics, vision metrics, teleop workspace limiting). |
 | `IFRA_LinkAttacher` | Gazebo link-attacher service used by the grasp module to rigidly attach/detach objects during simulated grasping. Submodule: branch `triago-customizations` of the fork, changes listed in its `LOCAL_MODIFICATIONS.txt`. |
-| `pal-packages` | Third-party / vendored dependencies. |
+| `pal-packages` | PAL's TRIAGo robot, gripper, simulation and launch packages. Submodule from the lab's INRIA GitLab (needs an INRIA account). |
 | `tsid_ros2` | PAL Robotics' TSID joint controllers that drive the arms (`*_joint_space_controller_vel`). Included as plain files, Apache 2.0. |
 
 ## Typical launch sequences
