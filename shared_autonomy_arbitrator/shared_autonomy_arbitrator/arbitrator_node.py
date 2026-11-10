@@ -74,8 +74,8 @@ Per tick, at rate_hz, for the blending arm only:
      The QP receives x_ref + v_blend.
 
 A LINEAR channel (position, m) and an ANGULAR channel (rotation vector, rad)
-run this law independently. They share one nearest-point search (combined
-position + orientation metric) so both index the same phase. Without an
+run this law independently. They share one nearest-point search (position
+only unless orientation_weight > 0), so both index the same phase. Without an
 orientation model the angular channel passes the operator's command through
 (alpha_ang = 0). Tuning parameters are shared by both arms
 (arbitrator_params.yaml); the model, the trajectory tables and the runtime

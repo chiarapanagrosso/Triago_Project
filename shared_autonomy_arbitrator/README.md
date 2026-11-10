@@ -185,7 +185,5 @@ ramp.
 
 ## Dependencies outside rosdep
 
-- `python3-scipy` (the node) and `python3-matplotlib` (the plotter) are
-  imported but not declared in `package.xml`.
-- A trained model for every served arm in
-  `prodmp_processing/data/<world>/<arm>/`.
+None. It needs a trained model for every served arm in
+`prodmp_processing/data/<world>/<arm>/`.
