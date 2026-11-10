@@ -7,6 +7,7 @@ Available strategies:
 - RVizStrategy: Interactive markers in RViz
 - HaptionStrategyDirect: Haption direct velocity integration
 - HaptionStrategyClutch: Haption clutch-based control
+- HaptionStrategyJoystick: Haption as a spring-centred joystick
 """
 
 from .base_strategy import InputStrategy

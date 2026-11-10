@@ -36,16 +36,10 @@ FEEDBACK_STRATEGIES = {
     'shared_guidance': 'clutch_shared_autonomy',
 }
 
-# Right-pick/left-handover target object id, per world. The right arm's
-# ProDMP model and the handover coordinator both need a canonical
-# PerceivedObject id to generalize/track toward; each world has its own
-# graspable objects, so this can't be a single hardcoded literal. The
-# learned model itself is NOT swapped per world (see
-# HANDOVER_OBJECT_ID_BY_WORLD's use in _assistance_actions below) -- it is
-# still the one trained on tutorial.world's demonstrations, reused as-is and
-# generalized toward whichever object this mapping names. Worlds not listed
-# here fall back to 'black_box' (tutorial's object), matching the previous
-# hardcoded behavior.
+# Handover object id per world: the pick goal of the giver's reference
+# generator and the object the handover coordinator tracks. Each world uses
+# its own models (prodmp_processing/data/<world>). Worlds not listed here
+# fall back to 'black_box' (tutorial's object).
 HANDOVER_OBJECT_ID_BY_WORLD = {
     'tutorial': 'black_box',
     'shield_world': 'blue_cylinder',

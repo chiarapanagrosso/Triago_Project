@@ -56,7 +56,6 @@
     # and assumes the commanded finger closure successfully holds the object.
     grasp_module.enabled: true
     grasp_module.robot_model: triago
-    grasp_module.model_states_topic: /model_states
     grasp_module.left.ee_link: gripper_left_base_link
     grasp_module.right.ee_link: gripper_right_base_link
     grasp_module.scene_topic: /perception/tracked_scene
@@ -166,8 +165,6 @@
           color: [0.7, 0.0, 0.0, 0.65]
         box:
           color: [0.0, 0.7, 0.0, 0.65]
-    grasp_module.registry_yaml: ""
-    grasp_module.scene_yaml: ""
 
     safety.target_policy: disabled  # disabled or hold
     safety.max_position_error_m: 0.10

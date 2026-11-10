@@ -35,13 +35,11 @@ def _resolve_condition_launch_config(context, *args, **kwargs):
     'clutch_guidance_enabled' and 'guidance_renderer' launch configurations
     it implies.
 
-    Backward compatible: if 'condition' is left at its default empty string,
-    this only fills an empty 'guidance_renderer' with its default and the
-    existing 'mode'/'guidance_mode'/'feedback' arguments behave exactly as
-    before (unchanged legacy behaviour). Setting 'condition' to a non-empty
-    value OVERRIDES mode/guidance_mode/feedback/guidance_renderer with the
-    canonical mapping, so an experimenter never has to hand-coordinate them
-    (see completion handoff, Section 4.2)."""
+    With 'condition' empty, this only fills an empty 'guidance_renderer'
+    with its default and the 'mode'/'guidance_mode'/'feedback' arguments are
+    used as given. A non-empty 'condition' OVERRIDES
+    mode/guidance_mode/feedback/guidance_renderer with the canonical
+    mapping (condition_mapping.py)."""
     condition = context.perform_substitution(LaunchConfiguration('condition'))
     requested_renderer = context.perform_substitution(
         LaunchConfiguration('guidance_renderer'))
@@ -118,9 +116,8 @@ def _create_haption_manager_node(context, *args, **kwargs):
     feedback.clutch_shared_autonomy.guidance_enabled parameter override ONLY
     when 'clutch_guidance_enabled' was explicitly resolved (i.e. condition:=
     was set, or the user passed clutch_guidance_enabled:= directly). Left
-    at its default empty string, the YAML value of guidance_enabled governs
-    unchanged -- this keeps feedback:=clutch_shared_autonomy usable exactly
-    as any other feedback strategy without condition:= (backward compatible)."""
+    at its default empty string, the YAML value of guidance_enabled is
+    used."""
     feedback = context.perform_substitution(LaunchConfiguration('feedback'))
     is_haption = context.perform_substitution(LaunchConfiguration('strategy')) in HAPTION_STRATEGIES
     if not (is_haption and feedback != 'none'):
@@ -175,12 +172,10 @@ def generate_launch_description():
             default_value=os.path.join(
                 haption_interface_share, 'config', 'virtuose_config_desktop.yaml'),
             description='virtuose_server_node ROS parameter YAML file.'),
-        # --- Experiment-friendly condition selector (see completion handoff,
-        # Section 4.2). Resolved by _resolve_condition_launch_config below,
-        # which OVERRIDES mode/guidance_mode/feedback/clutch_guidance_enabled
-        # when non-empty. Leave at '' for the pre-existing manual workflow
-        # (set mode/guidance_mode/feedback individually) -- fully
-        # backward compatible.
+        # --- Experiment condition selector. Resolved by
+        # _resolve_condition_launch_config below, which OVERRIDES
+        # mode/guidance_mode/feedback/clutch_guidance_enabled when non-empty.
+        # Leave at '' to set mode/guidance_mode/feedback individually.
         DeclareLaunchArgument('condition', default_value='',
                               description="Clutch shared-autonomy experimental condition: "
                                           "C, CFI, CFV, CB, CFBI, or CFBV (case-insensitive). When set, this "
@@ -232,15 +227,12 @@ def generate_launch_description():
             description='Haption force-manager ROS parameter YAML FILE PATH (not the strategy '
                         'name -- use the feedback arg to pick the strategy). Defaults to the '
                         'conservative Virtuose Desktop profile.'),
-        # PURE vs SHARED teleoperation. 'pure' (default) is the unchanged
-        # legacy behaviour. 'shared' additionally requires the ProDMP
-        # reference generator and the shared_autonomy_arbitrator to be
-        # running for the configured arm(s); this launch file starts them
-        # automatically when mode:=shared (see arbitrator_arm/prodmp_arm below).
+        # PURE vs SHARED teleoperation. 'shared' needs the ProDMP reference
+        # generators and the shared_autonomy_arbitrator; this launch file
+        # starts them when mode:=shared.
         DeclareLaunchArgument('mode', default_value='pure',
                               description="Teleoperation mode: 'pure' (target_manager writes "
-                                          "directly to /qp/target_state/<arm>, unchanged legacy "
-                                          "behaviour) or 'shared' (target_manager writes to "
+                                          "directly to /qp/target_state/<arm>) or 'shared' (target_manager writes to "
                                           "/teleop/target_state/<arm>; the ProDMP reference "
                                           "generator and shared_autonomy_arbitrator are started "
                                           "automatically and publish the blended command on "
@@ -268,8 +260,7 @@ def generate_launch_description():
                                           "(blend forwarded to the QP + felt on handle). Set "
                                           "automatically by condition:=; pair manual "
                                           "'haptic_and_blending' with "
-                                          "feedback:=clutch_shared_autonomy or "
-                                          "feedback:=blended_guidance."),
+                                          "feedback:=clutch_shared_autonomy."),
         # Resolve condition:= into mode/guidance_mode/feedback/
         # clutch_guidance_enabled/guidance_renderer BEFORE any node/include below reads them.
         OpaqueFunction(function=_resolve_condition_launch_config),

@@ -203,8 +203,8 @@ class TargetManager(Node):
             'topics.qp_state': 'qp_debug/ee_real',
             'topics.qp_target_left': 'qp/target_state/left',
             'topics.qp_target_right': 'qp/target_state/right',
-            # Intermediate topic used only in teleop.mode='shared'; consumed by
-            # shared_autonomy_arbitrator (arbitrator_params.yaml: human_target_topic).
+            # Intermediate topic used only in teleop.mode='shared'; read by
+            # shared_autonomy_arbitrator (/teleop/target_state/<arm>).
             'topics.teleop_target_left': 'teleop/target_state/left',
             'topics.teleop_target_right': 'teleop/target_state/right',
             'grippers.left.command_topic': 'gripper_left_controller/joint_trajectory',

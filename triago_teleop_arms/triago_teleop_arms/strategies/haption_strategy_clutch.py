@@ -3,7 +3,6 @@ Haption Clutch Teleoperation Strategy - Velocity control with clutch engagement.
 
 This strategy provides clutch-based teleoperation, where the operator can disengage
 the clutch to reposition their hand without affecting the robot.
-Equivalent to teleop_triago_clutch.py from haption_teleoperation package.
 """
 from geometry_msgs.msg import Twist
 from .haption_strategy_base import HaptionStrategyBase
@@ -15,7 +14,7 @@ class HaptionStrategyClutch(HaptionStrategyBase):
 
     Behavior:
     - Subscribes to virtuose/velocity (Twist messages from haption_interface)
-    - Subscribes to virtuose/button (Bool messages for clutch engagement)
+    - Reads the clutch button from virtuose/buttons (haption.buttons.clutch)
     - Integrates velocities only when clutch is NOT engaged
     - When clutch is engaged: robot freezes in place, user can reposition hand freely
     - Velocities already in Triago frame (server-side transformation)
@@ -55,24 +54,6 @@ class HaptionStrategyClutch(HaptionStrategyBase):
             f"  Button {self.gripper_button}: Press to toggle gripper, "
             f"double-press to Switch Arm (Right <-> Left)\n"
         )
-
-    # def button_callback(self, msg: Bool):
-    #     """
-    #     Callback for clutch button state.
-
-    #     Args:
-    #         msg: std_msgs.msg.Bool (True = clutch engaged, False = clutch released)
-    #     """
-    #     if msg.data != self.clutch_engaged:
-    #         self.clutch_engaged = msg.data
-    #         if self.clutch_engaged:
-    #             self.manager.get_logger().info(
-    #                 "🔒 CLUTCH ENGAGED - Robot frozen. Reposition your hand freely."
-    #             )
-    #         else:
-    #             self.manager.get_logger().info(
-    #                 "🔓 CLUTCH RELEASED - Teleoperation tracking resumed."
-    #             )
 
     def velocity_callback(self, msg: Twist):
         """

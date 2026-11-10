@@ -139,7 +139,6 @@
     # ==========================================================================
     grasp_module.enabled: true
     grasp_module.robot_model: triago
-    grasp_module.model_states_topic: /model_states
     grasp_module.attach_service: /ATTACHLINK
     grasp_module.detach_service: /DETACHLINK
 
@@ -307,5 +306,3 @@
         box:
           color: [0.0, 0.7, 0.0, 0.65]
 
-    grasp_module.registry_yaml: ""
-    grasp_module.scene_yaml: ""

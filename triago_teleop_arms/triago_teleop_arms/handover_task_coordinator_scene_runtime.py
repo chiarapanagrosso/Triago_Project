@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Canonical-scene handover coordinator with the learned receiver convention.
 
-This is the executable coordinator used by the bimanual handover launch. It
-extends :class:`SceneGeometryHandoverTaskCoordinator` with the final runtime
-ordering required by the task:
+It extends :class:`SceneGeometryHandoverTaskCoordinator` with the runtime
+ordering required by the task (the executable is its subclass in
+handover_task_coordinator_learned_orientation.py):
 
     giver HOLDING
       -> wait while the operator may still move the giver arm
