@@ -64,12 +64,6 @@ find_package(Eigen3 REQUIRED)
 find_package(pinocchio REQUIRED)
 find_package(fcl REQUIRED)
 
-option(
-  BUILD_CBF_DIAGNOSTIC_TOOLS
-  "Build the opt-in solveHyperplane CBF diagnostic executable"
-  OFF
-)
-
 # Use pkg-config to find tinyxml2
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(TINYXML2 REQUIRED tinyxml2)
@@ -118,20 +112,6 @@ target_link_libraries(test1_cbf
   triago_cbf_constructor
 )
 
-if(BUILD_CBF_DIAGNOSTIC_TOOLS)
-  add_executable(test1_cbf_diagnostic
-    test/diagnostic/src/test1_cbf_diagnostic.cpp
-  )
-  ament_target_dependencies(test1_cbf_diagnostic
-    rclcpp
-  )
-  target_link_libraries(test1_cbf_diagnostic
-    triago_cbf_constructor
-  )
-  install(TARGETS test1_cbf_diagnostic
-    DESTINATION lib/${PROJECT_NAME}
-  )
-endif()
 
 
 

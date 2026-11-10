@@ -164,9 +164,6 @@ if(BUILD_TESTING)
     ament_add_pytest_test(test_qp_command_replay
       test/diagnostic/test/test_qp_command_replay.py
     )
-    ament_add_pytest_test(test_qp_cbf_diagnostic_toolchain
-      test/diagnostic/test/test_qp_cbf_diagnostic_toolchain.py
-    )
   endif()
   find_package(ament_lint_auto REQUIRED)
   set(ament_cmake_copyright_FOUND TRUE)
