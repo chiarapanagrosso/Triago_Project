@@ -60,7 +60,7 @@ and the arbitrator pause any blending while a grasp is in progress (see
 
 | Package | Role |
 | --- | --- |
-| [`triago_teleop_arms`](triago_teleop_arms/README.md) | Multi-device teleoperation (`target_manager`), the autonomous grasp/handover state machine (`grasp_module_manager`), and the teleop workspace limiter. Entry point for both real-hardware and simulation launches. |
+| [`triago_teleop_arms`](triago_teleop_arms/README.md) | Multi-device teleoperation (`target_manager`), the autonomous grasp/handover state machine (`grasp_module_manager`) and the handover task nodes. Entry point for both real-hardware and simulation teleoperation. |
 | [`triago_experiment_manager`](triago_experiment_manager/README.md) | Experiment recording: the full randomized participant-session GUI plus the standalone real-robot/simulation rosbag launcher and trial metadata. |
 | [`prodmp_processing`](prodmp_processing/README.md) | Learns Probabilistic DMPs from recorded demonstrations (extraction, DTW/DBA alignment, covariance estimation) and rolls them out online as a live, goal-generalized reference. Owns all ProDMP math. |
 | [`shared_autonomy_arbitrator`](shared_autonomy_arbitrator/README.md) | Confidence-based shared-autonomy arbitration: blends the operator's teleoperation twist with an assistive spring toward the ProDMP path, per the adaptive authority-allocation law, before the command reaches the QP. |
