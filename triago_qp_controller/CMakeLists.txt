@@ -117,13 +117,6 @@ if(BUILD_QP_DIAGNOSTIC_TOOLS)
     test/diagnostic/scripts/qp_command_replay.py
     DESTINATION lib/${PROJECT_NAME}
   )
-  # simulation_diagnostic.launch.py, simulation_qp_cbf_direct_velocity.launch.py,
-  # and simulation_qp_cbf_raw_state_timer_100hz.launch.py are kept under
-  # test/diagnostic/launch/ as historical records only: they call
-  # simulation.launch.py's generate_launch_description() with executable-
-  # selection keyword arguments that no longer exist now that production has
-  # a single velocity source, so they are not installed or runnable as-is.
-  # qp_command_replay.launch.py has no such dependency and remains usable.
   install(FILES
     test/diagnostic/launch/qp_command_replay.launch.py
     DESTINATION share/${PROJECT_NAME}/test/diagnostic/launch
@@ -159,14 +152,6 @@ install(DIRECTORY launch rviz worlds models config
   DESTINATION share/${PROJECT_NAME}
 )
 
-if(BUILD_QP_DIAGNOSTIC_TOOLS)
-  install(FILES
-    test/diagnostic/docs/DIAGNOSTICS.md
-    test/diagnostic/docs/QP_CBF_MATHEMATICAL_FORMULATION.md
-    DESTINATION share/${PROJECT_NAME}/test/diagnostic/docs
-  )
-endif()
-
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_qp_head_exploration
@@ -176,17 +161,11 @@ if(BUILD_TESTING)
     test/test_multi_view_rviz.py
   )
   if(BUILD_QP_DIAGNOSTIC_TOOLS)
-    ament_add_pytest_test(test_qp_diagnostic
-      test/diagnostic/test/test_qp_diagnostic.py
-    )
     ament_add_pytest_test(test_qp_command_replay
       test/diagnostic/test/test_qp_command_replay.py
     )
     ament_add_pytest_test(test_qp_cbf_diagnostic_toolchain
       test/diagnostic/test/test_qp_cbf_diagnostic_toolchain.py
-    )
-    ament_add_pytest_test(test_qp_raw_state_timer
-      test/diagnostic/test/test_qp_raw_state_timer.py
     )
   endif()
   find_package(ament_lint_auto REQUIRED)

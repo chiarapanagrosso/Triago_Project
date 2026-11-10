@@ -8,17 +8,6 @@ qp_controller_node:
     # ------------------------------------------------------------------
     world_name: tutorial
 
-    # The simulated TSID stack exposes a position command/state path whose
-    # JointState.velocity values do not represent the observed joint motion.
-    # Reconstruct velocity causally from stamped positions for every QP consumer.
-    joint_velocity_source: position_derivative
-    # Two cascaded causal poles at 3 Hz reject the 16-17 Hz position-interface
-    # ripple while retaining the bandwidth of the 20 s minimum-jerk motion.
-    joint_velocity_filter_cutoff_hz: 3.0
-    joint_velocity_estimator_max_dt: 0.1
-    joint_velocity_message_limit_scale: 1.5
-    joint_velocity_message_uncertainty: 0.03
-    joint_velocity_estimate_uncertainty: 0.10
     vision_velocity_robust_margin: true
 
     camera_mount_parent_frame: arm_head_tool_link

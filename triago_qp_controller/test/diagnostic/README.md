@@ -1,52 +1,17 @@
 # test/diagnostic/
 
-Diagnostic-only source, launch wrappers, scripts, tests, and legacy backup
-implementations for `triago_qp_controller`. None of this is a production
-target: the production build (`qp_controller` library, `qp_controller_node`,
-`send_target`) never compiles or installs anything from this directory.
+Opt-in diagnostic tools for `triago_qp_controller`. The default build never
+compiles or installs anything from this folder; build it with
+`colcon build --packages-select triago_qp_controller --cmake-args -DBUILD_QP_DIAGNOSTIC_TOOLS=ON`.
 
-- `src/qp_controller_diagnostic.cpp` -- full-rate diagnostic build of the QP
-  controller (extra topics, configurable control trigger, causal test hooks).
-  Built only with `-DBUILD_QP_DIAGNOSTIC_TOOLS=ON`.
-- `scripts/`, `launch/` -- diagnostic plotter, command-replay tool, and the
-  launch wrappers used to exercise `qp_controller_diagnostic_node` against
-  alternate velocity-source configurations while the single-source
-  architecture was being validated. `simulation_diagnostic.launch.py`,
-  `simulation_qp_cbf_direct_velocity.launch.py`, and
-  `simulation_qp_cbf_raw_state_timer_100hz.launch.py` call
-  `../../../launch/simulation.launch.py`'s `generate_launch_description()`
-  with executable-selection keyword arguments that no longer exist now that
-  production has one velocity source -- they are historical records, not
-  runnable. `qp_command_replay.launch.py` has no such dependency and still
-  works.
-- `docs/RAW_STATE_TIMER_100HZ_TEST.md` -- write-up of the winning experiment.
-  Production's `qp_controller.cpp` now always runs this way (a
-  `control_timer_`-driven loop reading raw `/joint_states` straight into
-  `v_current_`), so reproducing it needs no diagnostic executable or launch
-  arguments -- `ros2 launch triago_qp_controller simulation.launch.py` alone
-  matches it, since `control_rate_hz` defaults to 100.0
-  (`qp_controller_node`'s `declare_parameter<double>("control_rate_hz", 100.0)`
-  in `src/qp_controller.cpp`).
-- `docs/TSID_OSCILLATION_DIAGNOSIS_REPORT.md` -- diagnosis notes from the
-  same investigation.
-- `docs/QP_CBF_MATHEMATICAL_FORMULATION.md` -- math reference written
-  against the pre-consolidation dual-velocity-source diagnostic
-  architecture; see its own archived-content note for what still applies
-  to production.
-- `docs/DIAGNOSTICS.md` -- usage guide for the opt-in diagnostic toolchain
-  (`-DBUILD_QP_DIAGNOSTIC_TOOLS=ON -DBUILD_CBF_DIAGNOSTIC_TOOLS=ON`); its
-  `simulation_diagnostic.launch.py` invocations are likewise archived, not
-  runnable.
-- `test/` -- pytest characterization tests for the files above, registered
-  with `ament_add_pytest_test` only under `-DBUILD_QP_DIAGNOSTIC_TOOLS=ON`.
-  Some assertions describe the pre-consolidation multi-velocity-source
-  architecture and are expected to fail until updated; they are not part of
-  the default test suite.
-
-The open-loop internal-state diagnostic (state-authority node, its launch
-wrapper, and its CBF handshake fields `diagnostic_open_loop_state_handshake_`
-/ `diagnostic_controlled_state_valid_`) was removed outright rather than
-archived here, along with the `test1_cbf_open_loop_diagnostic` executable in
-`triago_cbf_constructor` -- it was explicitly marked
-"REMOVE FOR FINAL ARCHITECTURE" throughout and never was the winning
-approach.
+- `src/qp_controller_diagnostic.cpp`: a copy of the QP controller that also
+  publishes its internal quantities on `/qp_diagnostic/*` and can choose
+  where it takes the joint velocity from (`joint_velocity_source`). Installed
+  as `qp_controller_diagnostic_node`.
+- `scripts/qp_cbf_diagnostic_plotter.py`: records the `/qp_diagnostic/*`
+  topics to JSONL and draws static figures on shutdown.
+- `scripts/qp_command_replay.py` and `launch/qp_command_replay.launch.py`:
+  simulation only. With the QP controller stopped, they replay a fixed arm
+  velocity command into the TSID controllers, either `constant` or
+  `alternating`.
+- `test/`: pytest checks for these files, registered only when the option is on.
