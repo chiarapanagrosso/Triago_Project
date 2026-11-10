@@ -65,7 +65,7 @@ and the arbitrator pause any blending while a grasp is in progress (see
 | [`prodmp_processing`](prodmp_processing/README.md) | Learns Probabilistic DMPs from recorded demonstrations (extraction, DTW/DBA alignment, covariance estimation) and rolls them out online as a live, goal-generalized reference. Owns all ProDMP math. |
 | [`shared_autonomy_arbitrator`](shared_autonomy_arbitrator/README.md) | Confidence-based shared-autonomy arbitration: blends the operator's teleoperation twist with an assistive spring toward the ProDMP path, per the adaptive authority-allocation law, before the command reaches the QP. |
 | `triago_qp_controller` | The whole-body QP controller (C++): tracks the pose+twist reference from either teleop or the arbitrator, subject to CBF constraints. Also hosts the `simulation`, `robot` and `send_target` launch files. See [`triago_qp_controller/README.md`](triago_qp_controller/README.md). |
-| `triago_cbf_constructor` | Builds the control-barrier-function constraints (collision pairs, joint limits) consumed by the QP controller. |
+| [`triago_cbf_constructor`](triago_cbf_constructor/README.md) | Builds the collision-avoidance CBF rows (self-collision and obstacles, coordinated with the grasp module) consumed by the QP controller. |
 | `triago_perception` | Vision pipeline and the bearing-angle head-servoing CBF that keeps a tracked target in the camera field of view. |
 | `triago_perception_msgs` | Shared message/service definitions for the perception pipeline (`PerceivedObject`, `PerceivedScene`, `SupportSurface`). |
 | `haption_interface` | Low-level bridge to the Haption Virtuose 6D device (`virtuose_server_node`), publishing device pose/velocity and forwarding force commands. |
