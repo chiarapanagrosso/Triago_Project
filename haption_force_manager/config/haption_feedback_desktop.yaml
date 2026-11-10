@@ -1,18 +1,14 @@
 /**:
   ros__parameters:
-    # Balanced translation-only profile for the Virtuose Desktop.
+    # Profile for the Virtuose Desktop, used by every teleop launch.
     #
-    # Hardware envelope used for this tuning:
+    # Hardware envelope (datasheet):
     #   3 N continuous / 10 N peak translation force
     #   0.2 Nm continuous / 0.8 Nm peak rotation torque
     #   1000 N/m maximum renderable translation stiffness
     #
-    # The 2.8 N continuous norm cap contains every sustained source
-    # (W_sync + joystick + deadman-hold + ownership hold); 10 N remains an independent hardware backstop.
-    # Keep force_factor=1.0 in haption_interface/config/virtuose_config.yaml;
-    # increasing it invalidates the force budget below.
-    # Keep the original haption_feedback.yaml only as a legacy/high-force
-    # reference, not as a Desktop-safe fallback.
+    # Keep haption_interface's virtuose.force_factor at 1.0 (its default): a
+    # larger value would scale every force after the limits below.
     feedback.publish_rate_hz: 250.0
     feedback.force_topic: virtuose/external_force_cmd
     feedback.active_arm_topic: virtuose/active_arm
@@ -21,10 +17,9 @@
     # Clutch held: sync force stays constant, guidance force fades out over this
     # many seconds (and back in on release); 0 = instant.
     feedback.clutch_guidance_fade_s: 0.25
-    # 2026-09-25: force limits raised so guidance can use bursts above the 3 N
-    # continuous rating (datasheet peak 10 N). Every stage below must be raised
-    # together, the effective limit is the smallest of them -- see also
-    # haption_interface virtuose_config_desktop.yaml (max_force_n, slew).
+    # Above the 3 N continuous rating so guidance can use short bursts. The
+    # effective limit is the smallest of this, router.continuous_max_force_n
+    # and virtuose.max_force_n in haption_interface: change them together.
     feedback.max_force_n: 5.0
     # Torque numbers follow the force ones through ONE lever arm, L = 0.8 Nm /
     # 10 N = 0.08 m (the datasheet peaks): torque caps = force caps * L,
@@ -48,50 +43,36 @@
     feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
 
     # W_sync: primary feedback channel. At 30 N/m, 10/50/90 mm tracking
-    # errors produce 0.3/1.5/2.7 N before the global norm cap. This is 3% of
-    # the Desktop's 1000 N/m stiffness ceiling.
+    # errors produce 0.3/1.5/2.7 N before the norm caps. This is 3% of the
+    # Desktop's 1000 N/m stiffness ceiling.
     #
-    # ROOT CAUSE FOUND (comparison against the reference haption_teleoperation
-    # implementation, which is not present in this workspace): the
-    # high-frequency bursts previously diagnosed here as a "spring-release
-    # ring" are consistent with a passivity violation, not just an
-    # under-damped spring. linear_damping_ns_per_m/angular_damping_nms_per_rad
-    # WERE nonzero here, computed in THIS process (haption_manager_node) from
-    # v_actual sourced via /qp_debug/ee_real -- itself published by a THIRD
-    # process (qp_controller_node). A damper is only passive if applied in
-    # the same tick its velocity was measured; a value crossing multiple ROS
-    # topic hops and independent timer loops cannot guarantee that, so it can
-    # inject energy instead of dissipating it. The reference implementation
-    # encodes this as a hard rule (ENABLE_GLOBAL_DAMPING* = False in every
-    # force-manager variant, with the identical rationale in its comments)
-    # and moves ALL velocity-dependent damping into virtuose_server_node's
-    # single-process, same-tick loop instead. Damping now lives there too:
-    # see virtuose_config.yaml's damping_lin_ns_per_m/damping_ang_nms_per_rad,
-    # applied in virtuose_server_node_config.cpp using the DEVICE's own
-    # virtGetPhysicalSpeed reading in the same tick it commands virtSetForce.
+    # Damping stays 0 here: a damper is passive only if it uses the velocity
+    # measured in the same tick, and this node sees the robot's velocity
+    # through ROS topics from another process. Damping is applied by
+    # haption_interface with the device's own velocity
+    # (virtuose.damping_lin_ns_per_m / damping_ang_nms_per_rad).
     feedback.clutch_shared_autonomy.sync.linear_stiffness_n_per_m: 30.0
     feedback.clutch_shared_autonomy.sync.linear_damping_ns_per_m: 0.0
     feedback.clutch_shared_autonomy.sync.angular_stiffness_nm_per_rad: 0.19   # 30 N/m * L^2
     feedback.clutch_shared_autonomy.sync.angular_damping_nms_per_rad: 0.0
-    # No longer feeds a damping term (moved out, see above) -- kept at 1.0
-    # (no filtering) since it's now a no-op either way.
+    # Filter on the velocity of the damping term; no effect while damping is 0.
     feedback.clutch_shared_autonomy.sync.velocity_lpf_alpha: 1.0
-
 
     # W_guide renderer (impedance | vector_field) is NOT set here: it is the
     # arbitrator's guidance_renderer parameter (launch argument guidance_renderer).
 
     # W_guide "impedance" renderer: a pure spring from the operator's raw pose
-    # toward the ProDMP look-ahead target pose (2026-10-02: no damping, no
-    # velocity terms, no error saturation, no authority scaling).
+    # toward the ProDMP look-ahead target pose (no damping, no velocity terms,
+    # no error saturation).
     #   force  = LPF( norm_limit( s .* K_lin * (x_target - x_operator), max_force_n ) )
     #   torque = LPF( norm_limit( s .* K_ang * rotation_error,           max_torque_nm ) )
-    # s = per-axis covariance scale from the arbitrator (use_covariance_scaling).
-    # The force therefore grows linearly with the distance from the target
-    # and is capped only by max_force_n/max_torque_nm (direction preserved).
+    # s = per-axis scale computed here from the path covariance
+    # (use_covariance_scaling). The force grows linearly with the distance
+    # from the target and is capped only by max_force_n/max_torque_nm
+    # (direction preserved).
     # torque: K_ang * 0.5 rad = 0.075 Nm, so max_torque_nm 0.08 binds from
     # about 0.53 rad of orientation error (well under the 0.2 Nm continuous
-    # rating of the Desktop). First guesses, not validated values.
+    # rating of the Desktop).
     feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 70.0
     feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.15
     feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 5.0
@@ -105,7 +86,7 @@
     feedback.clutch_shared_autonomy.guidance.impedance.sigma_ref_rad: 0.2618   # ~15 deg
     # The covariance scale s in (0,1] is floored: s_applied = floor + (1-floor)*s,
     # so an uncertain region keeps at least `floor` of the stiffness. With
-    # K = 70 N/m and a 5 cm error: floor 0.3 gives 1.05 N (s = 0) to 3.5 N (s = 1).
+    # K = 70 N/m and a 5 cm error: 0.7 N (s = 0) to 3.5 N (s = 1).
     feedback.clutch_shared_autonomy.guidance.impedance.covariance_scale_floor: 0.2
 
     # W_guide "vector_field" renderer: the operator FEELS a tube around the
@@ -137,11 +118,7 @@
     feedback.clutch_shared_autonomy.guidance.vector_field.profile_exponent: 2.0
     feedback.clutch_shared_autonomy.guidance.vector_field.lpf_alpha: 0.12
 
-    # Final command safety boundary. Torque is no longer gateable here (the
-    # enable_torque kill switch was removed along with the per-force-type
-    # toggles -- torque is always felt when a force is active); max_torque_nm
-    # below (0.80 Nm, the datasheet peak -- raised 2026-09-25, was 0.20) is
-    # the sole remaining torque limit at this stage.
+    # --- Force router: final command to the device ---
     router.rate_hz: 250.0
     router.external_force_topic: virtuose/external_force_cmd
     router.joystick_force_topic: virtuose/joystick_force_cmd
@@ -150,9 +127,10 @@
     router.joystick_mode_topic: virtuose/joystick_mode_active
     router.pose_topic: virtuose/pose
     router.velocity_topic: virtuose/velocity
-    # Two-tier limiter: external + joystick + hold are norm-limited to
-    # 2.8 N continuously; 10 N is an independent absolute hardware backstop.
-    # Above the 3 N thermal rating: only tolerable while guidance is bursty.
+    # Two-tier limiter: feedback + joystick + holds are norm-limited together
+    # to continuous_max_force_n; max_force_n is an independent hardware
+    # backstop. 5 N is above the 3 N thermal rating: only tolerable while
+    # guidance is bursty.
     router.continuous_max_force_n: 5.0
     router.max_force_n: 10.0
     router.max_torque_nm: 0.80        # hardware backstop = datasheet peak
@@ -161,7 +139,7 @@
     router.inputs.pose_timeout_s: 0.10
     router.inputs.velocity_timeout_s: 0.10
     # Shared cap for BOTH parking springs below (deadman hold and ownership
-    # hold): they never run concurrently and have always used the same value.
+    # hold); they never run at the same time.
     router.hold_max_force_n: 2.8
     router.deadman_hold.enabled: true
     router.deadman_hold.linear_stiffness_n_per_m: 20.0
@@ -179,8 +157,8 @@
     router.ownership_hold.linear_stiffness_n_per_m: 30.0
     router.ownership_hold.linear_damping_ns_per_m: 4.0
     router.ownership_hold.release_ramp_s: 0.3
-    # Cues (transient, added after the continuous budget; the hardware backstop
-    # still applies). All along router.cue.axis in the DEVICE frame.
+    # Cues (transient, outside the continuous budget). All along router.cue.axis
+    # in the DEVICE frame.
     #   ownership: light constant buzz for as long as the grasp module owns the arm
     #   ready:     one burst when GRASP READY is reached
     #   lost:      double burst when GRASP READY is left before the grasp
@@ -206,8 +184,8 @@
     # net impulse and zero first moment, so they are felt without pushing the hand
     # out of the ready pose or leaving a residual bump in the device pose/reference.
     router.cue.pulse_frequency_hz: 50.0
-    # Peaks of the grasp-alignment taps (2.0 -> 0.8 N: too strong against the
-    # 3 N continuous rating; the budget above is the hard ceiling).
+    # Peaks of the grasp-alignment taps, kept well below the 3 N continuous
+    # rating.
     router.cue.ready.peak_n: 0.8
     router.cue.ready.duration_s: 0.24
     router.cue.lost.peak_n: 0.8

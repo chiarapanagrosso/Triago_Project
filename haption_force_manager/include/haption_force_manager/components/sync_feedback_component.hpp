@@ -34,8 +34,7 @@ struct SyncFeedbackConfig {
     // output-side lpf_alpha). actual_robot.linear/angular_velocity is
     // measured (ultimately from /joint_states), and unfiltered sensor noise
     // multiplied by *_damping shows up directly as high-frequency force on
-    // the handle -- see README.md "Desktop commissioning". Defaulted to 1.0
-    // (no filtering).
+    // the handle. Defaulted to 1.0 (no filtering).
     double velocity_lpf_alpha{1.0};
 };
 

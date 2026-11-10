@@ -46,10 +46,9 @@ AXIS_COLORS = ('tab:red', 'tab:green', 'tab:blue')
 # itself (executed_reference vs actual_robot from /qp_debug/ee_real, for
 # whichever arm is currently active) -- as opposed to 'velocity', which is
 # the Haption DEVICE's own measured speed (/virtuose/velocity, the operator's
-# hand). These are two different physical signals: a burst that appears in
-# 'command'/'sync' force but NOT in 'ee_actual' velocity points at the
-# position term (Kp*(actual-ref)) or a reference/actual discontinuity, not at
-# noise in the velocity used by the damping term.
+# hand). These are two different physical signals: a burst in 'command'/'sync'
+# force with a clean 'ee_actual' velocity points at the position term
+# (Kp*(actual-ref)) or a reference/actual discontinuity.
 PANEL_SPECS = (
     ('command', 'force', 0,
      'Final command force sent to Virtuose (Haption frame)', 'Force (N)', 'F'),
@@ -73,8 +72,7 @@ PANEL_SPECS = (
      'W_sync position error: actual EE - executed reference '
      '(robot frame, active arm)', 'Position (m)', 'e'),
     ('ee_actual', 'linear', 0,
-     'Actual EE velocity fed to W_sync damping (ee_real, active arm, '
-     'UNFILTERED)', 'Velocity (m/s)', 'v'),
+     'Actual EE velocity (ee_real, active arm)', 'Velocity (m/s)', 'v'),
 )
 
 

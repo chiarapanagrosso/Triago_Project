@@ -62,12 +62,8 @@
 #include "triago_qp_msgs/msg/qp_target.hpp"
 #include <algorithm>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
-#include <std_msgs/msg/float64.hpp>
 #include <string>
-#include <unordered_map>
 #include <utility>
-#include <visualization_msgs/msg/marker.hpp>
-#include <visualization_msgs/msg/marker_array.hpp>
 
 namespace haption_force_manager {
 

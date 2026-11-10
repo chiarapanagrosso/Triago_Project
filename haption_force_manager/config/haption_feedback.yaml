@@ -28,9 +28,8 @@
     # factorial experiment. W_external = W_sync + (guidance_enabled ? W_guide
     # : 0). B (blending) is NOT a parameter here -- it is reflected
     # automatically because W_sync reads whatever is currently published on
-    # qp/target_state/<arm> (human-only or blended). See
-    # haption_force_manager/README.md for the architecture and the
-    # condition -> parameter mapping table.
+    # qp/target_state/<arm> (human-only or blended). The condition table is
+    # in haption_force_manager/README.md.
     feedback.clutch_shared_autonomy.guidance_enabled: false
     feedback.clutch_shared_autonomy.input_timeout_s: 0.25
     feedback.clutch_shared_autonomy.guidance_timeout_s: 0.25
@@ -56,14 +55,14 @@
 
     # W_guide "impedance" renderer: a pure spring from the operator's raw pose
     # toward the ProDMP look-ahead target pose (no damping, no error
-    # saturation, no authority scaling). Identical law for both CFx and
-    # CFBx (the core experimental invariant, see README.md). The force
+    # saturation). Identical law with and without blending (CFI and CFBI
+    # get the same force for the same inputs). The force
     # grows linearly with the distance and is capped by max_force_n/
     # max_torque_nm only.
     feedback.clutch_shared_autonomy.guidance.impedance.linear_stiffness_n_per_m: 45.0
     feedback.clutch_shared_autonomy.guidance.impedance.angular_stiffness_nm_per_rad: 0.5
-    feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 7.0 #4.0
-    feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm: 1.0 #0.15
+    feedback.clutch_shared_autonomy.guidance.impedance.max_force_n: 7.0
+    feedback.clutch_shared_autonomy.guidance.impedance.max_torque_nm: 1.0
     feedback.clutch_shared_autonomy.guidance.impedance.lpf_alpha: 0.15
     feedback.clutch_shared_autonomy.guidance.impedance.use_covariance_scaling: false
     # Std at which the covariance scale crosses 0.5: s = sigma_ref^2 / (sigma_ref^2 + var).
@@ -108,7 +107,7 @@
     router.max_force_n: 20.0
     router.max_torque_nm: 2.0
     # Shared cap for BOTH parking springs below (deadman hold and ownership
-    # hold): they never run concurrently and have always used the same value.
+    # hold); they never run at the same time.
     router.hold_max_force_n: 12.0
     router.deadman_hold.enabled: true
     router.deadman_hold.linear_stiffness_n_per_m: 40.0

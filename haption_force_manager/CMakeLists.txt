@@ -10,7 +10,6 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
-find_package(visualization_msgs REQUIRED)
 find_package(triago_qp_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 
@@ -30,7 +29,6 @@ ament_target_dependencies(haption_manager_node
   rclcpp
   geometry_msgs
   std_msgs
-  visualization_msgs
   triago_qp_msgs
 )
 ament_target_dependencies(haption_force_router rclcpp geometry_msgs std_msgs)
