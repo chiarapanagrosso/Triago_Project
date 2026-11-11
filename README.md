@@ -68,7 +68,7 @@ and the arbitrator pause any blending while a grasp is in progress (see
 | [`triago_cbf_constructor`](triago_cbf_constructor/README.md) | Builds the collision-avoidance CBF rows (self-collision and obstacles, coordinated with the grasp module) consumed by the QP controller. |
 | `triago_perception` | Vision pipeline and the bearing-angle head-servoing CBF that keeps a tracked target in the camera field of view. |
 | `triago_perception_msgs` | Shared message/service definitions for the perception pipeline (`PerceivedObject`, `PerceivedScene`, `SupportSurface`). |
-| `haption_interface` | Low-level bridge to the Haption Virtuose 6D device (`virtuose_server_node`), publishing device pose/velocity and forwarding force commands. |
+| `haption_interface` | Bridge to the Haption Virtuose (`virtuose_server_node`): publishes the handle's pose, velocity and buttons, and renders the force command with a watchdog, slew limit, same-tick damping and force limits. |
 | [`haption_force_manager`](haption_force_manager/README.md) | Haptic feedback on the Haption: the `W_sync` synchronization spring, the optional `W_guide` ProDMP guidance (`impedance` or `vector_field` renderer), and the force router that limits the final wrench and plays the grasp-module cues. |
 | `triago_qp_msgs` | Shared ROS 2 message definitions for the QP interface (`QpTarget`, `QpState`, `WorkspaceBoundaryEvent`, ...). |
 | `triago_cbf_msgs` | Shared message definitions for CBF/grasp-state coordination (`CBFParams`, `CBFVision`, `GraspStateUpdate`, `HandoverSkillActivation`, `HandoverSkillReady`, ...). |
