@@ -39,10 +39,9 @@
 namespace triago_cbf {
 
 CBFConstructor::CBFConstructor(
-        double dt, int num_samples, const rclcpp::NodeOptions& options)
+        double dt, const rclcpp::NodeOptions& options)
                 : Node("cbf_constructor_node", options), solver_converged_(false),
                   dt_(dt) {
-    (void)num_samples;
     // 1. Subscribe to /robot_description topic and retrieve URDF. Subscribe to /joint_states
     RCLCPP_INFO(this->get_logger(), "Initializing ROS 2 node. Waiting for URDF...");
 
@@ -174,7 +173,6 @@ CBFConstructor::CBFConstructor(
                 chain.erase(chain.begin());
             }
             total_links += chain.size();
-            // full_chain.pop_back(); 
         }
 
         chains_map_[part.name_id] = full_chain;
@@ -271,10 +269,6 @@ CBFConstructor::CBFConstructor(
 
     // 8. Inizialize Publisher for CBF Results and Plot
     cbf_result_pub_ = this->create_publisher<triago_cbf_msgs::msg::CBFParams>("/triago/cbf_results", 10);
-
-    // Initialize Result 
-    // Hb_result = -Eigen::MatrixXd::Identity(this->getConfigSpaceDim(), this->getConfigSpaceDim()); 
-    // db_result = 0.0;
 
     // 9. Visualization Publishers
     capsule_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/triago/debug/capsules", 10);
@@ -747,12 +741,6 @@ void CBFConstructor::buildAutoCapsules() {
         
       
         // A. Extract chain links based on prefix
-        // std::vector<std::vector<std::string>> all_chains = chains_map_.at(cfg.name_id);
-        
-        // if(all_chains.empty()) {
-        //      return; 
-        // }
-
         auto chain_it = chains_map_.find(cfg.name_id);
         if (chain_it == chains_map_.end()) {
             RCLCPP_WARN(this->get_logger(), "[CBFConstructor] Chain name '%s' not found in chains_map_. Skipping.", cfg.name_id.c_str());
@@ -788,19 +776,17 @@ void CBFConstructor::buildAutoCapsules() {
                     for (size_t k = 0; k < geom_model_from_urdf_.ngeoms; ++k) {
                         const auto& geom_obj = geom_model_from_urdf_.geometryObjects[k];
                         
-                        // 1. Logica di match: o per Frame ID o per Nome
+                        // Copy each URDF geometry attached to this link (matched by
+                        // frame or by name), once across all chains.
                         bool match_frame = (geom_obj.parentFrame == body_id);
                         bool match_name = (geom_obj.name.find(link_name) != std::string::npos);
 
-                        // 2. SE la mesh appartiene a questo link...
                         if (match_frame || match_name) {
                             
-                            // 3. ... e NON l'abbiamo già caricata prima in un'altra catena...
                             if (global_processed_geom_indices.count(k)) {
                                 continue;
                             }
 
-                            // 4. ... ALLORA la segniamo come processata e la carichiamo!
                             global_processed_geom_indices.insert(k);
                             
                             pinocchio::GeometryObject new_geom = geom_obj;
@@ -940,10 +926,8 @@ void CBFConstructor::buildAutoCapsules() {
                 pinocchio::FrameIndex body_id = model_.getBodyId(lift_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
 
-                // auto box_shape = std::make_shared<hpp::fcl::Box>(0.39, 0.39, 0.51);
                 auto box_shape = std::make_shared<hpp::fcl::Box>(0.39, 0.305, 0.47);
                 pinocchio::SE3 T_offset = pinocchio::SE3::Identity();
-                // T_offset.translation() << -0.06, 0.0, 0.42; 
                 T_offset.translation() << -0.06, 0.0, 0.38; 
                 
                 pinocchio::SE3 T_world_joint = data_.oMi[joint_id];
@@ -1225,8 +1209,7 @@ void CBFConstructor::defineCollisionPairs() {
 void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
     if (capsule_pub_->get_subscription_count() == 0) return;
 
-    // 1. Aggiorna la geometria alla configurazione corrente q
-    // Nota: È fondamentale farlo qui perché computeSDF sporca geom_data_ con i campioni
+    // Update the geometry placements to the current configuration q.
     pinocchio::forwardKinematics(model_, data_, q);
     pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q);
 
@@ -1238,7 +1221,7 @@ void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
         
         //Common Properties
         visualization_msgs::msg::Marker marker;
-        marker.header.frame_id = "base_footprint"; // O "base_footprint" / "odom" a seconda del tuo setup TF
+        marker.header.frame_id = "base_footprint";
         marker.header.stamp = this->now();
         marker.ns = "cbf_collision_shapes";
         marker.id = id_counter++;
@@ -1255,7 +1238,6 @@ void CBFConstructor::publishCollisionMarkers(const Eigen::VectorXd& q) {
         marker.pose.orientation.x = rot.x(); marker.pose.orientation.y = rot.y(); marker.pose.orientation.z = rot.z(); marker.pose.orientation.w = rot.w();
 
 
-        // Controlliamo se è una capsula (dal tuo codice usi hpp::fcl::Capsule)
         if(auto* capsule = dynamic_cast<hpp::fcl::Capsule*>(geom_obj.geometry.get())){
             double radius = capsule -> radius;
             double halflength = capsule -> halfLength;
@@ -1321,7 +1303,7 @@ void CBFConstructor::publishDistanceMarker(const Eigen::Vector3d& p1, const Eige
     visualization_msgs::msg::MarkerArray markers;
 
     visualization_msgs::msg::Marker marker_line;
-    marker_line.header.frame_id = "base_footprint"; // O "base_footprint" / "odom" a seconda del tuo setup TF
+    marker_line.header.frame_id = "base_footprint";
     marker_line.header.stamp = this->now();
     marker_line.ns = "min_curr_distance";
     marker_line.id = 0;
@@ -1362,7 +1344,7 @@ void CBFConstructor::publishDistanceMarker(const Eigen::Vector3d& p1, const Eige
     marker_sphere1.action = visualization_msgs::msg::Marker::ADD;
     marker_sphere1.pose.position = pt1;
     marker_sphere1.pose.orientation.w = 1.0;
-    marker_sphere1.scale.x = 0.04; marker_sphere1.scale.y = 0.04; marker_sphere1.scale.z = 0.04; // Sfera di 4cm
+    marker_sphere1.scale.x = 0.04; marker_sphere1.scale.y = 0.04; marker_sphere1.scale.z = 0.04;
     marker_sphere1.color.r = 0.0; marker_sphere1.color.g = 0.0; marker_sphere1.color.b = 0.0; marker_sphere1.color.r = 1.0;
     markers.markers.push_back(marker_sphere1);
 
@@ -1464,8 +1446,8 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         pinocchio::updateGeometryPlacements(model_, data_, geom_model_, geom_data_, q_local);
         pinocchio::computeDistances(geom_model_, geom_data_);
 
-        // Eseguiamo il filtraggio MENTRE il mutex è ancora bloccato,
-        // perché stiamo leggendo da geom_data_.distanceResults
+        // Filter while the mutex is still held: this reads
+        // geom_data_.distanceResults.
         for (size_t k = 0; k < geom_model_.collisionPairs.size(); ++k) {
             const auto& res = geom_data_.distanceResults[k];
             
@@ -1533,22 +1515,16 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
             }
         }
 
-        // =========================================================
-        // NUOVO: CALCOLO DEL MARGINE DINAMICO (Predictive Margin)
-        // =========================================================
-        // 1. Quanto velocemente stiamo andando contro questo specifico ostacolo?
+        // Predictive margin: safety margin plus the distance covered in
+        // k_brake seconds at the current approach speed of this pair
+        // (h_dot_i < 0 means the pair is closing in).
         double h_dot_i = H_cbf.dot(v_arm_local); 
         
-        // 2. Se h_dot_i è negativo, stiamo convergendo verso l'ostacolo.
         double approach_velocity = std::max(0.0, -h_dot_i); 
         
-        // 3. Orizzonte predittivo (Lookahead time in secondi). 
-        // 0.2 significa "Vedi dove sarà il robot tra 200 millisecondi".
         const double k_brake = k_brake_;
         
-        // 4. Margine totale = Margine Base (1.5cm) + Spazio di Frenata
         double dynamic_margin_i = safety_margin_ + (k_brake * approach_velocity);
-        // =========================================================
 
         const double d_value = alpha_ * (pair.dist - dynamic_margin_i);
         const bool included = H_cbf.norm() >= 1e-4;
@@ -1559,13 +1535,12 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         }
 
         valid_H.push_back(H_cbf);
-        // Usiamo il dynamic_margin_i invece del safety_margin_ fisso
         valid_d.push_back(d_value);
     }
 
     num_constraints = valid_H.size();
 
-    // Se non ci sono ostacoli validi, passiamo un vincolo fittizio per OSQP
+    // No active pair: publish one dummy, always-satisfied row for OSQP.
     if (num_constraints == 0) {
         Hb_result = Eigen::MatrixXd::Zero(1, n_dof);
         db_result = Eigen::VectorXd::Constant(1, 10.0);
@@ -1591,11 +1566,9 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
     msg.header.stamp = this->now();
     msg.n_dof = n_dof;
     msg.num_constraints = num_constraints;
-    // Serializzazione Matrice -> Vettore (Row-Major) per il messaggio ROS
-    // 1. Creiamo una copia temporanea forzando il formato Row-Major
+    // The message carries H row-major.
     Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> Hb_row_major = Hb_result;
 
-    // 2. Ora serializziamo la matrice Row-Major nel vettore del messaggio ROS
     msg.hb_msg.resize(Hb_row_major.size());
     Eigen::Map<Eigen::VectorXd>(msg.hb_msg.data(), Hb_row_major.size()) = 
         Eigen::Map<const Eigen::VectorXd>(Hb_row_major.data(), Hb_row_major.size());
@@ -1615,16 +1588,6 @@ CBFConstructor::CBFResult CBFConstructor::solveHyperplane() {
         publishCollisionMarkers(q_local);
         publishDistanceMarker(p1_curr_, p2_curr_, h_curr_min);
     }
-
-    // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-    //     "\n--- HYPERPLANE SOLVER REPORT ---\n"
-    //     "  Active Constraints : %zu\n"
-    //     "  Current Distance : %.4f m\n"
-    //     "  Closest Pair     : [%s] <--> [%s]\n"
-    //     "  Elapsed Time     : %.4f ms\n"
-    //     "  Maximum Demand (d_val) : %.4f \n"
-    //     "-------------------------",
-    //     active_pairs.size(), h_curr_min, closest_geom1_.c_str(), closest_geom2_.c_str(), elapsed_ms, db_min);
 
     return result;
 }

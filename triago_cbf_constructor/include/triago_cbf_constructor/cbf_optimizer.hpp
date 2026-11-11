@@ -58,14 +58,11 @@ public:
         bool solver_converged;
     };
 
-    /* Constructor initializes Pinocchio models and FCL geometry.
-     * Reads URDF from /robot_description topic and filters to include only arm links.
-     * Params:
-     * - dt Control time interval (e.g., 0.01-0.04s).
-     * - num_samples Number of samples N (e.g., 400).*/
+    /* Reads the URDF from /robot_description and builds the Pinocchio
+     * kinematic model and the collision model.
+     * - dt: period [s] of the constraint timer. */
 
-    CBFConstructor(double dt, 
-                   int num_samples,
+    CBFConstructor(double dt,
                    const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
 
     // Production dynamic-hyperplane CBF construction.
