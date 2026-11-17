@@ -6,16 +6,15 @@
       # ========================================
       # Not yet known for this device -- fill in before launching against it.
       ip_address: ""
-      # Match the force manager/router. The Desktop supports up to 1000 Hz.
+      # Match the force manager/router.
       frequency_hz: 250  # Control loop frequency (Hz)
-      
+
       # ========================================
       # Device Control Mode
       # ========================================
-      # Options: COMMAND_TYPE_IMPEDANCE (3) - Force control
-      #          COMMAND_TYPE_VIRTMECH (5) - Virtual mechanics with position control
+      # This node only sends forces: keep COMMAND_TYPE_IMPEDANCE.
       command_type: "COMMAND_TYPE_IMPEDANCE"
-      
+
       # ========================================
       # Indexing Configuration
       # ========================================
@@ -27,59 +26,49 @@
       #          INDEXING_ROT_FORCE_FEEDBACK_INHIBITION (6)
       #          INDEXING_ROT (7) - Rotation only
       indexing_mode: 2  # INDEXING_NONE
-      
+
       # ========================================
       # Force and Speed Scaling
       # ========================================
-      # Safety contract: the bridge rejects values above 1.0, because SDK-side
-      # amplification would occur after the software's 10 N norm clamp.
+      # The bridge rejects values above 1.0: the SDK applies this factor after
+      # the max_force_n clamp below.
       force_factor: 1.0
-      # Keep at 1.0: 2.0 made force glitching worse (correlated with sharp
-      # measured velocity spikes). Tune the motion range with
-      # haption.linear_scale/angular_scale in
-      # triago_teleop_arms/config/teleop_*.yaml instead.
-      speed_factor: 1.0  # Scales all velocity outputs (0.1 - 2.0 recommended)
-      # Last-line hardware safeguards, applied immediately before virtSetForce.
-      # The watchdog prevents a crashed/stalled router from holding its last
-      # transient command indefinitely.
-      # Values tested on the device. They sit below the Virtuose 6D ratings
-      # (force 26 N peak / 6.67 N continuous, torque 3.1 Nm peak / 1 Nm
-      # continuous); damping_ang and slew_ang below were scaled to 0.20 Nm.
+      # Keep at 1.0. Tune the motion range with haption.linear_scale and
+      # haption.angular_scale in triago_teleop_arms/config/teleop_*.yaml.
+      speed_factor: 1.0
+      # Last-line hardware limits, applied immediately before virtSetForce.
+      # They sit below the Virtuose 6D ratings (force 26 N peak / 6.67 N
+      # continuous, torque 3.1 Nm peak / 1 Nm continuous). damping_ang and
+      # slew_ang below are scaled to this 0.20 Nm torque limit.
       max_force_n: 10.0
       max_torque_nm: 0.20
       # Own budget of the vibration cues out of max_force_n (see
       # virtuose_config_desktop.yaml); >= router.cue.max_force_n.
       cue_budget_n: 2.0
+      # Watchdog: a command older than this is replaced by zero, so a crashed
+      # or stalled router cannot leave its last command on the handle.
       force_command_timeout_s: 0.025
 
       # ========================================
       # Same-Tick Damping and Command Slew Limit
       # ========================================
-      # Live here (not in haption_force_manager, a separate process): a
-      # damper is only passive if applied in the same tick its velocity was
-      # measured, which a separate process cannot guarantee (same pattern as
-      # the reference haption_teleoperation/virtuose_server_node.cpp). Both
-      # are live-tunable with `ros2 param set`.
-      # damping_ang: the reference's 0.025 Nms/rad scaled by 0.20/0.5 Nm
-      # (torque limit ratio); not yet validated on the device.
+      # Damping lives here, not in haption_force_manager (a separate
+      # process): a damper is only passive if applied in the same tick its
+      # velocity was measured. Damping, filter and slew limits are
+      # live-tunable with `ros2 param set`.
       #
       # damping_lin_ns_per_m, from zeta = c / (2*sqrt(k*m)) with W_sync's
-      # 30 N/m and the device's ~0.35 kg apparent inertia: 0.35 Ns/m gives
-      # only zeta ~= 0.05, a ~1.5 Hz ring lasting ~8 s after a transient
-      # (seen as "vibration" on virtuose/velocity); 2.0 Ns/m targets
-      # zeta ~= 0.31. Not yet confirmed on the device.
+      # 30 N/m and ~0.35 kg apparent inertia: 2.0 Ns/m gives zeta ~= 0.31.
       damping_lin_ns_per_m: 2.0
       damping_ang_nms_per_rad: 0.01
       # Filters ONLY the velocity fed into the two damping terms above (not
-      # the published virtuose/velocity topic), independent of the damping
-      # value itself. y[k] = alpha*x[k] + (1-alpha)*y[k-1]; 1.0 = no
-      # filtering (default). A secondary knob: the ring above appears after
-      # transients, which points at damping rather than sensor noise.
+      # the published virtuose/velocity topic).
+      # y[k] = alpha*x[k] + (1-alpha)*y[k-1]; 1.0 = no filtering.
       damping_velocity_lpf_alpha: 1.0
       # Bounds how fast the commanded wrench can change per second, so the
       # actuator never sees a step regardless of what produced a sudden jump
       # upstream (mode switch, arm switch, a spring discharging). 0 disables
-      # an axis's limit. slew_ang scaled down by the same max_torque_nm ratio.
+      # an axis's limit.
       slew_lin_n_per_s: 10.0
       slew_ang_nm_per_s: 2.4
 
@@ -87,46 +76,39 @@
       # ========================================
       # Frame Definitions (7D: [x, y, z, qx, qy, qz, qw])
       # ========================================
-      
+      # All identity: pose, velocity and forces stay in the device's native
+      # frame. The rotation to the robot frame is applied upstream
+      # (triago_teleop_arms for motion, haption_force_manager for forces).
+
       # Base Frame: Device mounting reference
-      # Default: Identity (device at origin)
       base_frame:
         position: [0.0, 0.0, 0.0]
         quaternion: [0.0, 0.0, 0.0, 1.0]  # w is last
-      
+
       # Observation Frame: Coordinate frame for published pose/velocity
       observation_frame:
-        # Identity frame (Haption native)
         position: [0.0, 0.0, 0.0]
         quaternion: [0.0, 0.0, 0.0, 1.0]
-      
+
       # Observation Frame Speed: Velocity reference frame
-      # Usually same as observation frame for consistency
       observation_frame_speed:
         position: [0.0, 0.0, 0.0]
-        quaternion: [0.0, 0.0, 0.0, 1.0]  # Identity quaternion (same as observation)
-      
+        quaternion: [0.0, 0.0, 0.0, 1.0]
+
       # ========================================
       # Startup Configuration
       # ========================================
       motors_enabled: true  # Enable force feedback at startup
       startup_delay_seconds: 3  # Time for motor relays to engage
-      
+
       # ========================================
       # Debug and Diagnostics
       # ========================================
-      debug_mode: true  # Enable verbose console logging
-      
-      # Publish diagnostics (future enhancement)
-      publish_diagnostics: false
-      publish_hardware_status: false
-      
+      # Verbose logging; the teleop launches override it to false.
+      debug_mode: true
+
       # ========================================
       # ROS 2 QoS Configuration
       # ========================================
-      # Queue depth for subscribers/publishers
+      # Queue depth of the subscribers and of the pose/velocity publishers.
       subscription_queue_depth: 10
-      publisher_queue_depth: 10
-      
-      # Use best-effort delivery for lower latency (optional)
-      # reliable: true  # false = best-effort (experimental)

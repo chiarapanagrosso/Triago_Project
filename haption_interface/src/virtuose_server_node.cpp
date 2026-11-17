@@ -1,9 +1,9 @@
 //////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////// VIRTUOSE SERVER ///////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////
-// Configuration-file-driven Virtuose server: Triago base frame alignment, a
-// watchdog on the incoming force command, command slew-limiting, and
-// same-tick device damping applied before the hardware force clamp.
+// Virtuose server: publishes the device state and renders the commanded
+// wrench behind a watchdog, a command slew limit, same-tick damping and the
+// hardware force clamp.
 
 // Libraries
 #include <iostream>
@@ -62,9 +62,6 @@ public:
         // Publish an array of integers representing button states
         button_pub_ = this->create_publisher<std_msgs::msg::Int8MultiArray>("virtuose/buttons", 10);
         deadman_pub_ = this->create_publisher<std_msgs::msg::Bool>("virtuose/deadman", 10);
-        // button_pub_ = this->create_publisher<std_msgs::msg::Bool>(
-        //     "virtuose/button", sub_queue_depth_
-        // );
 
 
         
@@ -125,9 +122,8 @@ private:
     // force-manager process: a damper is only passive if applied in the
     // same tick its velocity was measured, and a command slew limit is only
     // meaningful applied at the actual last-hop write, both of which this
-    // node is (see the reference haption_teleoperation/virtuose_server_node
-    // for the identical pattern). Re-read every tick via get_parameter so
-    // both stay live-tunable with `ros2 param set`, exactly like there.
+    // node is. Re-read every tick via get_parameter so both stay
+    // live-tunable with `ros2 param set`.
     double damping_lin_ns_per_m_{0.35};
     double damping_ang_nms_per_rad_{0.025};
     double slew_lin_n_per_s_{10.0};
@@ -154,12 +150,9 @@ private:
     bool motors_enabled_;
     int startup_delay_seconds_;
     bool debug_mode_;
-    bool publish_diagnostics_;
-    bool publish_hardware_status_;
     int sub_queue_depth_;
-    int pub_queue_depth_;
 
-    // ===============================> DEBUG FLAG
+    // ===============================> Device Handle
     VirtContext VC = NULL;
     
     // ===============================> Command Interface Variables
@@ -178,8 +171,8 @@ private:
     // contention, extra blocking SDK calls, OS scheduling), the real
     // elapsed time no longer matches what the device assumes, which is a
     // known source of transient force/velocity bursts independent of any
-    // button/clutch state. Track it so bursts can be correlated against
-    // timing overruns directly instead of guessed at.
+    // button/clutch state. Track it so bursts can be correlated with timing
+    // overruns.
     std::chrono::steady_clock::time_point last_tick_stamp_{};
     bool have_last_tick_{false};
     std::chrono::steady_clock::time_point last_hw_poll_stamp_{};
@@ -194,7 +187,7 @@ private:
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr deadman_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
 
-    // ===============================> Load Configuration from YAML (CURRNTLY THEY ARE JUST DECLARED AND USED AS DEFAULT)
+    // ===============================> Load Configuration (ROS parameters, from the YAML profile)
     void LoadConfiguration() {
         RCLCPP_INFO(this->get_logger(), "Loading Virtuose configuration...");
 
@@ -211,10 +204,6 @@ private:
         }
         
         // Control Mode
-        // command_type_ = this->declare_parameter<int>(
-        //     "virtuose.command_type", 3  // COMMAND_TYPE_IMPEDANCE
-        // );
-
         command_str_ = this->declare_parameter<std::string>("virtuose.command_type", "COMMAND_TYPE_IMPEDANCE");
  
         const std::unordered_map<std::string, int> command_type_map = {
@@ -283,7 +272,7 @@ private:
         // See the member comment above (damping_velocity_lpf_alpha_):
         // low-pass filters the velocity fed into the same-tick damping
         // above ONLY, not the published virtuose/velocity topic. 1.0 = no
-        // filtering (default, unchanged behavior).
+        // filtering (default).
         damping_velocity_lpf_alpha_ = this->declare_parameter<double>(
             "virtuose.damping_velocity_lpf_alpha", 1.0
         );
@@ -358,19 +347,10 @@ private:
         debug_mode_ = this->declare_parameter<bool>(
             "virtuose.debug_mode", false
         );
-        publish_diagnostics_ = this->declare_parameter<bool>(
-            "virtuose.publish_diagnostics", false
-        );
-        publish_hardware_status_ = this->declare_parameter<bool>(
-            "virtuose.publish_hardware_status", false
-        );
         
         // ROS 2 QoS
         sub_queue_depth_ = this->declare_parameter<int>(
             "virtuose.subscription_queue_depth", 10
-        );
-        pub_queue_depth_ = this->declare_parameter<int>(
-            "virtuose.publisher_queue_depth", 10
         );
         
         // Log loaded configuration
@@ -399,7 +379,7 @@ private:
             );
             
             RCLCPP_INFO(this->get_logger(), 
-                "  Observation Frame (Triago base): [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f]",
+                "  Observation Frame: [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f]",
                 observation_frame_[0], observation_frame_[1], observation_frame_[2],
                 observation_frame_[3], observation_frame_[4], observation_frame_[5], observation_frame_[6]
             );
@@ -444,10 +424,8 @@ private:
         virtSetObservationFrameSpeed(VC, obs_speed_arr);
         
         // Set command type
-        //virtSetCommandType(VC, (VirtCommandType)command_type_);
         if (virtSetCommandType(VC, (VirtCommandType)command_type_) != 0) {
         RCLCPP_ERROR(this->get_logger(), "Failed to set command type on the Virtuose device.");
-        // Handle initialization failure (e.g., shutdown node)
         }
 
         
@@ -465,8 +443,7 @@ private:
         cout << "Motors engaged. Ready!" << "\n";
 
         if (debug_mode_) {
-            RCLCPP_INFO(this->get_logger(), 
-                "[DEVICE SETUP COMPLETE] Observation frame set to Triago base_footprint (180° Z rotation)");
+            RCLCPP_INFO(this->get_logger(), "[DEVICE SETUP COMPLETE]");
         }
 
         return 0;
@@ -475,13 +452,11 @@ private:
     // ===============================> State Interface
     int VirtuoseStateInterface(
         float *pose, float *velocity, int *btn1, int *btn2, int *deadman_state){
-        // Get Virtuose Pose (in observation frame - already rotated to Triago base)
+        // Get Virtuose Pose (in the observation frame)
         virtGetPosition(VC, pose);
-        // Get Virtuose Velocity (in observation frame speed). Physical speed,
-        // not virtGetSpeed(): matches every reference implementation
-        // (haption_interface AND haption_teleoperation, VIRTMECH variant
-        // included) -- this is the raw device measurement the same-tick
-        // damping below assumes.
+        // Get Virtuose Velocity (in the observation frame speed). Physical
+        // speed, not virtGetSpeed(): the raw device measurement that the
+        // same-tick damping assumes.
         virtGetPhysicalSpeed(VC, velocity);
         // Get Button State: 1 is right button, 2 is left button
         virtGetButton(VC, 1, btn1);
@@ -590,7 +565,7 @@ private:
         }
     }
 
-    // Main Control Loop Executed at VIRTUOSE_FREQUENCY
+    // Main Control Loop Executed at frequency_hz
     void TimerCallback() {
         // ===============> Loop Timing Jitter Check
         // Nominal period this timer was armed with (see timer_period in the
@@ -614,11 +589,9 @@ private:
         // ===============> State Interface Variables
         float pose[7];
         float velocity[6];
-        // int button_state = 0;
         int btn1 = 0, btn2 = 0, deadman_state = 0;
         
-        // State Interface (pose/velocity already in Triago frame from observation_frame setting)
-        // VirtuoseStateInterface(pose, velocity, &button_state);
+        // State Interface
         VirtuoseStateInterface(pose, velocity, &btn1, &btn2, &deadman_state);
         std::array<float, 6> command_force;
         std::array<float, 3> cue_force{};
@@ -635,8 +608,7 @@ private:
                     force_command_timeout_s_;
             cue_force = cue_fresh ? current_cue_ : std::array<float, 3>{};
         }
-        // Live-tunable via `ros2 param set`, matching the reference pattern
-        // (re-read every tick rather than only at startup).
+        // Re-read every tick so they are live-tunable via `ros2 param set`.
         this->get_parameter("virtuose.damping_lin_ns_per_m", damping_lin_ns_per_m_);
         this->get_parameter("virtuose.damping_ang_nms_per_rad", damping_ang_nms_per_rad_);
         this->get_parameter("virtuose.slew_lin_n_per_s", slew_lin_n_per_s_);
@@ -677,7 +649,7 @@ private:
         }
         // The vibration cues have their own budget. The sustained force is
         // clamped to what is left of the hardware limit and the cues to
-        // cue_budget_n_, so a strong guidance force can no longer clip a
+        // cue_budget_n_, so a strong guidance force cannot clip a
         // buzz or tap (and a cue cannot push the sustained force past its
         // cap); the sum is below max_force_n_ by construction. The cues are
         // added after the slew limit (they are smooth by construction).
@@ -738,10 +710,6 @@ private:
         velocity_pub_->publish(vel_msg);
 
         // =================> Publish Button State
-        // std_msgs::msg::Bool btn_msg;
-        // btn_msg.data = (button_state != 0);
-        // button_pub_->publish(btn_msg);
-
         std_msgs::msg::Int8MultiArray btn_array_msg;
         btn_array_msg.data.push_back(btn1);
         btn_array_msg.data.push_back(btn2);

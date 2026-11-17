@@ -5,17 +5,18 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-# Find dependencies (Auto-generated)
+# Dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(TIRPC REQUIRED libtirpc)
 include_directories(${TIRPC_INCLUDE_DIRS})
 
-# 1. Point to your header file
+# 1. Virtuose API header
 include_directories(include/haption_interface)
 
 # ==============================================================================
@@ -27,7 +28,7 @@ target_include_directories(virtuose_server_node PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 
-# [NEW] VIRTMECH Node
+# VIRTMECH node (position control, not used by the launches).
 add_executable(virtuose_server_node_VIRTMECH src/virtuose_server_node_VIRTMECH.cpp)
 target_include_directories(virtuose_server_node_VIRTMECH PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -43,7 +44,6 @@ ament_target_dependencies(virtuose_server_node
   std_msgs
 )
 
-# [NEW] VIRTMECH Node
 ament_target_dependencies(virtuose_server_node_VIRTMECH
   rclcpp
   geometry_msgs
@@ -58,7 +58,6 @@ target_link_libraries(virtuose_server_node
   ${TIRPC_LIBRARIES}
 )
 
-# [NEW] VIRTMECH Node
 target_link_libraries(virtuose_server_node_VIRTMECH
   ${CMAKE_CURRENT_SOURCE_DIR}/lib/libVirtuoseAPI.so
   ${TIRPC_LIBRARIES}
@@ -94,7 +93,7 @@ install(PROGRAMS
   scripts/haption_plotter.py
   scripts/haption_force_gui.py
   scripts/haption_workspace_mapper.py
-  scripts/haption_bridge_VIRTMECH.py # [NEW] Added to scripts list
+  scripts/haption_bridge_VIRTMECH.py
   scripts/virtmech_gui.py
   scripts/workspace_debug_visualizer.py
   DESTINATION lib/${PROJECT_NAME}
