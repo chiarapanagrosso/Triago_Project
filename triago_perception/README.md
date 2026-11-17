@@ -1,222 +1,230 @@
 # triago_perception
 
-Geometric RGB-D reconstruction of a tabletop scene, followed by one elevated
-close-inspection view and a frozen world snapshot. The package recognizes
-tables, boxes and upright cylinders without a learned model.
+Builds the scene the robot works in: the table, and the objects on and
+around it, with their poses, sizes and shapes (box or cylinder). It publishes
+the scene in two forms:
+- `/perception/bounding_boxes`: collision geometry for the CBF
+  (`triago_cbf_constructor`);
+- `/perception/tracked_scene` and `/perception/world_snapshot`: a typed
+  scene (`triago_perception_msgs/PerceivedScene`) for the grasp module and
+  the ProDMP reference generator.
 
-The head controller is deliberately not implemented here. `world_explorer.py`
-publishes an optical-frame target and an ownership heartbeat; the single QP in
-`triago_qp_controller` remains the only node that produces head joint velocity.
+There are two sources, and exactly one may run at a time:
 
-## Design
-
-The real-hardware behavior follows the supplied `main_head.py` reference:
-
-1. estimate a stable table and the requested number of objects from the initial
-   view;
-2. rank objects by confidence and compute their centroid;
-3. move once to a permanent, elevated view aimed at that centroid;
-4. integrate only while the head is settled;
-5. require consecutive stable table/object estimates;
-6. publish one transient-local snapshot and stop integrating moving views.
-
-The reference computes its own head posture. Here that responsibility is
-replaced by the existing QP target interface, so collision CBFs and joint limits
-stay in the same optimization problem.
+- **Gazebo ground truth** (`gazebo_groundtruth_obstacles.py`). The simulation
+  default: it reads the primitives of the world SDF and their live poses.
+- **RGB-D pipeline.** A geometric pipeline on the head camera's point cloud,
+  with no learned model. An optional explorer moves the head once to a
+  close, elevated view of the table, waits for a stable estimate and
+  freezes it.
 
 ```text
-camera depth/color/points -> throttle
-       |                  /throttle_filtering_points/filtered_points
-       v
-TRIAGo filtering module -> /filtered_cloud
-       |
-       v
-tabletop_perception_node (segment + OBB + persistent tracks)
-       |  /perception/table_cloud
-       |  /perception/objects_cloud
-       |  /perception/internal/{bounding_boxes,tracked_scene}
-       v
-primitive_classifier (BOX / CYLINDER / UNKNOWN)
-       |  /perception/bounding_boxes  ---> CBF
-       |  /perception/tracked_scene
-       v
-world_explorer (one elevated view + settled EMA + convergence)
-       |  /qp/head_tracking/target    ---> triago_qp_controller
-       |- /perception/world_snapshot  (final latched scene)
-       `- /perception/world_snapshot_markers (final latched RViz geometry)
+/<camera>/depth/color/points ─ throttle ─> /throttle_filtering_points/filtered_points
+                                                   │  (TRIAGo filtering module)
+                                                   v
+                                            /filtered_cloud
+                                                   │
+                                   tabletop_perception_node   table plane, clusters, OBBs, tracks
+                                                   │  /perception/objects_cloud
+                                                   │  /perception/internal/{bounding_boxes,tracked_scene}
+                                                   v
+                                      primitive_classifier.py   BOX / CYLINDER / UNKNOWN
+                                                   │  /perception/bounding_boxes  ──> CBF
+                                                   │  /perception/tracked_scene
+                                                   v
+                                         world_explorer.py   close view, convergence, snapshot
+                                                   │  /qp/head_tracking/target  ──> triago_qp_controller
+                                                   └  /perception/world_snapshot (+ _markers)
 ```
 
-`perception.launch.py` derives the camera namespace from the QP environment
-configuration and publishes the rate-limited camera cloud on
-`/throttle_filtering_points/filtered_points`. This is the trigger/input expected
-by TRIAGo's existing filtering module, which publishes `/filtered_cloud` for the
-detector. Range/workspace gates are then applied by the detector.
+The explorer never commands the head joints. It publishes a desired camera
+pose, and the QP in `triago_qp_controller` moves the head, under the same
+joint limits and collision constraints as the arms.
 
-## Run
+## Run it
 
-Build and source the workspace:
+**Simulation, ground truth** (default). `triago_qp_controller`'s
+`simulation.launch.py` starts `gazebo_groundtruth_obstacles.py`; nothing else
+is needed.
+
+**Simulation, RGB-D.** Switch the ground truth off, then start the pipeline
+with the explorer:
 
 ```bash
-colcon build --packages-select triago_perception --symlink-install
-source install/setup.bash
+ros2 launch triago_qp_controller simulation.launch.py start_groundtruth_obstacles:=false
+ros2 launch triago_perception world_exploration.launch.py environment:=simulation expected_objects:=3
 ```
 
-For RGB-D exploration in simulation, disable the Gazebo ground-truth obstacle
-source so exactly one node owns the canonical CBF topic:
+**Robot.** After the QP and the camera are running:
 
 ```bash
-ros2 launch triago_qp_controller simulation.launch.py \
-  start_groundtruth_obstacles:=false
-ros2 launch triago_perception world_exploration.launch.py \
-  environment:=simulation expected_objects:=3
+ros2 launch triago_perception world_exploration.launch.py environment:=real expected_objects:=3
 ```
 
-On the robot, after the QP and camera stream are running:
+To run the RGB-D pipeline without moving the head, use
+`perception.launch.py` with the same `environment`.
+
+| Launch | Argument | Default | Purpose |
+| --- | --- | --- | --- |
+| both | `environment` | `simulation` | `simulation` or `real`. Selects the QP config whose camera, frame and head-joint names are reused, and `use_sim_time`. |
+| both | `publish_camera_tf` | `false` | On the robot, publish the camera mount transform from the QP config (`camera_mount_*`). In simulation a fixed link-to-optical transform is always published. |
+| `world_exploration` | `expected_objects` | `2` | Number of objects the close view is centred on, and the minimum number in the frozen world. |
+| `perception` | `throttle_rate` | `10.0` | Maximum rate [Hz] of the cloud fed to the filtering module. |
+| `perception` | `perception_source` | `rgbd` | `rgbd` starts the pipeline; `gazebo_groundtruth` or `none` start nothing, for when another node owns the topics. |
+
+**Dashboards.** Two optional matplotlib windows: the shape classifier and the
+exploration (planned vs. actual view, QP error, convergence).
 
 ```bash
-ros2 launch triago_perception world_exploration.launch.py \
-  environment:=real expected_objects:=3
+ros2 launch triago_perception perception_debug.launch.py   # shape:=false or exploration:=false to drop one
 ```
 
-`expected_objects` is the number of highest-confidence confirmed objects used
-to compute the close-view centroid and the minimum number required before the
-world can freeze. Initial close-view planning requires confirmed graspable
-tracks but deliberately does not require an initial-view shape classification;
-the final frozen world still requires known shapes and the configured shape
-confidence. It accepts any integer greater than zero.
+They only plot; run them next to the pipeline. Without a display they write
+PNG files to `/tmp/triago_perception_debug` (or `$TRIAGO_PERCEPTION_DEBUG_DIR`).
 
-Run perception without moving the head:
+## Nodes and interfaces
 
-```bash
-ros2 launch triago_perception perception.launch.py environment:=real
-```
+### `tabletop_perception_node` (C++)
 
-Run the two optional dashboards:
+| | Topic | Type | Notes |
+| --- | --- | --- | --- |
+| in | `/filtered_cloud` | `sensor_msgs/PointCloud2` | Camera cloud after the filtering module. |
+| in | `/perception/integration_enabled` | `std_msgs/Bool` | From the explorer: false while the camera moves. |
+| out | `/perception/table_cloud` | `sensor_msgs/PointCloud2` | Points of the selected table plane. |
+| out | `/perception/objects_cloud` | `sensor_msgs/PointCloud2` | Points of the object clusters. |
+| out | `/perception/internal/bounding_boxes` | `visualization_msgs/MarkerArray` | Table and object OBBs, before classification. |
+| out | `/perception/internal/tracked_scene` | `triago_perception_msgs/PerceivedScene` | Table and object tracks, same stamp as the boxes. |
 
-```bash
-ros2 launch triago_perception perception_debug.launch.py
-```
+### `primitive_classifier.py`
 
-Use `shape:=false` or `exploration:=false` to disable one dashboard. Without a
-display they write PNG files to `/tmp/triago_perception_debug` (overridable with
-`TRIAGO_PERCEPTION_DEBUG_DIR`). This launch starts dashboards only; run
-`world_exploration.launch.py` at the same time to provide their input topics.
-Each waiting panel reports its current publisher count so a stopped pipeline is
-not confused with a plotting failure.
+| | Topic | Type | Notes |
+| --- | --- | --- | --- |
+| in | the three detector outputs above | | Matched by exact timestamp. |
+| out | `/perception/bounding_boxes` | `visualization_msgs/MarkerArray` | Collision geometry for the CBF: boxes and cylinders. |
+| out | `/perception/tracked_scene` | `triago_perception_msgs/PerceivedScene` | Live scene with shape types. |
+| out | `/perception/shape_debug` | `std_msgs/String` | JSON for the shape dashboard. |
 
-## Ownership and failure behavior
+It warns if more than one node publishes `/perception/bounding_boxes`.
 
-`world_explorer` publishes these lifecycle values:
+### `world_explorer.py`
 
-| State | Head owner | Detector integration |
-|---|---|---|
-| `WAITING_FOR_TABLE_BELIEF` | `EXPLORING` | enabled while stationary |
-| `WAITING_FOR_QP` / `MOVING_TO_VIEW` | `EXPLORING` | disabled |
-| `SETTLING_AT_VIEW` | `EXPLORING` | enabled only while stationary |
-| `FREEZING` | `EXPLORING` | disabled |
-| `RETURNING_HOME` | `EXPLORING` | disabled; frozen estimate is preserved |
-| `FROZEN` | `QP` | disabled; snapshot is frozen and the initial camera pose has been restored |
-| `ERROR_RETURNING_HOME` | `EXPLORING` | disabled |
-| `ERROR` | `QP` | enabled only if the initial view was restored |
+| | Topic | Type | Notes |
+| --- | --- | --- | --- |
+| in | `/perception/tracked_scene` | `PerceivedScene` | Classified scene. |
+| in | `/<camera>/color/camera_info` | `sensor_msgs/CameraInfo` | Field of view for the close-view distance. |
+| in | `/joint_states` | `sensor_msgs/JointState` | Head velocity, to know when the head is still (robot only). |
+| in | TF world → camera optical frame | | Actual camera pose. |
+| in | `/qp_debug/head_tracking`, `/arm_head_joint_space_controller_vel/joint_velocity_cmd` | `std_msgs/Float64MultiArray` | QP head diagnostics, for the dashboard. |
+| out | `/qp/head_tracking/target` | `geometry_msgs/PoseStamped` | Desired camera optical pose. |
+| out | `/perception/head_control_owner` | `std_msgs/String` | `EXPLORING` or `QP`, every tick. |
+| out | `/perception/world_state` | `std_msgs/String` | Current state (table below). |
+| out | `/perception/integration_enabled` | `std_msgs/Bool` | Lets the detector integrate only while the head is settled. |
+| out | `/perception/world_snapshot`, `/perception/world_snapshot_markers` | `PerceivedScene`, `MarkerArray` | The frozen world, transient local. |
+| out | `/perception/world_exploration_debug` | `std_msgs/String` | JSON for the exploration dashboard. |
 
-The detector's integration heartbeat fails open after
-`active_observation.integration_gate_lease_s`. The QP has its own exploration
-ownership lease. If the explorer crashes, both mechanisms therefore return to
-normal operation automatically.
+### `gazebo_groundtruth_obstacles.py`
 
-If the preferred close view stalls or times out, the explorer holds the best
-live camera pose instead of aborting. It then uses the `degraded_*` confidence
-gates and shorter stable window from `tabletop_perception.yaml`, freezes that
-settled estimate, and returns to the initial camera pose before releasing head
-ownership.
+| | Topic | Type | Notes |
+| --- | --- | --- | --- |
+| in | `/model_states` | `gazebo_msgs/ModelStates` | Live poses, including the robot's. |
+| out | `/perception/bounding_boxes` | `visualization_msgs/MarkerArray` | Collision geometry for the CBF. |
+| out | `/perception/tracked_scene` | `PerceivedScene` | The scene, at `publish_rate_hz`. |
+| out | `/perception/world_snapshot`, `/perception/world_snapshot_markers` | `PerceivedScene`, `MarkerArray` | Same scene, transient local. |
 
-## ROS interfaces
-
-Core inputs:
-
-| Topic | Type | Consumer |
-|---|---|---|
-| `/throttle_filtering_points/filtered_points` | `sensor_msgs/msg/PointCloud2` | TRIAGo filtering module |
-| `/filtered_cloud` | `sensor_msgs/msg/PointCloud2` | detector |
-| camera `CameraInfo` | `sensor_msgs/msg/CameraInfo` | close-view FOV calculation |
-| `/joint_states` | `sensor_msgs/msg/JointState` | real-robot settled gate |
-| TF world -> camera optical frame | TF | target-error measurement |
-| `/qp_debug/head_tracking` | `std_msgs/msg/Float64MultiArray` | optional diagnostics |
-
-Core outputs:
-
-| Topic | Type | Meaning |
-|---|---|---|
-| `/perception/bounding_boxes` | `visualization_msgs/msg/MarkerArray` | sole canonical RGB-D collision geometry |
-| `/perception/tracked_scene` | `triago_perception_msgs/msg/PerceivedScene` | live typed table and object tracks |
-| `/perception/world_snapshot` | `triago_perception_msgs/msg/PerceivedScene` | converged transient-local snapshot |
-| `/perception/world_snapshot_markers` | `visualization_msgs/msg/MarkerArray` | transient-local RViz rendering of the frozen table and objects |
-| `/qp/head_tracking/target` | `geometry_msgs/msg/PoseStamped` | desired optical pose; not a velocity command |
-| `/perception/head_control_owner` | `std_msgs/msg/String` | `EXPLORING` or `QP` heartbeat |
-| `/perception/world_state` | `std_msgs/msg/String` | exploration state machine |
-| `/perception/integration_enabled` | `std_msgs/msg/Bool` | settled-observation gate |
-
-Internal/debug outputs:
-
-| Topic | Purpose |
-|---|---|
-| `/perception/internal/bounding_boxes` | unclassified detector OBBs; never consumed by the CBF |
-| `/perception/internal/tracked_scene` | detector metadata synchronized with those OBBs |
-| `/perception/table_cloud` | selected support-plane inliers for debugging |
-| `/perception/objects_cloud` | cluster/shape evidence used by the classifier |
-| `/perception/shape_debug` | compact classifier JSON for the shape dashboard |
-| `/perception/world_exploration_debug` | compact motion/convergence JSON for the exploration dashboard |
-
-Only `primitive_classifier` publishes the canonical RGB-D bounding boxes. It
-reports an error if another canonical publisher is active. In simulation, do
-not run it together with `gazebo_groundtruth_obstacles.py`.
+All poses are in `base_footprint`.
 
 ## Configuration
 
-`config/tabletop_perception.yaml` is the only RGB-D configuration file. Its
-three sections match the three runtime nodes:
+- **`config/tabletop_perception.yaml`:** the RGB-D pipeline, one section per
+  node:
+  - `tabletop_perception_node`: range and workspace crop, voxel and outlier
+    filters, plane search and scoring, object height band, clustering, OBB
+    fit, tracking, cloud watchdog, integration-gate lease;
+  - `primitive_classifier`: fit, decision thresholds and hysteresis
+    (`selection.*`), synchronization cache;
+  - `world_explorer`: reach tolerances and timeouts, head-stillness gate,
+    table-belief filter, close-view geometry (`close_inspect_*`), confidence
+    gates, convergence (`required_stable_fused_updates`,
+    `max_fused_*_drift_*`), and the looser `degraded_*` gates.
 
-- `tabletop_perception_node`: range/workspace filtering, plane gates, object
-  clustering, OBB estimation, tracking and the integration lease;
-- `primitive_classifier`: exact-stamp synchronization, box/cylinder scores,
-  confidence gates and hysteresis;
-- `world_explorer`: table belief, close-view geometry, QP reach thresholds,
-  settled gating and convergence drift limits.
+  The launch files override only the frame, topic and joint names (taken
+  from the QP config) and `expected_objects`.
+- **`config/groundtruth_obstacles.yaml`:** the ground-truth node. The world
+  SDF path is set by `simulation.launch.py` from `world_name`.
 
-Launch files override only environment-specific frame/topic names from the QP
-configuration and the CLI `expected_objects` value. There are no viewpoint
-strategy parameters: the supported policy is the reference's single permanent
-elevated close view.
+## How it works
 
-## Remaining files and their roles
+**Detector** (`tabletop_perception_node`). On each cloud:
+1. transform to `base_footprint`, crop by range and workspace, voxel-filter
+   and remove outliers;
+2. find up to `plane.max_candidates` near-horizontal planes with RANSAC and
+   keep the best one. The score combines normal alignment, size, height,
+   distance from the robot and agreement with the previous frame;
+3. keep the points above the table (inside its footprint, within a height
+   band) and below it, and cluster them;
+4. fit an oriented box to each cluster: on-table clusters are *graspable*,
+   below-table ones *obstacles*;
+5. match clusters to existing tracks (nearest predicted position, gated),
+   smooth pose and size, and confirm a track after `confirmation_hits`
+   frames.
 
-| File | Role |
-|---|---|
-| `src/tabletop_perception_node.cpp` | Core PCL detector: preprocesses the cloud, selects one support plane, extracts above/below-table clusters, builds conservative OBBs and maintains persistent tracks. |
-| `scripts/primitive_classifier.py` | Synchronizes cloud/OBB/scene frames and classifies graspable tracks as BOX, CYLINDER or UNKNOWN without shrinking collision geometry. |
-| `scripts/world_explorer.py` | Implements the reference two-phase acquisition, QP ownership lifecycle, settled-only fusion and final snapshot. |
-| `triago_perception/table_explorer.py` | Filters the table belief and computes the one elevated centroid view using camera intrinsics when available. |
-| `triago_perception/head_motion_manager.py` | Publishes optical targets, checks live TF reach error and exposes QP diagnostics; it never commands joints. |
-| `triago_perception/head_motion_geometry.py` | ROS quaternion, transform and optical look-at math shared by the explorer and classifier. |
-| `triago_perception/primitive_shapes.py` | ROS-independent box/cylinder scoring, disjoint point ownership and temporal shape hysteresis. |
-| `triago_perception/shape_synchronization.py` | ROS-independent exact-timestamp cache-expiration policy. |
-| `scripts/perception_shape_debug_plotter.py` | Optional recognition/reconstruction dashboard. |
-| `scripts/world_exploration_debug_plotter.py` | Optional planned-vs-actual view, QP error/slack and convergence dashboard. |
-| `scripts/gazebo_groundtruth_obstacles.py` | Optional simulation-only canonical source, including its small SDF primitive parser; retained because `triago_qp_controller/simulation.launch.py` invokes it. |
-| `launch/perception.launch.py` | Feeds the TRIAGo filtering module, starts the RGB-D detector/classifier and the required camera TF bridge. |
-| `launch/world_exploration.launch.py` | Adds the explorer and imports environment-specific QP frame/joint names. |
-| `launch/perception_debug.launch.py` | Starts either or both optional dashboards. |
-| `config/tabletop_perception.yaml` | All RGB-D and exploration tuning. |
-| `config/groundtruth_obstacles.yaml` | Parameters for the optional Gazebo source. |
-| `test/test_primitive_shapes.py` | Protects runtime box/cylinder scoring and overlapping-track point ownership. |
-| `test/test_shape_synchronization.py` | Protects exact-stamp buffering, fallback and expiration behavior. |
-| `test/test_table_explorer.py` | Protects table locking and elevated centroid-view geometry. |
-| `test/test_head_motion_geometry.py` | Protects optical-axis and ROS transform conventions. |
-| `CMakeLists.txt` | Builds one C++ node, installs five Python executables and registers only the four live core tests. |
-| `package.xml` | Declares runtime/build dependencies. |
-| `README.md` | Defines the supported architecture, interfaces, launch commands and this inventory. |
-| `triago_perception/__init__.py` | Marks the Python package; contains no runtime behavior. |
+While `/perception/integration_enabled` is false, clouds are ignored, so a
+moving camera never blurs the estimate. If that topic stops arriving for
+`integration_gate_lease_s`, the detector integrates again.
 
-The Gazebo source is separate from RGB-D exploration by design. Select
-`perception_source:=gazebo_groundtruth` or `none` in `perception.launch.py` to
-skip all RGB-D publishers when another source owns the canonical topics.
+**Classifier** (`primitive_classifier.py`, scoring in
+`triago_perception/primitive_shapes.py`). For each graspable track, it
+scores a box and an upright cylinder against the track's points. It uses two
+cues: the side points at mid height, and the outline of the top band. A
+shape is committed only above `min_confidence`, with a margin over the other
+shape, after a few agreeing frames. UNKNOWN evidence clears it again. The
+classification never moves the tracked box. A box keeps the tracked
+dimensions. A cylinder gets a diameter equal to the box's longer side and at
+least the box's height.
+
+**Explorer** (`world_explorer.py`, geometry in
+`triago_perception/table_explorer.py`, QP interface in
+`triago_perception/head_motion_manager.py`):
+
+| State | Head owner | Detector integrates |
+| --- | --- | --- |
+| `WAITING_FOR_TABLE_BELIEF` | `EXPLORING` | while the head is still |
+| `WAITING_FOR_QP`, `MOVING_TO_VIEW` | `EXPLORING` | no |
+| `SETTLING_AT_VIEW` | `EXPLORING` | while the head is still |
+| `FREEZING`, `RETURNING_HOME`, `ERROR_RETURNING_HOME` | `EXPLORING` | no |
+| `FROZEN` | `QP` | no |
+| `ERROR` | `QP` | only if the head got back to its initial pose |
+
+1. From the initial view, it waits for a stable table and for
+   `expected_objects` confirmed graspable objects. Shapes are not needed
+   yet.
+2. It plans one elevated view, aimed at the centre of those objects. The
+   distance comes from the camera's field of view.
+3. It sends the view to the QP and waits until the camera is within
+   tolerance and still.
+4. It fuses the settled scenes. Once `required_stable_fused_updates`
+   consecutive scenes agree within the drift limits, with known shapes, it
+   publishes the snapshot.
+5. It returns the camera to its initial pose and hands the head back to the
+   QP (`FROZEN`).
+
+If the view cannot be reached (timeout, or the error stops shrinking), the
+explorer holds the current camera pose instead. It then converges with the
+`degraded_*` gates. On an error, it tries to return the head home first.
+
+The QP follows the camera target only while `/perception/head_control_owner`
+is `EXPLORING` and the target is fresh. If the explorer dies, both the QP and
+the detector fall back to normal operation on their own.
+
+**Ground truth** (`gazebo_groundtruth_obstacles.py`). For every model of the
+world SDF whose first link has a box, cylinder or sphere collision, it
+publishes that primitive at the model's live pose, in the robot's frame.
+Static models are obstacles; the others are graspable.
+
+## Dependencies outside rosdep
+
+- The RGB-D pipeline needs TRIAGo's point-cloud filtering module (PAL
+  software, not in this workspace). It turns
+  `/throttle_filtering_points/filtered_points` into `/filtered_cloud`.
+- `triago_qp_controller` must be installed: the launch files read its
+  `qp_controller_sim.yaml` / `qp_controller_real.yaml`.

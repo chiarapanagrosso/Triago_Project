@@ -44,7 +44,7 @@ assistive spring toward trajectories learned from demonstration (ProDMP).
 │ triago_qp_controller                                                 │
 │  - whole-body QP tracking the position+twist reference               │
 │  - triago_cbf_constructor: collision-avoidance / joint-limit CBFs    │
-│  - vision-based head-servoing CBF (triago_perception)                │
+│  - vision CBF keeping the hands in the camera's field of view        │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -66,7 +66,7 @@ and the arbitrator pause any blending while a grasp is in progress (see
 | [`shared_autonomy_arbitrator`](shared_autonomy_arbitrator/README.md) | Confidence-based shared-autonomy arbitration: blends the operator's teleoperation twist with an assistive spring toward the ProDMP path, per the adaptive authority-allocation law, before the command reaches the QP. |
 | `triago_qp_controller` | The whole-body QP controller (C++): tracks the pose+twist reference from either teleop or the arbitrator, subject to CBF constraints. Also hosts the `simulation`, `robot` and `send_target` launch files. See [`triago_qp_controller/README.md`](triago_qp_controller/README.md). |
 | [`triago_cbf_constructor`](triago_cbf_constructor/README.md) | Builds the collision-avoidance CBF rows (self-collision and obstacles, coordinated with the grasp module) consumed by the QP controller. |
-| `triago_perception` | Vision pipeline and the bearing-angle head-servoing CBF that keeps a tracked target in the camera field of view. |
+| `triago_perception` | Scene for the CBF and the grasp module: Gazebo ground truth in simulation, or an RGB-D table/object pipeline with a head explorer that freezes a close-view snapshot. |
 | `triago_perception_msgs` | Shared message/service definitions for the perception pipeline (`PerceivedObject`, `PerceivedScene`, `SupportSurface`). |
 | `haption_interface` | Bridge to the Haption Virtuose (`virtuose_server_node`): publishes the handle's pose, velocity and buttons, and renders the force command with a watchdog, slew limit, same-tick damping and force limits. |
 | [`haption_force_manager`](haption_force_manager/README.md) | Haptic feedback on the Haption: the `W_sync` synchronization spring, the optional `W_guide` ProDMP guidance (`impedance` or `vector_field` renderer), and the force router that limits the final wrench and plays the grasp-module cues. |
