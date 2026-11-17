@@ -80,8 +80,8 @@ class WorldExplorer(Node):
         self.declare_parameter("table_belief_filter_alpha", 0.35)
         self.declare_parameter("minimum_table_normal_z", 0.75)
         self.declare_parameter("maximum_locked_table_center_error_m", 0.25)
-        # main_head.py's real-hardware policy: localize the expected objects,
-        # then make one permanent elevated move aimed at their centroid.
+        # Close inspection: localize the expected objects, then make one
+        # permanent elevated move aimed at their centroid.
         self.declare_parameter("camera_info_topic", "/camera/color/camera_info")
         self.declare_parameter("close_inspect_phase1_duration_s", 3.0)
         self.declare_parameter("expected_objects", 2)
@@ -325,7 +325,7 @@ class WorldExplorer(Node):
         rate = max(1.0, float(self.get_parameter("control_rate_hz").value))
         self.create_timer(1.0 / rate, self._control_tick)
         self.get_logger().info(
-            "Reference-style close inspection configured: "
+            "Close inspection configured: "
             f"minimum_objects={self._minimum_confirmed_objects}, "
             f"stable_frames={self._stable_required}."
         )
@@ -477,7 +477,7 @@ class WorldExplorer(Node):
         if self._camera_intrinsics is None and not self._missing_intrinsics_reported:
             self.get_logger().warn(
                 "CameraInfo has not arrived; close inspection will use the "
-                "configured maximum standoff, matching main_head's fallback."
+                "configured maximum standoff."
             )
             self._missing_intrinsics_reported = True
         pose, focus, standoff = self._planner.close_inspect_view(
@@ -859,8 +859,8 @@ class WorldExplorer(Node):
 
         Motion resets ``_last_fused``, so this never averages incompatible
         Cartesian views or accumulates raw point clouds. It only denoises
-        consecutive settled estimates, matching the reference's object/table
-        EMA without the layered-cloud failure mode.
+        consecutive settled estimates (object and table EMA), without
+        layering clouds taken from different views.
         """
 
         fused = copy.deepcopy(source)

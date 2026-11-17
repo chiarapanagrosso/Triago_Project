@@ -10,8 +10,8 @@ OBB generation. This node combines three exact-timestamp outputs:
 
 The classifier is deliberately separated from geometry estimation.  A partial
 point cloud may decide BOX/CYLINDER/UNKNOWN, but it may not shrink or translate
-the persistent collision OBB.  Under-table obstacles remain conservative boxes
-until their separate cleanup batch.
+the persistent collision OBB.  Under-table obstacles are not classified and
+remain conservative boxes.
 """
 
 from __future__ import annotations
@@ -581,13 +581,15 @@ class PrimitiveClassifier(Node):
         padding = 2.0 * self._marker_padding_m
         full_dimensions = np.asarray(hypothesis.full_dimensions, dtype=float)
 
-        # Do not change marker pose.  The previous implementation shifted the
-        # object toward whichever surfaces happened to be visible in one frame.
+        # Keep the tracked marker pose: a partial view would shift the object
+        # toward whichever surfaces happen to be visible in one frame.
         if hypothesis.shape == SHAPE_CYLINDER:
             marker.type = Marker.CYLINDER
-            # Circumscribe the incoming horizontal OBB so a shape decision never
-            # removes collision volume.  Incoming scale already includes C++
-            # target padding; only explicitly configured extra padding is added.
+            # Diameter = longer horizontal side of the incoming OBB, height at
+            # least the OBB's. For a true cylinder the OBB footprint is a square
+            # of that side, so the cylinder covers the object. Incoming scale
+            # already includes C++ target padding; only explicitly configured
+            # extra padding is added.
             conservative_diameter = max(
                 float(marker.scale.x),
                 float(marker.scale.y),

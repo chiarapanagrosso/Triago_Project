@@ -43,7 +43,8 @@ assistive spring toward trajectories learned from demonstration (ProDMP).
 ┌────────────────────────────────────────────────────────────────────┐
 │ triago_qp_controller                                                 │
 │  - whole-body QP tracking the position+twist reference               │
-│  - triago_cbf_constructor: collision-avoidance / joint-limit CBFs    │
+│  - joint-limit CBFs                                                  │
+│  - triago_cbf_constructor: collision-avoidance CBFs                  │
 │  - vision CBF keeping the hands in the camera's field of view        │
 └────────────────────────────────────────────────────────────────────┘
 ```

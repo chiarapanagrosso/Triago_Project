@@ -8,7 +8,8 @@
 # It also publishes transient-local scene and marker snapshots for late-joining
 # semantic consumers and RViz.
 #
-# Set enabled:=false when the RGB-D classifier is authoritative.
+# Exactly one source may publish these topics. To use the RGB-D pipeline
+# instead, start simulation.launch.py with start_groundtruth_obstacles:=false.
 /**:
   ros__parameters:
     enabled: true

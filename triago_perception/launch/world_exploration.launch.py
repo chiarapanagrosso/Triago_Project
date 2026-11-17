@@ -1,4 +1,4 @@
-"""Launch RGB-D perception plus the reference-style close-inspection manager."""
+"""Launch RGB-D perception plus the close-inspection explorer."""
 
 import os
 

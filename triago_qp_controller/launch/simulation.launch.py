@@ -49,26 +49,17 @@ def _default_world_name():
         return 'tutorial'
 
 
-# Per-world ROS parameter file consumed by
-# triago_perception/scripts/gazebo_groundtruth_obstacles.py. This node is a
-# TOGGLEABLE simulation stand-in for real perception: it publishes the known
-# Gazebo ground-truth obstacles (tables, platforms) on
-# /perception/bounding_boxes, the same topic the CBF already subscribes to.
-# Disable it (groundtruth_obstacles.enabled:=false) once real perception (or
-# another source) reports these obstacles instead.
+# Parameter file of triago_perception/scripts/gazebo_groundtruth_obstacles.py,
+# the simulation stand-in for real perception. It reads the primitives of the
+# world SDF (world_sdf_path, set below from world_name) and publishes them at
+# their live Gazebo poses on /perception/bounding_boxes (the CBF input) and
+# /perception/tracked_scene.
 #
-# Object discovery is now automatic via SDF parsing (world_sdf_path parameter).
-# A single shared config file provides non-world-specific settings.
-#
-# Single-source convention (engineering brief, Section 1.4): exactly one node
-# may publish /perception/bounding_boxes at a time. `start_groundtruth_obstacles`
-# below is this launch file's half of that contract; the other half is the
-# `perception_source` argument on triago_perception/launch/perception.launch.py
-# ('rgbd' vs 'gazebo_groundtruth' vs 'none'). If both this launch file (with
-# start_groundtruth_obstacles:=true) and perception.launch.py (with
-# perception_source:=rgbd) are run at the same time, tabletop_perception_node's
-# own runtime guard will detect the duplicate publisher and log an error, but
-# the operational contract is still: pick exactly one source per run.
+# Exactly one node may publish /perception/bounding_boxes at a time. Here the
+# switch is `start_groundtruth_obstacles`; in triago_perception's
+# perception.launch.py it is `perception_source` ('rgbd', 'gazebo_groundtruth'
+# or 'none'). If both sources run, primitive_classifier logs a warning about
+# multiple publishers; pick exactly one source per run.
 GROUNDTRUTH_OBSTACLES_CONFIG = 'groundtruth_obstacles.yaml'
 
 # Per-world target pose (x, y, yaw) for the Gazebo-only base_stabilizer node,
@@ -407,11 +398,10 @@ def generate_launch_description():
         ],
     )
 
-    # Gazebo ground-truth obstacle publisher: a TOGGLEABLE simulation stand-in
-    # for real perception. Publishes known Gazebo static obstacles (tables,
-    # platforms) on /perception/bounding_boxes -- the same topic the CBF already
-    # subscribes to. Disable via start_groundtruth_obstacles:=false once real
-    # perception covers these obstacles.
+    # Gazebo ground-truth scene publisher (see GROUNDTRUTH_OBSTACLES_CONFIG):
+    # tables and objects of the world SDF on /perception/bounding_boxes and
+    # /perception/tracked_scene. Disable with start_groundtruth_obstacles:=false
+    # when the RGB-D pipeline provides the scene.
     #
     # The node is created via OpaqueFunction so that world_sdf_path is derived
     # from the runtime-resolved LaunchConfiguration('world_name'), not the

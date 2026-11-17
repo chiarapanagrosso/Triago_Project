@@ -165,7 +165,7 @@ class TableBeliefEstimator:
 
 
 class TableExplorerPlanner:
-    """Generate the stationary and reference-style close-inspection views."""
+    """Plan the elevated close-inspection view."""
 
     def __init__(
         self,
@@ -195,12 +195,12 @@ class TableExplorerPlanner:
         table_normal: Sequence[float],
         camera_intrinsics: Optional[tuple[float, float, int, int]] = None,
     ) -> tuple[np.ndarray, np.ndarray, float]:
-        """Return the permanent elevated view used by ``main_head.py``.
+        """Return the permanent elevated close-inspection view.
 
         The selected object centres define one fixation centroid. Camera
         distance is chosen so their full spread (plus an overhang margin) fits inside a
         conservative fraction of both image axes.  Without intrinsics, the
-        configured maximum standoff is used, matching the reference fallback.
+        configured maximum standoff is used.
         """
 
         centers = np.asarray(object_centers, dtype=float)
@@ -244,7 +244,7 @@ class TableExplorerPlanner:
                     )
                 )
 
-        # Generalized form of main_head's [-cos(elev), 0, sin(elev)]: move
+        # Camera direction [-cos(elev), 0, sin(elev)], generalized: move
         # from the object centroid horizontally toward base_footprint and up
         # along the observed table normal.
         robot_side = np.asarray([-focus[0], -focus[1], 0.0], dtype=float)
