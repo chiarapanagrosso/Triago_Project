@@ -1,306 +1,191 @@
-# TRIAGo Experiment Session Manager
+# triago_experiment_manager
 
-`triago_experiment_manager` is the experimenter's control panel for the
-C/CFI/CFV/CB/CFBI/CFBV shared-autonomy user study. It manages:
+The experimenter's control panel for the shared-autonomy user study. A Tk
+window that:
+- allocates each participant a condition order from a Williams Latin square,
+  persisted across participants;
+- records one rosbag per trial attempt, with metadata, events and a snapshot
+  of the software and ROS graph;
+- shows the questionnaires (Google Forms) as QR codes, with the Participant
+  ID pre-filled;
+- builds the participant's ranking of the conditions, one condition at a
+  time;
+- writes an HTML participant report.
 
-- study-level Williams Latin-square allocation;
-- participant/session/trial metadata;
-- rosbag recording and experiment events;
-- QR codes that open the Google Forms questionnaires on the participant's phone;
-- iterative and final modality ranking;
-- an automatic participant report;
-- software, ROS-graph and parameter snapshots.
+It does not start the robot or the simulation; it shows the launch commands
+to run for each trial. The package also contains `analyze_trial`, a data check
+for a recorded trial, and `experiment_record.launch.py`, a recorder without
+the GUI.
 
-The robot/simulation and teleoperation stacks remain separate from the manager.
-
-For the full signal and metric catalogue, see
-[`EXPERIMENT_ARCHITECTURE_AND_METRICS.md`](EXPERIMENT_ARCHITECTURE_AND_METRICS.md).
-For the standalone recorder, see
-[`EXPERIMENT_RECORDING.md`](EXPERIMENT_RECORDING.md).
-
-## Experimental modalities
-
-The default study contains six conditions. The name of a condition is also the
-label used for sequences, trial folders, questionnaires and rankings, and it
-alone fixes blending, guidance and the guidance renderer (resolved by
-`triago_teleop_arms/condition_mapping.py`, the same table the launch files use):
-
-| Condition | Blending (B) | Haptic guidance (F) | Renderer |
-| --- | --- | --- | --- |
-| `C` | off | off | none |
-| `CFI` | off | on | impedance |
-| `CFV` | off | on | tube / vector field |
-| `CB` | on | off | none |
-| `CFBI` | on | on | impedance |
-| `CFBV` | on | on | tube / vector field |
-
-`C` and `CB` have no haptic renderer because explicit guidance F is disabled.
-`conditions:` in `config/study_config.yaml` therefore lists only
-`- condition: <name>`; a `renderer:` that contradicts the condition is rejected,
-and the former `CF`/`CFB` names (renderer-ambiguous) are no longer accepted.
-
-## Study design: 6 conditions × 2 worlds, one trial each
-
-Every participant tests each of the six conditions once in each world, always
-in the same world order (`shield_world`, then `rack_world`), for 12 recorded
-trials. The worlds and their tasks are defined in the `worlds` section of
-`config/study_config.yaml`:
-
-| World | Task |
-| --- | --- |
-| `shield_world` | right-arm pick, left-arm handover |
-| `rack_world` | left-arm pick |
-
-Each condition is a *condition block* of two consecutive trials (shield, rack).
-The Williams square permutes the six blocks; the world order inside a block is
-fixed and is therefore not counterbalanced (world is confounded with the
-position inside the block).
-
-**Questionnaire.** The condition questionnaire (Google Form, shown as a QR) is
-filled in once per condition, after the rack trial of the block; after the
-shield trial the manager moves straight on to the next trial. The final
-modality ranking form is a copy of the ranking built condition by condition.
-
-**Practice.** Before the first trial the participant tries plain teleoperation
-(condition `C`) in the `tutorial` world to learn the device and the on-screen
-information. It is not recorded, not rated and outside the Latin square; the
-**Practice commands** button shows its launch commands.
-
-## Launch commands
-
-The simulation needs two terminals. The GUI shows both commands for the
-current trial, with a Copy button each:
+## Run it
 
 ```bash
-# 1. Gazebo / QP controller (restart whenever the world changes)
-ros2 launch triago_qp_controller simulation.launch.py world_name:=shield_world
-
-# 2. Teleoperation stack (the condition also resolves the guidance renderer)
-ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-  teleop_device:=haption haption_mode:=clutch \
-  condition:=CFBV world_name:=shield_world
+ros2 run triago_experiment_manager experiment_manager
 ```
 
-Both launches must use the same `world_name`. Because the world alternates
-inside every condition block, both launches are restarted before every trial.
-The condition derives the complete simulated handover stack. Real-robot
-commands retain the robot launch's existing `strategy` and `left_handover`
-arguments, and no simulation command is shown.
+The GUI shows two launch commands for the current trial, each with a Copy
+button: the simulation (`triago_qp_controller simulation.launch.py
+world_name:=…`) and the teleoperation (`triago_teleop_arms
+teleop_arms_sim.launch.py … condition:=… world_name:=…`). Restart both before
+every trial, since the world changes inside each condition block. **Practice
+commands** shows the commands of the practice run, which is not recorded.
 
-## Williams Latin-square counterbalancing
-
-The formal configuration uses `balanced_latin_square` in
-`config/study_config.yaml`. Across every complete cohort of six participants:
-
-- every modality (condition block) appears once in every presentation position;
-- every modality immediately precedes every other modality once;
-- every Williams row is assigned once.
-
-A Williams square is a Latin square for an even number of conditions that also
-balances first-order carry-over, so each condition always follows a different
-one instead of the same predecessor.
-
-Assignments are serialized and persisted in:
-
-```text
-<output_root>/<study_name>/counterbalancing.yaml
-```
-
-The manager locks allocation across processes and rejects:
-
-- modality/world/design/seed/repetition changes after the study begins;
-- participant folders without a counterbalancing ledger;
-- ledger/filesystem inconsistencies.
-
-Aborted attempts retain their bag and metadata, do not consume the schedule
-position, and are retried with a new attempt ID.
-
-## Data check after a trial (`analyze_trial`)
-
-Verifies that a trial was recorded properly; it computes no study metrics.
+**Data check of a recorded trial.** It verifies that the trial was recorded
+properly; it computes no study metrics.
 
 ```bash
 ros2 run triago_experiment_manager analyze_trial --participant P0001 --condition C --world shield_world
-# optional: --session <session_dir> (several sessions), --root <dataset_root>
+# optional: --session <session folder>, --root <dataset root>
 ```
 
-It writes into the trial folder `data_check.txt/json` and, in its `plots/` subfolder, `plot_health.png` (message raster per requested
-topic + mean rate vs the expected minimum, with the verdict), `plot_triago_<arm>.png`
-(robot side, ALWAYS one per arm; the assisted spans are tinted and arm switches marked), `plot_haption.png` (device side;
-rows adapt to feedback/blending); the verdict is OK / WARN / FAIL.
-A "no data" panel means the topic was not recorded. The exit status is 1 if a
-trial FAILS. What is judged (expected rates, which topics are streams, events or
-latched, arms per task, tolerated gaps) is the `TOPIC_SPEC` block at the top of
-`analyze_trial.py`: edit it to match your system. Topics expected by the study
-but absent from the recorded profile are reported as such (for example
-`/arbitrator/<arm>/reference_debug` for bags recorded before it was added to `experiment_topics.yaml`).
-Needs `matplotlib` and a sourced ROS 2 environment.
+It writes `data_check.txt` / `.json` and plots (`plots/plot_health.png`, one
+`plot_triago_<arm>.png` per arm, `plot_haption.png`) into the trial folder.
+The verdict is OK, WARN or FAIL; the exit status is 1 on FAIL. What it
+expects of each topic (rate, stream or event, which arms per task) is the
+`TOPIC_SPEC` block at the top of `analyze_trial.py`.
 
-## Running the manager and the QR questionnaires
-
-`experiment_manager` is the only GUI. The manager shows a QR code, the participant fills the
-Google Form on a phone, and nothing is read back (no Google API, no OAuth, no
-polling, no extra Python packages). Responses stay in Google Forms and are
-joined to the dataset through the **Participant ID** field of each form.
+**Recording without the GUI** (for example on the robot):
 
 ```bash
-ros2 run triago_experiment_manager experiment_manager
+ros2 launch triago_experiment_manager experiment_record.launch.py trial_id:=T001 condition:=CFI
 ```
 
-The window has one **Session and recording** section (the Participant ID is
-generated automatically), the **Condition order** (the Williams Latin-square row
-assigned to the participant, one line per condition with its progress), the
-**ranking** and the **Participant questionnaires (QR)** panel.
+| Argument | Default | Purpose |
+| --- | --- | --- |
+| `output_root` | `./Triago_Real_Bags` | Folder for the bags. Each bag is `<timestamp>_<condition>_<trial_id>`, with a `*_trial.yaml` next to it. |
+| `trial_id`, `condition`, `notes` | `T001`, `CFI`, empty | Labels stored in the sidecar. |
+| `profile` | `full_with_logs` | Recording profile of `config/experiment_topics.yaml`. |
+| `include_rgbd` | `false` | Also record the camera's clouds and images (large). |
+| `camera_prefix` | `head_arm_rgbd` | Camera namespace; `camera_head_camera_rgbd` in simulation. |
+| `storage_id` | `sqlite3` | rosbag2 storage plugin. |
 
-**Resuming a participant.** In *Session and recording*, **Resume participant**
-lists every participant of the dataset with its progress (the unfinished one
-is preselected). **Resume session** reloads the latest session: completed
-trials, the ranking built so far, the forms already shown and the next trial.
-A recording interrupted by a crash or a closed window is kept as an `aborted`
-attempt (`outcome: interrupted`) and its slot is repeated with a new attempt
-number; if a finished condition was not yet placed in the ranking, the
-placement is asked again. The sequence is never reallocated. Restart the
-simulation and teleop before the next trial. Each resume is logged in
-`session_resume.jsonl`.
+Stop it with `Ctrl-C`.
 
-**Participant report.** **Open Participant Report** (QR panel) opens
-`participant_report.html` in the browser or a built-in viewer. The file is
-regenerated after the session is created or resumed, after every finished trial
-and after every confirmed ranking placement; a failure to write it is only
-printed and never interrupts the experiment. Because the questionnaires live in
-Google Forms and are not read back, the report lists attempts, outcomes,
-durations, notes and the ranking, and shows the questionnaire columns as empty.
+## Interfaces
 
-**Ranking.** It starts empty. After a condition is finished in both worlds it
-is added at the bottom; the participant moves it to its place (Move Up / Move
-Down, earlier entries can be adjusted too) and you press **Confirm placement**.
-The next trial unlocks only after that. Every confirmation is saved to
-`session_ranking.yaml` and appended to `ranking_history.jsonl`, so the final
-ranking form is just a copy of the ranking built trial after trial.
+| | Topic | Type | Notes |
+| --- | --- | --- | --- |
+| out | `/experiment/events` | `std_msgs/String` | JSON events: `TRIAL_START`, `TRIAL_END`, `TRIAL_ABORT`, notes, `FORM_QR_SHOWN`, … with ROS and wall time. |
 
-The QR panel has one button per form and you decide when to switch:
+The recorded topics are the selected profile of
+`config/experiment_topics.yaml`, which is shared with the launch file. Before
+a trial starts, the manager checks which of the expected topics are missing
+and asks before recording without them.
 
-- *Intake*: shown before the session with the next Participant ID. The manager
-  no longer stores age/arm/experience (`participant.yaml` says they were
-  collected in the intake form).
-- *Condition questionnaire*: pre-filled with the condition of the last
-  completed trial. Show it after the rack trial of the block.
-- *Final ranking*: available once every condition is placed. It shows the
-  ranking to copy and can pre-fill the six rank fields with `{rank_1}` ...
-  `{rank_6}` (the choice text must equal the condition label).
+## Configuration
 
-A line above the buttons suggests the next form; it never blocks anything.
-Every QR you show is logged to `form_events.jsonl` in the session folder.
+- **`config/study_config.yaml`**:
+  - `study`: study name (also the dataset folder name), output root,
+    defaults (environment, recording profile);
+  - `worlds`: the two worlds in their fixed order, each with its task;
+  - `practice`: world and condition of the unrecorded practice run;
+  - `conditions`: the six conditions. The name alone sets blending, guidance
+    and renderer, resolved by `triago_teleop_arms/condition_mapping.py`;
+  - `randomization`: Williams design ID, seed, repetitions;
+  - `participant`: ID prefix and width (`P0001`);
+  - `snapshot`: nodes whose parameters are dumped, and packages whose paths
+    are recorded;
+  - `rosbag`: storage and compression;
+  - `post_trial_ratings`, `session_ranking`: used by the GUI layers below
+    (the rating sliders are hidden in the QR version).
+- **`config/qr_forms.yaml`**: the three forms (`intake`, `condition`,
+  `final_ranking`) as Google Forms pre-filled links, with `{participant_id}`
+  and other placeholders. The file's header explains how to get a link.
+- **`config/experiment_topics.yaml`**: topic groups, and the profiles
+  `full`, `full_with_logs` and `lightweight` built from them. It also lists
+  the topics the preflight check expects for every condition, and those
+  expected only with guidance (F) or blending (B).
 
-Form links live in `config/qr_forms.yaml`. For each form add (or rename the old
-"response token" question to) a short-answer question **Participant ID**, then
-*More > Get pre-filled link*, type any text in it, copy the link and replace the
-text with `{participant_id}`. You may pre-fill more fields with `{label}`,
-`{condition}`, `{blending}`, `{feedback}`, `{worlds}`, `{trial_ids}`,
-`{sequence_position}`, `{assigned_sequence_id}`, `{block_id}`, `{session_id}`
-and `{study_name}`. The committed templates assume the old token question was
-renamed (same entry ID); edit them if you created a new field.
+## How it works
 
-## Post-trial questionnaire
+**Study design.** Each participant runs the six conditions once in each
+world. A condition is a block of two consecutive trials (`shield_world`, then
+`rack_world`), so 12 recorded trials. The Williams square permutes the six
+blocks: across six participants, each condition appears once in each
+position and follows every other condition once.
 
-The condition questionnaire (Google Form) uses this 1–7 protocol.
+**Allocation.** The order is drawn when the session is created and stored in
+`<output_root>/<study name>/counterbalancing.yaml`. That file is the
+authoritative ledger: a file lock protects it, and a study whose design, seed
+or conditions change after the first participant is rejected.
+`sequence_grid.csv` and `sequence_grid.md` are derived views of it; do not
+edit them.
 
-### Section A — retained NASA-TLX items
+**A trial attempt.** **Start Trial** creates the attempt folder, starts
+`ros2 bag record` with the profile's topics, takes the snapshot in the
+background and publishes `TRIAL_START`. **Finish: Success / Failure**
+closes it. **Abort Trial** keeps the bag with status `aborted` and leaves
+the slot pending, so the next attempt of the same condition gets a new attempt
+number. The order is never re-drawn.
 
-1. **Mental Demand** — How mentally demanding was the task?
-   `1 = Very Low`, `7 = Very High`.
-2. **Physical Demand** — How physically demanding was the task?
-   `1 = Very Low`, `7 = Very High`.
-3. **Performance** — How successful were you in accomplishing the task?
-   `1 = Failure`, `7 = Perfect` (as published on the Google Form).
+**Ranking.** It starts empty. When a condition is finished in both worlds,
+it is added at the bottom. The participant moves it to its place, and the
+experimenter presses **Confirm placement**; the next trial unlocks only then.
+The final ranking form is a copy of this ranking.
 
-Performance is higher-is-better, unlike the original NASA-TLX item
-(`1 = Perfect`), so it must not be reverse-coded.
+**Questionnaires.** The QR panel has one button per form. A line above
+suggests the next one but never blocks. The manager only builds the link;
+nothing is read back. Responses stay in Google Forms and are joined to the
+dataset through the Participant ID.
 
-### Section B — all retained
+**Resume.** **Resume participant** / **Resume session** reload the latest
+session of a participant: completed trials, ranking, forms already shown, next
+trial. A recording interrupted by a crash is kept as an aborted attempt.
 
-- **Control** — I felt in control of the robot's motion.
-- **Trust** — I trusted the robot to do what I intended.
-- **Smoothness / comfort** — The robot's motion felt smooth and comfortable.
-- **Safety** — I felt safe during this trial.
+**Report.** `participant_report.html` is regenerated after every session
+event and opens from the QR panel. A failure to write it is printed and never
+stops the experiment.
 
-Section B uses `1 = Strongly Disagree`, `7 = Strongly Agree`.
+**Code structure.** The GUI class is a chain of subclasses, each adding one
+feature on top of the previous one:
 
-For `C`, where no haptic guidance or robot blending is active, Trust may be
-submitted as `N/A` and is stored as blank. For `CFI`, `CFV`, `CB`, `CFBI`, and `CFBV`, Trust
-must be a valid integer from 1 to 7.
+```
+experiment_manager.ExperimentApp                   base window, session, recording, snapshot, preflight
+ └ experiment_manager_refactored                   post-trial notes and ratings flow
+   └ experiment_manager_ranking_refined            attempt IDs, abort that keeps the bag
+     └ experiment_manager_rating_reset             reset of the rating sliders
+       └ experiment_manager_counterbalanced        Williams allocation
+         └ experiment_manager_qr                   QR panel, ranking placement, resume, report
+```
 
-## Trial lifecycle
+`experiment_manager_qr` is the entry point. It hides the widgets of earlier
+layers that it replaces (the rating sliders, the separate participant
+section). The helper modules have no GUI code:
+- `latin_square`, `counterbalancing_manager` and `sequence_grid`: allocation;
+- `metadata_manager`: dataset files;
+- `bag_manager`: the recorder process;
+- `system_snapshot`;
+- `qr_forms`, `qr_encoder` and `qr_render`;
+- `session_resume`;
+- `report_generator` and `report_viewer`;
+- `trial_data` and `analyze_trial`: offline checking.
 
-1. Show the **Intake** QR before the session; the participant fills it in.
-2. Create the session and inspect the assigned Latin-square sequence.
-3. Launch the requested teleoperation condition (the GUI shows both commands).
-4. Press **Start Trial** immediately before the participant starts.
-5. Press Success, Failure or Abort.
-6. After the second world of a condition, the participant places the condition
-   in the ranking and you press **Confirm placement**; the next trial unlocks
-   only then. Show the **Condition questionnaire** QR meanwhile.
-7. Repeat for every assigned condition.
-8. When every condition is placed, show the **Final ranking** QR, which
-   pre-fills the ranking built so far.
-
-## Form events
-
-Every QR you show is appended to `form_events.jsonl` in the session folder
-(form, participant, URL, condition/block). Ranking placements are appended to
-`ranking_history.jsonl` and the current ranking is kept in
-`session_ranking.yaml`.
-
-## Dataset layout
+**Dataset layout.**
 
 ```text
-<output_root>/triago_shared_autonomy_latin_square_v3/
-  counterbalancing.yaml
-  .counterbalancing.lock
+<output_root>/<study name>/
+  counterbalancing.yaml, sequence_grid.csv, sequence_grid.md
   P0001/
-    participant.yaml
-    participant_report.html
-    session_YYYYMMDD_HHMMSS/
-      session.yaml
-      trial_schedule.yaml
-      session_ranking.yaml
-      trials.csv
+    participant.yaml, participant_report.html
+    session_<YYYYMMDD_HHMMSS>/
+      session.yaml, trial_schedule.yaml, trials.csv
+      session_ranking.yaml, ranking_history.jsonl
+      form_events.jsonl, session_resume.jsonl
       trial_003_attempt_01_CFV/
-        trial.yaml
-        recorded_topics.txt
-        events.jsonl
-        recorder.log
-        system_snapshot.yaml
-        parameters/
-        ros_graph/
+        trial.yaml, events.jsonl, recorded_topics.txt, recorder.log
+        system_snapshot.yaml, parameters/, ros_graph/
         bag/
 ```
 
+Use only pseudonymous participant IDs, and keep any mapping to real
+identities outside the dataset. The questionnaire answers are stored by
+Google Forms, so the consent and ethics approval must cover that.
 
-## Run
+## Dependencies outside rosdep
 
-```bash
-colcon build --symlink-install --packages-up-to triago_experiment_manager
-source install/setup.bash
-ros2 run triago_experiment_manager experiment_manager
-```
-
-## Recording profiles and snapshots
-
-`config/experiment_topics.yaml` is the source of truth for recorded topics.
-Before every recording, the manager captures best-effort:
-
-- Git branch, commit, dirty state and diff;
-- ROS distribution/domain/RMW and host information;
-- ROS node/topic/service graph;
-- package prefixes;
-- selected node parameter dumps.
-
-## Privacy
-
-Use only pseudonymous participant identifiers. Keep consent forms and any
-identity-to-matriculus mapping outside the recorded dataset.
-
-Using Google Forms introduces an external data processor and an online copy of
-questionnaire responses. The study protocol, consent information, retention
-policy and institutional approval should explicitly cover that data flow.
+- None for the QR codes: `qr_render` uses `qrcode`, `segno` or the
+  `qrencode` command if installed, and otherwise its own encoder
+  (`qr_encoder.py`).
+- `analyze_trial` needs `numpy` and `matplotlib`, which `package.xml` does
+  not declare.
+- The three Google Forms, whose links are in `config/qr_forms.yaml`.
