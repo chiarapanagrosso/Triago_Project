@@ -58,7 +58,7 @@ class HeadExperimentLogger(Node):
         self.create_subscription(Float64MultiArray, '/qp_debug/head_tracking', self.head_tracking_callback, qos_profile)
         self.create_subscription(JointState, '/joint_states', self.listener_callback, qos_profile)
         # Actual head pose: same /qp_debug/ee_real topic and QpState.msg the arms use
-        # (ee_pose_head/ee_twist_head), now populated by qp_controller.cpp.
+        # (ee_pose_head/ee_twist_head).
         self.create_subscription(QpState, '/qp_debug/ee_real', self.cb_real, qos_profile)
         # Desired head pose: autonomous hand-gaze target (head looking at the
         # actively teleoperated hand), published by qp_controller.cpp. Only
@@ -270,7 +270,7 @@ class HeadExperimentLogger(Node):
         labels = ['left', 'right']
         arm_colors = {'left': 'b', 'right': 'r'}
 
-        # Top: Vision Slack Variables (FIXED Buffer extraction)
+        # Top: Vision Slack Variables
         for label in labels:
             if self.data['slack'][label]:
                 axs2[0].plot(self.data['time_slack'], self.data['slack'][label], color=arm_colors[label], lw=2, label=label)

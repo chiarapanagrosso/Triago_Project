@@ -19,8 +19,7 @@ from std_msgs.msg import Float64MultiArray, Float64
 from triago_qp_msgs.msg import QpState, QpTarget
 
 
-# --- INRIA Research Standard: Bimanual State Monitor ---
-# Live data extraction is aligned with static_plotter.py:
+# Live monitor of the QP controller, reading the same topics as static_plotter.py:
 #   - QpTarget on /qp/target_state/{left,right} is used as the latest reference.
 #   - QpState on /qp_debug/ee_real is used as the real EE state.
 #   - /qp_debug/slack_scalar is used for left/right pos/rot slack values.
@@ -80,11 +79,6 @@ class TriagoDashboard(Node):
         self.err_vel_r = deque(maxlen=self.history_len)
         self.err_vel_l = deque(maxlen=self.history_len)
 
-        # Frequency buffers are intentionally kept commented out. Re-enable when needed.
-        # self.freq_qp = deque(maxlen=self.history_len)
-        # self.freq_cbf = deque(maxlen=self.history_len)
-        # self.freq_qp_time = deque(maxlen=self.history_len)
-        # self.freq_cbf_time = deque(maxlen=self.history_len)
 
         self.latest_ref_r = None
         self.latest_ref_l = None
@@ -114,9 +108,6 @@ class TriagoDashboard(Node):
         self.create_subscription(Float64MultiArray, '/arm_right_joint_space_controller_vel/joint_velocity_cmd', self.cmd_right_callback, qos_profile)
         self.create_subscription(JointState, '/joint_states', self.listener_callback, qos_profile)
 
-        # Frequency window/subscribers are intentionally commented out.
-        # self.create_subscription(Float64, '/qp_debug/freq_qp', self.freq_qp_callback, qos_profile)
-        # self.create_subscription(Float64, '/triago/freq_cbf', self.freq_cbf_callback, qos_profile)
 
         self.get_logger().info('Dashboard Initialized. Waiting for live QP safety and EE streams...')
 
@@ -258,14 +249,6 @@ class TriagoDashboard(Node):
             if i < len(msg.data):
                 self.u_cmd_buffers[j].append((t, msg.data[i]))
 
-    # Frequency callbacks are intentionally commented out with the frequency window.
-    # def freq_qp_callback(self, msg: Float64):
-    #     self.freq_qp_time.append(self.get_time())
-    #     self.freq_qp.append(msg.data)
-    #
-    # def freq_cbf_callback(self, msg: Float64):
-    #     self.freq_cbf_time.append(self.get_time())
-    #     self.freq_cbf.append(msg.data)
 
 
 def ros_thread_entry(node):
@@ -374,14 +357,8 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, fig2, fig3
             _set_sliding_axis(ax, latest_err_t, window)
         fig3.canvas.draw_idle()
 
-    ## --- WINDOW 4: COMPUTATION FREQUENCIES ---
-    # Frequency window intentionally commented out.
-    # if node.freq_qp_time:
-    #     _set_line_from_deques(lines_map['freq_qp'], node.freq_qp_time, node.freq_qp, artists)
-    # if node.freq_cbf_time:
-    #     _set_line_from_deques(lines_map['freq_cbf'], node.freq_cbf_time, node.freq_cbf, artists)
 
-    # --- WINDOW 5: 3D TRAJECTORY ---
+    # --- WINDOW 4: 3D TRAJECTORY ---
     if node.traj_time:
         def update_3d_line(key, buffer_set):
             x = list(buffer_set['x'])
@@ -513,17 +490,8 @@ def main(args=None):
     lines_map['err_vel_r'] = l_evr
     lines_map['err_vel_l'] = l_evl
 
-    # --- WINDOW 4: COMPUTATION FREQUENCIES ---
-    # Frequency window intentionally commented out, not removed.
-    # fig4, ax4 = plt.subplots(2, 1, figsize=(6, 6))
-    # fig4.suptitle('Real-Time Performance')
-    # l_freq_qp, = ax4[0].plot([], [], 'b-', label='QP Controller (Hz)')
-    # l_freq_cbf, = ax4[1].plot([], [], 'g-', label='CBF Constructor (Hz)')
-    # ax4[0].set_ylabel('Frequency [Hz]'); ax4[0].grid(True); ax4[0].legend()
-    # ax4[1].set_ylabel('Frequency [Hz]'); ax4[1].set_xlabel('Time [s]'); ax4[1].grid(True); ax4[1].legend()
-    # lines_map.update({'freq_qp': l_freq_qp, 'freq_cbf': l_freq_cbf})
 
-    # --- WINDOW 5: 3D TRAJECTORY ---
+    # --- WINDOW 4: 3D TRAJECTORY ---
     fig5 = plt.figure(figsize=(8, 8))
     ax5 = fig5.add_subplot(111, projection='3d')
     fig5.suptitle('Bimanual 3D Task Space Trajectories')

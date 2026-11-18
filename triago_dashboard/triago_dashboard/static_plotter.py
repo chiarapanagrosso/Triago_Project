@@ -7,7 +7,6 @@ from datetime import datetime
 import rclpy
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
-from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from triago_qp_msgs.msg import QpState, QpTarget
 from std_msgs.msg import Float64MultiArray, Float64
@@ -21,8 +20,6 @@ try:
     import plotly.graph_objects as go
 except ImportError:
     go = None
-
-# --- INRIA Research Standard: Offline Experiment Analyzer ---
 
 class TriagoExperimentLogger(Node):
     def __init__(self, start_immediately=False):
@@ -51,7 +48,7 @@ class TriagoExperimentLogger(Node):
         )
         
         # 1. Experiment Configuration
-        self.trajectory_duration = 0.0 # [s] Expected minimum jerk duration
+        self.trajectory_duration = 0.0 # [s] Longest target duration received
         self.settling_duration = self.settling_time   # [s] Extra time for residual dynamics analysis
         self.total_duration = 0.0
         
@@ -831,7 +828,7 @@ class TriagoExperimentLogger(Node):
         ax5.legend()
 
         # =======================================================
-        # WINDOW 6: SHARED AUTONOMY (MANIPULABILITY & CLF GAINS)
+        # WINDOW 6: MANIPULABILITY & CLF GAINS
         # =======================================================
         fig6, axs6 = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
         fig6.suptitle(' Manipulability analisys', fontsize=14)

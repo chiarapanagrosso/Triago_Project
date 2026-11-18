@@ -10,7 +10,6 @@ PDF files. They only subscribe; nothing they do reaches the robot.
 | `static_plotter` | The same quantities in more detail, plus CLF rates, manipulability and loop frequencies (9 figures + an interactive 3D page) | One run, started by the first target |
 | `static_plotter_no_target` | As `static_plotter` | One run of fixed length, started at once |
 | `vision_static_plotter` | Head joints, vision CBF and head-tracking error (3 figures) | 15 s, started by the first target |
-| `wls_metrics_plotter` | WLS validation metrics | Not usable: nothing in the workspace publishes `/triago/wls_metrics` |
 
 ## Run it
 
@@ -45,10 +44,11 @@ they need `/clock`, so use them in Gazebo or with a bag played with
 `--clock`.
 
 **Output.** At the end of a run the recorders write their PDFs to
-`~/exchange/plot_results/<prefix>_exp_<YYYYmmdd_HHMMSS>/`, show the figures,
-and exit when the windows are closed. The prefix is `Gazebo_Results` or
-`Triago_Results` (`is_simulation`) for `static_plotter`, `Vision_Head` for
-`vision_static_plotter`.
+`~/exchange/plot_results/<prefix>_exp_<YYYYmmdd_HHMMSS>/` and show the
+figures. The prefix is `Gazebo_Results` or `Triago_Results`
+(`is_simulation`) for `static_plotter`, `Vision_Head` for
+`vision_static_plotter`. After the figures are closed the process does not
+exit by itself; stop it with Ctrl-C.
 
 ## Nodes and interfaces
 
@@ -108,6 +108,5 @@ still update the reference.
 
 ## Dependencies outside rosdep
 
-- `numpy`, which `package.xml` does not declare.
 - The interactive 3D page uses `python3-plotly`. Without it, the page loads
   Plotly from its CDN when opened, so it needs internet access.
