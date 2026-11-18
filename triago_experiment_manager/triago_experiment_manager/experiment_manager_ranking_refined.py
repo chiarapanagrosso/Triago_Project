@@ -8,7 +8,6 @@ for analysis, but do not consume the scheduled condition.
 from __future__ import annotations
 
 import csv
-from pathlib import Path
 import threading
 import time
 import tkinter as tk

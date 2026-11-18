@@ -13,9 +13,6 @@ setup(
         ('share/' + package_name, [
             'package.xml',
             'README.md',
-            'SEQUENCE_GRID.md',
-            'EXPERIMENT_RECORDING.md',
-            'EXPERIMENT_ARCHITECTURE_AND_METRICS.md',
         ]),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),

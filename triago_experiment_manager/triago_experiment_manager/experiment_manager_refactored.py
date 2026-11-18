@@ -1,4 +1,5 @@
-"""Post-trial workflow refactor for the TRIAGo experiment manager GUI."""
+"""Post-trial phase of the experiment manager: notes on the last trial, rating
+and ranking controls locked while recording."""
 
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ class ExperimentApp(BaseExperimentApp):
         super().__init__(root, node)
         self._discover_post_trial_widgets()
         self.note_button.configure(text='Add Post-Trial Note')
-        self._hide_legacy_trial_notes_entry()
+        self._hide_trial_notes_entry()
         self._set_post_trial_controls(False)
         self._set_ranking_controls(False)
 
@@ -60,7 +61,7 @@ class ExperimentApp(BaseExperimentApp):
             and str(widget.cget('text')) in ranking_labels
         ]
 
-    def _hide_legacy_trial_notes_entry(self) -> None:
+    def _hide_trial_notes_entry(self) -> None:
         variable_name = str(self.trial_notes)
         for widget in self._walk_widgets(self.root):
             if isinstance(widget, ttk.Entry):

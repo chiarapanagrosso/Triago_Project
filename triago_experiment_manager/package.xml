@@ -14,8 +14,9 @@
   <exec_depend>triago_teleop_arms</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-tk</exec_depend>
-  <exec_depend>python3-pil</exec_depend>
   <exec_depend>python3-qrcode</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-matplotlib</exec_depend>
   <exec_depend>ros2bag</exec_depend>
   <exec_depend>ros2launch</exec_depend>
 

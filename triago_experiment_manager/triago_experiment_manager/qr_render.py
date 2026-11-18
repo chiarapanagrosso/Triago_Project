@@ -1,11 +1,9 @@
 """Render a QR code inside Tk without requiring Pillow's ``ImageTk``.
 
-The GUI previously imported ``qrcode`` and ``PIL.ImageTk`` and, when either was
-missing, showed only a generic message. The module matrix is now obtained from
-the first available backend (``qrcode``, ``segno``, the ``qrencode`` command
-or the dependency-free built-in encoder) and painted into a plain
-``tk.PhotoImage``. When no backend works the raised :class:`QrUnavailableError`
-carries the reason of every backend.
+The module matrix comes from the first backend that works (``qrcode``,
+``segno``, the ``qrencode`` command or the built-in encoder) and is painted
+into a plain ``tk.PhotoImage``. When no backend works, the raised
+:class:`QrUnavailableError` carries the reason of every backend.
 """
 
 from __future__ import annotations

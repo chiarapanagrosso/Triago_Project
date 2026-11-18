@@ -33,14 +33,10 @@ topic_groups:
   shared_autonomy:
     - /arbitrator/guidance_geometry/right
     - /arbitrator/guidance_geometry/left
-    # Legacy unqualified alpha topics (single-arm arbitrator deployments only
-    # -- with two simultaneous instances, whichever arm published last
-    # "wins" here; kept for backward compatibility with existing bag-analysis
-    # tooling / live_plotter_*.py).
+    # Unqualified /arbitrator/* topics mirror whichever arm is blending this
+    # tick; the per-arm ones below are always published.
     - /arbitrator/alpha_lin
     - /arbitrator/alpha_ang
-    # Per-arm topics (handoff Section 11): the authoritative source once two
-    # arbitrator instances (left + right) run simultaneously.
     - /arbitrator/right/alpha_lin
     - /arbitrator/right/alpha_ang
     - /arbitrator/left/alpha_lin
@@ -67,13 +63,6 @@ topic_groups:
     # really followed cannot be rebuilt from the generalization + the .npz weights.
     - /prodmp/reanchor/right
     - /prodmp/reanchor/left
-    # /prodmp/target_state/<arm> was REMOVED (no subscriber; the generator's own
-    # clock desynchronised from the arbitrator's geometric j*, so it was not even
-    # a clean autonomous baseline). The plan is fully recoverable offline from the
-    # latched /prodmp/generalization/<arm> above plus the .npz weights, and the
-    # per-tick guided path sample is /arbitrator/guidance_geometry/<arm>
-    # (position/orientation/covariance only; the assist twist is no longer
-    # published), already recorded in the shared_autonomy group.
   haption_device:
     - /teleop/active_arm
     - /virtuose/pose

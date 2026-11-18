@@ -3,8 +3,7 @@
 # joined to the dataset through the Participant ID field of each form.
 #
 # How to get a url_template for a form:
-#   1. In Google Forms add (or rename the old "response token" question to) a
-#      short-answer question called "Participant ID".
+#   1. In Google Forms add a short-answer question called "Participant ID".
 #   2. More (three dots) > Get pre-filled link > type any text in that field >
 #      Get link > copy the link.
 #   3. Replace the typed text in the copied link with {participant_id}.

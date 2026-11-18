@@ -17,7 +17,6 @@ Report generation never interrupts the experiment: failures are only printed.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import threading
 import tkinter as tk

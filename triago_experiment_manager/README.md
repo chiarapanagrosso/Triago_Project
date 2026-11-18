@@ -186,6 +186,4 @@ Google Forms, so the consent and ethics approval must cover that.
 - None for the QR codes: `qr_render` uses `qrcode`, `segno` or the
   `qrencode` command if installed, and otherwise its own encoder
   (`qr_encoder.py`).
-- `analyze_trial` needs `numpy` and `matplotlib`, which `package.xml` does
-  not declare.
 - The three Google Forms, whose links are in `config/qr_forms.yaml`.

@@ -1,9 +1,9 @@
 """Rating-reset transition for the TRIAGo experiment manager.
 
-Finish keeps the completed trial's ratings visible and editable during the
-post-trial phase. A successfully started next recording clears the post-trial
-target and resets all rating sliders to the configured neutral/default value
-without modifying the previously saved trial.
+Once the next recording has actually started, the previous trial stops
+receiving post-trial notes, and the post-trial controls go back to their
+defaults. The rating sliders and the trial-notes field are hidden in the QR
+version.
 """
 
 from __future__ import annotations
@@ -39,8 +39,7 @@ class ExperimentApp(FinalExperimentApp):
         for variable in self.rating_vars.values():
             variable.set(default_rating)
 
-        # The legacy text field is hidden, but clear its backing variable too so
-        # no stale value can leak into a later workflow revision.
+        # The trial-notes field is hidden; clear its variable too.
         self.trial_notes.set('')
         self._set_post_trial_controls(False)
 
