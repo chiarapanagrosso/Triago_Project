@@ -30,8 +30,7 @@ class ExperimentApp(FinalExperimentApp):
         if self.current_trial is None or not self.bag_manager.running:
             return
 
-        # Detach the previous trial before changing slider variables. The rating
-        # trace callbacks otherwise would persist the reset value into that trial.
+        # Detach the previous trial so that later notes cannot reach it.
         self.last_completed_trial = None
         self.last_completed_trial_dir = None
         self.last_completed_events_path = None

@@ -29,8 +29,7 @@ TRIAL_CSV_FIELDS = [
     'participant_id', 'session_id', 'schedule_trial_id', 'trial_id',
     'attempt_number', 'trial_number', 'repetition_block', 'condition',
     'renderer', 'label', 'started_at', 'ended_at', 'duration_s', 'status',
-    'outcome', 'guidance_helpfulness_1_100', 'predictability_1_100',
-    'comfort_1_100', 'physical_effort_1_100', 'notes',
+    'outcome', 'notes',
 ]
 
 
@@ -87,17 +86,7 @@ class ExperimentApp(RefactoredExperimentApp):
 
     @staticmethod
     def _row_from_trial(trial: dict[str, Any]) -> dict[str, Any]:
-        subjective = trial.get('subjective', {})
-        row = {field: trial.get(field) for field in TRIAL_CSV_FIELDS}
-        row.update({
-            'guidance_helpfulness_1_100': subjective.get(
-                'guidance_helpfulness_1_100'
-            ),
-            'predictability_1_100': subjective.get('predictability_1_100'),
-            'comfort_1_100': subjective.get('comfort_1_100'),
-            'physical_effort_1_100': subjective.get('physical_effort_1_100'),
-        })
-        return row
+        return {field: trial.get(field) for field in TRIAL_CSV_FIELDS}
 
     def _upsert_trial_csv(self, trial: dict[str, Any]) -> None:
         """Write one row per unique recorded attempt, including aborted attempts."""
@@ -169,7 +158,6 @@ class ExperimentApp(RefactoredExperimentApp):
             'expected_launch_command': self.launch_command.get(),
             'expected_sim_launch_command': self.sim_launch_command.get(),
             'preflight_missing_topics': missing,
-            'subjective': {},
         })
 
         try:
@@ -271,7 +259,6 @@ class ExperimentApp(RefactoredExperimentApp):
             'status': 'aborted',
             'outcome': 'aborted',
             'rosbag_returncode': bag_code,
-            'subjective': {},
             'post_trial_notes': [],
             'notes': '',
         })

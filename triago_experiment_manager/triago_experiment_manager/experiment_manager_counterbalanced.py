@@ -28,9 +28,7 @@ COUNTERBALANCED_TRIAL_CSV_FIELDS = [
     'repetition_block', 'world', 'task', 'world_index',
     'condition_block_id', 'is_last_in_condition_block',
     'condition', 'renderer', 'label', 'started_at',
-    'ended_at', 'duration_s', 'status', 'outcome',
-    'guidance_helpfulness_1_100', 'predictability_1_100',
-    'comfort_1_100', 'physical_effort_1_100', 'notes',
+    'ended_at', 'duration_s', 'status', 'outcome', 'notes',
 ]
 
 
@@ -162,20 +160,10 @@ class ExperimentApp(RatingResetExperimentApp):
 
     @staticmethod
     def _row_from_trial(trial: dict[str, Any]) -> dict[str, Any]:
-        subjective = trial.get('subjective', {})
-        row = {
+        return {
             field: trial.get(field)
             for field in COUNTERBALANCED_TRIAL_CSV_FIELDS
         }
-        row.update({
-            'guidance_helpfulness_1_100': subjective.get(
-                'guidance_helpfulness_1_100'
-            ),
-            'predictability_1_100': subjective.get('predictability_1_100'),
-            'comfort_1_100': subjective.get('comfort_1_100'),
-            'physical_effort_1_100': subjective.get('physical_effort_1_100'),
-        })
-        return row
 
     def _upsert_trial_csv(self, trial: dict[str, Any]) -> None:
         if self.metadata is None or self.metadata.session_dir is None:

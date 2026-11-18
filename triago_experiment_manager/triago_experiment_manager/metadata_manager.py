@@ -86,15 +86,8 @@ class MetadataManager:
         if self.session_dir is None:
             raise RuntimeError('Session has not been created.')
         path = self.session_dir / 'trials.csv'
-        fields = ['participant_id','session_id','trial_id','trial_number','repetition_block','condition','renderer','label','started_at','ended_at','duration_s','status','outcome','guidance_helpfulness_1_100','predictability_1_100','comfort_1_100','physical_effort_1_100','notes']
-        subjective = trial.get('subjective', {})
+        fields = ['participant_id','session_id','trial_id','trial_number','repetition_block','condition','renderer','label','started_at','ended_at','duration_s','status','outcome','notes']
         row = {key: trial.get(key) for key in fields}
-        row.update({
-            'guidance_helpfulness_1_100': subjective.get('guidance_helpfulness_1_100'),
-            'predictability_1_100': subjective.get('predictability_1_100'),
-            'comfort_1_100': subjective.get('comfort_1_100'),
-            'physical_effort_1_100': subjective.get('physical_effort_1_100'),
-        })
         write_header = not path.exists()
         with path.open('a', newline='', encoding='utf-8') as stream:
             writer = csv.DictWriter(stream, fieldnames=fields)

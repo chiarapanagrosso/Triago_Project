@@ -23,9 +23,7 @@ from triago_experiment_manager.metadata_manager import MetadataManager, now_iso
 TRIAL_CSV_FIELDS = [
     'participant_id', 'session_id', 'trial_id', 'trial_number',
     'repetition_block', 'condition', 'renderer', 'label', 'started_at',
-    'ended_at', 'duration_s', 'status', 'outcome',
-    'guidance_helpfulness_1_100', 'predictability_1_100',
-    'comfort_1_100', 'physical_effort_1_100', 'notes',
+    'ended_at', 'duration_s', 'status', 'outcome', 'notes',
 ]
 
 
@@ -42,8 +40,6 @@ class ExperimentApp(BaseExperimentApp):
         self._discover_post_trial_widgets()
         self.note_button.configure(text='Add Post-Trial Note')
         self._hide_legacy_trial_notes_entry()
-        for variable in self.rating_vars.values():
-            variable.trace_add('write', self._on_rating_var_changed)
         self._set_post_trial_controls(False)
         self._set_ranking_controls(False)
 
@@ -108,17 +104,7 @@ class ExperimentApp(BaseExperimentApp):
 
     @staticmethod
     def _row_from_trial(trial: dict[str, Any]) -> dict[str, Any]:
-        subjective = trial.get('subjective', {})
-        row = {field: trial.get(field) for field in TRIAL_CSV_FIELDS}
-        row.update({
-            'guidance_helpfulness_1_100': subjective.get(
-                'guidance_helpfulness_1_100'
-            ),
-            'predictability_1_100': subjective.get('predictability_1_100'),
-            'comfort_1_100': subjective.get('comfort_1_100'),
-            'physical_effort_1_100': subjective.get('physical_effort_1_100'),
-        })
-        return row
+        return {field: trial.get(field) for field in TRIAL_CSV_FIELDS}
 
     def _upsert_trial_csv(self, trial: dict[str, Any]) -> None:
         if self.metadata is None or self.metadata.session_dir is None:
@@ -167,17 +153,12 @@ class ExperimentApp(BaseExperimentApp):
             0.0 if self.started_monotonic is None
             else time.monotonic() - self.started_monotonic
         )
-        subjective = {
-            f'{key}_1_100': int(variable.get())
-            for key, variable in self.rating_vars.items()
-        }
         self.current_trial.update({
             'ended_at': now_iso(),
             'duration_s': round(duration, 3),
             'status': 'complete',
             'outcome': outcome,
             'rosbag_returncode': bag_code,
-            'subjective': subjective,
             'post_trial_notes': self.current_trial.get('post_trial_notes', []),
             'notes': self.current_trial.get('notes', ''),
         })
@@ -279,27 +260,6 @@ class ExperimentApp(BaseExperimentApp):
             'was kept. The same condition is ready to retry.'
         )
         self._update_trial_preview()
-
-    def _on_rating_var_changed(self, *_args) -> None:
-        if (
-            self.last_completed_trial is None
-            or self.last_completed_trial_dir is None
-            or self.metadata is None
-        ):
-            return
-        self.last_completed_trial['subjective'] = {
-            f'{key}_1_100': int(variable.get())
-            for key, variable in self.rating_vars.items()
-        }
-        self.metadata.write_yaml(
-            self.last_completed_trial_dir / 'trial.yaml',
-            self.last_completed_trial,
-        )
-        self._upsert_trial_csv(self.last_completed_trial)
-        self.status_text.set(
-            f"Post-trial ratings updated for "
-            f"{self.last_completed_trial['trial_id']}."
-        )
 
     def _add_note(self) -> None:
         if (

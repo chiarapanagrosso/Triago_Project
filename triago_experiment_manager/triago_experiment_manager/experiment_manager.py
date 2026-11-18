@@ -536,7 +536,6 @@ class ExperimentApp:
             'expected_launch_command': self.launch_command.get(),
             'expected_sim_launch_command': self.sim_launch_command.get(),
             'preflight_missing_topics': missing,
-            'subjective': {},
         })
         try:
             trial_dir = self.metadata.create_trial_dir(trial_data)
@@ -583,17 +582,12 @@ class ExperimentApp:
         self._wait_snapshot()
         bag_code = self.bag_manager.stop()
         duration = 0.0 if self.started_monotonic is None else time.monotonic() - self.started_monotonic
-        subjective = {
-            f"{key}_1_100": int(variable.get())
-            for key, variable in self.rating_vars.items()
-        }
         self.current_trial.update({
             'ended_at': now_iso(),
             'duration_s': round(duration, 3),
             'status': 'complete' if outcome != 'aborted' else 'aborted',
             'outcome': outcome,
             'rosbag_returncode': bag_code,
-            'subjective': subjective,
             'notes': self.trial_notes.get().strip(),
         })
         self.metadata.write_yaml(self.current_trial_dir / 'trial.yaml', self.current_trial)
