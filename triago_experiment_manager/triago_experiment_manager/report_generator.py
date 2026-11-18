@@ -6,18 +6,9 @@ import csv
 from datetime import datetime
 from html import escape
 from pathlib import Path
-from statistics import mean
 from typing import Any, Iterable
 
 import yaml
-
-
-RATING_FIELDS = [
-    ("guidance_helpfulness_1_100", "Guidance helpfulness"),
-    ("predictability_1_100", "Predictability"),
-    ("comfort_1_100", "Comfort"),
-    ("physical_effort_1_100", "Physical effort"),
-]
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -34,21 +25,6 @@ def _load_csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(stream))
 
 
-def _number(value: Any) -> float | None:
-    if value in (None, ""):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _fmt_number(value: float | None, digits: int = 1) -> str:
-    if value is None:
-        return "—"
-    return f"{value:.{digits}f}"
-
-
 def _outcome_key(row: dict[str, Any]) -> str:
     outcome = str(row.get("outcome") or "").strip().lower()
     status = str(row.get("status") or "").strip().lower()
@@ -63,19 +39,6 @@ def _outcome_key(row: dict[str, Any]) -> str:
 
 def _condition_label(row: dict[str, Any]) -> str:
     return str(row.get("label") or row.get("condition") or "Unknown")
-
-
-def _bar(value: float | None) -> str:
-    if value is None:
-        return '<span class="muted">—</span>'
-    bounded = max(0.0, min(100.0, value))
-    return (
-        '<div class="rating-cell">'
-        f'<span class="rating-number">{bounded:.1f}</span>'
-        '<div class="bar-track">'
-        f'<div class="bar-fill" style="width:{bounded:.1f}%"></div>'
-        "</div></div>"
-    )
 
 
 def _google_intake_payload(container: dict[str, Any]) -> dict[str, Any]:
@@ -214,37 +177,6 @@ def _latest_ranking(sessions: Iterable[dict[str, Any]]) -> list[str]:
     return []
 
 
-def _rating_summary(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    labels: list[str] = []
-    for row in attempts:
-        label = _condition_label(row)
-        if label not in labels:
-            labels.append(label)
-
-    summary: list[dict[str, Any]] = []
-    for label in labels:
-        rows = [row for row in attempts if _condition_label(row) == label]
-        rated_rows = [
-            row
-            for row in rows
-            if any(_number(row.get(field)) is not None for field, _ in RATING_FIELDS)
-        ]
-        item: dict[str, Any] = {
-            "label": label,
-            "attempts": len(rows),
-            "rated_attempts": len(rated_rows),
-        }
-        for field, _display in RATING_FIELDS:
-            values = [
-                value
-                for value in (_number(row.get(field)) for row in rated_rows)
-                if value is not None
-            ]
-            item[field] = mean(values) if values else None
-        summary.append(item)
-    return summary
-
-
 def _notes_for_row(row: dict[str, Any]) -> list[dict[str, str]]:
     notes = row.get("_post_trial_notes") or []
     entries: list[dict[str, str]] = []
@@ -323,40 +255,6 @@ def _render_html(participant_dir: Path) -> str:
             '<tr><td colspan="4" class="muted">No post-trial notes have been saved yet.</td></tr>'
         )
 
-    summaries = _rating_summary(attempts)
-    rating_summary_rows: list[str] = []
-    for item in summaries:
-        rating_summary_rows.append(
-            "<tr>"
-            f'<td><strong>{escape(item["label"])}</strong></td>'
-            f'<td>{item["attempts"]}</td>'
-            f'<td>{item["rated_attempts"]}</td>'
-            + "".join(_bar(item[field]) for field, _display in RATING_FIELDS)
-            + "</tr>"
-        )
-    if not rating_summary_rows:
-        rating_summary_rows.append(
-            f'<tr><td colspan="{3 + len(RATING_FIELDS)}" class="muted">No ratings available yet.</td></tr>'
-        )
-
-    detail_rows: list[str] = []
-    for row in attempts:
-        values = [_number(row.get(field)) for field, _display in RATING_FIELDS]
-        if not any(value is not None for value in values):
-            continue
-        detail_rows.append(
-            "<tr>"
-            f'<td>{escape(str(row.get("trial_id") or "—"))}</td>'
-            f"<td>{escape(_condition_label(row))}</td>"
-            f'<td>{escape(str(row.get("outcome") or row.get("status") or "—"))}</td>'
-            + "".join(f"<td>{_fmt_number(value)}</td>" for value in values)
-            + "</tr>"
-        )
-    if not detail_rows:
-        detail_rows.append(
-            f'<tr><td colspan="{3 + len(RATING_FIELDS)}" class="muted">No completed post-trial ratings yet.</td></tr>'
-        )
-
     ranking = _latest_ranking(sessions)
     if ranking:
         ranking_html = '<ol class="ranking">' + "".join(
@@ -378,9 +276,6 @@ def _render_html(participant_dir: Path) -> str:
     ) or '<tr><td colspan="5" class="muted">No session metadata yet.</td></tr>'
 
     generated = datetime.now().astimezone().isoformat(timespec="seconds")
-    rating_headers = "".join(
-        f"<th>{escape(display)}</th>" for _field, display in RATING_FIELDS
-    )
 
     return f'''<!doctype html>
 <html lang="en">
@@ -402,7 +297,6 @@ table {{ width:100%; border-collapse:collapse; min-width:680px; }} th,td {{ padd
 th {{ font-size:12px; letter-spacing:.03em; text-transform:uppercase; color:var(--muted); }} .notes-cell {{ min-width:220px; white-space:normal; }}
 .badge {{ display:inline-block; border-radius:999px; padding:5px 10px; font-size:12px; font-weight:700; border:1px solid currentColor; }}
 .badge.success {{ color:var(--success); }} .badge.failure {{ color:var(--failure); }} .badge.abort {{ color:var(--abort); }} .badge.other {{ color:var(--muted); }}
-.rating-cell {{ min-width:132px; }} .rating-number {{ font-variant-numeric:tabular-nums; font-weight:700; }} .bar-track {{ height:7px; background:var(--line); border-radius:999px; overflow:hidden; margin-top:5px; }} .bar-fill {{ height:100%; background:var(--accent); border-radius:999px; }}
 .ranking {{ list-style:none; padding:0; margin:0; display:grid; gap:9px; max-width:680px; }} .ranking li {{ display:flex; align-items:center; gap:12px; padding:12px 14px; border:1px solid var(--line); border-radius:10px; }} .rank-number {{ display:inline-grid; place-items:center; width:28px; height:28px; border-radius:50%; background:var(--accent); color:#fff; font-weight:800; }}
 footer {{ margin-top:30px; color:var(--muted); font-size:13px; }}
 </style>
@@ -419,8 +313,6 @@ footer {{ margin-top:30px; color:var(--muted); font-size:13px; }}
 <section class="card"><h2>Sessions</h2><table><thead><tr><th>Session</th><th>Created</th><th>Environment</th><th>World</th><th>Task</th></tr></thead><tbody>{session_rows}</tbody></table></section>
 <section class="card"><h2>Trial / attempt status</h2><table><thead><tr><th>Attempt ID</th><th>Scheduled trial</th><th>Condition</th><th>Result</th><th>Attempt #</th><th>Duration (s)</th><th>Notes</th></tr></thead><tbody>{''.join(attempt_rows)}</tbody></table></section>
 <section class="card"><h2>Post-trial notes</h2><p class="muted">Notes are read from each trial.yaml post_trial_notes list, with the trials.csv notes field used as a compatibility fallback.</p><table><thead><tr><th>Attempt ID</th><th>Condition</th><th>Saved at</th><th>Note</th></tr></thead><tbody>{''.join(note_rows)}</tbody></table></section>
-<section class="card"><h2>Ratings by condition</h2><p class="muted">Values are means across attempts containing completed ratings. Aborted attempts without ratings do not affect these means.</p><table><thead><tr><th>Condition</th><th>Attempts</th><th>Rated</th>{rating_headers}</tr></thead><tbody>{''.join(rating_summary_rows)}</tbody></table></section>
-<section class="card"><h2>Individual rated attempts</h2><table><thead><tr><th>Attempt ID</th><th>Condition</th><th>Outcome</th>{rating_headers}</tr></thead><tbody>{''.join(detail_rows)}</tbody></table></section>
 <section class="card"><h2>Final ranking</h2>{ranking_html}</section>
 <footer>Generated {escape(generated)} · Source directory: {escape(str(participant_dir))}</footer>
 </main></body></html>'''

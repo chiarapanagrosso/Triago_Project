@@ -23,7 +23,6 @@ class ExperimentApp(FinalExperimentApp):
     """Reset post-trial ratings only when the next trial actually starts."""
 
     def _start_trial(self) -> None:
-        previous_trial = self.last_completed_trial
         super()._start_trial()
 
         # Do nothing when preflight was cancelled or rosbag failed to start.
@@ -42,12 +41,6 @@ class ExperimentApp(FinalExperimentApp):
         # The trial-notes field is hidden; clear its variable too.
         self.trial_notes.set('')
         self._set_post_trial_controls(False)
-
-        if previous_trial is not None:
-            self.status_text.set(
-                self.status_text.get()
-                + f' Post-trial ratings reset to {default_rating} for the new trial.'
-            )
 
 
 def main(args=None) -> None:

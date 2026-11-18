@@ -33,7 +33,7 @@ from triago_experiment_manager.experiment_manager_counterbalanced import (
     ExperimentApp as CounterbalancedExperimentApp,
 )
 from triago_experiment_manager.metadata_manager import MetadataManager, now_iso
-from triago_experiment_manager.questionnaire_report import generate_participant_report
+from triago_experiment_manager.report_generator import generate_participant_report
 from triago_experiment_manager.report_viewer import open_participant_report
 from triago_experiment_manager.qr_forms import (
     FORM_NAMES,

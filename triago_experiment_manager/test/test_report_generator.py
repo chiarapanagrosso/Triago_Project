@@ -3,26 +3,12 @@ from pathlib import Path
 
 import yaml
 
-from triago_experiment_manager.questionnaire_report import (
-    generate_participant_report,
-)
+from triago_experiment_manager.report_generator import generate_participant_report
 
 
 def _write_yaml(path: Path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-
-
-def _questionnaire_fields():
-    return [
-        "mental_demand_1_7",
-        "physical_demand_1_7",
-        "performance_1_7",
-        "control_1_7",
-        "trust_1_7",
-        "smoothness_comfort_1_7",
-        "safety_1_7",
-    ]
 
 
 def _csv_fields():
@@ -42,15 +28,11 @@ def _csv_fields():
         "duration_s",
         "status",
         "outcome",
-        "questionnaire_version",
-        "questionnaire_status",
-        "questionnaire_completed_at",
-        *_questionnaire_fields(),
         "notes",
     ]
 
 
-def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking(
+def test_participant_report_contains_user_trials_notes_and_ranking(
     tmp_path,
 ):
     participant_dir = tmp_path / "triago_shared_autonomy" / "P0001"
@@ -112,15 +94,6 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
             "duration_s": "42.0",
             "status": "complete",
             "outcome": "success",
-            "questionnaire_version": "reduced_nasa_tlx_control_trust_comfort_v1",
-            "questionnaire_status": "complete",
-            "mental_demand_1_7": "3",
-            "physical_demand_1_7": "2",
-            "performance_1_7": "2",
-            "control_1_7": "6",
-            "trust_1_7": "6",
-            "smoothness_comfort_1_7": "5",
-            "safety_1_7": "7",
             "notes": "Participant reported a short force spike",
         },
         {
@@ -137,15 +110,6 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
             "duration_s": "38.0",
             "status": "complete",
             "outcome": "failure",
-            "questionnaire_version": "reduced_nasa_tlx_control_trust_comfort_v1",
-            "questionnaire_status": "complete",
-            "mental_demand_1_7": "6",
-            "physical_demand_1_7": "5",
-            "performance_1_7": "6",
-            "control_1_7": "3",
-            "trust_1_7": "",
-            "smoothness_comfort_1_7": "3",
-            "safety_1_7": "5",
             "notes": "",
         },
         {
@@ -162,8 +126,6 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
             "duration_s": "12.0",
             "status": "aborted",
             "outcome": "aborted",
-            "questionnaire_status": "",
-            **{field: "" for field in _questionnaire_fields()},
             "notes": "",
         },
     ]
@@ -185,10 +147,6 @@ def test_participant_report_contains_user_trials_questionnaire_notes_and_ranking
     assert "Finished (failure)" in html
     assert "Abort" in html
     assert "CFV" in html
-    assert "Mental demand" in html
-    assert "Performance (1 failure, 7 perfect)" in html
-    assert "6.0" in html
-    assert "N/A" in html
     assert "Post-trial notes" in html
     assert "Participant reported a short force spike" in html
     assert "2026-07-15T12:05:00+02:00" in html
