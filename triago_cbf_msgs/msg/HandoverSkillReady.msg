@@ -1,43 +1,30 @@
 # HandoverSkillReady.msg
 #
-# Deterministic readiness handshake for the Option A hybrid-frame
-# shared-autonomy architecture (Implementation brief: Option A hybrid-frame
-# shared autonomy, Section 9). Published by shared_autonomy_arbitrator once
-# it has successfully built and cached a left ArmContext's object-relative
-# trajectory tables from an ObjectRelativeProDMPInit message, and consumed by
-# triago_teleop_arms/handover_task_coordinator.py to gate the
-# LEFT_HANDOVER_PREPARING -> LEFT_HANDOVER_ASSISTED transition.
+# Readiness of the receiver arm's handover skill. Published by
+# shared_autonomy_arbitrator once it has built the receiver's object-frame
+# trajectory from the ProDMPGeneralization of the active skill, and consumed
+# by triago_teleop_arms/handover_task_coordinator.py, which switches from
+# LEFT_HANDOVER_PREPARING to LEFT_HANDOVER_ASSISTED only after it. Until then
+# assistance_arm stays "none" (the arbitrator would pass the operator's
+# command through while it has no trajectory).
 #
-# Without this handshake, the coordinator would publish
-# /handover/assistance_arm = "left" immediately after activation, before the
-# arbitrator's left context is actually ready -- safe only because the
-# arbitrator falls back to pass-through while tables are unavailable, but
-# the task-lifecycle state would claim "assisted" before it is true. This
-# message closes that gap explicitly (see the brief's recommended flow:
-# right HOLDING -> candidate selected -> activation published ->
-# LEFT_HANDOVER_PREPARING/assistance_arm=none -> ObjectRelativeProDMPInit ->
-# arbitrator builds/caches tables -> THIS message -> coordinator verifies
-# object_id + candidate_id -> LEFT_HANDOVER_ASSISTED/assistance_arm=left).
-#
-# The coordinator must NEVER accept a readiness message for an object_id or
-# candidate_id older than the one it is currently waiting on (stale-message
-# guard against out-of-order delivery across a skill re-activation).
+# The coordinator must never accept a readiness message for an object_id or
+# candidate_id older than the one it is waiting on (out-of-order delivery
+# across a skill re-activation).
 
 std_msgs/Header header
 
-# Which arm this readiness report is for. Always "left" for the current
-# architecture.
+# The receiver arm this report is for.
 string arm
 
-# Object/candidate identifiers this readiness corresponds to -- must match
-# the ObjectRelativeProDMPInit the arbitrator built its tables from, and in
-# turn the HandoverSkillActivation the coordinator is currently waiting on.
+# The object and grasp candidate of the ProDMPGeneralization the arbitrator
+# built its trajectory from; they must match the HandoverSkillActivation the
+# coordinator is waiting on.
 string object_id
 uint32 candidate_id
 
-# True once the arbitrator's left ArmContext trajectory tables (mu_t_object,
-# sigma_t_object, and orientation equivalents if present) have been built
-# and are ready for object-frame arbitration. False is published on skill
-# deactivation/invalidation so a stale "ready" latch cannot be misread by a
-# late-joining coordinator.
+# True once the arbitrator's object-frame trajectory (mean and covariance,
+# and orientation if the model has it) is built. False is published when the
+# skill is deactivated, so a late-joining coordinator cannot read a stale
+# "ready".
 bool ready

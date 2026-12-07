@@ -1,19 +1,15 @@
 # HandoverSkillActivation.msg
 #
-# Explicit activation/deactivation contract for a shared-autonomy handover
-# "approach" skill on the RECEIVER arm, published by
-# triago_teleop_arms/handover_task_coordinator.py and consumed by the
-# receiver's ProDMP reference generator
+# Arms or resets the shared-autonomy handover "approach" skill of the
+# RECEIVER arm. Published by triago_teleop_arms/handover_task_coordinator.py
+# and consumed by the receiver's ProDMP reference generator
 # (prodmp_processing/prodmp_reference_generator_with_arbitrator_phase.py,
-# grasp_goal.source == 'held_object' mode).
+# grasp_goal.source == 'held_object' mode) and by the grasp module.
 #
-# This message intentionally carries an IMMUTABLE skill context (object id,
-# giver/receiver arm, and the locked lateral-grasp candidate transform
-# relative to the held object) rather than relying on a coordinator ever
-# re-publishing a different candidate mid-skill. The receiving generator
-# must lock candidate_object_to_pregrasp for the lifetime of one activation
-# (see the handoff's "Candidate identity must remain stable" requirement)
-# and only replace it on the NEXT activation (active=true) message.
+# The message carries a fixed skill context (object id, giver/receiver arm,
+# and the locked lateral-grasp candidate relative to the held object). The
+# receiving generator must lock candidate_object_to_pregrasp for the lifetime
+# of one activation and replace it only on the NEXT active=true message.
 #
 # Publish policy:
 #   active=true  : (re)arm the skill with this exact context. A new

@@ -15,7 +15,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PerceivedObject.msg"
   "msg/SupportSurface.msg"
   "msg/PerceivedScene.msg"
-  "srv/RequestSnapshot.srv"
   DEPENDENCIES std_msgs geometry_msgs builtin_interfaces
 )
 

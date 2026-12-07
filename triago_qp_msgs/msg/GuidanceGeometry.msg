@@ -2,8 +2,7 @@
 #
 # Local geometry of the learned path, published by the shared-autonomy
 # arbitrator for the haptic guidance renderer. One message per arm, in
-# base_footprint, replacing guidance_target + guidance_stiffness_scale_* +
-# policy_field. The renderer (haption_force_manager) turns it into a wrench.
+# base_footprint. The renderer (haption_force_manager) turns it into a wrench.
 #
 # WHICH path sample `point`/`cov_*` refer to depends on the renderer:
 #   RENDERER_IMPEDANCE     look-ahead sample j_g, searched on the integrated

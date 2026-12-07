@@ -1,9 +1,0 @@
-# Service to request a fresh world snapshot.
-# Calling this clears the current convergence state and forces the
-# perception pipeline to re-acquire and re-converge before publishing
-# a new /perception/world_snapshot.
----
-# True if the request was accepted (pipeline is running and will re-converge).
-bool accepted
-# Human-readable status message.
-string message

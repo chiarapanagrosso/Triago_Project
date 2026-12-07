@@ -30,8 +30,8 @@
 #   the lift to fully complete before acting (e.g. arming a second arm's
 #   handover-approach skill) -- see triago_teleop_arms/handover_task_coordinator.py.
 #   -> No CBF collision-pair change: the pairs configured at ATTACHED remain
-#      valid; this phase exists purely as a coordination signal for
-#      consumers outside the CBF (the CBF ignores it, see cbf_optimizer.cpp).
+#      valid. The CBF treats it like ATTACHED when it detects a handover (see
+#      cbf_optimizer.cpp).
 
 std_msgs/Header header
 

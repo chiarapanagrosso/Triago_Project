@@ -10,7 +10,6 @@ CBF, the grasp module and the handover.
 | | `/perception/world_snapshot` (frozen, transient-local) | `world_explorer`, or `gazebo_groundtruth_obstacles` in simulation | the grasp module, `handover_task_coordinator`, `prodmp_reference_generator` (pick goal) |
 | `PerceivedObject`: one tracked object: id, role, primitive shape and its fit quality, pose, velocity, dimensions, confidence, lifecycle state | inside `PerceivedScene` | | |
 | `SupportSurface`: one table top: plane, centroid, normal, oriented half-extents, height | inside `PerceivedScene` | | |
-| `RequestSnapshot` (service) | none | none | none |
 
 `PerceivedObject.object_id` is the same string everywhere (perception, CBF,
 grasp module, `GraspStateUpdate`). `dimensions` are full extents and depend on

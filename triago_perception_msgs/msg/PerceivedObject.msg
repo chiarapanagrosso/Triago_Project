@@ -1,5 +1,4 @@
 # A single perceived object tracked by the perception pipeline.
-# See the engineering brief (Section 1.1 / 2) for the design rationale.
 
 # Unique persistent identifier for this track (e.g. "object_17").
 # The identifier must not encode the object's current semantic role.

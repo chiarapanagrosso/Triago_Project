@@ -9,7 +9,7 @@ std_msgs/Header header
 # change: object added/removed/shape changed, NOT on pose-only updates).
 uint64 scene_version
 
-# True when the scene meets all convergence criteria (Section 13 of the brief).
+# True when the scene meets all convergence criteria.
 bool converged
 
 # True when the perception pipeline considers its data stale (no recent
