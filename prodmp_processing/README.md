@@ -1,219 +1,188 @@
 # prodmp_processing
 
-Probabilistic Dynamic Movement Primitives (ProDMP) for the TRIAGo
-shared-autonomy stack. Offline, the package learns a mean motion and a joint
-covariance from recorded end-effector demonstrations. Online, it generalizes
-that distribution to the robot's current pose and a perceived goal, which
-`shared_autonomy_arbitrator` uses to assist the operator.
+Probabilistic Dynamic Movement Primitives (ProDMP) for the shared-autonomy
+stack. Offline, it learns a mean motion and its covariance from recorded
+end-effector demonstrations. Online, a reference generator adapts that
+learned motion to the robot's current hand pose and a perceived goal, and
+tells `shared_autonomy_arbitrator` which trajectory to assist toward.
 
 > **Requirement: `pip install dtaidistance`**
 >
-> The time alignment (DTW Barycenter Averaging) uses `dtaidistance`. It is
-> not a rosdep/apt package, so it is not declared in `package.xml`. Without
-> it, `extract_model`, `validation_plotter` and the tests of this package
-> cannot even import.
+> The time alignment (DTW Barycenter Averaging) uses `dtaidistance`, which is
+> not a rosdep/apt package and so is not declared in `package.xml`. Without
+> it, `extract_model` and `validation_plotter` cannot even import.
 
-## Pipeline
+## Run it
 
-```
-1. RECORD     data_recorder_node   -> demo_<arm>_<timestamp>.csv (one take per file)
-2. EXTRACT    extract_model        -> data/<world>/<arm>/prodmp_model_<arm>.npz
-3. GENERALIZE prodmp_reference_generator
-                 -> /prodmp/generalization/<arm>  (latched; read by shared_autonomy_arbitrator)
-                 -> /rviz/prodmp_reference_<arm>  (MarkerArray: planned path, tube, arrows)
-```
-
-Steps 1 and 2 run once per demonstrated skill, offline. Step 3 runs every
-time the shared-autonomy pipeline is launched. The generator publishes only
-the generalization *specification* (start, goal, orientation goal, duration,
-trajectory frame, anchor); the arbitrator loads the same model file and
-rebuilds the mean path and per-sample covariance itself
-(`online/tables.py`), so both always follow the same trajectory.
-
-## Sources and design decisions
-
-The mathematics follows three sources:
-
-| Part of the model | Source |
-|---|---|
-| DMP transformation and phase systems | Ijspeert et al., *Neural Computation* 25(2), 2013 |
-| Closed-form solution, boundary conditions, trajectory distribution | Li et al., "ProDMPs", *IEEE RA-L* 2023 (arXiv:2210.01531), Eqs. 1–17 |
-| Rotation-based global spatial scaling | Cai and Liu, *IFAC-PapersOnLine* 56(2), 2023, §2.2, Eqs. 4–7 |
-
-Anything the implementation needs that these sources do not specify is
-marked as an **addition** in the docstrings.
-
-- Orientation is represented as rotation vectors relative to a reference
-  orientation, as three more degrees of freedom of the same model, clock and
-  covariance. The covariance is joint across all six degrees of freedom.
-- Cai and Liu Eq. (7) is implemented exactly as written, including `R = -I`
-  at θ = π.
-- **Time alignment: DTW Barycenter Averaging** (`learning/alignment.py`).
-  Every demonstration is warped onto an averaged shape, so the learned spread
-  describes differences in shape, not in pace. One Savitzky–Golay pass smooths
-  the barycenter once, after convergence (never inside the loop).
-- **Weight fitting on position** (`learning/fit_position.py`): the ProDMP
-  closed form is fitted directly to the recorded positions by ridge least
-  squares, with no differentiation of the recording.
-- **The mean is the fit of the mean path** [addition]: the mean weight
-  vector is the weights of the DBA mean path itself, and the covariance is the
-  spread of each demonstration's own weights around it, divided by N
-  (`learning/distribution.py`).
-- Both choices were compared against plain duration normalisation and a
-  classical forcing-term fit before being kept.
-
-## Layout
-
-| Path | Content |
-|---|---|
-| `prodmp_processing/core/` | ProDMP maths: phase and basis, closed-form position, trajectory distribution, spatial scaling, generalization of the full distribution. |
-| `prodmp_processing/learning/` | Offline pipeline: loading, cleaning, orientation, DBA alignment, mean path, position fit, distribution, model file. |
-| `prodmp_processing/online/` | Runtime helpers shared with the arbitrator: reference tables, demonstrated start/goal, quaternion helpers. |
-| `prodmp_processing/tools/` | `extract_model` and `validation_plotter`. |
-| `prodmp_processing/data_recorder_node.py` | The demonstration recorder. |
-| `prodmp_processing/prodmp_reference_generator*.py` | The online generator (see below). |
-| `data/<world>/<arm>/prodmp_model_<arm>.npz` | The installed models: `shield_world`, `rack_world` and `tutorial` (also used by the real robot). |
-
-The model file is self-describing: besides the mean and covariance it
-stores every setting needed to rebuild the same basis (`learning/model_io.py`),
-so a later change to a default elsewhere never changes what a saved model
-means.
-
-## Running it
-
-### 1. Record demonstrations (one arm at a time)
+**1. Record demonstrations**, one arm at a time, while teleoperating:
 
 ```bash
-ros2 run prodmp_processing data_recorder_node --ros-args \
-    -p arm:=right -p output_dir:=/path/to/right_demos
+ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/right_demos
 ```
 
-Recording starts on the first `QpTarget` published for the selected arm
-(typically while teleoperating) and stops automatically when the grasp
-module accepts a GRASP READY action, or manually via the
-`~/start_recording` / `~/stop_recording` services. Restart the node for the
-next take. Recordings stay local; only the extracted models are committed.
+Each run records one take (`demo_<arm>_<timestamp>.csv`): it starts on the
+first `QpTarget` for that arm and stops when the grasp module accepts the
+grasp (the operator triggers it at GRASP READY), so the autonomous grasp is
+not recorded. Restart the node for the next take; the rest of the stack can
+keep running. `~/start_recording` and `~/stop_recording` (`std_srvs/Trigger`)
+start and stop a take by hand. `data_recorder.launch.py` starts the same node
+with the arguments `arm` (`left`), `output_dir` (`/tmp/prodmp_demos`),
+`state_topic` and `auto_stop_duration` (`0.0` = off).
 
-### 2. Extract the model
+**2. Extract the model:**
 
 ```bash
 ros2 run prodmp_processing extract_model --demos /path/to/right_demos \
-    --out <this package>/data/<world>/right/prodmp_model_right.npz
+    --out src/prodmp_processing/data/<world>/right/prodmp_model_right.npz
 ```
 
-Defaults: 25 basis functions, `alpha = 25`, `alpha_x = 3`, ridge `1e-8`,
-covariance shrinkage `1e-6`, mean path on 400 points.
+`--ridge` and `--shrinkage` change the regularization of the fit and of the
+covariance. Rebuild the package afterwards: only
+`data/<world>/<arm>/prodmp_model_<arm>.npz` files are installed, and only
+those are tracked by git (the recordings stay local).
 
-### 3. Check it
+**3. Check it** (figures into `--out`):
 
 ```bash
-ros2 run prodmp_processing validation_plotter --stage 5 \
-    --demos /path/to/right_demos --out /tmp/prodmp_checks
+ros2 run prodmp_processing validation_plotter --stage 5 --demos /path/to/right_demos --out /tmp/prodmp_checks
 ```
 
-Stages 1–2 check the maths on synthetic weights; 3 the cleaning; 4 the DBA
-alignment; 5 the fit, the learned band and its leave-one-out coverage; 6 the
-model file round trip and the generalization of the mean; 8 the
-generalization of the whole band. Stages 5–8 build their mean path on 200
-points, where the barycenter smoothing can distort the first few percent of
-the path; the extracted models use 400.
+| Stage | Checks |
+| --- | --- |
+| 1, 2 | The maths on synthetic weights (no demonstrations needed). |
+| 3 | The cleaning of the recordings. |
+| 4 | The DBA time alignment. |
+| 5 | The fit, the learned band and its leave-one-out coverage. |
+| 6 | The model file round trip and the generalization of the mean. |
+| 8 | The generalization of the whole band. |
 
-### 4. Launch the online generator
-
-Normally started for you by `triago_teleop_arms`'s
-`teleop_arms_sim.launch.py` (with `model_dir` set to the world's folder) or
-`teleop_arms_robot.launch.py` (the `tutorial` folder), with `mode:=shared`,
-alongside `target_manager` and `shared_autonomy_arbitrator`. Standalone:
+**4. The online generator** is normally started by `triago_teleop_arms`
+(`teleop_arms_sim.launch.py` whenever assistance is on: `blending:=true`,
+guidance or any `condition:=`, with the world's model folder;
+`teleop_arms_robot.launch.py` with `mode:=shared`, with `tutorial`). Standalone:
 
 ```bash
-ros2 launch prodmp_processing prodmp_reference.launch.py arm:=right \
-    model_dir:=<this package's share>/data/shield_world
+ros2 launch prodmp_processing prodmp_reference.launch.py arm:=right model_dir:=<share>/data/shield_world
 ```
 
 | Argument | Default | Purpose |
 | --- | --- | --- |
-| `arm` | `right` | Arm of the primary (pick) generator. |
-| `model_dir` | `data/tutorial` | Folder holding `<arm>/prodmp_model_<arm>.npz` for both generators. The arbitrator must load the same folder. |
+| `arm` | `right` | Arm of the pick (giver) generator. |
+| `model_dir` | `<share>/data/tutorial` | Folder with `<arm>/prodmp_model_<arm>.npz` for both generators. The arbitrator must load the same folder. |
 | `both_arms` | `false` | Also start the handover-receiver generator. |
-| `receiver_arm` | `left` | Arm of that receiver (rack_world passes `right`). |
-| `left_grasp_goal_source` | `held_object` | Goal source of the receiver. |
-| `pick_goal_enabled` | `true` | Resolve the pick goal from the perceived object. |
+| `receiver_arm` | `left` | Arm of the receiver (`rack_world` passes `right`). Must differ from `arm`. |
+| `left_grasp_goal_source` | `held_object` | Goal source of the receiver (see "How it works"). |
+| `pick_goal_enabled` | `true` | Take the pick goal from the perceived object; `false` keeps the model's demonstrated goal. |
+| `pick_selection_mode`, `pick_object_id` | `object_id`, `black_box` | Which perceived object to pick: by ID, or `single_box` (the only box; used on the real robot, where track IDs change). |
 | `cylinder_grasp` | `top_down` | `top_down` or `lateral` pre-grasp for a cylinder. |
-| `pick_selection_mode`, `pick_object_id` | `object_id`, `black_box` | Which perceived object to pick. |
-| `pregrasp_distance_m`, `top_down_pregrasp_distance_m`, `pregrasp_height_offset_m` | `0.10`, `0.07`, `0.0` | Pre-grasp standoffs; see "One source of truth" below. |
+| `pregrasp_distance_m`, `top_down_pregrasp_distance_m`, `pregrasp_height_offset_m` | `0.10`, `0.07`, `0.0` | Pre-grasp standoffs; must equal the grasp module's (see "Configuration"). |
 | `publish_rviz` | `true` | Draw the learned trajectory in RViz. |
 | `use_sim_time` | `true` | Must match the QP controller, `target_manager` and the arbitrator. |
 
-## The online generator
+To see the plan in an RViz that is already running, add a MarkerArray
+display on `/rviz/prodmp_reference_<arm>`; `triago_qp_controller`'s RViz
+config already has it.
 
-The `prodmp_reference_generator` executable runs
-`prodmp_reference_generator_active_visibility.py`, which builds on a chain of
-subclasses:
+## Nodes and interfaces
 
-- `prodmp_reference_generator.py` (`ProDMPReferenceGenerator`): loads the
-  model, anchors to the live end-effector pose, applies Cai and Liu's spatial
-  generalization (Eqs. 5–6), publishes the generalization and draws the plan.
-- `prodmp_reference_generator_with_arbitrator_phase.py`: the two goal
-  sources. `scene_box` resolves a pick pre-grasp from the canonical perceived
-  scene; `held_object` (the handover receiver) waits for an explicit
-  `HandoverSkillActivation` and generalizes once, in the held object's frame.
-- `prodmp_reference_generator_runtime_visualization.py` and
-  `..._active_visibility.py`: RViz additions. The markers follow the active
-  arm, and the object-relative ones are re-projected onto the live object.
+**`prodmp_reference_generator`** (one per arm)
 
-A pick goal takes only its **position** from the grasp solver; the model
-keeps its own demonstrated goal orientation (the top-down solver copies the
-current wrist yaw, which is not the one the demonstrations ended with). The
-receiver's goal orientation comes from the handover candidate when
-`grasp_goal.use_orientation` is true.
+| | Topic | Type | Notes |
+| --- | --- | --- | --- |
+| in | `/qp_debug/ee_real` | `triago_qp_msgs/QpState` | Live hand pose: the start of the motion. |
+| in | `/prodmp/reanchor/<arm>` | `geometry_msgs/PoseStamped` | From the arbitrator: re-base the path on the hand when assistance starts. |
+| in | `/perception/world_snapshot` | `triago_perception_msgs/PerceivedScene` | Pick goal (`scene_box` source). |
+| in | `handover/left_skill_command` | `triago_cbf_msgs/HandoverSkillActivation` | Receiver only: arms or resets the handover skill. |
+| in | `/handover/held_object_pose`, `/handover/held_object_valid` | `PoseStamped`, `std_msgs/Bool` | Receiver only: the object held by the giver. |
+| in | `/teleop/active_arm` | `std_msgs/String` | Markers are shown only for the active arm. |
+| out | `/prodmp/generalization/<arm>` | `triago_shared_autonomy_msgs/ProDMPGeneralization` | Transient-local; read by the arbitrator. |
+| out | `/rviz/prodmp_reference_<arm>` | `visualization_msgs/MarkerArray` | Planned path, uncertainty tube, start and goal. |
 
-### Perception-derived goal
+**`data_recorder`**: reads `/qp_debug/ee_real`, `/qp/target_state/<arm>`
+(start) and `/grasp_module/grasp_state` (stop); with
+`stop_on_gripper_button_fallback:=true` it stops on the Haption gripper button
+(`virtuose/buttons`) instead.
 
-With `grasp_goal.enabled: true`, the generator waits for a converged
-canonical `PerceivedScene` on `/perception/world_snapshot`, selects the
-target object and computes a pre-grasp from its detected pose and full
-dimensions. The real launch uses `pick_selection_mode:=single_box`, because
-RGB-D `object_<id>` track IDs can change between trials; the simulation
-launch selects the world's handover object by ID (`black_box` in tutorial,
-`blue_cylinder` in shield_world, `red_cylinder` in rack_world). Neither
-mode depends on SDF geometry or `/model_states`.
+## Configuration
 
-`DiscreteBoxGraspSolver.solve()` returns 8 lateral candidates (4 faces × 2
-Z-signs) followed by 4 top-down candidates; `grasp_goal.top_down_candidate_index`
-selects among the top-down ones only.
+- **`config/prodmp_params.yaml`**: the defaults of every generator instance.
+  The node reads the file itself (it is not passed as a `--params-file`), and
+  the launch file overrides the per-instance values: arm, model folder, goal
+  source, pre-grasp distances and pick selection. It holds the model file
+  name, the plan's sampling period, the generalization metadata and the
+  `grasp_goal.*` settings.
+- **Pre-grasp distances** are owned by `triago_teleop_arms`'s teleop config
+  (`grasp_module.pregrasp_distance_m`, `top_down_pregrasp_distance_m`,
+  `pregrasp_height_offset_m`), because the grasp module executes the grasp
+  from that pose. The teleop launches pass them to this package's launch
+  file; change them there, not in `prodmp_params.yaml`.
+- **The model file** is self-describing: besides the mean and covariance it
+  stores every setting needed to rebuild the same basis
+  (`learning/model_io.py`), so changing a default in the code never changes
+  what a saved model means.
 
-### One source of truth for the pre-grasp distances
+## How it works
 
-They are configured in `triago_teleop_arms`'s teleop config
-(`grasp_module.pregrasp_distance_m`, `grasp_module.top_down_pregrasp_distance_m`),
-because the grasp module uses them to execute the grasp. The teleop launches
-forward them to this package's launch file, which overrides the
-`grasp_goal.*` parameters: edit them at the teleop config level, not in
-`prodmp_params.yaml`.
+**Sources.** The maths follows three papers; anything they do not specify
+is marked `[Addition]` in the docstrings.
 
-## Configuration (`config/prodmp_params.yaml`)
+| Part | Source |
+| --- | --- |
+| DMP transformation and phase systems | Ijspeert et al., *Neural Computation* 25(2), 2013 |
+| Closed-form solution, boundary conditions, trajectory distribution | Li et al., "ProDMPs", *IEEE RA-L* 2023, Eqs. 1–17 |
+| Rotation-based global spatial scaling | Cai and Liu, *IFAC-PapersOnLine* 56(2), 2023, §2.2, Eqs. 4–7 |
 
-The `prodmp_reference_generator` section is the baseline of every generator
-instance; the node reads it itself, and the launch file overrides per
-instance. It holds the model file name, the plan's sampling period `dt`, the
-generalization metadata and the `grasp_goal.*` defaults.
+**Offline pipeline** (`extract_model`, modules in `learning/`):
+1. load the takes, resample them uniformly, smooth the positions and trim
+   the still start and end;
+2. express orientation as rotation vectors from the mean mid-path
+   orientation, as three more degrees of freedom of the same model
+   (position and orientation share one clock and one joint covariance);
+3. align the takes in time with DTW Barycenter Averaging, so the learned
+   spread describes differences in shape, not in pace; the barycenter is
+   smoothed once, after the loop has converged;
+4. fit the ProDMP closed form to each take's positions by ridge least
+   squares, with no differentiation of the recording;
+5. the mean weights are those of the DBA mean path; the covariance is the
+   spread of each take's weights around them.
 
-## Tests
+**Online.** The generator waits for the hand pose, resolves the goal,
+rotates and scales the learned shape onto the new start-to-goal direction
+(Cai and Liu, Eqs. 5–6) and publishes only that specification (start, goal,
+goal orientation, duration, frame, anchor). The arbitrator loads the same
+model file and rebuilds the mean path and covariance itself
+(`online/tables.py`), so both follow the same trajectory.
 
-```bash
-python3 -m pytest -q src/prodmp_processing/test
-```
+**Goal sources** (`grasp_goal.source`):
+- `scene_box` (pick): waits for a converged `/perception/world_snapshot`,
+  selects the object and computes a pre-grasp from its pose and dimensions
+  with the grasp module's solvers. Only the goal *position* is taken; the
+  model keeps its demonstrated goal orientation.
+- `held_object` (handover receiver): waits for a `HandoverSkillActivation`,
+  then generalizes once against the held object's pose at that moment, with
+  the goal orientation of the handover candidate. The arbitrator keeps that
+  trajectory in the object frame, so the object moving does not trigger a
+  new generalization.
 
-The maths tests compare the closed form against numerical integration of
-the DMP, the fit against known weights, and the trajectory distribution
-against Monte Carlo sampling.
+**Code layout.**
 
-## Design boundary
+| Path | Content |
+| --- | --- |
+| `core/` | ProDMP maths: phase and basis, closed form, boundary conditions, trajectory distribution, spatial scaling, generalization. |
+| `learning/` | The offline pipeline and the model file. |
+| `online/` | Shared with the arbitrator: reference tables, demonstrated start and goal, quaternion helpers. |
+| `tools/` | `extract_model`, `validation_plotter`. |
+| `prodmp_reference_generator*.py` | The generator, as a chain of subclasses: `prodmp_reference_generator` (model, anchoring, generalization, plan markers) → `_with_arbitrator_phase` (the two goal sources) → `_runtime_visualization` (object-relative markers follow the live object) → `_active_visibility` (markers only for the active arm; the executable runs this one). |
+| `data_recorder_node.py` | The demonstration recorder. |
+| `data/<world>/<arm>/` | The installed models: `shield_world`, `rack_world`, `tutorial` (also used on the real robot). |
 
-- All ProDMP maths lives in `core/`, `learning/` and `online/`; the
-  generator and `shared_autonomy_arbitrator` import it rather than
-  reimplementing any part of it.
-- Grasp-*execution* parameters (pre-grasp distances, approach/lift durations,
-  timeouts) belong to `triago_teleop_arms`'s grasp module; this package only
-  reads the pre-grasp distance it needs for goal selection.
-- Models are only ever extracted from recorded demonstrations.
+All ProDMP maths lives in `core/`, `learning/` and `online/`; the generator
+and the arbitrator import it rather than reimplementing it.
+
+## Dependencies outside rosdep
+
+- **`dtaidistance`** (`pip install dtaidistance`), see the box at the top.
+- **`triago_teleop_arms`** must be built in the same workspace: the generator
+  imports its grasp solvers (`grasp_module_manager`, `handover_grasp_band`).
+  It is not declared in `package.xml`, because `triago_teleop_arms` already
+  depends on this package and colcon rejects a dependency cycle.
