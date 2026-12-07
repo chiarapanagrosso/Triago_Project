@@ -32,7 +32,7 @@ def reference_orientation(demonstrations):
     """The rotation every demonstration's rotation vector is measured from:
     the average of the demonstrations' MID-PATH orientations.
 
-    [Addition] Previously the average of the starting orientations. A
+    [Addition] Not the starting orientation, because a
     rotation vector is only continuous while the angle from its reference
     stays below 180 degrees; when a task turns the hand by (about) 180
     degrees relative to where it starts -- e.g. a top-down grasp -- the

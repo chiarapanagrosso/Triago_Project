@@ -1,19 +1,12 @@
 """
 prodmp_reference.launch.py
-=========================
+==========================
 
 Starts the online ProDMP reference generator(s). Does NOT launch RViz: RViz is
-expected to already be running (e.g. via simulation.launch.py), and there is
-no mechanism to add a display to an already running RViz session from a
-launch file or CLI. To view the trajectory in that already-running instance,
-either:
-  (a) add the display live via the GUI: Panels -> Displays -> Add -> By topic
-      -> /rviz/prodmp_reference_<arm> -> MarkerArray, or
-  (b) merge the "ProDMP <arm>" MarkerArray display from
-      prodmp_processing/rviz/prodmp_reference.rviz into the config that
-      instance was launched with (e.g. triago_qp_controller/rviz/rviz2.conf.rviz)
-      so it is preloaded the next time RViz starts.
-      (This has already been done for triago_qp_controller/rviz/rviz2.conf.rviz.)
+expected to already be running (e.g. via simulation.launch.py). To view the
+trajectory there, add a MarkerArray display on /rviz/prodmp_reference_<arm>;
+triago_qp_controller/rviz/rviz2.conf.rviz already has one, copied from
+prodmp_processing/rviz/prodmp_reference.rviz.
 
 The generator anchors to the current end-effector pose (``/qp_debug/ee_real``),
 generalizes the learned ProDMP and publishes:
@@ -29,39 +22,28 @@ generalizes the learned ProDMP and publishes:
         planned mean path, +/-2 sigma uncertainty tube, start/goal and
         orientation arrows.
 
-Arguments:
-    arm:=left|right     which arm to drive (default: right)
+Arguments (see each DeclareLaunchArgument for the full list):
+    arm:=left|right     which arm the pick (giver) generator drives (default: right)
     model_dir:=<dir>    folder holding <arm>/prodmp_model_<arm>.npz for both
                         generators: prodmp_processing/data/<world> (default:
                         the tutorial models, which the real robot also uses).
                         The arbitrator must load the same folder.
-    both_arms:=true     launch a second generator for the left arm too. For the
-                        left-handover shared-autonomy skill (see the repo's
-                        left-handover implementation notes), the second
-                        instance defaults to grasp_goal.source:=held_object
-                        (left_grasp_goal_source:=), which waits for an
-                        explicit HandoverSkillActivation from
-                        triago_teleop_arms/handover_task_coordinator.py
-                        instead of resolving a goal at startup. This instance
-                        generalizes its ProDMP EXACTLY ONCE per activation and
-                        publishes a single, typed triago_shared_autonomy_msgs/
-                        ProDMPGeneralization message on the SAME unified
-                        topic every arm uses, /prodmp/generalization/left,
-                        with its trajectory_frame field set to
-                        ProDMPGeneralization.TRAJECTORY_FRAME_OBJECT (plus
-                        anchor_id/anchor_pose/candidate_id identifying the
-                        held-object anchor). shared_autonomy_arbitrator
-                        dispatches on that trajectory_frame field to install
-                        the tables in the object-relative frame instead of
-                        rebroadcasting a live-retargeted stream itself.
-    left_grasp_goal_source:=held_object|scene_box  goal source for the LEFT
-                        instance started by both_arms:=true (default
-                        held_object; see prodmp_reference_generator_with_
+    both_arms:=true     also start the handover-receiver generator on
+                        receiver_arm. With left_grasp_goal_source:=held_object
+                        (default) it waits for an explicit
+                        HandoverSkillActivation from
+                        triago_teleop_arms/handover_task_coordinator.py,
+                        generalizes ONCE per activation and publishes a
+                        ProDMPGeneralization with
+                        trajectory_frame=TRAJECTORY_FRAME_OBJECT on
+                        /prodmp/generalization/<receiver_arm>; the arbitrator
+                        keeps that trajectory in the held-object frame.
+    left_grasp_goal_source:=held_object|scene_box  goal source of that
+                        receiver instance (see prodmp_reference_generator_with_
                         arbitrator_phase.py).
-    receiver_arm:=left|right  arm of that second (handover-receiver) instance
-                        (default left; rack_world uses right, with arm:=left
-                        as the giver).
-    pick_selection_mode:=object_id|single_box  right-pick selector. The
+    receiver_arm:=left|right  arm of the receiver instance (default left;
+                        rack_world uses right, with arm:=left as the giver).
+    pick_selection_mode:=object_id|single_box  pick selector. The
                         standalone launch defaults to the deterministic
                         simulation contract object_id + black_box; the real
                         parent launch overrides it to single_box.
@@ -181,16 +163,9 @@ def generate_launch_description():
             description="Required canonical PerceivedObject ID when "
                         "pick_selection_mode:=object_id."),
 
-        # NOTE: prodmp_params.yaml is NOT passed here as a --params-file source.
-        # prodmp_reference_generator.py already reads it directly in Python
-        # (load_yaml_parameters()) via get_package_share_directory(), to seed its
-        # declare_parameter(...) defaults. The file also contains a top-level
-        # "shared_prodmp_params" anchor-only block (merged into the real
-        # ros__parameters sections via YAML "<<:" merge keys) that is NOT itself a
-        # valid "<node_name>: {ros__parameters: {...}}" entry. rclpy's own
-        # --params-file loader enforces that structure strictly and fails to parse
-        # the file for that reason if it is forwarded here. Only the small,
-        # well-formed "{arm: ...}" override dict is passed instead.
+        # prodmp_params.yaml is NOT passed as a --params-file: the generator
+        # reads it itself (load_yaml_parameters) as its defaults, and only these
+        # per-instance overrides are passed.
         Node(
             package="prodmp_processing",
             executable="prodmp_reference_generator",

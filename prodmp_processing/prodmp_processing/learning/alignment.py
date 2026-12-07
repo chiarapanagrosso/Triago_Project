@@ -44,9 +44,8 @@ def _downsample_position(demo, n_points):
 
 
 def _dba_loop(sequences, max_iter, tol):
-    """The convergence loop itself, with no smoothing between iterations --
-    the specific omission that lets this converge where the old package's
-    version did not (see the module docstring). Returns the raw converged
+    """The convergence loop itself, with no smoothing between iterations,
+    which is what lets it converge (see the module docstring). Returns the raw converged
     barycenter, exactly as DBA leaves it, and the list of per-iteration
     shifts (metres moved between iterations).
     """
@@ -80,30 +79,18 @@ def compute_barycenter(demonstrations, dtw_points=400, max_iter=100, tol=1e-6, s
     implausible darts in the averaged shape (see 12_dba_barycenter_smoothing
     in the validation plotter). This is fixed with one Savitzky-Golay
     smoothing pass, applied once, after the loop above has already
-    converged -- never between iterations, which is the specific bug
-    (ARCH-32) that stopped the old package's DBA from converging at all.
+    converged -- never between iterations, where it would stop the loop
+    from converging.
 
     Uses `smooth_position`, the same function Step 2 uses to clean the raw
     recordings, but sized in *sample count* (`smoothing_points`), not
-    seconds: an earlier version of this function reused Step 2's 0.3 s
-    window directly, which on the raw recordings (one sample every 0.01 s)
-    spans about 30 points, but on this barycenter -- only `dtw_points`
-    samples spread over the whole movement, a much coarser grid -- 0.3 s
-    spans just 3-4 points, too few for the smoother to see a spike and
-    average it away. Working in points instead of seconds makes the window
-    portable across `dtw_points` and duration, but *not* across how fast
-    the underlying motion itself changes: `smoothing_points=101` was tuned
-    on the real left-arm data (removes small residual ripples left by a
-    31-point window, down to a 0.33 cm worst point-to-point jump, moving
-    the curve by 0.78 cm on average and 10.4 cm at its single
-    most-affected point -- exactly where the worst raw spike was), and
-    that data's slowest genuine features are several seconds long, well
-    outside a ~8.5 s window. A very different recording -- much shorter, or
-    with genuine motion changing within a couple of seconds -- would need
-    this retuned; test_alignment.py's own synthetic-shape test demonstrates
-    the failure mode directly (this default flattens a fast, 3.3 s-period
-    synthetic oscillation, so that test deliberately checks the raw,
-    pre-smoothing barycenter instead).
+    seconds: the barycenter has only `dtw_points` samples over the whole
+    movement, so Step 2's 0.3 s window would span just 3-4 points, too few
+    to remove a spike. `smoothing_points=101` was tuned on the real
+    left-arm data, whose slowest genuine features are several seconds long;
+    a much shorter recording, or one with genuine motion changing within a
+    couple of seconds, would need it retuned (test_alignment.py's
+    synthetic-shape test checks the raw barycenter for that reason).
 
     Returns (smoothed_barycenter, shifts, raw_barycenter): `shifts` is the
     convergence trace from before smoothing, so convergence can be checked
@@ -171,9 +158,8 @@ def time_map_to_barycenter(demo, barycenter, barycenter_t, dtw_points, regulariz
 
     A DTW path pairs barycenter samples with demonstration samples many-to-
     one in both directions. Where several demonstration samples match one
-    barycenter sample, their MEAN time is used (as the old package's
-    averaging of matches did), instead of only the first -- which silently
-    dropped the rest and made the result jumpy. The map is then regularized
+    barycenter sample, their MEAN time is used; taking only the first would
+    drop the rest and make the result jumpy. The map is then regularized
     (`regularize_time_map`); pass regularize=False for the raw DTW map.
     """
     t_demo_ds = np.linspace(demo.t[0], demo.t[-1], dtw_points)

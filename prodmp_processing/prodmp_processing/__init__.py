@@ -1,6 +1,6 @@
 """prodmp_processing -- Probabilistic Dynamic Movement Primitives learned from demonstrations.
 
-Built from scratch against three sources, and only these three:
+Follows three sources, and only these three:
 
 * Ijspeert, Nakanishi, Hoffmann, Pastor, Schaal, "Dynamical Movement Primitives:
   Learning Attractor Models for Motor Behaviors", Neural Computation 25(2), 2013
@@ -19,7 +19,7 @@ Anything the implementation needs that these sources do not specify is marked as
 an addition in its docstring and validated separately, not presented as coming
 from the papers.
 
-Design decisions taken before any code was written:
+Design decisions:
 
 * Orientation is represented as rotation vectors relative to a reference
   orientation and treated as three more degrees of freedom of the same model,
@@ -33,6 +33,5 @@ Design decisions taken before any code was written:
   learned trajectory distribution alongside differences in *shape*.
 * Weights are fitted on position through the ProDMP closed form (the
   reconstructed position matches the recorded position directly, with no
-  differentiation). Both choices were compared against plain duration
-  normalisation and a classical forcing-term fit before being kept.
+  differentiation).
 """

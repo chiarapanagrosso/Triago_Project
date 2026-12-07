@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""RViz phase-marker extension for the existing ProDMP reference generator.
+"""The two goal sources of the ProDMP reference generator.
 
-The executable name remains ``prodmp_reference_generator``.  This module reuses
-``ProDMPReferenceGenerator`` for the generalization broadcast and the existing
-RViz look, and adds two goal sources on top of it:
+This module reuses ``ProDMPReferenceGenerator`` for the generalization
+broadcast and the RViz plan, and adds two goal sources on top of it:
 
-* optionally replace the ProDMP final goal with one top-down pre-grasp pose for
-  a selected graspable box in the canonical frozen perception scene. Real
-  trials select the single box by shape; simulation requires ``black_box`` by
-  ID. Its pose and full dimensions come from
+* optionally replace the ProDMP final goal with a pre-grasp pose for a
+  selected graspable object in the canonical frozen perception scene. Real
+  trials select the single box by shape; simulation selects the world's
+  object by ID. Its pose and full dimensions come from
   ``/perception/world_snapshot`` and are fed to
   the same box-grasp solver used by
   ``triago_teleop_arms.grasp_module_manager``
@@ -57,7 +56,7 @@ from triago_teleop_arms.handover_grasp_band import (
 
 
 class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
-    """Existing reference generator plus grasp-goal and phase RViz markers."""
+    """Reference generator plus the scene_box and held_object goal sources."""
 
     def __init__(self):
         self._rviz_pos_plan = None
@@ -78,15 +77,16 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             'rviz_show_orientation_arrows',
             bool(defaults.get('rviz_show_orientation_arrows', False)))
         # Which goal source drives this instance's ProDMP generalisation:
-        #   'scene_box'    (default) -- one static top-down pre-grasp target
-        #                   derived from a graspable box in the canonical
-        #                   frozen PerceivedScene. selection_mode determines
+        #   'scene_box'    (default) -- one static pre-grasp target derived
+        #                   from a graspable object in the canonical frozen
+        #                   PerceivedScene. selection_mode determines
         #                   whether shape-only or object-ID selection is used.
         #   'held_object'  -- the receiving-arm handover behavior:
         #                   wait for an explicit HandoverSkillActivation, then
-        #                   track a MOVING goal derived from the live
-        #                   held-object pose composed with the activation's
-        #                   locked object-relative pregrasp transform. See
+        #                   generalize once against the held-object pose
+        #                   composed with the activation's locked
+        #                   object-relative pregrasp transform; the arbitrator
+        #                   carries the trajectory with the moving object. See
         #                   _setup_held_object_goal_source below.
         self.declare_parameter(
             'grasp_goal.source', defaults.get('grasp_goal.source', 'scene_box'))
@@ -100,7 +100,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
 
         # Optional grasp-derived goal.  This deliberately bypasses the grasp
         # module's action/activation-radius gate: at startup we compute a single
-        # top-down pre-grasp target for the detected box and use it as the
+        # pre-grasp target for the detected object and use it as the
         # ProDMP generalisation goal.
         self.declare_parameter(
             'grasp_goal.enabled', bool(defaults.get('grasp_goal.enabled', False)))
@@ -127,8 +127,8 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         # The grasp module raises every TOP-DOWN pre-grasp (GRASP READY) pose by
         # grasp_module.pregrasp_height_offset_m along the table normal
         # (GraspModuleManager._raise_pregrasp). The ProDMP goal must be that same
-        # pose, or the operator finishes the path 5 cm below the pose where the
-        # grasp module actually declares GRASP READY. Keep in sync with
+        # pose, or the path ends below the pose where the grasp module
+        # declares GRASP READY. Keep in sync with
         # teleop_sim.yaml / teleop_robot.yaml.
         self.declare_parameter(
             'grasp_goal.pregrasp_height_offset_m',
@@ -559,8 +559,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
             super().ee_callback(msg)
             if self.initialized:
                 self.get_logger().info(
-                    f"Left handover skill INITIALIZED (Option A hybrid-frame, unified "
-                    f"ProDMP generalization interface): "
+                    f"Handover skill INITIALIZED: "
                     f"object='{self._skill_context['object_id']}', "
                     f"candidate_id={self._skill_context['candidate_id']}, "
                     f"goal={np.round(goal_position, 3)}. Published ONE-SHOT "
@@ -639,8 +638,7 @@ class ProDMPReferenceGeneratorWithArbitratorPhase(ProDMPReferenceGenerator):
         # Initialization is published through the base class's
         # self.generalization_pub, like every other generator.
         self.get_logger().info(
-            "Held-object goal source enabled (Option A hybrid-frame, unified ProDMP "
-            f"generalization interface): waiting for HandoverSkillActivation on "
+            "Held-object goal source enabled: waiting for HandoverSkillActivation on "
             f"'{self.grasp_goal_skill_command_topic}' before initializing this arm's "
             f"ProDMP skill and publishing ONE ProDMPGeneralization "
             f"(trajectory_frame=OBJECT) on /prodmp/generalization/{self.arm}.")

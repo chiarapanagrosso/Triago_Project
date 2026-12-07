@@ -58,15 +58,9 @@ def fit_dof(t, y, basis, ridge=DEFAULT_RIDGE):
     conditioned (test_fit.py): a larger ridge keeps the weight values in the
     poorly-identified directions contained, but does so by pulling the fit
     away from the data, which directly costs reconstruction accuracy. On
-    the real left-arm data, ridge=1e-6 (an earlier, untuned default) cost
-    about 1.3 cm of avoidable worst-case reconstruction gap (2.35 cm vs.
-    about 1.0 cm at the smallest ridge tried, where the gain plateaus) --
-    but going all the way to that smallest ridge lets weight values swing
-    into the thousands in directions the data says nothing about (versus
-    hundreds at 1e-6). 1e-8 recovers most of the reconstruction gain
-    (2.35 -> 1.64 cm) and, measured directly, most of leave-one-out
-    coverage's sensitivity to this parameter (see the build log), without
-    the most extreme instability.
+    the real left-arm data, 1e-8 keeps most of the reconstruction accuracy
+    of smaller values without letting the weights swing into the thousands
+    in directions the data says nothing about.
     """
     duration = float(t[-1] - t[0])
     s = (np.asarray(t, dtype=float) - t[0]) / duration

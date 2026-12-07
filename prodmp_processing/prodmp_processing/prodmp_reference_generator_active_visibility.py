@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Active-arm-gated RViz visualization for the ProDMP reference generator.
 
-The underlying runtime visualizer already reprojects the held-object trajectory,
-covariance tube and orientation arrows with the live object pose.  This wrapper adds the missing visibility contract: no ProDMP markers for
-an arm remain visible while that arm is inactive, and the held-object skill is
-also hidden before activation or after deactivation.
+The runtime visualizer below reprojects the held-object trajectory, covariance
+tube and orientation arrows with the live object pose. This class hides every
+ProDMP marker of an arm while that arm is inactive, and the held-object skill's
+markers before activation and after deactivation. The executable
+prodmp_reference_generator runs this class.
 """
 
 from __future__ import annotations
