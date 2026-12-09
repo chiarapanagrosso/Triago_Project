@@ -9,3 +9,7 @@ triago_dashboard/plot_results*/
 triago_dashboard/plot_metrics/
 prodmp_processing/scripts/prodmp_validation/
 study_analysis/
+# Personal Claude Code / graphify tooling (kept on disk, not shared).
+CLAUDE.md
+.claude/
+.graphifyignore
