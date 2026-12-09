@@ -12,7 +12,6 @@ import numpy as np
 
 import rclpy
 from rclpy.node import Node
-from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray, Float64
@@ -28,10 +27,7 @@ from triago_qp_msgs.msg import QpState, QpTarget
 
 class TriagoDashboard(Node):
     def __init__(self):
-        super().__init__(
-            'triago_dashboard',
-            parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)],
-        )
+        super().__init__('triago_dashboard')
 
         self.history_len = 500
         self.window = 10.0
@@ -380,7 +376,6 @@ def update_plot(frame, node, lines_map, ax_joints, ax_safe, ax_error, fig2, fig3
 def main(args=None):
     rclpy.init(args=args)
     node = TriagoDashboard()
-    node.set_parameters([rclpy.parameter.Parameter('use_sim_time', rclpy.Parameter.Type.BOOL, True)])
 
     spinner = threading.Thread(target=ros_thread_entry, args=(node,), daemon=True)
     spinner.start()

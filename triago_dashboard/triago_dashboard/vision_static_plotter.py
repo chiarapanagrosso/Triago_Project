@@ -4,7 +4,6 @@ import os
 from datetime import datetime
 import rclpy
 from rclpy.node import Node
-from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Float64MultiArray
 from geometry_msgs.msg import PoseStamped
@@ -25,7 +24,7 @@ QUAT_COLORS = {'w': 'k', 'x': 'r', 'y': 'g', 'z': 'b'}
 
 class HeadExperimentLogger(Node):
     def __init__(self):
-        super().__init__('head_experiment_logger',parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
+        super().__init__('head_experiment_logger')
 
         # 1. Experiment Configuration
         self.total_duration = 15.0  # [s] Total recording time

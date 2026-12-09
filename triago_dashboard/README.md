@@ -33,15 +33,16 @@ clock drives the recording.
 **Live, next to the controller:**
 
 ```bash
-ros2 run triago_dashboard live_plotter
+ros2 run triago_dashboard live_plotter --ros-args -p use_sim_time:=true
 ros2 run triago_dashboard static_plotter --ros-args -p use_sim_time:=true -p settling_time:=5.0
 ros2 run triago_dashboard static_plotter_no_target --ros-args -p recording_duration:=20.0
-ros2 run triago_dashboard vision_static_plotter
+ros2 run triago_dashboard vision_static_plotter --ros-args -p use_sim_time:=true
 ```
 
-`live_plotter` and `vision_static_plotter` always run on simulation time:
-they need `/clock`, so use them in Gazebo or with a bag played with
-`--clock`.
+`use_sim_time` is an ordinary ROS parameter in every plotter, `false` by
+default: pass `use_sim_time:=true` in Gazebo or with a bag played with
+`--clock`, and leave it out on the real robot, which publishes no `/clock`.
+It sets the clock that times the live window and the recordings.
 
 **Output.** At the end of a run the recorders write their PDFs to
 `~/exchange/plot_results/<prefix>_exp_<YYYYmmdd_HHMMSS>/` and show the
