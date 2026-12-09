@@ -99,7 +99,7 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=haption_dir
 ```bash
 ros2 launch triago_qp_controller simulation.launch.py world_name:=tutorial
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    teleop_device:=joypad blending:=true world_name:=tutorial
+    teleop_device:=joypad blending:=true feedback_mode:=none world_name:=tutorial
 ```
 
 The second command starts `target_manager` in shared mode, both handover

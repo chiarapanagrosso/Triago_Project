@@ -28,8 +28,8 @@ or `robot.launch.py`), then one of these.
 ### Simulation: `teleop_arms_sim.launch.py`
 
 ```bash
-ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=joypad
-ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=joypad blending:=true
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=joypad feedback_mode:=none
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py teleop_device:=joypad blending:=true feedback_mode:=none
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
     teleop_device:=haption haption_mode:=clutch condition:=CFBV
 ```
@@ -39,7 +39,7 @@ ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
 | `teleop_device` | `haption` | `rviz`, `keyboard`, `joypad` or `haption`. |
 | `haption_mode` | `clutch` | `direct`, `clutch` or `joystick` (Haption only). |
 | `blending` | `false` | Start the shared-autonomy handover task and send the blended reference to the QP. Works with every device. |
-| `feedback_mode` | `sync` | Haption only: `none`, `sync` (synchronization force only) or `shared_guidance` (plus ProDMP guidance; also starts the handover task). |
+| `feedback_mode` | `sync` | `none`, `sync` (synchronization force only) or `shared_guidance` (plus ProDMP guidance; also starts the handover task). `sync` and `shared_guidance` need the Haption, so every other device must pass `feedback_mode:=none`. |
 | `condition` | empty | `C`, `CFI`, `CFV`, `CB`, `CFBI` or `CFBV`. Needs `teleop_device:=haption haption_mode:=clutch` and overrides `blending` and `feedback_mode`. |
 | `guidance_renderer` | empty (`impedance`) | `impedance` or `vector_field`. With `condition:=` it comes from the condition name, and a contradicting value fails the launch. |
 | `world_name` | `world_name` in `qp_controller_sim.yaml` | `tutorial`, `shield_world` or `rack_world`. Picks the ProDMP models (`prodmp_processing/data/<world>`), the handover object and which arm gives and which receives. |
