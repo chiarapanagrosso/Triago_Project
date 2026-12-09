@@ -9,7 +9,7 @@
     debug.motion.period_s: 0.5
 
     # --- PURE vs SHARED teleoperation mode ------------------------------------
-    # 'pure'   (default): unchanged legacy behaviour, target_manager publishes
+    # 'pure'   (default): the operator drives the arms alone; target_manager publishes
     #          directly on topics.qp_target_{left,right} (/qp/target_state/<arm>).
     # 'shared' : target_manager instead publishes on
     #          topics.teleop_target_{left,right} (/teleop/target_state/<arm>);

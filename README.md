@@ -50,7 +50,7 @@ assistive spring toward trajectories learned from demonstration (ProDMP).
 ```
 
 `triago_teleop_arms` publishes on **either** the direct QP topic (`pure`
-mode, unchanged legacy behaviour) **or** an intermediate topic that feeds
+mode: the operator drives the arms alone) **or** an intermediate topic that feeds
 `shared_autonomy_arbitrator` (`shared` mode). The arbitrator is the only
 node allowed to publish the final QP target while `shared` mode is active.
 Grasping always runs in full autonomy: both `target_manager`'s grasp module
@@ -97,9 +97,9 @@ ros2 launch triago_teleop_arms teleop_arms_robot.launch.py strategy:=haption_dir
 ### Shared autonomy (teleoperation + ProDMP-blended assistance)
 
 ```bash
-ros2 launch triago_qp_controller simulation.launch.py world_name:=tutorial
+ros2 launch triago_qp_controller simulation.launch.py world_name:=shield_world
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    teleop_device:=joypad blending:=true feedback_mode:=none world_name:=tutorial
+    teleop_device:=joypad blending:=true feedback_mode:=none world_name:=shield_world
 ```
 
 The second command starts `target_manager` in shared mode, both handover
@@ -139,7 +139,6 @@ starts.
 
 ## Documentation
 
-- [`Documentation_API_EN.pdf`](Documentation_API_EN.pdf) — API reference.
-- Per-package READMEs linked in the table above cover configuration,
-  topics, and design notes in depth; this file only covers how the packages
-  fit together.
+The per-package READMEs linked in the table above cover configuration,
+topics, and design notes in depth; this file only covers how the packages
+fit together.

@@ -70,7 +70,7 @@ class TargetManager(Node):
         if self.teleop_mode not in ('pure', 'shared'):
             self.get_logger().warn(
                 f"Unknown teleop.mode '{self.teleop_mode}'; expected 'pure' or "
-                f"'shared'. Falling back to 'pure' (unchanged legacy behaviour).")
+                f"'shared'. Falling back to 'pure'.")
             self.teleop_mode = 'pure'
 
         if self.teleop_mode == 'shared':

@@ -38,7 +38,7 @@ an experimental condition:
 
 ```bash
 ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
-    teleop_device:=haption haption_mode:=clutch condition:=CFBV world_name:=tutorial
+    teleop_device:=haption haption_mode:=clutch condition:=CFBV world_name:=shield_world
 ```
 
 Standalone, next to a running `haption_interface` bridge:
