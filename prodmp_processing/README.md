@@ -74,7 +74,8 @@ ros2 run prodmp_processing extract_model --demos /path/to/<world>/right_demos \
 covariance; the defaults are the values the installed models use. Then
 rebuild the package (`colcon build --packages-select prodmp_processing`):
 only `data/<world>/<arm>/prodmp_model_<arm>.npz` files are installed, and only
-those are tracked by git (the recordings stay local). A new world also needs
+those are tracked by git: the recordings and the validation figures stay on
+disk (`data/.gitignore`). A new world also needs
 its object and arm roles in `triago_teleop_arms`' simulation launch
 (`HANDOVER_OBJECT_ID_BY_WORLD`, `HANDOVER_ROLES_BY_WORLD`).
 

@@ -1,8 +1,7 @@
-# Local validation outputs.
-validation_output/
-*/validation/
-# Recordings stay local; only the extracted models are shared.
+# Only the learned models (<world>/<arm>/prodmp_model_<arm>.npz) are tracked.
+# Recordings and validation figures stay on disk, out of git.
 *.csv
-# Local leftovers of earlier pipelines and of the method comparison (never loaded).
-learning_*.npz
-*/*/prodmp_extracted_data_*.npz
+*/validation/
+*.png
+*.pdf
+*.svg
