@@ -6,45 +6,82 @@ end-effector demonstrations. Online, a reference generator adapts that
 learned motion to the robot's current hand pose and a perceived goal, and
 tells `shared_autonomy_arbitrator` which trajectory to assist toward.
 
-> **Requirement: `pip install dtaidistance`**
+> **Requirement for learning a model: `dtaidistance`**
 >
-> The time alignment (DTW Barycenter Averaging) uses `dtaidistance`, which is
-> not a rosdep/apt package and so is not declared in `package.xml`. Without
-> it, `extract_model` and `validation_plotter` cannot even import.
+> The time alignment (DTW Barycenter Averaging) uses `dtaidistance`. It is
+> not a rosdep/apt package, so it is not declared in `package.xml` and
+> `rosdep install` does not install it. Only the offline tools need it
+> (`extract_model` and `validation_plotter`, which cannot even start without
+> it); running the simulation or the robot with the installed models does not.
+> Install it once in the Python that ROS uses (inside the Docker container if
+> you build there), and check that its fast C version is available, which the
+> alignment calls:
+>
+> ```bash
+> python3 -m pip install dtaidistance
+> python3 -c "from dtaidistance import dtw; print(dtw.try_import_c())"   # must print True
+> ```
 
 ## Run it
 
-**1. Record demonstrations**, one arm at a time, while teleoperating:
+### Learning a new model
+
+The installed models are `data/<world>/<arm>/prodmp_model_<arm>.npz` for
+`shield_world`, `rack_world` and `tutorial`; the real robot uses the
+`tutorial` ones. To replace one, or to add a world, record demonstrations and
+extract a model for **each arm** of that world: the simulation launch refuses
+to start the assistance when a model it needs is missing (in `rack_world`,
+without the receiver's model it assists the pick alone).
+
+**1. Record demonstrations**, one arm at a time. Start the stack in **pure
+teleoperation** (no `blending`, guidance or `condition:=`), so the recording is
+the operator's own motion and not the assisted one, then the recorder:
 
 ```bash
-ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/right_demos
+ros2 launch triago_qp_controller simulation.launch.py world_name:=<world>
+ros2 launch triago_teleop_arms teleop_arms_sim.launch.py \
+    teleop_device:=joypad feedback_mode:=none world_name:=<world>
+ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/<world>/right_demos
 ```
 
 Each run records one take (`demo_<arm>_<timestamp>.csv`): it starts on the
 first `QpTarget` for that arm and stops when the grasp module accepts the
 grasp (the operator triggers it at GRASP READY), so the autonomous grasp is
-not recorded. Restart the node for the next take; the rest of the stack can
-keep running. `~/start_recording` and `~/stop_recording` (`std_srvs/Trigger`)
-start and stop a take by hand. `data_recorder.launch.py` starts the same node
-with the arguments `arm` (`left`), `output_dir` (`/tmp/prodmp_demos`),
-`state_topic` and `auto_stop_duration` (`0.0` = off).
+not recorded. Restart only the recorder for the next take; the rest of the
+stack can keep running. `~/start_recording` and `~/stop_recording`
+(`std_srvs/Trigger`) start and stop a take by hand. `data_recorder.launch.py`
+starts the same node with the arguments `arm` (`left`), `output_dir`
+(`/tmp/prodmp_demos`), `state_topic` and `auto_stop_duration` (`0.0` = off).
 
-**2. Extract the model:**
+- Use one folder per world and arm: `extract_model` loads **every** `.csv` in
+  the folder. Delete failed or accidental takes before extracting.
+- Start every take from the same home pose and perform the task the way it
+  should be assisted. For the receiving arm of a handover, record the approach
+  to the object while the other arm holds it.
+- The installed models were learned from 7 to 10 takes per arm. The spread
+  between takes becomes the learned band, so a handful of consistent takes is
+  better than many different ones.
+
+**2. Extract the model** straight into the package's data folder, with exactly
+this file name (the launches look for `<arm>/prodmp_model_<arm>.npz`):
 
 ```bash
-ros2 run prodmp_processing extract_model --demos /path/to/right_demos \
+ros2 run prodmp_processing extract_model --demos /path/to/<world>/right_demos \
     --out src/prodmp_processing/data/<world>/right/prodmp_model_right.npz
 ```
 
 `--ridge` and `--shrinkage` change the regularization of the fit and of the
-covariance. Rebuild the package afterwards: only
-`data/<world>/<arm>/prodmp_model_<arm>.npz` files are installed, and only
-those are tracked by git (the recordings stay local).
+covariance; the defaults are the values the installed models use. Then
+rebuild the package (`colcon build --packages-select prodmp_processing`):
+only `data/<world>/<arm>/prodmp_model_<arm>.npz` files are installed, and only
+those are tracked by git (the recordings stay local). A new world also needs
+its object and arm roles in `triago_teleop_arms`' simulation launch
+(`HANDOVER_OBJECT_ID_BY_WORLD`, `HANDOVER_ROLES_BY_WORLD`).
 
 **3. Check it** (figures into `--out`):
 
 ```bash
-ros2 run prodmp_processing validation_plotter --stage 5 --demos /path/to/right_demos --out /tmp/prodmp_checks
+ros2 run prodmp_processing validation_plotter --stage 5 --demos /path/to/<world>/right_demos --out /tmp/prodmp_checks
 ```
 
 | Stage | Checks |
@@ -56,7 +93,9 @@ ros2 run prodmp_processing validation_plotter --stage 5 --demos /path/to/right_d
 | 6 | The model file round trip and the generalization of the mean. |
 | 8 | The generalization of the whole band. |
 
-**4. The online generator** is normally started by `triago_teleop_arms`
+### The online generator
+
+The generator is normally started by `triago_teleop_arms`
 (`teleop_arms_sim.launch.py` whenever assistance is on: `blending:=true`,
 guidance or any `condition:=`, with the world's model folder;
 `teleop_arms_robot.launch.py` with `mode:=shared`, with `tutorial`). Standalone:
@@ -181,7 +220,8 @@ and the arbitrator import it rather than reimplementing it.
 
 ## Dependencies outside rosdep
 
-- **`dtaidistance`** (`pip install dtaidistance`), see the box at the top.
+- **`dtaidistance`** (`python3 -m pip install dtaidistance`), needed only to
+  learn a model; see the box at the top.
 - **`triago_teleop_arms`** must be built in the same workspace: the generator
   imports its grasp solvers (`grasp_module_manager`, `handover_grasp_band`).
   It is not declared in `package.xml`, because `triago_teleop_arms` already

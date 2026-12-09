@@ -116,15 +116,26 @@ all use the same assistance path.
 
 ### Recording and training a new ProDMP model
 
+Learning a model needs one extra Python package that `rosdep` does not
+install. Install it once, in the Python that ROS uses (inside the Docker
+container if you build there):
+
 ```bash
-# 1. record demonstrations while teleoperating normally (pure mode)
-ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/demos
-# 2. extract the model (DBA alignment + position fit); needs `pip install dtaidistance`
-ros2 run prodmp_processing extract_model --demos /path/to/demos \
-    --out <prodmp_processing>/data/<world>/right/prodmp_model_right.npz
+python3 -m pip install dtaidistance
 ```
 
-See `prodmp_processing`'s README for the full pipeline and the
+```bash
+# 1. record demonstrations, one arm at a time, while teleoperating in pure mode
+ros2 run prodmp_processing data_recorder_node --ros-args -p arm:=right -p output_dir:=/path/to/<world>/right_demos
+# 2. extract the model (DBA alignment + position fit) into the package's data folder
+ros2 run prodmp_processing extract_model --demos /path/to/<world>/right_demos \
+    --out src/prodmp_processing/data/<world>/right/prodmp_model_right.npz
+# 3. rebuild, so the new model is installed
+colcon build --packages-select prodmp_processing
+```
+
+Repeat for the other arm. `prodmp_processing`'s README ("Learning a new
+model") explains how to record good takes, how to check the result, and the
 grasp-derived goal.
 
 ## Clock policy
