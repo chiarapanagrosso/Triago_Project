@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 DIAG_ROOT = Path(__file__).resolve().parents[1]
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 SOURCE_PATH = DIAG_ROOT / "scripts" / "qp_command_replay.py"
 SOURCE = SOURCE_PATH.read_text(encoding="utf-8")
 CMAKE = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")

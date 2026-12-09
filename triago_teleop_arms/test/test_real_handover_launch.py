@@ -1,7 +1,16 @@
 """Static integration contracts for the real RGB-D handover launch."""
 
+import importlib.util
 from pathlib import Path
 import zipfile
+
+from launch import LaunchContext
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.utilities import perform_substitutions
+from launch_ros.actions import Node
+from launch_ros.utilities import evaluate_parameters
+import pytest
+import yaml
 
 
 WORKSPACE_SRC = Path(__file__).resolve().parents[2]
@@ -45,28 +54,84 @@ def test_prodmp_launch_installs_and_routes_every_world_model() -> None:
                 assert required_arrays <= set(archive.namelist())
 
 
-def test_pregrasp_arguments_are_forwarded_to_every_target_consumer() -> None:
-    sim_launch = _text(
-        'triago_teleop_arms/launch/teleop_arms_sim.launch.py')
-    robot_launch = _text(
-        'triago_teleop_arms/launch/teleop_arms_robot.launch.py')
-    prodmp_launch = _text(
-        'prodmp_processing/launch/prodmp_reference.launch.py')
+# Launch argument / node parameter -> the teleop config key holding the same
+# physical standoff, used by target_manager's grasp module.
+PREGRASP_KEYS = {
+    'pregrasp_distance_m': 'grasp_module.pregrasp_distance_m',
+    'top_down_pregrasp_distance_m': 'grasp_module.top_down_pregrasp_distance_m',
+    'pregrasp_height_offset_m': 'grasp_module.pregrasp_height_offset_m',
+}
 
-    for launch in (sim_launch, robot_launch):
-        assert "'grasp_module.pregrasp_distance_m'" in launch
-        assert "'grasp_module.top_down_pregrasp_distance_m'" in launch
-        assert "'pregrasp_distance_m', default_value" not in launch
-        assert "'top_down_pregrasp_distance_m', default_value" not in launch
-        assert "'pregrasp_distance_m': '0.15'" in launch
-        assert "'top_down_pregrasp_distance_m': '0.15'" in launch
-        assert "'pregrasp_distance_m': 0.15" in launch
-        assert "'top_down_pregrasp_distance_m': 0.15" in launch
 
-    assert 'default_value="0.15"' in prodmp_launch
-    assert '"grasp_goal.pregrasp_distance_m": ParameterValue(' in prodmp_launch
-    assert (
-        '"grasp_goal.top_down_pregrasp_distance_m":' in prodmp_launch)
+def _launch_module(file_name: str):
+    path = WORKSPACE_SRC / 'triago_teleop_arms' / 'launch' / file_name
+    spec = importlib.util.spec_from_file_location(path.stem.replace('.', '_'), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _grasp_config(file_name: str) -> dict:
+    params = yaml.safe_load(_text(f'triago_teleop_arms/config/{file_name}'))
+    params = params['/**']['ros__parameters']
+    return {name: float(params[key]) for name, key in PREGRASP_KEYS.items()}
+
+
+def _forwarded_pregrasp_values(actions, context) -> list:
+    """(consumer, name, value) for every pregrasp value the actions pass on:
+    launch arguments of the ProDMP generator include, and parameters of the
+    handover coordinator node."""
+    found = []
+    for action in actions:
+        if isinstance(action, IncludeLaunchDescription):
+            arguments = dict(action.launch_arguments)
+            if 'arm' not in arguments:  # only prodmp_reference.launch.py takes arm:=
+                continue
+            for name, value in arguments.items():
+                if name in PREGRASP_KEYS:
+                    found.append(('generator', name, float(value)))
+        elif isinstance(action, Node):
+            if action.node_executable != 'handover_task_coordinator':
+                continue
+            for params in evaluate_parameters(context, action._Node__parameters):
+                for name, value in params.items():
+                    if name in PREGRASP_KEYS:
+                        found.append(('coordinator', name, float(value)))
+    return found
+
+
+def _check_against_config(found, config, where) -> None:
+    consumers = {consumer for consumer, _, _ in found}
+    assert consumers == {'generator', 'coordinator'}, (where, found)
+    for consumer in consumers:
+        names = {name for c, name, _ in found if c == consumer}
+        assert 'pregrasp_distance_m' in names, (where, consumer, found)
+    for consumer, name, value in found:
+        assert value == pytest.approx(config[name]), (where, consumer, name, value, config[name])
+
+
+@pytest.mark.parametrize('world', ['tutorial', 'shield_world', 'rack_world'])
+def test_sim_launch_forwards_the_teleop_config_pregrasp_values(world) -> None:
+    module = _launch_module('teleop_arms_sim.launch.py')
+    module._model_dir = lambda _world, arm: f'/share/data/{_world}'
+    actions = module._assistance_actions(
+        {'guidance_mode': 'blending_only', 'guidance_renderer': 'impedance'}, world)
+    found = _forwarded_pregrasp_values(actions, LaunchContext())
+    _check_against_config(found, _grasp_config('teleop_sim.yaml'), world)
+    if world != 'rack_world':  # the top-down giver also needs the top-down values
+        names = {name for c, name, _ in found if c == 'generator'}
+        assert {'top_down_pregrasp_distance_m', 'pregrasp_height_offset_m'} <= names
+
+
+def test_robot_launch_forwards_the_teleop_config_pregrasp_values() -> None:
+    description = _launch_module('teleop_arms_robot.launch.py').generate_launch_description()
+    context = LaunchContext()
+    for entity in description.entities:
+        if isinstance(entity, DeclareLaunchArgument) and entity.default_value:
+            context.launch_configurations[entity.name] = perform_substitutions(
+                context, entity.default_value)
+    found = _forwarded_pregrasp_values(description.entities, context)
+    _check_against_config(found, _grasp_config('teleop_robot.yaml'), 'robot')
 
 
 def test_experiment_command_and_bag_profile_include_handover() -> None:

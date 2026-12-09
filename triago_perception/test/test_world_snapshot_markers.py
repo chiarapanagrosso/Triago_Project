@@ -2,6 +2,7 @@
 
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from types import SimpleNamespace
 
 from triago_perception_msgs.msg import PerceivedObject, PerceivedScene, SupportSurface
 from visualization_msgs.msg import Marker
@@ -95,10 +96,16 @@ def test_gazebo_snapshot_markers_use_the_frozen_scene_namespace() -> None:
         )
     ]
 
+    scene.objects[0].object_id = "blue_cylinder"
+
+    # _scene_to_markers only reads the node's per-model colours, so a stand-in
+    # carrying that table is enough; no ROS node is started.
+    node = SimpleNamespace(colors_by_model={"blue_cylinder": (0.0, 0.0, 1.0, 1.0)})
     markers = _GAZEBO_MODULE.GazeboGroundTruthObstacles._scene_to_markers(
-        scene, namespace="world_snapshot/objects"
+        node, scene, namespace="world_snapshot/objects"
     ).markers
 
     assert len(markers) == 1
     assert markers[0].ns == "world_snapshot/objects"
     assert markers[0].type == Marker.CYLINDER
+    assert (markers[0].color.b, markers[0].color.a) == (1.0, 1.0)
