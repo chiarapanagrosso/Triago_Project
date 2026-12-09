@@ -832,25 +832,29 @@ void CBFConstructor::buildAutoCapsules() {
             // Fallback to the first link if palm_link isn't found
             if (palm_link.empty()) palm_link = all_chains[0][0]; 
 
-            double capsule_radius, capsule_half_length;
+            // capsule_length is the full length of the capsule's central segment
+            // (hpp::fcl::Capsule(radius, lz)); the end caps add one radius on each
+            // side, so the total length is capsule_length + 2 * capsule_radius.
+            double capsule_radius, capsule_length;
             if (is_allegro_hand) {
                 // Allegro hand: wider fingers, larger envelope
+                // (total length 0.06 + 2 * 0.12 = 0.30 m)
                 capsule_radius = 0.12;
-                capsule_half_length = 0.06;
+                capsule_length = 0.06;
             } else {
                 // PAL-pro-gripper: narrow parallel-jaw gripper
                 // Capsule covers the closed fingers + palm housing.
                 // radius=0.065 covers the widest cross-section (finger span)
-                // half_length=0.035 gives total capsule length ~0.20m (covers fingertips)
+                // total length 0.035 + 2 * 0.065 = 0.165 m (covers fingertips)
                 capsule_radius = 0.065;
-                capsule_half_length = 0.035;
+                capsule_length = 0.035;
             }
 
             if (model_.existBodyName(palm_link)) {
                 pinocchio::FrameIndex body_id = model_.getBodyId(palm_link);
                 pinocchio::JointIndex joint_id = model_.frames[body_id].parentJoint;
 
-                auto capsule_shape = std::make_shared<hpp::fcl::Capsule>(capsule_radius, capsule_half_length);
+                auto capsule_shape = std::make_shared<hpp::fcl::Capsule>(capsule_radius, capsule_length);
 
                 // Offset so the capsule covers from the palm forward over the fingers.
                 // The capsule Z-axis aligns with the finger direction (link local Z).
@@ -875,8 +879,8 @@ void CBFConstructor::buildAutoCapsules() {
                 geom.meshColor << 1.0, 0.5, 0.0, 0.6; 
                 geom_model_.addGeometryObject(geom);
 
-                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Capsule (r=%.3f, hl=%.3f) on %s.", 
-                    cfg.name_id.c_str(), capsule_radius, capsule_half_length, palm_link.c_str());
+                RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Capsule (r=%.3f, length=%.3f) on %s.",
+                    cfg.name_id.c_str(), capsule_radius, capsule_length, palm_link.c_str());
             }
             
             LOG_DEBUG(std::cout << "bEFORE FOR CICLE building" << std::endl;)
@@ -987,7 +991,7 @@ void CBFConstructor::buildAutoCapsules() {
         }
 
         // =========================================================
-        // CASE E: AUTO CAPSULES (For Arms/Wrists)
+        // CASE E: AUTO CAPSULES (For Arms)
         // =========================================================
 
         else if (!cfg.use_urdf_geometry && cfg.name_id.find("arm") != std::string::npos) {
@@ -1072,6 +1076,55 @@ void CBFConstructor::buildAutoCapsules() {
                     // Update tip for next iteration
                     current_chain_tip = p_end_world;
                 }
+            }
+            return;
+        }
+
+        // =========================================================
+        // CASE F: WRIST F/T SENSOR CAPSULE
+        // =========================================================
+        // The arm capsules stop short of the tool flange, so the F/T sensor
+        // gets its own capsule: same radius, length and placement as the
+        // sensor's URDF collision cylinder, the smallest capsule containing it.
+        else if (!cfg.use_urdf_geometry && cfg.name_id.find("wrist") != std::string::npos) {
+
+            std::string sensor_link;
+            for (const auto& chain : all_chains) {
+                for (const auto& link : chain) {
+                    if (link.find("ft_sensor_base_link") != std::string::npos) sensor_link = link;
+                }
+            }
+
+            bool placed = false;
+            if (!sensor_link.empty() && model_.existBodyName(sensor_link)) {
+                const pinocchio::FrameIndex body_id = model_.getBodyId(sensor_link);
+                for (const auto& urdf_geom : geom_model_from_urdf_.geometryObjects) {
+                    if (urdf_geom.parentFrame != body_id) continue;
+                    auto cylinder = std::dynamic_pointer_cast<hpp::fcl::Cylinder>(urdf_geom.geometry);
+                    if (!cylinder) continue;
+
+                    const double radius = cylinder->radius;
+                    const double length = 2.0 * cylinder->halfLength;
+                    auto capsule_shape = std::make_shared<hpp::fcl::Capsule>(radius, length);
+                    pinocchio::GeometryObject geom(cfg.name_id + "_capsule", urdf_geom.parentJoint,
+                                                   urdf_geom.placement, capsule_shape);
+                    geom.meshColor << 1.0, 0.5, 0.0, 0.6;
+                    geom_model_.addGeometryObject(geom);
+
+                    RCLCPP_INFO(this->get_logger(), "Part '%s': Placed Capsule (r=%.4f, length=%.4f) on %s.",
+                        cfg.name_id.c_str(), radius, length, sensor_link.c_str());
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) {
+                RCLCPP_WARN(this->get_logger(),
+                    "Part '%s': no F/T sensor collision cylinder found; the wrist has no capsule.",
+                    cfg.name_id.c_str());
+            }
+
+            for (const auto& chain : all_chains) {
+                for (const auto& link : chain) processed_links.insert(link);
             }
             return;
         }
